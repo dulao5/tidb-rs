@@ -1535,21 +1535,14 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.match_identity
     fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
-        let Some(handle) = self.priv_handle.as_ref() else {
-            return Ok((user.to_owned(), host.to_owned()));
-        };
-        let up = UserPrivileges::new("", "", Arc::clone(handle));
-        up.match_identity(user, host, true)
-            .ok_or_else(|| tidb_base::errors::new("user not found"))
+        self.session
+            .match_identity(self.priv_handle.as_ref(), user, host)
     }
 
     // glue: QueryCtx.auth_plugin_for_user
     fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
-        let Some(handle) = self.priv_handle.as_ref() else {
-            return Ok(tidb_base::mysql::AuthNativePassword.to_owned());
-        };
-        let up = UserPrivileges::new("", "", Arc::clone(handle));
-        up.get_auth_plugin_for_connection(auth_user, auth_host)
+        self.session
+            .auth_plugin_for_user(self.priv_handle.as_ref(), auth_user, auth_host)
     }
 
     // glue: QueryCtx.get_user_resources
@@ -1569,102 +1562,21 @@ impl QueryCtx for TiDBContext {
         salt: &[u8],
         is_unix_socket: bool,
     ) -> Result<(), Error> {
-        let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
-        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            // Fail closed when no privilege handle is attached.
-            return Err(
-                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
-                    user.username.clone(),
-                    user.hostname.clone(),
-                    has_pwd
-                )),
-            );
-        };
-
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        up.is_metric_table = Some(Arc::new(|t: &str| {
-            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
-        }));
-        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
-        else {
-            return Err(
-                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
-                    user.username.clone(),
-                    user.hostname.clone(),
-                    has_pwd
-                )),
-            );
-        };
-
-        let tls_state = self
-            .session
-            .vars()
-            .tls_connection_state
-            .as_ref()
-            .map(Arc::clone);
-        let info = up
-            .connection_verification_async(
+        self.session
+            .auth(
+                self.priv_handle.as_ref(),
                 user,
-                &auth_user,
-                &auth_host,
                 auth_data,
                 salt,
-                tls_state.as_deref(),
                 is_unix_socket,
-                None,
             )
-            .await?;
-        up.auth_success(&auth_user, &auth_host);
-        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
-        self.session.set_privilege_manager(Some(Arc::new(up)));
-        let vars = self.session.vars_mut();
-        vars.user = Some(UserIdentity {
-            username: user.username.clone(),
-            hostname: user.hostname.clone(),
-            current_user: false,
-            auth_username: auth_user,
-            auth_hostname: auth_host,
-            auth_plugin: user.auth_plugin.clone(),
-        });
-        vars.active_roles = default_roles;
-        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
-            .load(std::sync::atomic::Ordering::SeqCst)
-            && !info.resource_group_name.is_empty()
-        {
-            vars.resource_group_name = info.resource_group_name;
-        }
-        Ok(())
+            .await
     }
 
     // glue: QueryCtx.auth_without_verification
     fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
-        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            self.session.vars_mut().user = Some(user.clone());
-            return true;
-        };
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        up.is_metric_table = Some(Arc::new(|t: &str| {
-            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
-        }));
-        let auth_user = if user.auth_username.is_empty() {
-            user.username.as_str()
-        } else {
-            user.auth_username.as_str()
-        };
-        let auth_host = if user.auth_hostname.is_empty() {
-            user.hostname.as_str()
-        } else {
-            user.auth_hostname.as_str()
-        };
-        if !up.get_auth_without_verification(auth_user, auth_host) {
-            return false;
-        }
-        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
-        self.session.set_privilege_manager(Some(Arc::new(up)));
-        let vars = self.session.vars_mut();
-        vars.user = Some(user.clone());
-        vars.active_roles = default_roles;
-        true
+        self.session
+            .auth_without_verification(self.priv_handle.as_ref(), user)
     }
 
     // glue: QueryCtx.set_port

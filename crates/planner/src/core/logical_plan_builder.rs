@@ -2128,6 +2128,7 @@ impl<'ast> PlanBuilder<'ast> {
     // go: PlanBuilder.buildProjectionFieldNameFromExpressions L1
     fn build_projection_field_name_from_expressions(
         &self,
+        expr_ctx: &dyn BuildContext,
         field: &SelectFieldW<'_>,
     ) -> Result<(CIStr, Option<Vec<u8>>), Error> {
         let fexpr = field.expr().expect("field expression");
@@ -2146,12 +2147,17 @@ impl<'ast> PlanBuilder<'ast> {
         if let Expr::FuncCall(func_call) = inner_expr
             && func_call.fn_name.l() == ast::funcs::NameConst
         {
-            // evalAstExpr(b.ctx.GetExprCtx(), funcCall.Args[0]) is a boundary stub (the
-            // plan-less rewriter, D09.2 part 2): its error is the boundary, not Go's
-            // ErrWrongArguments of a failed evaluation.
-            let e = eval_ast_expr().expect_err("a boundary stub");
-            if blocked_by(&e).is_some() {
-                return Err(e);
+            if let Some(arg0) = func_call.args.first()
+                && let Ok(v) = eval_ast_expr(expr_ctx, arg0)
+                && let Ok(s) = v.to_string()
+            {
+                let col = CIStr::new(&tidb_parser::go_utf8_replace_per_byte(&s));
+                let raw_out = if std::str::from_utf8(&s).is_err() {
+                    Some(s)
+                } else {
+                    None
+                };
+                return Ok((col, raw_out));
             }
             return Err(ErrWrongArguments.gen_with_stack_by_args(go_args!["NAME_CONST"]));
         }
@@ -2331,14 +2337,22 @@ impl<'ast> PlanBuilder<'ast> {
                 } else if !field.as_name.o.is_empty() {
                     only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                 } else {
-                    only_col_name(self.build_projection_field_name_from_expressions(field)?)
+                    only_col_name(self.build_projection_field_name_from_expressions(
+                        ctx.expr_ctx.as_ref(),
+                        field,
+                    )?)
                 }
             } else if !field.as_name.o.is_empty() {
                 // Field has alias.
                 only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
             } else {
                 // Other: field is an expression.
-                only_col_name(self.build_projection_field_name_from_expressions(field)?)
+                only_col_name(
+                    self.build_projection_field_name_from_expressions(
+                        ctx.expr_ctx.as_ref(),
+                        field,
+                    )?,
+                )
             };
         let name = FieldName {
             tbl_name,
@@ -2865,7 +2879,7 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(())
     }
 
-    // go: PlanBuilder.buildSetOpr L2 (WITH / CTE clause is blocked-by:D09.5)
+    // go: PlanBuilder.buildSetOpr L1
     pub fn build_set_opr(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -6742,6 +6756,13 @@ pub fn find_column_name_by_unique_id(
     None
 }
 
+/// `aggColNameResolver.Enter`: stops AST descent at column-name leaves so only the
+/// column reference itself is resolved (`pkg/planner/core/logical_plan_builder.go:4055-4060`).
+// go: aggColNameResolver.Enter L1
+fn agg_col_name_resolver_enter(n: &Expr) -> bool {
+    matches!(n, Expr::Column(_))
+}
+
 /// allColFromAggExprNode collects every outer column name referenced inside `n`.
 // go: allColFromAggExprNode L1 [M-PLAN]
 pub fn all_col_from_agg_expr_node(
@@ -6751,14 +6772,16 @@ pub fn all_col_from_agg_expr_node(
     seen: &mut HashSet<FieldNamePtr>,
     names: &mut Vec<Arc<FieldName>>,
 ) {
-    if let Expr::Column(v) = n {
-        let out_names = names_of(arena, p);
-        if let Ok(idx) = find_field_name(out_names, v)
-            && idx >= 0
-        {
-            let f = &out_names[idx as usize];
-            if seen.insert(field_name_ptr(f)) {
-                names.push(Arc::clone(f));
+    if agg_col_name_resolver_enter(n) {
+        if let Expr::Column(v) = n {
+            let out_names = names_of(arena, p);
+            if let Ok(idx) = find_field_name(out_names, v)
+                && idx >= 0
+            {
+                let f = &out_names[idx as usize];
+                if seen.insert(field_name_ptr(f)) {
+                    names.push(Arc::clone(f));
+                }
             }
         }
         return;

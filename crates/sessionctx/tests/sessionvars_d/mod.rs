@@ -223,7 +223,7 @@ fn getters(sv: &mut SessionVars) -> Value {
         "GetOptimizerFixControlMap": fix,
         "GetForUpdateTS": sv.state.txn_ctx.get_for_update_ts(),
         "TxnReadTS": read_ts,
-        "SnapshotInfoschema": sv.state.snapshot_infoschema,
+        "SnapshotInfoschema": sv.state.snapshot_infoschema.is_some(),
         "ResourceGroupName": sv.resource_group_name,
         "PreparedStmtCount": sm::PreparedStmtCount.load(SeqCst),
         "PreparedStmts": sv.state.prepared_stmts.len(),
@@ -324,7 +324,11 @@ fn call(sv: &mut SessionVars, c: &[Value]) -> Value {
             TxnReadTS::set_txn_read_ts(sv.state.txn_read_ts.as_mut(), c[1].as_u64().unwrap())
         }
         "UseTxnReadTS" => return json!(TxnReadTS::use_txn_read_ts(sv.state.txn_read_ts.as_mut())),
-        "SetSnapshotInfoschema" => sv.state.snapshot_infoschema = true,
+        "SetSnapshotInfoschema" => {
+            sv.state.snapshot_infoschema = Some(
+                tidb_sessionctx::variable::session_state::TxnInfoSchema(std::sync::Arc::new(())),
+            );
+        }
         "CleanupTxnReadTSIfUsed" => sv.cleanup_txn_read_ts_if_used(),
         "AddPlanReplayerFinishedTaskKey" => {
             if sv.state.plan_replayer_finished_task_key.is_none() {
