@@ -45,14 +45,14 @@ use tidb_types::datum::{self as dm, Datum};
 /// The records answered by each boundary stub (D09.2 spec §4).
 ///
 /// - D02.2: AST nodes the Rust parser does not model;
-/// - D09.6: subqueries; D09.15: VALUES() (DEFAULT() is ported in D09.2).
+/// - D09.15: VALUES() (DEFAULT() is ported in D09.2; subqueries are ported in D09.6).
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
 ///   (string functions; time functions; IF / IFNULL / NULLIF, ...): the rewriter
 ///   builds the call, the registry stops it. LIKE, SUBSTRING/SUBSTR/MID, CONCAT/CONCAT_WS,
 ///   IN, CASE, ROW, EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`)
 ///   compare against Go since their function classes are ported (a CONCAT record that also
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[("D09.15", 2), ("D09.6", 4)];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("D09.15", 2)];
 
 struct Acc;
 
@@ -347,7 +347,8 @@ fn dump(e: &Expr) -> Value {
             e.coercibility().0, e.repertoire().0
         ] }),
         Expr::CorrelatedColumn(_) => json!({ "corr": "unexpected" }),
-        Expr::Constant(c) => {
+        Expr::Constant(c)
+        | Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery { constant: c, .. }) => {
             let pm = c.param_marker.map_or(-1, |p| p.order);
             let def = c.deferred_expr.as_ref().map_or(Value::Null, |d| dump(d));
             json!({ "const": [
@@ -464,6 +465,17 @@ fn run(rec: &Value) -> Outcome {
     }
 
     let mut pctx = PlanCtx::new(&mut vars, Arc::clone(&ctx) as _);
+    // Stand-in EvalSubqueryFirstRow for this planner-only test (tidb-planner sits below
+    // tidb-executor): matches Go `govec/domains/rewrite.go`, where `exists (select 1)` executes
+    // a 1-row PhysicalTableDual while `(select 1)`'s PhysicalMaxOneRow hits Go's nil-mock panic.
+    pctx.eval_subquery_first_row = Some(Arc::new(|_vars, plan, _is| {
+        if plan.kind() == tidb_planner::PhysicalKind::TableDual {
+            return Ok(Some(vec![Datum::default()]));
+        }
+        Err(tidb_base::errors::new(
+            "runtime error: invalid memory address or nil pointer dereference",
+        ))
+    }));
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rewrite_ast_expr_with_full_plan_ctx(&mut pctx, field, Some(&schema), &names, false)

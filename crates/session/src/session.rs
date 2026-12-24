@@ -8718,13 +8718,12 @@ struct ActiveTraceSpanGuard<'a, T: HasActiveTraceSpan> {
 impl<'a, T: HasActiveTraceSpan> ActiveTraceSpanGuard<'a, T> {
     // glue: D14.3 RAII trace-span scope guard
     fn enter(target: &'a mut T, op_name: &'static str) -> Self {
-        let region = tidb_execdetails::tracing::util::start_region(
+        // Go `r, ctx := tracing.StartRegionEx(ctx, op_name)`: the session carries the span of ctx.
+        let (region, span) = tidb_execdetails::tracing::util::start_region_ex(
             target.active_trace_span_mut().as_ref(),
             op_name,
         );
-        let prev = region
-            .span_cloned()
-            .map(|span| target.active_trace_span_mut().replace(span));
+        let prev = span.map(|span| target.active_trace_span_mut().replace(span));
         Self {
             target,
             prev,

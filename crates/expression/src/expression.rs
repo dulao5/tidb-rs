@@ -78,6 +78,67 @@ pub const ConstStrict: ConstLevel = ConstLevel(2);
 /// A shared expression node (Go's `Expression` interface value).
 pub type ExprRef = Arc<Expr>;
 
+/// Placeholder expression for a non-correlated scalar subquery (`*core.ScalarSubQueryExpr`,
+/// `pkg/planner/core/scalar_subq_expression.go`) stored in `Expr` under `EXPLAIN` when
+/// `tidb_opt_enable_non_eval_scalar_subquery = ON` (`ExplainNonEvaledSubQuery`).
+// glue: expression-layer carrier for core.ScalarSubQueryExpr without tidb-expression -> tidb-planner cycle
+#[derive(Debug)]
+pub struct ScalarSubQuery {
+    pub scalar_subquery_col_id: i64,
+    pub constant: Constant,
+    hashcode: OnceLock<Vec<u8>>,
+}
+
+impl Clone for ScalarSubQuery {
+    // glue: Clone impl for ScalarSubQuery preserving cached hashcode
+    fn clone(&self) -> Self {
+        let hashcode = OnceLock::new();
+        if let Some(hc) = self.hashcode.get() {
+            let _ = hashcode.set(hc.clone());
+        }
+        Self {
+            scalar_subquery_col_id: self.scalar_subquery_col_id,
+            constant: self.constant.clone(),
+            hashcode,
+        }
+    }
+}
+
+impl ScalarSubQuery {
+    /// Creates a new [`ScalarSubQuery`] placeholder with the given column ID, return type, and coercibility.
+    // glue: constructor for Expr::ScalarSubQuery
+    pub fn new(
+        scalar_subquery_col_id: i64,
+        ret_type: FieldType,
+        coercibility: Coercibility,
+    ) -> Self {
+        let constant = Constant::new(Datum::default(), ret_type);
+        constant.collation_info.set_coercibility(coercibility);
+        Self {
+            scalar_subquery_col_id,
+            constant,
+            hashcode: OnceLock::new(),
+        }
+    }
+
+    /// `ScalarSubQueryExpr.String` (`ScalarQueryCol#<id>`).
+    // glue: ScalarSubQueryExpr.String formatting in tidb-expression
+    pub fn display_string(&self) -> String {
+        format!("ScalarQueryCol#{}", self.scalar_subquery_col_id)
+    }
+
+    /// `ScalarSubQueryExpr.HashCode`: `[ScalarSubQFlag, encode_int(col_id)]`.
+    // glue: ScalarSubQueryExpr.HashCode in tidb-expression
+    pub fn hash_code(&self) -> &[u8] {
+        self.hashcode.get_or_init(|| {
+            let mut buf = Vec::with_capacity(9);
+            buf.push(ScalarSubQFlag);
+            tidb_codec::number::encode_int(&mut buf, self.scalar_subquery_col_id);
+            buf
+        })
+    }
+}
+
 /// Expression represents all scalar expression in SQL.
 #[derive(Clone, Debug)]
 pub enum Expr {
@@ -89,6 +150,8 @@ pub enum Expr {
     Constant(Constant),
     /// `*ScalarFunction`.
     ScalarFunction(ScalarFunction),
+    /// `*core.ScalarSubQueryExpr`.
+    ScalarSubQuery(ScalarSubQuery),
 }
 
 /// Per-execution state of row evaluation (N4 §3.4). Part 1: the values of correlated
@@ -191,6 +254,15 @@ impl Expr {
         }
     }
 
+    /// The scalar subquery placeholder, if this is a `*core.ScalarSubQueryExpr`.
+    // glue: type assertion expr.(*core.ScalarSubQueryExpr) (M-IFACE)
+    pub fn as_scalar_subquery(&self) -> Option<&ScalarSubQuery> {
+        match self {
+            Expr::ScalarSubQuery(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Traverse lets the action transform this node (`Traverse`).
     // glue: dispatch of Expression.Traverse
     pub fn traverse(self: &Arc<Self>, action: &mut dyn TraverseAction) -> ExprRef {
@@ -199,6 +271,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.traverse(self, action),
             Expr::Constant(c) => c.traverse(self, action),
             Expr::ScalarFunction(f) => f.traverse(self, action),
+            Expr::ScalarSubQuery(_) => Arc::clone(self),
         }
     }
 
@@ -215,6 +288,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval(ctx, st, row),
             Expr::Constant(c) => c.eval(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -231,6 +307,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_int(ctx, st, row),
             Expr::Constant(c) => c.eval_int(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_int(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -247,6 +326,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_real(ctx, st, row),
             Expr::Constant(c) => c.eval_real(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_real(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -263,6 +345,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_string(ctx, st, row),
             Expr::Constant(c) => c.eval_string(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_string(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -279,6 +364,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_decimal(ctx, st, row),
             Expr::Constant(c) => c.eval_decimal(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_decimal(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -295,6 +383,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_time(ctx, st, row),
             Expr::Constant(c) => c.eval_time(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_time(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -311,6 +402,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_duration(ctx, st, row),
             Expr::Constant(c) => c.eval_duration(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_duration(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -327,6 +421,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_json(ctx, st, row),
             Expr::Constant(c) => c.eval_json(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_json(ctx, st, row),
+            Expr::ScalarSubQuery(_) => Err(tidb_base::errors::new(
+                "Evaluation methods is not implemented for ScalarSubQueryExpr",
+            )),
         }
     }
 
@@ -344,6 +441,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.eval_vector_float32(ctx, st, row),
             Expr::Constant(c) => c.eval_vector_float32(ctx, st, row),
             Expr::ScalarFunction(f) => f.eval_vector_float32(ctx, st, row),
+            Expr::ScalarSubQuery(s) => s.constant.eval_vector_float32(ctx, st, row),
         }
     }
 
@@ -358,6 +456,7 @@ impl Expr {
                 .get_type(ctx)
                 .expect("nil *FieldType: the parameter cannot be read"),
             Expr::ScalarFunction(f) => Cow::Borrowed(f.get_type()),
+            Expr::ScalarSubQuery(s) => Cow::Borrowed(&s.constant.ret_type),
         }
     }
 
@@ -370,6 +469,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.get_static_type(),
             Expr::Constant(c) => &c.ret_type,
             Expr::ScalarFunction(f) => f.get_type(),
+            Expr::ScalarSubQuery(s) => &s.constant.ret_type,
         }
     }
 
@@ -381,6 +481,9 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.string_with_ctx(ctx, redact),
             Expr::Constant(c) => c.string_with_ctx(ctx, redact),
             Expr::ScalarFunction(f) => f.string_with_ctx(ctx, redact),
+            // Go's ScalarSubQueryExpr embeds *Constant without overriding StringWithCtx, so
+            // Projection and tidb_json operatorInfo render the embedded NULL Constant (`<nil>`).
+            Expr::ScalarSubQuery(s) => s.constant.string_with_ctx(ctx, redact),
         }
     }
 
@@ -392,6 +495,10 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.equal(e),
             Expr::Constant(c) => c.equal(ctx, e),
             Expr::ScalarFunction(f) => f.equal(ctx, e),
+            Expr::ScalarSubQuery(s) => matches!(
+                e,
+                Expr::ScalarSubQuery(o) if s.scalar_subquery_col_id == o.scalar_subquery_col_id
+            ),
         }
     }
 
@@ -403,6 +510,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.is_correlated(),
             Expr::Constant(c) => c.is_correlated(),
             Expr::ScalarFunction(f) => f.is_correlated(),
+            Expr::ScalarSubQuery(_) => false,
         }
     }
 
@@ -414,6 +522,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.const_level(),
             Expr::Constant(c) => c.const_level(),
             Expr::ScalarFunction(f) => f.const_level(),
+            Expr::ScalarSubQuery(_) => ConstNone,
         }
     }
 
@@ -425,6 +534,7 @@ impl Expr {
             Expr::Constant(c) => c.decorrelate(self, schema),
             Expr::CorrelatedColumn(c) => c.decorrelate(self, schema),
             Expr::ScalarFunction(f) => f.decorrelate(self, schema),
+            Expr::ScalarSubQuery(_) => Arc::clone(self),
         }
     }
 
@@ -438,6 +548,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.resolve_indices(self, schema),
             Expr::Constant(c) => c.resolve_indices(self, schema),
             Expr::ScalarFunction(f) => f.resolve_indices(self, schema),
+            Expr::ScalarSubQuery(_) => Ok(Arc::clone(self)),
         }
     }
 
@@ -457,6 +568,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.resolve_indices_by_virtual_expr(self, ctx, schema),
             Expr::Constant(c) => c.resolve_indices_by_virtual_expr(self, ctx, schema),
             Expr::ScalarFunction(f) => f.resolve_indices_by_virtual_expr(self, ctx, schema),
+            Expr::ScalarSubQuery(_) => (Arc::clone(self), false),
         }
     }
 
@@ -468,6 +580,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.remap_column(m),
             Expr::Constant(c) => c.remap_column(self, m),
             Expr::ScalarFunction(f) => f.remap_column(self, m),
+            Expr::ScalarSubQuery(_) => Ok(Arc::clone(self)),
         }
     }
 
@@ -480,6 +593,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.hash_code(),
             Expr::Constant(c) => c.hash_code(),
             Expr::ScalarFunction(f) => f.hash_code(),
+            Expr::ScalarSubQuery(s) => s.hash_code(),
         }
     }
 
@@ -492,6 +606,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.canonical_hash_code(),
             Expr::Constant(c) => c.canonical_hash_code(),
             Expr::ScalarFunction(f) => f.canonical_hash_code(),
+            Expr::ScalarSubQuery(s) => s.hash_code(),
         }
     }
 
@@ -503,6 +618,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.vectorized(),
             Expr::Constant(c) => c.vectorized(),
             Expr::ScalarFunction(f) => f.vectorized(),
+            Expr::ScalarSubQuery(_) => true,
         }
     }
 
@@ -514,6 +630,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.coercibility(),
             Expr::Constant(c) => c.coercibility(),
             Expr::ScalarFunction(f) => f.coercibility(),
+            Expr::ScalarSubQuery(s) => s.constant.coercibility(),
         }
     }
 
@@ -525,6 +642,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.collation_info.charset_and_collation(),
             Expr::Constant(c) => c.collation_info.charset_and_collation(),
             Expr::ScalarFunction(f) => f.charset_and_collation(),
+            Expr::ScalarSubQuery(s) => s.constant.collation_info.charset_and_collation(),
         }
     }
 
@@ -536,6 +654,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.repertoire(),
             Expr::Constant(c) => c.collation_info.repertoire(),
             Expr::ScalarFunction(f) => f.repertoire(),
+            Expr::ScalarSubQuery(s) => s.constant.collation_info.repertoire(),
         }
     }
 
@@ -547,6 +666,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.memory_usage(),
             Expr::Constant(c) => c.memory_usage(),
             Expr::ScalarFunction(f) => f.memory_usage(),
+            Expr::ScalarSubQuery(_) => 0,
         }
     }
 }
