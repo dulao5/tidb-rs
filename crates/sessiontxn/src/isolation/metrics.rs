@@ -42,9 +42,3 @@ pub fn init_metrics_vars() -> IsolationMetricsVars {
 pub fn rc_read_check_ts_write_conflict_counter() -> &'static IntCounter {
     &METRICS.rc_read_check_ts_write_conflict
 }
-
-/// Returns `RcWriteCheckTSWriteConfilictCounter`.
-// glue: accessor for RcWriteCheckTSWriteConfilictCounter
-pub fn rc_write_check_ts_write_conflict_counter() -> &'static IntCounter {
-    &METRICS.rc_write_check_ts_write_conflict
-}

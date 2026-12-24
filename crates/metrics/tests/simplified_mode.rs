@@ -50,6 +50,37 @@ fn toggle_simplified_mode_filters_exact_go_unused_metrics() {
             "expected {fam} before simplified mode\n{before}"
         );
     }
+    // Verify startup eager zero-valued series (Go init() -> InitMetricsVars parity):
+    for expected in [
+        r#"tidb_server_rc_check_ts_conflict_total{type="read_check"} 0"#,
+        r#"tidb_server_rc_check_ts_conflict_total{type="write_check"} 0"#,
+        r#"tidb_session_txn_state_entering_count{type="idle"} 0"#,
+        r#"tidb_session_txn_state_entering_count{type="executing_sql"} 0"#,
+        r#"tidb_session_txn_state_entering_count{type="acquiring_lock"} 0"#,
+        r#"tidb_session_txn_state_entering_count{type="committing"} 0"#,
+        r#"tidb_session_txn_state_entering_count{type="rolling_back"} 0"#,
+        r#"tidb_session_txn_state_seconds_count{has_lock="false",type="idle"} 0"#,
+        r#"tidb_session_txn_state_seconds_count{has_lock="true",type="committing"} 0"#,
+        r#"tidb_executor_phase_duration_seconds_count{internal="0",phase="unknown"} 0"#,
+        r#"tidb_executor_phase_duration_seconds_count{internal="1",phase="write-response"} 0"#,
+        r#"tidb_statistics_pseudo_estimation_total{type="nodata"} 0"#,
+        r#"tidb_statistics_pseudo_estimation_total{type="outdate"} 0"#,
+    ] {
+        assert!(
+            before.contains(expected),
+            "expected eager startup series `{expected}` in /metrics\n{before}"
+        );
+    }
+    let phase_series = before
+        .lines()
+        .filter(|l| l.starts_with("tidb_executor_phase_duration_seconds_count{"))
+        .count();
+    assert_eq!(phase_series, 32, "expected 16 phases * 2 internal labels");
+    let txn_dur_series = before
+        .lines()
+        .filter(|l| l.starts_with("tidb_session_txn_state_seconds_count{"))
+        .count();
+    assert_eq!(txn_dur_series, 10, "expected 5 states * 2 has_lock labels");
 
     // Enable simplified mode: the exact 5 ported unusedMetricsByGrafana collectors vanish.
     tidb_metrics::toggle_simplified_mode(true);

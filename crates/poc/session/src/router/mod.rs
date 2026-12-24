@@ -351,6 +351,23 @@ pub trait PocEngine: Send {
     fn begin_command(&mut self);
     /// The statement's type is known (statement metrics; once per command).
     fn start_statement(&mut self, kind: StmtType, parse: Duration);
+    /// The statement is handled by the new stack, which observes `tidb_executor_statement_total`
+    /// and `tidb_session_compile_duration_seconds` itself; record only metadata/timer on the PoC
+    /// side so `StmtMetrics::finish` does not double-count them.
+    fn start_new_stack_statement(&mut self, _kind: StmtType, _parse: Duration) {}
+    /// A new-stack attempt fell back to the PoC after already emitting one or both of
+    /// `statement_total` / `compile_duration_seconds`.
+    fn start_fallback_statement(
+        &mut self,
+        kind: StmtType,
+        parse: Duration,
+        stmt_already_counted: bool,
+        _compile_already_recorded: bool,
+    ) {
+        if !stmt_already_counted {
+            self.start_statement(kind, parse);
+        }
+    }
     /// Runs a lowered `COM_QUERY` statement (the statement was started).
     fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>>;
     /// `COM_STMT_PREPARE` of a lowered statement.
@@ -722,6 +739,9 @@ pub struct Router {
     conn_id: u64,
     /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
     upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
+    /// `(last_stmt_node_counted, last_compile_duration_recorded)` captured from the new stack
+    /// immediately after `try_new_core` executes, before any fallback checkpoint restore.
+    last_new_stack_metrics: (bool, bool),
 }
 
 /// A new-stack error as the client sees it: the code, SQLSTATE and message Go's
@@ -914,6 +934,7 @@ impl Router {
             prepare_text_failed: false,
             conn_id: 0,
             upgrade_guard: None,
+            last_new_stack_metrics: (false, false),
         };
         r.ensure_globals();
         let names = [tidb_sql::ir::SetAssignment::Names {
@@ -1798,7 +1819,7 @@ impl Router {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.
                 let stmt_type = Self::ast_stmt_type(&stmt);
-                poc.start_statement(stmt_type, parse);
+                poc.start_new_stack_statement(stmt_type, parse);
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1878,8 +1899,6 @@ impl Router {
             }
             Route::New => {
                 let stmt_type = Self::ast_stmt_type(&stmt);
-                poc.start_statement(stmt_type, parse);
-                started = true;
                 // Statement-level or session-level stale reads never fall back to the PoC,
                 // which ignores stale/snapshot timestamps and would silently read latest data
                 // (`staleread-spec.md` §4 SR3-SR6, §6 #5).
@@ -1919,15 +1938,19 @@ impl Router {
                     .await
                 {
                     Ok(Ok(NewExecOutcome::Buffered(resp))) => {
+                        poc.start_new_stack_statement(stmt_type, parse);
                         return QueryCoreOutcome::Buffered(Ok(resp));
                     }
                     Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
+                        poc.start_new_stack_statement(stmt_type, parse);
                         return QueryCoreOutcome::StreamingResultSet(rs, guards);
                     }
                     Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
+                        poc.start_new_stack_statement(stmt_type, parse);
                         return QueryCoreOutcome::StreamingOk;
                     }
                     Ok(Err(e)) => {
+                        poc.start_new_stack_statement(stmt_type, parse);
                         return if streaming {
                             QueryCoreOutcome::StreamingError(e)
                         } else {
@@ -1935,6 +1958,7 @@ impl Router {
                         };
                     }
                     Err(NotRun::Unrestorable(e)) => {
+                        poc.start_new_stack_statement(stmt_type, parse);
                         return if streaming {
                             QueryCoreOutcome::StreamingError(e)
                         } else {
@@ -1943,6 +1967,7 @@ impl Router {
                     }
                     Err(NotRun::NotIdle) => {
                         if in_new_txn {
+                            poc.start_new_stack_statement(stmt_type, parse);
                             let err = Self::unsupported_in_new_txn_err("session not ready");
                             let sqle = sql_error(&err);
                             let _ = self.fail(poc, sqle.clone());
@@ -1955,6 +1980,7 @@ impl Router {
                     }
                     Err(NotRun::Blocked(block, orig_err)) => {
                         if poc_unfit_for_stmt {
+                            poc.start_new_stack_statement(stmt_type, parse);
                             let sqle = sql_error(&orig_err);
                             let _ = self.fail(poc, sqle.clone());
                             return if streaming {
@@ -1964,6 +1990,7 @@ impl Router {
                             };
                         }
                         if !fallback {
+                            poc.start_new_stack_statement(stmt_type, parse);
                             let err = tidb_base::blocked::blocked(
                                 &block,
                                 "this statement on the new stack",
@@ -1977,6 +2004,11 @@ impl Router {
                             };
                         }
                     }
+                }
+                let (stmt_counted, compile_recorded) = self.last_new_stack_metrics;
+                if stmt_counted || compile_recorded {
+                    poc.start_fallback_statement(stmt_type, parse, stmt_counted, compile_recorded);
+                    started = true;
                 }
                 // The new stack took the statement (its `Compile` writes to it, D05.3 spec
                 // §9.2): the PoC lowers a new parse of the same raw bytes. Only statements
@@ -1995,7 +2027,7 @@ impl Router {
                             && !Self::is_show_warnings_stmt(&stmt)
                             && self.poc_unfit_error(poc).is_some()))
                 {
-                    poc.start_statement(Self::ast_stmt_type(&stmt), parse);
+                    poc.start_new_stack_statement(Self::ast_stmt_type(&stmt), parse);
                     self.note(NOWHERE, block);
                     let err = tidb_base::blocked::blocked(block, "this statement on the new stack");
                     let sqle = sql_error(&err);
@@ -2279,7 +2311,13 @@ impl Router {
     ) -> Result<Result<NewExecOutcome, Error>, NotRun> {
         // A result dropped before it was closed is finished first: the checkpoint must not
         // undo that finish (spec §2.3).
+        self.last_new_stack_metrics = (false, false);
         self.new.session_mut().finish_unfinished_stmt().await;
+        {
+            let vars = self.new.session_mut().vars_mut();
+            vars.last_stmt_node_counted = false;
+            vars.last_compile_duration_recorded = false;
+        }
         let in_new_txn = self.new.session().vars().in_txn();
         let not_ready = if in_new_txn {
             self.new.session().has_running_stmt()
@@ -2371,6 +2409,13 @@ impl Router {
                     }
                 }
             }
+        };
+        self.last_new_stack_metrics = {
+            let vars = self.new.session().vars();
+            (
+                vars.last_stmt_node_counted,
+                vars.last_compile_duration_recorded,
+            )
         };
         match r {
             Ok(NewExecOutcome::Buffered(resp)) => {
@@ -3359,22 +3404,22 @@ impl Router {
                     };
                     match new_res {
                         Ok(Ok(NewExecOutcome::Buffered(resp))) => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::Buffered(Ok(resp));
                         }
                         Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::StreamingResultSet(rs, guards);
                         }
                         Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::StreamingOk;
                         }
                         Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return if streaming {
                                 QueryCoreOutcome::StreamingError(e)
@@ -3389,7 +3434,7 @@ impl Router {
                                 || in_stale_read
                                 || poc_unfit =>
                         {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             let err = if self.mode == NewStackMode::Strict
                                 || external_shadow
@@ -3412,7 +3457,7 @@ impl Router {
                             };
                         }
                         Err(NotRun::NotIdle) if external_shadow => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             let err = tidb_server::shadow::shadow_unsupported_error(
                                 "new-stack session is not idle",
@@ -3426,7 +3471,7 @@ impl Router {
                             };
                         }
                         Err(_) if in_new_txn => {
-                            poc.start_statement(stmt_type, Duration::ZERO);
+                            poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             let err = Self::unsupported_in_new_txn_err("session not ready");
                             let sqle = sql_error(&err);
@@ -3438,6 +3483,15 @@ impl Router {
                             };
                         }
                         Err(_) => {
+                            let (stmt_counted, compile_recorded) = self.last_new_stack_metrics;
+                            if stmt_counted || compile_recorded {
+                                poc.start_fallback_statement(
+                                    stmt_type,
+                                    Duration::ZERO,
+                                    stmt_counted,
+                                    compile_recorded,
+                                );
+                            }
                             poc.set_prev_stmt(&self.last);
                             match fallback_exec {
                                 Some(fb) => match self.run_poc_execute(poc, fb, stmt_id).await {
@@ -3495,7 +3549,7 @@ impl Router {
                                 stmt_type == StmtType::Use,
                             )
                             .await;
-                        poc.start_statement(stmt_type, Duration::ZERO);
+                        poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                         return match r {
                             Ok(Ok(NewExecOutcome::Buffered(answered))) => {
                                 QueryCoreOutcome::Buffered(Ok(answered))
@@ -3522,7 +3576,7 @@ impl Router {
                 let r = self
                     .try_new_core(poc, op, false, stmt_type == StmtType::Use)
                     .await;
-                poc.start_statement(stmt_type, Duration::ZERO);
+                poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                 return match r {
                     Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
                         QueryCoreOutcome::StreamingResultSet(rs, guards)

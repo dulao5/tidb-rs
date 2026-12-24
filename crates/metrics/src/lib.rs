@@ -55,8 +55,14 @@ fn exp_buckets(start: f64, factor: f64, count: usize) -> Vec<f64> {
 }
 
 fn register<C: prometheus::core::Collector + Clone + 'static>(c: C) -> C {
-    // A second registration of the same collector (tests running `init` twice) is harmless.
-    let _ = prometheus::register(Box::new(c.clone()));
+    // A second registration of the same collector (tests running `init` twice) is harmless;
+    // any other error (e.g. a real name/label clash) trips in debug/test builds.
+    if let Err(err) = prometheus::register(Box::new(c.clone())) {
+        debug_assert!(
+            matches!(err, prometheus::Error::AlreadyReg),
+            "prometheus register failed: {err}"
+        );
+    }
     c
 }
 
@@ -623,14 +629,11 @@ pub(crate) static SERVER_INFO: LazyLock<prometheus::GaugeVec> = LazyLock::new(||
 });
 
 pub(crate) static TOKENS: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(
-        IntGauge::with_opts(
-            Opts::new("tokens", "The number of concurrent executing session")
-                .namespace("tidb")
-                .subsystem("server"),
-        )
-        .expect("valid metric"),
-    )
+    register(wrapper::new_int_gauge(
+        Opts::new("tokens", "The number of concurrent executing session")
+            .namespace("tidb")
+            .subsystem("server"),
+    ))
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1300,6 +1303,47 @@ pub(crate) fn register_all_eager_children() {
     LazyLock::force(&RUNAWAY_SYNCER_CHECKPOINT_WATCH_DONE);
     LazyLock::force(&RUNAWAY_SYNCER_OK);
     LazyLock::force(&RUNAWAY_SYNCER_ERROR);
+    // Series Go's package init() -> InitMetricsVars creates eagerly at startup:
+    for t in ["read_check", "write_check"] {
+        RC_CHECK_TS_CONFLICT_COUNTER.with_label_values(&[t]);
+    }
+    for state in [
+        "idle",
+        "executing_sql",
+        "acquiring_lock",
+        "committing",
+        "rolling_back",
+    ] {
+        TXN_STATUS_ENTERING_COUNTER.with_label_values(&[state]);
+        for has_lock in ["false", "true"] {
+            TXN_DURATION_HISTOGRAM.with_label_values(&[state, has_lock]);
+        }
+    }
+    for phase in [
+        "unknown",
+        "build:locking",
+        "open:locking",
+        "next:locking",
+        "lock:locking",
+        "build:final",
+        "open:final",
+        "next:final",
+        "lock:final",
+        "commit:prewrite",
+        "commit:commit",
+        "commit:wait:commit-ts",
+        "commit:wait:latest-ts",
+        "commit:wait:local-latch",
+        "commit:wait:prewrite-binlog",
+        "write-response",
+    ] {
+        for internal in ["0", "1"] {
+            EXEC_PHASE_DURATION.with_label_values(&[phase, internal]);
+        }
+    }
+    for t in ["nodata", "outdate"] {
+        PSEUDO_ESTIMATION_COUNTER.with_label_values(&[t]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2056,28 +2100,6 @@ pub fn plan_cache_miss_non_prepared_unsupported_total() -> u64 {
     PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED.get()
 }
 
-/// The number of plans in the instance plan cache (Go `planCacheMetricsAndVars`; the label
-/// keeps Go's leading space).
-pub fn plan_cache_instance_num(n: i64) {
-    PLAN_CACHE_INSTANCE_PLAN_NUM
-        .with_label_values(&[" instance-plan-cache"])
-        .set(n as f64);
-}
-
-/// The memory of the instance plan cache (Go `planCacheMetricsAndVars`).
-pub fn plan_cache_instance_memory_usage(bytes: i64) {
-    PLAN_CACHE_INSTANCE_MEMORY_USAGE
-        .with_label_values(&[" instance-plan-cache"])
-        .set(bytes as f64);
-}
-
-/// The number of plans the last eviction removed (Go `planCacheEvictTrigger`).
-pub fn plan_cache_instance_last_evict(n: i64) {
-    PLAN_CACHE_INSTANCE_PLAN_NUM
-        .with_label_values(&[" instance-plan-cache-last-evict"])
-        .set(n as f64);
-}
-
 /// An executor Go counts as expensive was built.
 pub fn expensive(e: ExpensiveExec) {
     EXPENSIVE_CHILDREN[e as usize].inc();
@@ -2610,31 +2632,6 @@ pub fn plan_cache_miss_counter(is_non_prepared: bool) -> IntCounter {
 /// Returns `tidb_server_plan_cache_miss_total{type="non-prepared-unsupported"}`.
 pub fn non_prep_plan_cache_unsupported_counter() -> IntCounter {
     PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED.clone()
-}
-
-/// Returns `tidb_server_plan_cache_instance_plan_num_total{type}` (Go's leading-space label).
-pub fn plan_cache_instance_num_gauge(instance_plan_cache: bool) -> Gauge {
-    let lbl = if instance_plan_cache {
-        " instance-plan-cache"
-    } else {
-        " session-plan-cache"
-    };
-    PLAN_CACHE_INSTANCE_PLAN_NUM.with_label_values(&[lbl])
-}
-
-/// Returns `tidb_server_plan_cache_instance_memory_usage{type}` (Go's leading-space label).
-pub fn plan_cache_instance_memory_gauge(instance_plan_cache: bool) -> Gauge {
-    let lbl = if instance_plan_cache {
-        " instance-plan-cache"
-    } else {
-        " session-plan-cache"
-    };
-    PLAN_CACHE_INSTANCE_MEMORY_USAGE.with_label_values(&[lbl])
-}
-
-/// Returns `tidb_server_plan_cache_instance_plan_num_total{type=" instance-plan-cache-last-evict"}`.
-pub fn plan_cache_instance_evict_gauge() -> Gauge {
-    PLAN_CACHE_INSTANCE_PLAN_NUM.with_label_values(&[" instance-plan-cache-last-evict"])
 }
 
 /// Returns `tidb_statistics_pseudo_estimation_total{type}` (`"nodata"` or `"outdate"`).

@@ -11,7 +11,8 @@ use std::sync::{Arc, LazyLock, RwLock};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::{LabelPair, Metric, MetricFamily, MetricType, Summary};
 use prometheus::{
-    Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts,
+    Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    Opts,
 };
 
 static CONST_LABELS: LazyLock<RwLock<HashMap<String, String>>> =
@@ -70,6 +71,16 @@ pub fn new_gauge(mut opts: Opts) -> Gauge {
         opts.const_labels.extend(cl);
     }
     Gauge::with_opts(opts).expect("valid gauge opts")
+}
+
+/// Wraps `IntGauge::with_opts`, applying global `const_labels`.
+// glue: integer gauge wrapper matching NewGauge const-label injection
+pub fn new_int_gauge(mut opts: Opts) -> IntGauge {
+    let cl = current_const_labels();
+    if !cl.is_empty() {
+        opts.const_labels.extend(cl);
+    }
+    IntGauge::with_opts(opts).expect("valid int gauge opts")
 }
 
 /// Wraps `GaugeVec::new`, applying global `const_labels`.

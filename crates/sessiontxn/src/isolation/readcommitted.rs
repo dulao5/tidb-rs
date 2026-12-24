@@ -254,12 +254,12 @@ impl BaseTxnContextProvider {
             return no_idea();
         }
 
+        super::metrics::rc_read_check_ts_write_conflict_counter().inc();
         tidb_base::log_info!(
             "RC read with ts checking has failed, retry RC read",
             "sql" => &vars.stmt_ctx().original_sql,
             "error" => &query_err,
         );
-        super::metrics::rc_read_check_ts_write_conflict_counter().inc();
         retry_ready()
     }
 
