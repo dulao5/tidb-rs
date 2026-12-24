@@ -1067,22 +1067,31 @@ impl DeltaIndex {
 
     /// Off-lock merge of `base` + delta entries in `[base.base_version, compact_ver]` into a new
     /// immutable [`BaseIndex`] at `compact_ver`. Never holds `reload_write_mu`; acquires each
-    /// active shard read lock briefly one at a time and ignores concurrent forward writes
-    /// `> compact_ver`.
+    /// active shard read lock briefly one at a time, ignores concurrent forward writes
+    /// `> compact_ver`, and aborts early (returning `None` before allocating or finishing the new
+    /// `BaseIndex`) if `full_reload_in_flight` becomes non-zero so a concurrent full reload never
+    /// triggers a transient third `BaseIndex` copy in memory.
     pub(crate) fn build_compacted_base(
         &self,
         base: &BaseIndex,
         compact_ver: i64,
+        full_reload_in_flight: &AtomicUsize,
         #[cfg(test)] mid_scan_hook: Option<&(dyn Fn(usize) + Send + Sync)>,
-    ) -> BaseIndex {
+    ) -> Option<BaseIndex> {
         let floor_ver = base.base_version;
         // 1. Collect newest overlay item in [floor_ver, compact_ver] across active shards.
         let mut overlay: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Arc<CompactTableItem>>> =
             BTreeMap::new();
         for s in 0..DELTA_SHARDS {
+            if full_reload_in_flight.load(Ordering::Acquire) > 0 {
+                return None;
+            }
             #[cfg(test)]
             if let Some(hook) = mid_scan_hook {
                 hook(s);
+                if full_reload_in_flight.load(Ordering::Acquire) > 0 {
+                    return None;
+                }
             }
             let max_v = self.by_name_shard_max_ver[s].load(Ordering::Acquire);
             if max_v == i64::MIN || max_v < floor_ver {
@@ -1101,6 +1110,10 @@ impl DeltaIndex {
             }
         }
 
+        if full_reload_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+
         // 2. Linear sorted merge of `base.by_name` and `overlay`.
         let mut by_name_vec: Vec<BaseDbEntry> =
             Vec::with_capacity(base.by_name.len() + overlay.len());
@@ -1112,6 +1125,9 @@ impl DeltaIndex {
         let mut delta_db_iter = overlay.into_iter().peekable();
 
         loop {
+            if full_reload_in_flight.load(Ordering::Acquire) > 0 {
+                return None;
+            }
             match (base_db_iter.peek(), delta_db_iter.peek()) {
                 (None, None) => break,
                 (Some((b_db, _)), None) => {
@@ -1226,6 +1242,10 @@ impl DeltaIndex {
             }
         }
 
+        if full_reload_in_flight.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+
         // 3. Build parallel sorted `by_id_keys` / `by_id_vals` (newest schema_version wins on duplicate ID).
         id_pairs.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0)
@@ -1244,7 +1264,7 @@ impl DeltaIndex {
             }
         }
 
-        BaseIndex {
+        Some(BaseIndex {
             base_version: compact_ver,
             is_full_load: false,
             absorbed_base_ver: AtomicBool::new(true),
@@ -1252,7 +1272,7 @@ impl DeltaIndex {
             by_id_keys: by_id_keys.into_boxed_slice(),
             by_id_vals: by_id_vals.into_boxed_slice(),
             entry_count: total_entries,
-        }
+        })
     }
 }
 
