@@ -3,13 +3,15 @@
 //! Detaching an executor tree from the session, for a cursor that outlives its statement
 //! (`recordSet.TryDetach`).
 //!
-//! With N2 an executor never holds the session: it reads the frozen statement context
-//! (`ExecCtx`). So each executor's `Detach` is a copy of itself once it is ported (the
-//! expression contexts are already static, Go's `IntoStatic()`); the per-executor methods of
-//! this file are boundary stubs until their executors exist (D12.1, D12.2).
+//! Each supported executor (`TableReaderExecutor`, `IndexReaderExecutor`, `IndexLookUpExecutor`,
+//! `ProjectionExec`, `SelectionExec`) detaches its session-backed contexts (`EvalContext` via
+//! `detach_into_static`, DistSQL/range/PB contexts via `detach`) and checks optional-property
+//! requirements matching Go `pkg/executor/detach.go`.
 
 use std::sync::Arc;
 
+use tidb_expression::eval::RpnState;
+use tidb_expression::evaluator::get_optional_eval_props_for_expr;
 use tidb_sessionctx::exprctx::BuildContextRef;
 
 use crate::distsql::{
@@ -17,6 +19,8 @@ use crate::distsql::{
     IndexReaderExecutorContext,
 };
 use crate::internal::exec::executor::Executor;
+use crate::projection::{ProjectionExec, ProjectionExecutorContext};
+use crate::select::{SelectionExec, SelectionExecutorContext};
 use crate::table_reader::{TableReaderExecutor, TableReaderExecutorContext};
 
 /// Detach detaches the current executor from the session context. After detaching, the
@@ -122,18 +126,30 @@ pub fn index_look_up_executor_context_detach(
     new_ctx
 }
 
-/// `projectionExecutorContext.Detach` (D12.2, VS1-35).
-// go: projectionExecutorContext.Detach L2 (boundary stub, blocked-by:D12.2)
-pub fn projection_executor_context_detach() -> Option<()> {
-    // glue: stub, blocked-by:D12.2 (ProjectionExec)
-    None
+/// `projectionExecutorContext.Detach`: detaches a session-backed `eval_ctx` into an
+/// independent static snapshot (`(*sessionexpr.EvalContext).IntoStatic()`).
+// go: projectionExecutorContext.Detach L1 [M-IFACE]
+pub fn projection_executor_context_detach(
+    p_ctx: &ProjectionExecutorContext,
+) -> ProjectionExecutorContext {
+    let mut new_ctx = p_ctx.clone();
+    if let Some(static_ctx) = p_ctx.eval_ctx.detach_into_static() {
+        new_ctx.eval_ctx = static_ctx;
+    }
+    new_ctx
 }
 
-/// `selectionExecutorContext.Detach` (D12.2, VS1-35).
-// go: selectionExecutorContext.Detach L2 (boundary stub, blocked-by:D12.2)
-pub fn selection_executor_context_detach() -> Option<()> {
-    // glue: stub, blocked-by:D12.2 (SelectionExec)
-    None
+/// `selectionExecutorContext.Detach`: detaches a session-backed `eval_ctx` into an
+/// independent static snapshot (`(*sessionexpr.EvalContext).IntoStatic()`).
+// go: selectionExecutorContext.Detach L1 [M-IFACE]
+pub fn selection_executor_context_detach(
+    s_ctx: &SelectionExecutorContext,
+) -> SelectionExecutorContext {
+    let mut new_ctx = s_ctx.clone();
+    if let Some(static_ctx) = s_ctx.eval_ctx.detach_into_static() {
+        new_ctx.eval_ctx = static_ctx;
+    }
+    new_ctx
 }
 
 /// `TableReaderExecutor.Detach`: detaches the table reader from the session context.
@@ -323,16 +339,425 @@ fn index_look_up_executor_detach_struct(e: &IndexLookUpExecutor) -> IndexLookUpE
     }
 }
 
-/// `ProjectionExec.Detach` (D12.2, VS1-35).
-// go: ProjectionExec.Detach L2 (boundary stub, blocked-by:D12.2)
-pub fn projection_exec_detach() -> Option<Box<dyn Executor>> {
-    // glue: stub, blocked-by:D12.2 (ProjectionExec)
-    None
+/// `ProjectionExec.Detach`: detaches the projection executor from the session context.
+/// Returns `None` if any expression requires an optional evaluation property.
+// go: ProjectionExec.Detach L1
+pub fn projection_exec_detach(e: &ProjectionExec) -> Option<Box<dyn Executor>> {
+    // check whether the `Projection` requires any optional property
+    // Now, no optional property is copied, so if it requires any optional property, it should return false.
+    if !e.evaluator_suit.required_optional_eval_props().is_empty() {
+        return None;
+    }
+    let ctx = projection_executor_context_detach(&e.ctx);
+    Some(Box::new(e.detach_struct(ctx)))
 }
 
-/// `SelectionExec.Detach` (D12.2, VS1-35).
-// go: SelectionExec.Detach L2 (boundary stub, blocked-by:D12.2)
-pub fn selection_exec_detach() -> Option<Box<dyn Executor>> {
-    // glue: stub, blocked-by:D12.2 (SelectionExec)
-    None
+/// Phase-2 detach for an already-opened `ProjectionExec`, transferring its pre-allocated
+/// chunk and memory-tracker ownership cleanly before workers have been spawned.
+// glue: transfers owned ProjectionExec open state without leaking FinalDetach
+pub fn projection_exec_detach_opened(e: &mut ProjectionExec) -> Option<Box<dyn Executor>> {
+    if !e.can_detach_impl() {
+        return None;
+    }
+    let ctx = projection_executor_context_detach(&e.ctx);
+    Some(Box::new(e.detach_opened_struct(ctx)))
+}
+
+/// `SelectionExec.Detach`: detaches the selection executor from the session context.
+/// Returns `None` if any filter expression requires an optional evaluation property.
+// go: SelectionExec.Detach L1
+pub fn selection_exec_detach(e: &SelectionExec) -> Option<Box<dyn Executor>> {
+    // check whether the `Selection` requires any optional property
+    // Now, no optional property is copied, so if it requires any optional property, it should return false.
+    for expr in &e.filters {
+        if !get_optional_eval_props_for_expr(expr).is_empty() {
+            return None;
+        }
+    }
+    Some(Box::new(selection_exec_detach_struct(e)))
+}
+
+/// Phase-2 detach for an already-opened `SelectionExec`, transferring its buffered chunk
+/// and memory-tracker ownership cleanly.
+// glue: transfers owned SelectionExec open state without duplicate memory accounting
+pub fn selection_exec_detach_opened(e: &mut SelectionExec) -> Option<Box<dyn Executor>> {
+    for expr in &e.filters {
+        if !get_optional_eval_props_for_expr(expr).is_empty() {
+            return None;
+        }
+    }
+    let mut new_exec = selection_exec_detach_struct(e);
+    new_exec.selected = std::mem::take(&mut e.selected);
+    new_exec.input_row = e.input_row.take();
+    new_exec.child_result = e.child_result.take();
+    new_exec.mem_tracker = e.mem_tracker.take();
+    new_exec.rpn = std::mem::take(&mut e.rpn);
+    Some(Box::new(new_exec))
+}
+
+// glue: shared SelectionExec detached clone helper
+fn selection_exec_detach_struct(e: &SelectionExec) -> SelectionExec {
+    SelectionExec {
+        ctx: selection_executor_context_detach(&e.ctx),
+        base: e.base.clone_without_children(),
+        batched: e.batched,
+        has_sleep: e.has_sleep,
+        filters: e.filters.clone(),
+        selected: Vec::new(),
+        input_row: None,
+        child_result: None,
+        mem_tracker: None,
+        eval_state: e.eval_state.clone(),
+        rpn: RpnState::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tidb_base::Error;
+    use tidb_base::mysql::TypeLonglong;
+    use tidb_chunk::chunk::Chunk;
+    use tidb_expression::column::Column;
+    use tidb_expression::constant::Constant;
+    use tidb_expression::evaluator::new_evaluator_suite;
+    use tidb_expression::expression::Expr;
+    use tidb_expression::scalar_function::new_function;
+    use tidb_expression::schema::new_schema;
+    use tidb_expression::{ExprRef, Schema};
+    use tidb_memory::sqlkiller::SqlKiller;
+    use tidb_model::ColumnInfo;
+    use tidb_sessionctx::exprctx::{BuildContext, EvalContextRef};
+    use tidb_sessionctx::exprstatic::new_expr_context;
+    use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+    use tidb_types::datum::{Datum, new_int_datum};
+    use tidb_types::field_type::new_field_type;
+
+    use super::*;
+    use crate::exec::ExecCtx;
+    use crate::internal::exec::executor::{
+        self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
+    };
+    use crate::select::{RecordIterTable, new_table_scan_exec};
+
+    struct NoGlobals;
+    impl GlobalVarAccessor for NoGlobals {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn test_vars_and_killer() -> (SessionVars, Arc<SqlKiller>) {
+        (SessionVars::new(Box::new(NoGlobals)), SqlKiller::new())
+    }
+
+    /// Minimal detachable in-memory leaf executor yielding fixed `i64` rows.
+    struct DetachableRowsExec {
+        base: BaseExecutorV2,
+        rows: Vec<i64>,
+        pos: usize,
+    }
+
+    impl DetachableRowsExec {
+        fn new(rows: Vec<i64>) -> Self {
+            let (vars, killer) = test_vars_and_killer();
+            let base = new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 1, Vec::new());
+            Self { base, rows, pos: 0 }
+        }
+    }
+
+    #[async_trait]
+    impl Executor for DetachableRowsExec {
+        fn go_type_name(&self) -> &'static str {
+            "*executor.DetachableRowsExec"
+        }
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+            self.pos = 0;
+            Ok(())
+        }
+        async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+            req.reset();
+            let cap = self.base.alloc.max_chunk_size().max(1) as usize;
+            let end = (self.pos + cap).min(self.rows.len());
+            for &v in &self.rows[self.pos..end] {
+                req.append_int64(0, v);
+            }
+            self.pos = end;
+            Ok(())
+        }
+        fn detach(&self) -> Option<Box<dyn Executor>> {
+            Some(Box::new(Self {
+                base: self.base.clone_without_children(),
+                rows: self.rows.clone(),
+                pos: self.pos,
+            }))
+        }
+        fn can_detach(&self) -> bool {
+            true
+        }
+        fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+            self.detach()
+        }
+    }
+
+    fn int_col(index: usize) -> ExprRef {
+        Expr::Column(Column {
+            unique_id: 1,
+            index: index as isize,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Default::default()
+        })
+        .into_ref()
+    }
+
+    fn int_const(v: i64) -> ExprRef {
+        Expr::Constant(Constant::new(
+            new_int_datum(v),
+            new_field_type(TypeLonglong),
+        ))
+        .into_ref()
+    }
+
+    fn make_int_schema() -> Schema {
+        new_schema(vec![Arc::new(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Default::default()
+        })])
+    }
+
+    async fn collect_i64(e: &mut dyn Executor, ctx: &ExecCtx) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut chk = exec::new_first_chunk(e);
+        loop {
+            exec::next(ctx, e, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                out.push(chk.get_row(i).get_int64(0));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn d122_projection_and_selection_detach_unopened_and_opened() {
+        let expr_ctx = new_expr_context(Vec::new());
+        let eval_ctx: EvalContextRef = expr_ctx.get_eval_ctx();
+        let (vars, killer) = test_vars_and_killer();
+        let exec_ctx = ExecCtx::new(vars.stmt_ctx_arc());
+
+        // Filter: col0 > 2
+        let gt_expr = new_function(
+            expr_ctx.as_ref(),
+            "gt",
+            new_field_type(TypeLonglong),
+            vec![int_col(0), int_const(2)],
+        )
+        .unwrap();
+        // Projection: col0 + 10
+        let plus_expr = new_function(
+            expr_ctx.as_ref(),
+            "plus",
+            new_field_type(TypeLonglong),
+            vec![int_col(0), int_const(10)],
+        )
+        .unwrap();
+
+        let make_tree = |num_workers: i64| -> Box<dyn Executor> {
+            let leaf: Box<dyn Executor> = Box::new(DetachableRowsExec::new(vec![1, 2, 3, 4, 5]));
+            let sel = SelectionExec {
+                ctx: SelectionExecutorContext {
+                    stmt_mem_tracker: None,
+                    eval_ctx: Arc::clone(&eval_ctx),
+                    enable_vectorized_expression: true,
+                },
+                base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 2, vec![leaf]),
+                batched: false,
+                has_sleep: false,
+                filters: vec![Arc::clone(&gt_expr)],
+                selected: Vec::new(),
+                input_row: None,
+                child_result: None,
+                mem_tracker: None,
+                eval_state: Default::default(),
+                rpn: RpnState::default(),
+            };
+            let proj_ctx = ProjectionExecutorContext {
+                stmt_mem_tracker: None,
+                stmt_runtime_stats_coll: None,
+                eval_ctx: Arc::clone(&eval_ctx),
+                enable_vectorized_expression: true,
+            };
+            let suite = new_evaluator_suite(&[Arc::clone(&plus_expr)], false);
+            Box::new(ProjectionExec::new(
+                proj_ctx,
+                new_base_executor_v2(
+                    &vars,
+                    &killer,
+                    Some(make_int_schema()),
+                    3,
+                    vec![Box::new(sel)],
+                ),
+                num_workers,
+                suite,
+                false,
+            ))
+        };
+
+        // 1. Unopened `detach` leaves both original and detached usable (Go detach.go contract).
+        for num_workers in [0i64, 2] {
+            let mut orig = make_tree(num_workers);
+            assert!(can_detach_tree(orig.as_ref()));
+            let mut detached = detach(orig.as_ref()).expect("Projection->Selection must detach");
+
+            exec::open(&exec_ctx, orig.as_mut()).await.unwrap();
+            assert_eq!(
+                collect_i64(orig.as_mut(), &exec_ctx).await,
+                vec![13, 14, 15]
+            );
+            exec::close(orig.as_mut()).await.unwrap();
+
+            exec::open(&exec_ctx, detached.as_mut()).await.unwrap();
+            assert_eq!(
+                collect_i64(detached.as_mut(), &exec_ctx).await,
+                vec![13, 14, 15]
+            );
+            exec::close(detached.as_mut()).await.unwrap();
+        }
+
+        // 2. Opened `detach_opened` transfers open state cleanly (both unparallel & parallel).
+        for num_workers in [0i64, 2] {
+            let mut orig = make_tree(num_workers);
+            exec::open(&exec_ctx, orig.as_mut()).await.unwrap();
+            assert!(can_detach_tree(orig.as_ref()));
+            let mut detached =
+                detach_opened(orig.as_mut()).expect("opened Projection->Selection must detach");
+            // Dropping original after transfer must not break the detached tree.
+            drop(orig);
+            assert_eq!(
+                collect_i64(detached.as_mut(), &exec_ctx).await,
+                vec![13, 14, 15]
+            );
+            exec::close(detached.as_mut()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn d122_projection_and_selection_refuse_detach_on_optional_eval_props() {
+        let expr_ctx = new_expr_context(Vec::new());
+        let eval_ctx: EvalContextRef = expr_ctx.get_eval_ctx();
+        let (vars, killer) = test_vars_and_killer();
+
+        // `CONNECTION_ID()` requires an optional eval property (`OptPropSessionVars` / `ConnectionID`).
+        let conn_id_expr = new_function(
+            expr_ctx.as_ref(),
+            "connection_id",
+            new_field_type(TypeLonglong),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            !get_optional_eval_props_for_expr(&conn_id_expr).is_empty(),
+            "CONNECTION_ID() must require an optional eval prop"
+        );
+
+        // Projection with optional prop -> detach returns None.
+        let leaf: Box<dyn Executor> = Box::new(DetachableRowsExec::new(vec![1]));
+        let proj = ProjectionExec::new(
+            ProjectionExecutorContext {
+                stmt_mem_tracker: None,
+                stmt_runtime_stats_coll: None,
+                eval_ctx: Arc::clone(&eval_ctx),
+                enable_vectorized_expression: true,
+            },
+            new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 10, vec![leaf]),
+            0,
+            new_evaluator_suite(&[Arc::clone(&conn_id_expr)], false),
+            false,
+        );
+        assert!(!proj.can_detach());
+        assert!(detach(&proj).is_none());
+
+        // Selection with optional prop -> detach returns None.
+        let leaf2: Box<dyn Executor> = Box::new(DetachableRowsExec::new(vec![1]));
+        let sel = SelectionExec {
+            ctx: SelectionExecutorContext {
+                stmt_mem_tracker: None,
+                eval_ctx: Arc::clone(&eval_ctx),
+                enable_vectorized_expression: true,
+            },
+            base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 11, vec![leaf2]),
+            batched: false,
+            has_sleep: false,
+            filters: vec![conn_id_expr],
+            selected: Vec::new(),
+            input_row: None,
+            child_result: None,
+            mem_tracker: None,
+            eval_state: Default::default(),
+            rpn: RpnState::default(),
+        };
+        assert!(!sel.can_detach());
+        assert!(detach(&sel).is_none());
+    }
+
+    #[tokio::test]
+    async fn d122_table_scan_exec_iterates_virtual_records_and_reopens() {
+        struct StaticVirtualTable(Vec<i64>);
+        impl RecordIterTable for StaticVirtualTable {
+            fn iter_records(
+                &self,
+                _cols: &[ColumnInfo],
+                f: &mut dyn FnMut(&[Datum]) -> Result<bool, Error>,
+            ) -> Result<(), Error> {
+                for &v in &self.0 {
+                    if !f(&[new_int_datum(v)])? {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (vars, killer) = test_vars_and_killer();
+        let exec_ctx = ExecCtx::new(vars.stmt_ctx_arc());
+        let base = new_base_executor(&vars, &killer, Some(make_int_schema()), 20, Vec::new());
+        let mut scan = new_table_scan_exec(
+            base,
+            Arc::new(StaticVirtualTable(vec![10, 20, 30, 40, 50])),
+            vec![ColumnInfo::default()],
+        );
+
+        exec::open(&exec_ctx, &mut scan).await.unwrap();
+        assert_eq!(
+            collect_i64(&mut scan, &exec_ctx).await,
+            vec![10, 20, 30, 40, 50]
+        );
+        // Matching Go TiDB v8.5.8 TableScanExec.Open: Open clears virtualTableChunkList
+        // without resetting virtualTableChunkIdx, so re-opening after draining yields 0 rows.
+        exec::open(&exec_ctx, &mut scan).await.unwrap();
+        assert!(scan.virtual_table_chunk_list.is_none());
+        assert_eq!(collect_i64(&mut scan, &exec_ctx).await, Vec::<i64>::new());
+        exec::close(&mut scan).await.unwrap();
+    }
 }

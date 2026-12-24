@@ -6,10 +6,6 @@
 //! (X, tracker rules). `NewMutator` (a `kv.Transaction` carrier) is not ported: the readers
 //! are reached through [`new_reader`].
 //!
-//! Part 2 (specs/D06.2-meta/plan.md): `FastUnmarshalTableNameInfo` / `ListSimpleTables`
-//! and the job name filter (`pkg/util/partialjson`), `IterAllTables`, `GetRUStats`,
-//! `pkg/meta/autoid`, `pkg/meta/metabuild` (`GetOldestSchemaVersion` is ported here).
-//!
 //! Go-shaped results (M-ERRVAL): where Go returns a value together with an error that its
 //! callers read (`GetInt64`'s clamped value, a partially decoded `DBInfo`, ...), the Rust
 //! function returns `(value, Result<(), Error>)`.
@@ -40,6 +36,7 @@ use tidb_model::ResourceGroupSettings;
 use tidb_model::SchemaDiff;
 use tidb_model::StatePublic;
 use tidb_model::TableInfo;
+use tidb_model::TableNameInfo;
 use tidb_parser::model::CIStr;
 use tidb_parser::model::MediumPriorityValue;
 
@@ -227,6 +224,7 @@ static LOGGED_UNKNOWN_ZERO_FIELDS: LazyLock<DedupLogSet<(i64, String)>> =
     LazyLock::new(DedupLogSet::new);
 
 /// Logs a process-deduplicated `WARN` when strict decoding tolerates an unknown zero-value field.
+// glue: deduplicated WARN logger for D06.5 Part 2d strict metadata decoding
 pub fn log_unknown_zero_field_once(t: &TableInfo, field: &str) {
     let key = (t.id, field.to_owned());
     if LOGGED_UNKNOWN_ZERO_FIELDS.should_log(key, "unknown_zero_fields") {
@@ -587,6 +585,75 @@ pub fn extract_schema_and_table_name_from_job(data: &[u8]) -> Result<(String, St
     Ok((schema_name, table_name))
 }
 
+/// FastUnmarshalTableNameInfo extracts only the top-level `id` and `name` (`CIStr`) fields from
+/// an encoded `TableInfo` JSON payload (Go `meta.FastUnmarshalTableNameInfo`).
+// go: FastUnmarshalTableNameInfo L2 (parses raw JSON via tidb_base::gostd::json::unmarshal_raw instead of partialjson)
+pub fn fast_unmarshal_table_name_info(data: &[u8]) -> Result<TableNameInfo, Error> {
+    let raw = json::unmarshal_raw(data).map_err(Error::plain)?;
+    let json::Raw::Object(ref members, _) = raw else {
+        return Err(tidb_base::errors::new("id field not found in JSON"));
+    };
+
+    let id_val = members
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "id")
+        .map(|(_, v)| v);
+    let Some(id_raw) = id_val else {
+        return Err(tidb_base::errors::new("id field not found in JSON"));
+    };
+    let id = match id_raw {
+        json::Raw::Number(num) => num.parse::<i64>().map_err(|e| {
+            tidb_base::errors::new(format!("strconv.ParseInt: parsing \"{num}\": {e}"))
+        })?,
+        other => {
+            return Err(tidb_base::errors::new(format!(
+                "id field is not a number, got {other:?}"
+            )));
+        }
+    };
+
+    let name_val = members
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v);
+    let Some(name_raw) = name_val else {
+        return Err(tidb_base::errors::new("name field not found in JSON"));
+    };
+    let json::Raw::Object(name_members, _) = name_raw else {
+        return Err(tidb_base::errors::new(format!(
+            "unexpected name field in JSON, {name_raw:?}"
+        )));
+    };
+    // Matches Go's 6-token check: `{, "O", <orig>, "L", <lower>, }`
+    if name_members.len() != 2 {
+        return Err(tidb_base::errors::new(format!(
+            "unexpected name field in JSON, {name_members:?}"
+        )));
+    }
+    let orig = name_members
+        .iter()
+        .find(|(k, _)| k == "O")
+        .and_then(|(_, v)| match v {
+            json::Raw::String(s, _) => Some(s.as_str()),
+            _ => None,
+        });
+    let has_lower = name_members
+        .iter()
+        .any(|(k, v)| k == "L" && matches!(v, json::Raw::String(_, _)));
+    let (Some(name), true) = (orig, has_lower) else {
+        return Err(tidb_base::errors::new(format!(
+            "unexpected name field in JSON, {name_members:?}"
+        )));
+    };
+
+    Ok(TableNameInfo {
+        id,
+        name: CIStr::new(name),
+    })
+}
+
 /// IsJobMatch examines whether a serialized history job's schema/table name matches the
 /// pre-filter sets (Go `meta.IsJobMatch`, keeping Go's exact `&&` / `||` precedence).
 // go: IsJobMatch L1
@@ -756,11 +823,13 @@ pub fn decode_element(b: &[u8]) -> Result<Element, Error> {
 
 impl Mutator {
     /// Builder-style helper returning `self` with `strict_meta_decode` enabled/disabled.
+    // glue: builder toggle for D06.5 Part 2d strict metadata decoding
     pub fn with_strict_meta_decode(mut self, strict: bool) -> Self {
         self.strict_meta_decode = strict;
         self
     }
 
+    // glue: dispatches TableInfo JSON decode between lenient and strict modes
     fn decode_table_info_bytes(&self, value: &[u8]) -> (TableInfo, Result<(), Error>) {
         if !self.strict_meta_decode {
             return unmarshal(value, TableInfo::unmarshal_json);
@@ -1048,6 +1117,7 @@ impl Mutator {
     }
 
     /// Stage-2 full strict decode of a single `Table*` hash entry into `scan`.
+    // glue: Stage-2 strict TableInfo decode helper for scan_db_tables_strict / fast scan
     fn decode_single_table_strict(
         db_id: i64,
         db_name: &str,
@@ -1151,6 +1221,7 @@ impl Mutator {
     /// `TableInfoVersion5` verification (D06.5 Part 2d L2–L4 Unified Strict Full Reload).
     /// Incompatible tables are partitioned into [`StrictDbTablesScan::incompatible`] instead
     /// of aborting the whole database load or degrading to missing-table status.
+    // glue: D06.5 Part 2d L2-L4 strict full-reload DB table scan
     pub async fn scan_db_tables_strict(
         &self,
         db_id: i64,
@@ -1190,6 +1261,7 @@ impl Mutator {
     ///   table with any unknown key (zero or non-zero), or non-canonical/edge-case payload falls
     ///   back to [`Self::decode_single_table_strict`], guaranteeing 100% behavioral equivalence
     ///   with [`Self::scan_db_tables_strict`].
+    // glue: D06.3 S5 two-stage fast strict DB table scan
     pub async fn scan_db_tables_fast_with_strict_keys(
         &self,
         db_id: i64,
@@ -1228,6 +1300,22 @@ impl Mutator {
             let (mut tb_info, err) = self.decode_table_info_bytes(&r.value);
             err?;
             tb_info.dbid = db_id;
+            tables.push(tb_info);
+        }
+        Ok(tables)
+    }
+
+    /// ListSimpleTables shows all simple tables in database.
+    // go: Mutator.ListSimpleTables L1
+    pub async fn list_simple_tables(&self, db_id: i64) -> Result<Vec<TableNameInfo>, Error> {
+        let res = self.get_metas_by_db_id(db_id).await?;
+        let mut tables = Vec::with_capacity(res.len() / 2);
+        for r in res {
+            // only handle table meta
+            if !r.field.starts_with(mTablePrefix.as_bytes()) {
+                continue;
+            }
+            let tb_info = fast_unmarshal_table_name_info(&r.value)?;
             tables.push(tb_info);
         }
         Ok(tables)
@@ -1816,5 +1904,78 @@ mod rl5_ddl_job_filter_tests {
         );
         // Subsequent call stays cleanly at EOF.
         assert!(iter.get_last_jobs(2).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fast_unmarshal_table_name_info_and_list_simple_tables() {
+        let info = fast_unmarshal_table_name_info(
+            br#"{"id":9007199254740993,"name":{"O":"Orders","L":"orders"},"state":5}"#,
+        )
+        .unwrap();
+        assert_eq!(info.id, 9_007_199_254_740_993);
+        assert_eq!(info.name.o, "Orders");
+        assert_eq!(info.name.l, "orders");
+
+        // Reject missing/malformed fields matching Go FastUnmarshalTableNameInfo errors.
+        assert!(
+            fast_unmarshal_table_name_info(br#"{"name":{"O":"t","L":"t"}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("id field not found")
+        );
+        assert!(
+            fast_unmarshal_table_name_info(br#"{"id":"bad","name":{"O":"t","L":"t"}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("id field is not a number")
+        );
+        assert!(
+            fast_unmarshal_table_name_info(br#"{"id":1}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("name field not found")
+        );
+        assert!(
+            fast_unmarshal_table_name_info(br#"{"id":1,"name":{"O":"t"}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected name field")
+        );
+
+        let mut pairs = std::collections::BTreeMap::new();
+        let encoder = crate::structure::new_structure(
+            Arc::new(MemSnap(std::collections::BTreeMap::new())),
+            mMetaPrefix,
+        );
+        let db_id = 42_i64;
+        pairs.insert(
+            encoder.encode_hash_data_key(mDBs, &db_key_of(db_id)),
+            br#"{"id":42,"db_name":{"O":"app","L":"app"},"state":5}"#.to_vec(),
+        );
+        pairs.insert(
+            encoder.encode_hash_data_key(&db_key_of(db_id), &table_key_of(101)),
+            br#"{"id":101,"name":{"O":"Alpha","L":"alpha"},"state":5}"#.to_vec(),
+        );
+        pairs.insert(
+            encoder.encode_hash_data_key(&db_key_of(db_id), &table_key_of(102)),
+            br#"{"id":102,"name":{"O":"Beta","L":"beta"},"state":5}"#.to_vec(),
+        );
+        // Non-Table hash field in the DB hash (auto-ID counter) must be skipped.
+        pairs.insert(
+            encoder.encode_hash_data_key(&db_key_of(db_id), &auto_table_id_key(101)),
+            b"30000".to_vec(),
+        );
+
+        let m = new_reader(Arc::new(MemSnap(pairs)));
+        let mut tables = m.list_simple_tables(db_id).await.unwrap();
+        tables.sort_by_key(|t| t.id);
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].id, 101);
+        assert_eq!(tables[0].name.o, "Alpha");
+        assert_eq!(tables[1].id, 102);
+        assert_eq!(tables[1].name.o, "Beta");
+
+        // Missing DB returns ErrDBNotExists.
+        assert!(m.list_simple_tables(999).await.is_err());
     }
 }

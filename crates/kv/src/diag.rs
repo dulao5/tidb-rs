@@ -100,6 +100,21 @@ pub struct DiagHttpResponse {
     pub body: Vec<u8>,
 }
 
+impl DiagHttpResponse {
+    /// Formats `self.status` like Go's `http.Response.Status` (`"404 Not Found"`, or `"599"`
+    /// when the status code has no standard IANA canonical reason phrase).
+    // glue: Go net/http.Response.Status formatting ("<code> <reason>")
+    pub fn status_text(&self) -> String {
+        match http::StatusCode::from_u16(self.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+        {
+            Some(reason) => format!("{} {reason}", self.status),
+            None => self.status.to_string(),
+        }
+    }
+}
+
 /// Pure-Rust runaway rule (`resource_manager.RunawayRule`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagRunawayRule {
@@ -314,5 +329,27 @@ pub trait DiagStorage: Send + Sync {
                 "get_region_with_leader_by_id not implemented",
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DiagHttpResponse;
+
+    #[test]
+    fn diag_http_response_status_text_matches_go_resp_status() {
+        let fmt = |status: u16| {
+            DiagHttpResponse {
+                status,
+                body: Vec::new(),
+            }
+            .status_text()
+        };
+        assert_eq!(fmt(200), "200 OK");
+        assert_eq!(fmt(400), "400 Bad Request");
+        assert_eq!(fmt(404), "404 Not Found");
+        assert_eq!(fmt(500), "500 Internal Server Error");
+        assert_eq!(fmt(503), "503 Service Unavailable");
+        assert_eq!(fmt(599), "599");
     }
 }

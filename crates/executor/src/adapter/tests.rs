@@ -391,8 +391,14 @@ fn _boilerplate_compiles() {
 }
 
 pub(crate) fn test_plan(kind: PhysicalKind) -> Plan {
+    let mut base = BasePhysicalPlan::default();
+    base.plan
+        .set_stats(Some(Arc::new(tidb_planner::property::StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
     Arc::new(KindPlan {
-        base: BasePhysicalPlan::default(),
+        base,
         id: 1,
         kind,
         schema: new_schema(vec![col(1)]),
@@ -401,8 +407,14 @@ pub(crate) fn test_plan(kind: PhysicalKind) -> Plan {
 }
 
 fn mock_plan(rows: i64, columns: usize, point_get: bool, counters: &Arc<Counters>) -> Plan {
+    let mut base = BasePhysicalPlan::default();
+    base.plan
+        .set_stats(Some(Arc::new(tidb_planner::property::StatsInfo {
+            row_count: rows as f64,
+            ..Default::default()
+        })));
     Arc::new(MockPhysicalPlan {
-        base: BasePhysicalPlan::default(),
+        base,
         id: 3,
         kind: PhysicalKind::PointGet,
         schema: new_schema((0..columns as i64).map(col).collect()),
@@ -1009,4 +1021,35 @@ fn text_to_log_with_redact_on_is_the_normalized_sql() {
         stmt.get_text_to_log(&s, true),
         "select /*+ use_index(t, a) */ `a` , ? from `t` where `b` in ( ... )"
     );
+}
+
+/// Regression test: when wall-clock elapsed time exceeds `slow_threshold` (default 300ms),
+/// `finish_execute_stmt` -> `log_slow_query` -> `set_slow_log_items` encodes both text and binary
+/// plans (`get_plan_tree` / `get_binary_plan`), which call `BasePhysicalPlan::stats_count()`.
+/// `mock_plan` and `test_plan` must populate minimal `StatsInfo` so slow-log encoding never
+/// panics under CI load.
+#[tokio::test]
+async fn mock_plan_and_test_plan_survive_slow_log_encoding() {
+    let counters = Arc::new(Counters::default());
+    let mut s = MockSession::new(42);
+    // Force `get_total_cost_duration()` well past default `slow_threshold` (300ms).
+    s.vars.start_time = tidb_base::gostd::time::now().add(-10 * tidb_base::gostd::time::SECOND);
+
+    let mut stmt = crate::testutil::TestExecStmt::new(
+        "select".to_owned(),
+        Some(mock_plan(3, 1, false, &counters)),
+        None,
+    )
+    .await;
+    let mut rs = stmt.exec(&mut s).await.unwrap().expect("a record set");
+    assert_eq!(drain(&mut rs, &mut stmt, &mut s).await, vec![0, 1, 2]);
+    rs.close(&mut stmt, &mut s).await.unwrap();
+
+    // Also exercise `test_plan` directly through slow-log plan encoding.
+    let plan: Arc<dyn std::any::Any + Send + Sync> = Arc::new(test_plan(PhysicalKind::NominalSort));
+    s.vars.stmt_ctx_mut().set_plan(Some(plan));
+    s.vars.stmt_ctx_mut().set_encoded_plan(String::new());
+    s.vars.stmt_ctx_mut().set_binary_plan(String::new());
+    assert!(!get_plan_tree(&mut s).is_empty());
+    assert!(!get_binary_plan(&mut s).unwrap().is_empty());
 }

@@ -74,8 +74,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_FINDBEST_BLOCKED=1`
 /// to list the statements. Every `D10.2` record is one where Go plans an index reader.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // `SELECT NAME_CONST('n', 1) FROM t2` result-column naming hits `eval_ast_expr` (D09.2).
-    ("D09.2", 2),
     // 4 TiFlash replica records (`sys/tiflash`, blocked-by:DEF.MPP at convert_to_table_scan)
     // + 2 MPP hash-join records (`blocked-by:DEF.MPP`).
     // (The 3 `sys/gc_substitute` virtual-column records now plan via D10.1 S1 with 0 diffs.)

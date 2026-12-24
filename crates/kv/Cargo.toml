@@ -34,6 +34,8 @@ parking_lot = "0.12"
 # MemAwareMap's table in an allocator (A1 3.3: the DISTINCT sets in a TrackedAlloc).
 hashbrown = "0.17.2"
 allocator-api2 = "0.2"
+# Canonical HTTP reason phrases (`DiagHttpResponse::status_text`, Go net/http.Response.Status parity).
+http = "1"
 
 [dev-dependencies]
 # The govec vectors are committed as .jsonl.gz.

@@ -45,14 +45,14 @@ use tidb_types::datum::{self as dm, Datum};
 /// The records answered by each boundary stub (D09.2 spec §4).
 ///
 /// - D02.2: AST nodes the Rust parser does not model;
-/// - D09.6: subqueries; D09.15: DEFAULT() and VALUES().
+/// - D09.6: subqueries; D09.15: VALUES() (DEFAULT() is ported in D09.2).
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
 ///   (string functions; time functions; IF / IFNULL / NULLIF, ...): the rewriter
 ///   builds the call, the registry stops it. LIKE, SUBSTRING/SUBSTR/MID, CONCAT/CONCAT_WS,
 ///   IN, CASE, ROW, EXTRACT, DATE_ADD / DATE_SUB, and user variables (`@a`, `@a := ...`)
 ///   compare against Go since their function classes are ported (a CONCAT record that also
 ///   calls IF/IFNULL/NULLIF is now stopped at that function, D08.9).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[("D09.15", 4), ("D09.6", 4)];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("D09.15", 2), ("D09.6", 4)];
 
 struct Acc;
 
