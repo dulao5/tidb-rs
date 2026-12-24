@@ -6,17 +6,21 @@
 //! - S1: [`HashTableContext`], [`BuildTask`], [`gen_hash_join_partition_number`],
 //!   [`get_partition_mask_offset`], [`generate_partition_index`], [`check_balance`],
 //!   [`create_build_task_list`].
+//! - S2: [`HashJoinCtxV2Core`] (pure-Core shared configuration for probe workers).
 
 use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_expression::ExprRef;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{LabelForHashTableInHashJoinV2, Tracker, new_tracker};
+use tidb_planner::logicalop::logical_join::JoinType;
 
 use super::hash_table_v2::{
     HashTableV2, get_hash_table_length, get_hash_table_memory_usage, new_sub_table,
 };
 use super::join_row_table::{MAX_ROW_TABLE_SEGMENT_SIZE, RowTable, RowTableSegment, new_row_table};
+use super::join_table_meta::JoinTableMeta;
 use super::row_table_builder::RowTableBuilder;
 use super::tagged_ptr::{RowRef, TagPtrHelper};
 
@@ -30,6 +34,38 @@ use super::tagged_ptr::{RowRef, TagPtrHelper};
 // go: pkg/executor/join/join_row_table.go heapObjectsCanMove L2 (Go's runtime linkname; Rust has no moving GC, folded into the constant above)
 pub fn is_hash_join_v2_supported() -> bool {
     true
+}
+
+/// Immutable shared Core configuration for Hash Join v2 build and probe workers (Rule 14).
+///
+/// Holds no channels, threads, or runtime handles; S3's worker shell owns concurrency plumbing
+/// and shares `Arc<HashJoinCtxV2Core>` read-only across workers.
+#[derive(Debug)]
+pub struct HashJoinCtxV2Core {
+    pub hash_table_meta: JoinTableMeta,
+    pub join_type: JoinType,
+    pub right_as_build_side: bool,
+    pub concurrency: usize,
+    pub partition_number: usize,
+    pub partition_mask_offset: u32,
+    pub max_chunk_size: usize,
+    pub enable_vectorized_expression: bool,
+    pub build_filter: Vec<ExprRef>,
+    pub probe_filter: Vec<ExprRef>,
+    pub other_condition: Vec<ExprRef>,
+    pub l_used: Vec<usize>,
+    pub r_used: Vec<usize>,
+    pub l_used_in_other_condition: Vec<usize>,
+    pub r_used_in_other_condition: Vec<usize>,
+}
+
+impl HashJoinCtxV2Core {
+    /// Returns true if the join has non-equi `other_condition` predicates.
+    // go: pkg/executor/join/base_join_probe.go HashJoinCtxV2.hasOtherCondition L1
+    #[inline]
+    pub fn has_other_condition(&self) -> bool {
+        !self.other_condition.is_empty()
+    }
 }
 
 /// A unit of bucket-building work over `segments[seg_start_idx..seg_end_idx]` of `partition_idx`.
