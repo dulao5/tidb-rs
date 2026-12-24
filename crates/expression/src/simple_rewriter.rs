@@ -86,10 +86,44 @@ pub type SimpleExprBuilderFn =
 
 static SIMPLE_EXPR_BUILDER: OnceLock<Box<SimpleExprBuilderFn>> = OnceLock::new();
 
+/// Callback backing Go's package-level `expression.EvalSimpleAst` function variable,
+/// registered by `tidb-planner` (D09.2 `evalAstExpr`).
+pub type EvalSimpleAstFn = dyn Fn(
+        &dyn tidb_sessionctx::exprctx::BuildContext,
+        &ast::Expr,
+    ) -> Result<tidb_types::datum::Datum, Error>
+    + Send
+    + Sync;
+
+static EVAL_SIMPLE_AST: OnceLock<Box<EvalSimpleAstFn>> = OnceLock::new();
+
+/// Callback evaluating a borrowed `&ast::UnaryOperationExpr` through `evalAstExpr` without
+/// cloning non-`Clone` AST subtrees (used by `GetTimeValue`'s `UnaryOperationExpr` arm).
+pub type EvalSimpleUnaryAstFn = dyn Fn(
+        &dyn tidb_sessionctx::exprctx::BuildContext,
+        &ast::UnaryOperationExpr,
+    ) -> Result<tidb_types::datum::Datum, Error>
+    + Send
+    + Sync;
+
+static EVAL_SIMPLE_UNARY_AST: OnceLock<Box<EvalSimpleUnaryAstFn>> = OnceLock::new();
+
 /// Registers the planner's `buildSimpleExpr` callback (idempotent).
 // glue: assignment to the package-level func variable expression.BuildSimpleExpr
 pub fn register_simple_expr_builder(f: Box<SimpleExprBuilderFn>) {
     let _ = SIMPLE_EXPR_BUILDER.set(f);
+}
+
+/// Registers the planner's `evalAstExpr` callback (idempotent).
+// glue: assignment to the package-level func variable expression.EvalSimpleAst
+pub fn register_eval_simple_ast(f: Box<EvalSimpleAstFn>) {
+    let _ = EVAL_SIMPLE_AST.set(f);
+}
+
+/// Registers the planner's unary-expression `evalAstExpr` callback (idempotent).
+// glue: borrowed-UnaryOperationExpr dispatch to expression.EvalSimpleAst
+pub fn register_eval_simple_unary_ast(f: Box<EvalSimpleUnaryAstFn>) {
+    let _ = EVAL_SIMPLE_UNARY_AST.set(f);
 }
 
 /// Reports whether [`register_simple_expr_builder`] has been called.
@@ -109,6 +143,30 @@ pub fn build_simple_expr(
         tidb_base::errors::new("expression.BuildSimpleExpr is not registered (nil func in Go)")
     })?;
     f(ctx, node, opts)
+}
+
+/// `expression.EvalSimpleAst` (`pkg/expression/expression.go:51`).
+// glue: dispatch to registered expression.EvalSimpleAst
+pub fn eval_simple_ast(
+    ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
+    node: &ast::Expr,
+) -> Result<tidb_types::datum::Datum, Error> {
+    let f = EVAL_SIMPLE_AST.get().ok_or_else(|| {
+        tidb_base::errors::new("expression.EvalSimpleAst is not registered (nil func in Go)")
+    })?;
+    f(ctx, node)
+}
+
+/// Evaluates a borrowed `*ast.UnaryOperationExpr` through the registered `expression.EvalSimpleAst`.
+// glue: borrowed-UnaryOperationExpr dispatch to registered expression.EvalSimpleAst
+pub fn eval_simple_unary_ast(
+    ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
+    node: &ast::UnaryOperationExpr,
+) -> Result<tidb_types::datum::Datum, Error> {
+    let f = EVAL_SIMPLE_UNARY_AST.get().ok_or_else(|| {
+        tidb_base::errors::new("expression.EvalSimpleAst is not registered (nil func in Go)")
+    })?;
+    f(ctx, node)
 }
 
 /// ParseSimpleExprWithTableInfo parses simple expression string using table meta.
