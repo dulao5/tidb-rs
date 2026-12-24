@@ -2,16 +2,16 @@
 //!
 //! Planner core Prometheus metric handles (pseudo estimation & plan cache hit/miss/instance gauges).
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use tidb_metrics::{Gauge, IntCounter};
+use tidb_metrics::{Gauge, IntCounter, StripedIntCounter};
 
 /// Pre-resolved planner core metric handles (`pkg/planner/core/metrics/metrics.go:23-36`).
 pub struct PlannerCoreMetricsVars {
     pub pseudo_estimation_not_available: IntCounter,
     pub pseudo_estimation_outdate: IntCounter,
-    prepared_plan_cache_hit_counter: IntCounter,
-    non_prepared_plan_cache_hit_counter: IntCounter,
+    prepared_plan_cache_hit_counter: Arc<StripedIntCounter>,
+    non_prepared_plan_cache_hit_counter: Arc<StripedIntCounter>,
     prepared_plan_cache_miss_counter: IntCounter,
     non_prepared_plan_cache_miss_counter: IntCounter,
     non_prepared_plan_cache_unsupported_counter: IntCounter,
@@ -71,7 +71,7 @@ pub fn pseudo_estimation_outdate() -> &'static IntCounter {
 
 /// Returns the prepared or non-prepared plan cache hit counter (`pkg/planner/core/metrics/metrics.go:60`).
 // go: GetPlanCacheHitCounter L1
-pub fn get_plan_cache_hit_counter(is_non_prepared: bool) -> &'static IntCounter {
+pub fn get_plan_cache_hit_counter(is_non_prepared: bool) -> &'static StripedIntCounter {
     if is_non_prepared {
         &METRICS.non_prepared_plan_cache_hit_counter
     } else {

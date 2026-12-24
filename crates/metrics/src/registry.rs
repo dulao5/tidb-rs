@@ -80,7 +80,7 @@ pub fn toggle_simplified_mode(simplified: bool) {
     let collectors: Vec<Box<dyn prometheus::core::Collector>> = vec![
         Box::new(crate::LOAD_TABLE_CACHE_DURATION_SECONDS.clone()),
         Box::new(crate::INFO_CACHE_COUNTERS.clone()),
-        Box::new(crate::READ_FROM_TABLE_CACHE_TOTAL.clone()),
+        Box::new(crate::READ_FROM_TABLE_CACHE_COLLECTOR.clone()),
         Box::new(crate::MEMORY_USAGE.clone()),
         Box::new(crate::TOKENS.clone()),
     ];
@@ -182,7 +182,7 @@ pub fn init_server_metrics() {
     LazyLock::force(&crate::CONFIG_STATUS);
     LazyLock::force(&crate::INTERNAL_SESSIONS);
     LazyLock::force(&crate::HANDSHAKE_ERROR_TOTAL);
-    LazyLock::force(&crate::READ_FROM_TABLE_CACHE_TOTAL);
+    LazyLock::force(&crate::READ_FROM_TABLE_CACHE_COLLECTOR);
     LazyLock::force(&crate::LOAD_TABLE_CACHE_DURATION_SECONDS);
     LazyLock::force(&crate::PLAN_CACHE_TOTAL);
     LazyLock::force(&crate::PLAN_CACHE_MISS_TOTAL);

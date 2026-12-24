@@ -2712,7 +2712,27 @@ impl Router {
         self.new.refresh_info_schema();
         self.ensure_globals();
         self.prepare_text_failed = false;
-        let r = self.prepare_inner_bytes(poc, stmt_id, sql).await;
+        let r = self
+            .prepare_inner_bytes(poc, Some(stmt_id), sql)
+            .await
+            .map(|(_, info, cols)| (info, cols));
+        self.stmt_ended = true;
+        self.end_of_command(poc);
+        r
+    }
+
+    /// Raw-bytes `COM_STMT_PREPARE` allocating the wire statement ID from the single shared
+    /// `SessionVars::get_next_prepared_stmt_id()` counter (matching Go `pkg/server/driver_tidb.go`
+    /// so text `PREPARE` and binary `COM_STMT_PREPARE` never diverge in ID or `SHOW SESSION_STATES`).
+    pub async fn prepare_bytes_alloc_id(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        sql: &[u8],
+    ) -> Result<(u32, PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
+        self.new.refresh_info_schema();
+        self.ensure_globals();
+        self.prepare_text_failed = false;
+        let r = self.prepare_inner_bytes(poc, None, sql).await;
         self.stmt_ended = true;
         self.end_of_command(poc);
         r
@@ -2735,9 +2755,9 @@ impl Router {
     async fn prepare_inner_bytes(
         &mut self,
         poc: &mut dyn PocEngine,
-        stmt_id: u32,
+        explicit_stmt_id: Option<u32>,
         sql: &[u8],
-    ) -> Result<(PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
+    ) -> Result<(u32, PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
         if let Err(err) = self.check_admission() {
             self.clear_warnings_on_prepare_reject(poc);
             return Err(sql_error(&err));
@@ -2818,8 +2838,36 @@ impl Router {
                 tidb_base::blocked::blocked(block, "preparing this statement on the new stack");
             return Err(sql_error(&err));
         }
+        // A Go-ported error from the new stack is returned as it is (§4.3 step 3); when the
+        // caller asked for session-counter allocation (`explicit_stmt_id == None`), avoid
+        // preparing with a dummy ID 0 on the PoC.
+        if explicit_stmt_id.is_none()
+            && let Ok(Err(e)) = new
+        {
+            self.finish_new(poc);
+            poc.clear_warnings();
+            return Err(sql_error(&e));
+        }
+        // Resolve the wire statement ID before populating PoC/router maps: when the caller asks
+        // for session-counter allocation (`explicit_stmt_id == None`), reuse the exact ID just
+        // allocated by `SessionVars::get_next_prepared_stmt_id()` on the new stack (or allocate
+        // from that same counter for PoC-only fallback) so client wire ID == `SessionVars` ID.
+        let mut stmt_id = match explicit_stmt_id {
+            Some(id) => id,
+            None => match &new {
+                Ok(Ok(n)) => n.stmt_id,
+                _ => 0,
+            },
+        };
         let old = match tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc) {
             Ok(lowered) => {
+                if stmt_id == 0 && new.is_err() {
+                    stmt_id = self
+                        .new
+                        .session_mut()
+                        .vars_mut()
+                        .get_next_prepared_stmt_id();
+                }
                 if matches!(lowered.stmt, Statement::Select(_)) {
                     self.select_stmts.insert(stmt_id);
                 } else {
@@ -2917,7 +2965,7 @@ impl Router {
             self.owners.insert(stmt_id, owner);
             self.prepared_stmt_types.insert(stmt_id, stmt_type);
         }
-        result
+        result.map(|(info, cols)| (stmt_id, info, cols))
     }
 
     /// Go's prepare-time plan-cache decision for a statement the PoC prepared (#512): with

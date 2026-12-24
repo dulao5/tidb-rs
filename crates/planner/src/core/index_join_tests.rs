@@ -347,8 +347,8 @@ fn cached_index_join(ctx: &PlanCtx<'_>) -> PhysicalPlanRef {
     assert!(matches!(res.chosen_ranges, IndexJoinRanges::Mutable(_)));
     let range_info = index_join_path_range_info(ctx, &info.outer_join_keys, &res);
     let mut is = PhysicalIndexScan {
-        idx_cols: path.idx_cols.clone(),
-        idx_col_lens: path.idx_col_lens.clone(),
+        idx_cols: path.idx_cols.clone().into(),
+        idx_col_lens: path.idx_col_lens.clone().into(),
         ranges: res.chosen_ranges.range().to_vec(),
         range_info,
         ..Default::default()

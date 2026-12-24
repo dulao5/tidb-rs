@@ -21,7 +21,7 @@ impl LogicalOptRule for ColumnPruner {
         opt: &mut LogicalOptimizeOp,
     ) -> Result<(PlanId, bool), Error> {
         let plan_changed = false;
-        let cols = ctx.arena.get(lp).schema(&ctx.arena).columns.clone();
+        let cols = ctx.arena.get(lp).schema(&ctx.arena).columns.to_vec();
         let lp = prune_columns(ctx, lp, cols, opt)?;
         debug_assert!(
             no_zero_column_lay_out(&ctx.arena, lp),
