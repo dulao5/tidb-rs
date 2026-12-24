@@ -239,7 +239,7 @@ fn build_padded_v2_exec(
         c2.index = (2 + i) as isize;
         out_cols.push(Arc::new(c2));
     }
-    let out_schema = new_schema(out_cols);
+    let out_schema = new_schema(out_cols.to_vec());
 
     let mut left_mock = MockBatchExec::new(
         sctx,
