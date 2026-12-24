@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), errno, dbterror classes.
 tidb-base = { workspace = true }
+tidb-metrics = { workspace = true }
 # kv.Transaction / Snapshot / Storage, option IDs, IsoLevel, scopes (D07.0).
 tidb-kv = { workspace = true }
 # SessionVars, TransactionContext, StatementContext (D05.2, D00.1).

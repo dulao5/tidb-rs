@@ -3,9 +3,11 @@
 //!
 //! A statement whose plan is a sort over the mock plan of `tidb_executor::testutil` runs
 //! through the session (`runStmt`, the record set, `Close`) on an instrumented runtime. The
-//! sort takes its parallel path, so the mock's `Next` runs inside the sort's fetcher task,
-//! and each `Next` that returns a row does some work ([`MockWork`]): a long busy loop with
-//! time-sliced checkpoints or with none, or a blocking call.
+//! session uses `max_chunk_size = 1` with `ROWS = 5`, so after the sort's 2-chunk inline probe
+//! (`INLINE_PROBED = 2`, exceeding `max_chunk_size = 1`) it promotes to its parallel path and
+//! the remaining `Next` calls run inside the sort's spawned fetcher task. Each `Next` that
+//! returns a row does some work ([`MockWork`]): a long busy loop with time-sliced checkpoints
+//! or with none, or a blocking call.
 //!
 //! The stall count is process-wide: the other tests of this crate that run tasks on an
 //! instrumented runtime set a 60 s stall threshold, so they never count a stall, and the
@@ -40,7 +42,12 @@ use crate::Session;
 use crate::session::run_stmt;
 
 /// Rows of the mock child; each costs one busy loop in the child's `Next`.
-const ROWS: i64 = 3;
+/// With `max_chunk_size = 1`, `SortExec` probes the first 2 chunks (`INLINE_PROBED`) inline
+/// before promoting the remaining 3 rows + EOF (4 `Next` calls) to its spawned `ChunkFetcher`.
+const ROWS: i64 = 5;
+/// Number of child `Next` calls probed inline in `SortExec::fetch_chunks` before promoting
+/// to parallel mode (`total_rows = 2 > max_chunk_size = 1`).
+const INLINE_PROBED: usize = 2;
 /// The busy loop of each `Next`: twice the stall threshold below.
 const WORK: Duration = Duration::from_millis(100);
 
@@ -65,6 +72,8 @@ fn runtime(topology: Topology) -> Runtime {
 /// through the session on `rt`: the sorted rows and the child's counters.
 fn run_sort(rt: &Runtime, s: Session, work: MockWork) -> (Session, Vec<i64>, Arc<MockCounters>) {
     let mut s = s;
+    s.vars_mut().init_chunk_size = 1;
+    s.vars_mut().max_chunk_size = 1;
     let mut stmt = compile(&mut s, "SELECT a FROM t ORDER BY a DESC", 0);
     let (child, counters) = mock_plan_with_work(ROWS, work);
     let key = Expr::Column((*child.schema().columns[0]).clone()).into_ref();
@@ -102,7 +111,7 @@ fn run_sort(rt: &Runtime, s: Session, work: MockWork) -> (Session, Vec<i64>, Arc
 /// documentation).
 fn warm_up(rt: &Runtime, s: Session, work: MockWork) -> Session {
     let (s, rows, _) = run_sort(rt, s, work);
-    assert_eq!(rows, vec![2, 1, 0]);
+    assert_eq!(rows, (0..ROWS).rev().collect::<Vec<_>>());
     s
 }
 
@@ -154,7 +163,7 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         let check = StallCheck::start();
         let (s2, rows, c) = run_sort(&rt, s, with_checkpoints);
         s = s2;
-        assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
+        assert_eq!(rows, (0..ROWS).rev().collect::<Vec<_>>(), "{topology:?}");
         let nexts = c.nexts.load(SeqCst);
         assert!(nexts > ROWS as usize, "{topology:?}");
         assert_eq!(
@@ -176,7 +185,7 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         let check = StallCheck::start();
         let (s2, rows, c) = run_sort(&rt, s, without_checkpoints);
         s = s2;
-        assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
+        assert_eq!(rows, (0..ROWS).rev().collect::<Vec<_>>(), "{topology:?}");
         assert_eq!(
             c.instrumented_nexts.load(SeqCst),
             c.nexts.load(SeqCst),
@@ -194,7 +203,7 @@ fn executor_tasks_run_on_the_session_exec_pool() {
         let check = StallCheck::start();
         let (s2, rows, c) = run_sort(&rt, s, blocking);
         s = s2;
-        assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
+        assert_eq!(rows, (0..ROWS).rev().collect::<Vec<_>>(), "{topology:?}");
         assert_eq!(
             c.instrumented_nexts.load(SeqCst),
             c.nexts.load(SeqCst),
@@ -206,16 +215,22 @@ fn executor_tasks_run_on_the_session_exec_pool() {
             "{topology:?}: no blocked stall reported for {ROWS} blocking calls"
         );
 
-        // Without a pool (the session before #363): the sort's tasks go to the current tokio
-        // runtime, outside the instrumentation. The checkpoints never yield and the polls of
-        // twice the threshold are not seen.
+        // Without a pool (the session before #363): the 2 inline probe calls run on the
+        // `rt.block_on` connection task (instrumented and checkpoint-yielding), while after
+        // promotion the sort's spawned fetcher task goes to the raw tokio runtime outside the
+        // ExecPool instrumentation (so the remaining 4 `Next` calls are uninstrumented and
+        // never trigger stalls).
         s.set_exec_pool(None);
         s = warm_up(&rt, s, with_checkpoints);
         let check = StallCheck::start();
         let (_, rows, c) = run_sort(&rt, s, with_checkpoints);
-        assert_eq!(rows, vec![2, 1, 0], "{topology:?}");
-        assert_eq!(c.instrumented_nexts.load(SeqCst), 0, "{topology:?}");
-        assert_eq!(c.work_polls.load(SeqCst), ROWS as usize, "{topology:?}");
+        assert_eq!(rows, (0..ROWS).rev().collect::<Vec<_>>(), "{topology:?}");
+        assert!(c.nexts.load(SeqCst) > ROWS as usize, "{topology:?}");
+        assert_eq!(
+            c.instrumented_nexts.load(SeqCst),
+            INLINE_PROBED,
+            "{topology:?}: only the {INLINE_PROBED} inline probe Next calls on block_on should be instrumented; spawned fetcher Next calls must run uninstrumented"
+        );
         assert_eq!(check.stalls(), 0, "{topology:?}");
     }
 }

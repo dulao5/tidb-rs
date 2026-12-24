@@ -49,7 +49,14 @@ pub fn next_power_of_two(value: u64) -> u64 {
 // go: getHashTableLength L1
 #[inline]
 pub fn get_hash_table_length(table: &RowTable) -> u64 {
-    next_power_of_two(table.valid_key_count()).max(MINIMAL_HASH_TABLE_LEN as u64)
+    get_hash_table_length_for_valid_keys(table.valid_key_count() as usize)
+}
+
+/// Computes bucket array length directly from an aggregated valid-key count across worker tables.
+// glue: S4 pre-merge hash-table length calculation for try_to_spill
+#[inline]
+pub fn get_hash_table_length_for_valid_keys(valid_keys: usize) -> u64 {
+    next_power_of_two(valid_keys as u64).max(MINIMAL_HASH_TABLE_LEN as u64)
 }
 
 /// Computes the byte footprint of a bucket array of `hash_table_length` slots.

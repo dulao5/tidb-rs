@@ -187,7 +187,7 @@ impl PhysicalPlan for PointGetPlan {
 
     /// CloneForPlanCache of the instance plan cache: Go clones the probe parents; they are
     /// records of the parents' outer child here, which always clone (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PointGetPlan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         true
     }
@@ -712,7 +712,7 @@ impl PhysicalPlan for BatchPointGetPlan {
 
     /// CloneForPlanCache of the instance plan cache: Go clones the probe parents; they are
     /// records of the parents' outer child here, which always clone (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's BatchPointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go BatchPointGetPlan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         true
     }
@@ -915,12 +915,14 @@ impl PhysicalPlan for BatchPointGetPlan {
 
 /// Builds the immutable column/handle template used by
 /// [`tidb_tablecodec::rowcodec::decoder::ChunkDecoder`] for `PointGetPlan` / `BatchPointGetPlan`
-/// (`rs-native-opt`).
+/// / `PhysicalUnionScan` (`rs-native-opt`).
 ///
 /// Mirrors `tidb_executor::builder::new_row_decoder`'s column and PK/handle extraction logic
 /// so finalized plans can share one `Arc<ChunkDecoderMeta>` across concurrent executor builds
-/// without cloning `Arc<FieldType>` per column.
-// glue: shared immutable ChunkDecoderMeta template for PointGetPlan / BatchPointGetPlan (rs-native-opt)
+/// without cloning `Arc<FieldType>` per column. Records `tbl.id` (the logical table ID shared
+/// across all partitions of a partitioned table), `tbl.revision`, and `tbl.update_ts` so callers
+/// can validate schema identity before reusing the cached template.
+// glue: shared immutable ChunkDecoderMeta template for PointGetPlan / BatchPointGetPlan / PhysicalUnionScan (rs-native-opt)
 pub fn build_chunk_decoder_meta(
     schema: &Schema,
     tbl: &TableInfo,
@@ -953,6 +955,9 @@ pub fn build_chunk_decoder_meta(
     ChunkDecoderMeta {
         columns: req_cols.into_boxed_slice(),
         handle_col_ids: pk_cols.into_boxed_slice(),
+        table_id: tbl.id,
+        table_revision: tbl.revision,
+        table_update_ts: tbl.update_ts,
     }
 }
 

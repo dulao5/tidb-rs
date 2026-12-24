@@ -310,7 +310,7 @@ impl PhysicalPlan for PhysicalTableReader {
     /// CloneForPlanCache of the instance plan cache: the children and the table plan must be
     /// cacheable; `TableScanAndPartitionInfos` (MPP) makes it fail and is not carried
     /// (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalTableReader.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalTableReader.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
             && self
@@ -533,7 +533,7 @@ impl PhysicalPlan for PhysicalIndexReader {
 
     /// CloneForPlanCache of the instance plan cache: the children and the index plan must be
     /// cacheable (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexReader.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexReader.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
             && self
@@ -864,7 +864,7 @@ impl PhysicalPlan for PhysicalIndexLookUpReader {
 
     /// CloneForPlanCache of the instance plan cache: the children, index plan, and table plan must
     /// be cacheable (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexLookUpReader.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexLookUpReader.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
             && self
@@ -1086,7 +1086,7 @@ impl PhysicalPlan for PhysicalIndexMergeReader {
 
     /// CloneForPlanCache of the instance plan cache: the children, all partial plans, and the
     /// table plan must be cacheable (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexMergeReader.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexMergeReader.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
             && self.partial_plans.iter().all(|p| p.instance_cacheable())
@@ -1243,7 +1243,7 @@ impl PhysicalPlan for PhysicalLocalIndexLookUp {
         format!("index handle offsets:[{offsets}]")
     }
 
-    // glue: A3 instance plan cache admissibility for PhysicalLocalIndexLookUp
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalLocalIndexLookUp.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -1446,7 +1446,7 @@ impl PhysicalPlan for PhysicalIndexScan {
 
     /// CloneForPlanCache of the instance plan cache: `GenExprs` has `plan-cache-clone:"must-nil"`
     /// in Go (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexScan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexScan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         self.gen_exprs.is_empty()
             && crate::core::plan_cache_heap_size::children_instance_cacheable(self)
@@ -1825,7 +1825,7 @@ impl PhysicalPlan for PhysicalTableScan {
     /// CloneForPlanCache of the instance plan cache: `SampleInfo`, `runtimeFilterList` and
     /// `AnnIndexExtra` make it fail; none of them is carried (TABLESAMPLE, runtime filters
     /// and vector indexes are not ported), so only the children decide (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalTableScan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalTableScan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -2064,7 +2064,7 @@ impl PhysicalPlan for PhysicalProjection {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalProjection.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalProjection.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -2169,7 +2169,7 @@ impl PhysicalPlan for PhysicalTopN {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalTopN.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalTopN.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -2541,7 +2541,7 @@ impl PhysicalPlan for PhysicalHashJoin {
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children; `runtimeFilterList` is always nil,
     /// see the type's doc; A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalHashJoin.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalHashJoin.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -2909,7 +2909,7 @@ impl PhysicalPlan for PhysicalUnionAll {
     }
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached.
-    // glue: A3 spec §3.3
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalUnionAll.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -3017,7 +3017,7 @@ impl PhysicalPlan for PhysicalMergeJoin {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalMergeJoin.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalMergeJoin.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -3219,7 +3219,7 @@ impl PhysicalPlan for PhysicalIndexJoin {
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children and `innerPlan`; the ranges
     /// always clone; A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexJoin.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexJoin.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
             && self
@@ -3407,7 +3407,7 @@ impl PhysicalPlan for PhysicalIndexHashJoin {
 
     /// CloneForPlanCache of the instance plan cache: whether the generated
     /// `CloneForPlanCache` succeeds, which is the embedded index join's (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalIndexHashJoin.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalIndexHashJoin.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         self.index_join.instance_cacheable()
     }
@@ -3494,7 +3494,7 @@ impl PhysicalPlan for PhysicalLimit {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalLimit.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalLimit.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -3955,7 +3955,7 @@ impl PhysicalPlan for PhysicalSort {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalSort.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalSort.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -4105,7 +4105,7 @@ impl PhysicalPlan for PhysicalSelection {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalSelection.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalSelection.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
@@ -4179,8 +4179,66 @@ pub struct PhysicalUnionScan {
     pub handle_cols: Option<HandleCols>,
 }
 
+impl PhysicalUnionScan {
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.base.sealed_row_decoder_meta()
+    }
+
+    /// Resolves the logical [`TableInfo`] underneath this `PhysicalUnionScan` when its child
+    /// (unwrapping optional `PhysicalUnionAll` for static-pruned partitions and optional
+    /// `PhysicalSelection`) is a `PhysicalTableReader` or `PhysicalIndexLookUpReader` backed by a
+    /// `PhysicalTableScan` (`rs-native-opt`).
+    // glue: TableInfo lookup for PhysicalUnionScan::seal_exec_meta (rs-native-opt)
+    fn underlying_table_info(&self) -> Option<&TableInfo> {
+        let mut cur: &dyn PhysicalPlan = self.base.children().first()?.as_ref();
+        if let Some(ua) = cur.as_any().downcast_ref::<PhysicalUnionAll>() {
+            cur = ua.sp.base.children().first()?.as_ref();
+        }
+        if let Some(sel) = cur.as_any().downcast_ref::<PhysicalSelection>() {
+            cur = sel.base.children().first()?.as_ref();
+        }
+        if let Some(tr) = cur.as_any().downcast_ref::<PhysicalTableReader>() {
+            let ts = tr
+                .table_plans
+                .first()?
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()?;
+            return Some(ts.table.as_ref());
+        }
+        if let Some(il) = cur.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
+            let ts = il
+                .table_plans
+                .first()?
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()?;
+            return Some(ts.table.as_ref());
+        }
+        None
+    }
+}
+
 impl PhysicalPlan for PhysicalUnionScan {
     crate::physical_plan_boilerplate!(UnionScan);
+
+    /// Freezes both `sealed_ret_field_types` and `ChunkDecoderMeta` once after planning
+    /// (`rs-native-opt`) so cached-table `UnionScanExec` / `MemTableReader` / `MemIndexLookUpReader`
+    /// reuse a shared `Arc<ChunkDecoderMeta>` across queries without rebuilding per-column metadata.
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        let schema = self.schema();
+        self.base.seal_ret_field_types(schema);
+        if let Some(tbl) = self.underlying_table_info() {
+            self.base.seal_row_decoder_meta(|| {
+                crate::core::point_get_plan::build_chunk_decoder_meta(schema, tbl)
+            });
+        }
+    }
 
     /// ResolveIndices implements Plan interface.
     // glue: dispatch (Go PhysicalUnionScan.ResolveIndices, ported in core/resolve_indices.rs)
@@ -4397,7 +4455,7 @@ impl PhysicalPlan for PhysicalTableDual {
 
     /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
     /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PhysicalTableDual.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalTableDual.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }

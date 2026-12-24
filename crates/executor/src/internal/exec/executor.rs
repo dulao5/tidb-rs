@@ -435,6 +435,14 @@ impl ExecutorMeta {
         &self.ret_field_types
     }
 
+    /// Returns the shared `Arc<[Arc<FieldType>]>` handle without per-column refcount bumps
+    /// (`rs-native-opt`).
+    // glue: zero-clone RetFieldTypes Arc accessor (rs-native-opt)
+    #[inline]
+    pub fn ret_field_types_arc(&self) -> &RetFieldTypes {
+        &self.ret_field_types
+    }
+
     /// ID returns the id of an executor.
     // go: executorMeta.ID L1
     pub fn id(&self) -> isize {

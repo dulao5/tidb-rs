@@ -43,8 +43,9 @@ use crate::util::ByItems;
 const ARC_HEADER: i64 = 2 * size_of::<usize>() as i64;
 
 /// Whether every child of `p` can go into the instance plan cache (Go's
-/// `BasePhysicalPlan.CloneForPlanCacheWithSelf`, which clones the children).
-// glue: A3 spec §3.3 (the children part of BasePhysicalPlan.CloneForPlanCacheWithSelf succeeds)
+/// `BasePhysicalPlan.CloneForPlanCacheWithSelf`, which clones the children via
+/// `clonePhysicalPlansForPlanCache`).
+// go: pkg/planner/core/plan_clone_generated.go clonePhysicalPlansForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks children admissibility)
 pub fn children_instance_cacheable(p: &dyn PhysicalPlan) -> bool {
     p.children().iter().all(|c| c.instance_cacheable())
 }
@@ -1139,5 +1140,129 @@ mod seal_exec_meta_tests {
         assert_eq!(proj.sealed_ret_field_types().unwrap().len(), 16);
         assert_eq!(reader_ref.sealed_ret_field_types().unwrap().len(), 16);
         assert_eq!(scan_ref.sealed_ret_field_types().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn seal_exec_meta_tree_populates_physical_union_scan_decoder_meta_and_logical_table_id() {
+        use crate::core::physical_plans::{
+            PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalSelection, PhysicalTableReader,
+            PhysicalTableScan, PhysicalUnionAll, PhysicalUnionScan,
+        };
+        use tidb_model::{PartitionDefinition, PartitionInfo};
+
+        let mut tbl_val = (*make_wide_table(16)).clone();
+        tbl_val.id = 2000;
+        tbl_val.revision = 7;
+        tbl_val.update_ts = 123456;
+        tbl_val.partition = Some(Box::new(PartitionInfo {
+            enable: true,
+            definitions: Some(vec![
+                PartitionDefinition {
+                    id: 2001,
+                    ..PartitionDefinition::default()
+                },
+                PartitionDefinition {
+                    id: 2002,
+                    ..PartitionDefinition::default()
+                },
+            ]),
+            ..PartitionInfo::default()
+        }));
+        let tbl = Arc::new(tbl_val);
+        let schema = make_wide_schema(16);
+
+        // 1. UnionScan -> TableReader -> TableScan
+        let mut ts = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            physical_table_id: 2001,
+            ..PhysicalTableScan::default()
+        };
+        ts.set_schema(schema.clone());
+        let ts_ref: crate::PhysicalPlanRef = Arc::new(ts);
+
+        let mut tr = PhysicalTableReader::default();
+        tr.set_schema(schema.clone());
+        tr.table_plan = Some(Arc::clone(&ts_ref));
+        tr.table_plans = vec![Arc::clone(&ts_ref)];
+        let tr_ref: crate::PhysicalPlanRef = Arc::new(tr);
+
+        let mut us_tr = PhysicalUnionScan::default();
+        us_tr.base.set_children(vec![Arc::clone(&tr_ref)]);
+        seal_exec_meta_tree(&us_tr);
+        let dm = us_tr
+            .sealed_row_decoder_meta()
+            .expect("UnionScan->TableReader seals ChunkDecoderMeta");
+        assert_eq!(dm.columns.len(), 16);
+        assert_eq!(&*dm.handle_col_ids, &[1]);
+        assert_eq!(
+            dm.table_id, 2000,
+            "table_id must be logical TableInfo.id (2000), not physical partition id (2001)"
+        );
+        assert_eq!(dm.table_revision, 7);
+        assert_eq!(dm.table_update_ts, 123456);
+        assert_eq!(us_tr.sealed_ret_field_types().unwrap().len(), 16);
+
+        // 2. UnionScan -> Selection -> IndexLookUpReader -> TableScan
+        let mut il = PhysicalIndexLookUpReader::default();
+        il.set_schema(schema.clone());
+        il.table_plan = Some(Arc::clone(&ts_ref));
+        il.table_plans = vec![Arc::clone(&ts_ref)].into();
+        let il_ref: crate::PhysicalPlanRef = Arc::new(il);
+
+        let mut sel = PhysicalSelection::default();
+        sel.base.set_children(vec![Arc::clone(&il_ref)]);
+        let sel_ref: crate::PhysicalPlanRef = Arc::new(sel);
+
+        let mut us_il = PhysicalUnionScan::default();
+        us_il.base.set_children(vec![sel_ref]);
+        seal_plan(&us_il);
+        assert!(us_il.base.is_sealed());
+        let dm_il = us_il
+            .sealed_row_decoder_meta()
+            .expect("UnionScan->Selection->IndexLookUp seals ChunkDecoderMeta");
+        assert_eq!(dm_il.table_id, 2000);
+        assert_eq!(dm_il.table_revision, 7);
+        let us_il_clone = us_il.clone();
+        assert!(Arc::ptr_eq(
+            dm_il,
+            us_il_clone.sealed_row_decoder_meta().unwrap()
+        ));
+
+        // 3. UnionScan -> UnionAll -> [TableReader(p1), TableReader(p2)] (static partition prune)
+        let mut ts2 = PhysicalTableScan {
+            table: Arc::clone(&tbl),
+            physical_table_id: 2002,
+            ..PhysicalTableScan::default()
+        };
+        ts2.set_schema(schema.clone());
+        let ts2_ref: crate::PhysicalPlanRef = Arc::new(ts2);
+        let mut tr2 = PhysicalTableReader::default();
+        tr2.set_schema(schema.clone());
+        tr2.table_plan = Some(Arc::clone(&ts2_ref));
+        tr2.table_plans = vec![ts2_ref];
+        let tr2_ref: crate::PhysicalPlanRef = Arc::new(tr2);
+
+        let mut ua = PhysicalUnionAll::default();
+        ua.set_schema(schema.clone());
+        ua.sp.base.set_children(vec![tr_ref, tr2_ref]);
+        let ua_ref: crate::PhysicalPlanRef = Arc::new(ua);
+
+        let mut us_part = PhysicalUnionScan::default();
+        us_part.base.set_children(vec![ua_ref]);
+        seal_exec_meta_tree(&us_part);
+        let dm_part = us_part
+            .sealed_row_decoder_meta()
+            .expect("UnionScan->UnionAll->TableReader seals ChunkDecoderMeta");
+        assert_eq!(dm_part.table_id, 2000);
+        assert_eq!(dm_part.table_revision, 7);
+
+        // 4. UnionScan -> IndexReader has no TableScan, so row_decoder_meta stays None.
+        let mut ir = PhysicalIndexReader::default();
+        ir.sp.set_schema(Some(schema));
+        let mut us_ir = PhysicalUnionScan::default();
+        us_ir.base.set_children(vec![Arc::new(ir)]);
+        seal_exec_meta_tree(&us_ir);
+        assert!(us_ir.sealed_row_decoder_meta().is_none());
+        assert_eq!(us_ir.sealed_ret_field_types().unwrap().len(), 16);
     }
 }

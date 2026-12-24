@@ -2346,3 +2346,146 @@ fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
         assert_eq!(&run_sorted(&mut s, sql), want, "{sql}");
     }
 }
+
+/// D12.7 close-out: `IndexLookUpMergeJoin` runs end-to-end when `tidb_enable_index_merge_join = ON`
+/// (both via cost selection and when other join methods are excluded by `NO_*` hints), producing
+/// `IndexMergeJoin_*` in `EXPLAIN` and identical rows/columns to the baseline join across inner,
+/// left outer, outer filter + other condition + DESC order, secondary index with duplicates/NULLs,
+/// semi (`EXISTS`), and anti-semi (`NOT EXISTS`).
+#[test]
+fn index_merge_join_runs_with_sysvar_and_hint_matching_index_join() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+    let mut s = join_tables_session(&store);
+
+    let queries = [
+        // Inner join on PK expression (ordered inner PK scan).
+        (
+            "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'",
+        ),
+        // Left outer join on expression key (unmatched outer rows get NULL inner columns).
+        (
+            "SELECT s1.id, s2.id, s2.c FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id + 1 = s2.id",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id, s2.id, s2.c FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id + 1 = s2.id",
+        ),
+        // Left outer join with outer filter + other condition + DESC order on PK join key.
+        (
+            "SELECT s1.id, s2.id FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id = s2.id AND s1.id > 3 AND s2.c >= 'c05' ORDER BY s1.id DESC",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id, s2.id FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id = s2.id AND s1.id > 3 AND s2.c >= 'c05' ORDER BY s1.id DESC",
+        ),
+        // Join on secondary index `idx_a (a)` of `t2` (duplicate keys + NULLs).
+        (
+            "SELECT x.a, x.b, y.b FROM t2 x LEFT JOIN t2 y ON x.a = y.a ORDER BY x.a",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(x, y) NO_MERGE_JOIN(x, y) NO_INDEX_JOIN(x, y) NO_INDEX_HASH_JOIN(x, y) */ x.a, x.b, y.b FROM t2 x LEFT JOIN t2 y ON x.a = y.a ORDER BY x.a",
+        ),
+        // Semi join via EXISTS.
+        (
+            "SELECT s1.id, s1.c FROM sbtest1 s1 WHERE EXISTS (SELECT 1 FROM sbtest1 s2 WHERE s1.id + 1 = s2.id)",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id, s1.c FROM sbtest1 s1 WHERE EXISTS (SELECT 1 FROM sbtest1 s2 WHERE s1.id + 1 = s2.id)",
+        ),
+        // Anti-semi join via NOT EXISTS.
+        (
+            "SELECT s1.id, s1.c FROM sbtest1 s1 WHERE NOT EXISTS (SELECT 1 FROM sbtest1 s2 WHERE s1.id + 1 = s2.id)",
+            "SELECT /*+ SET_VAR(tidb_enable_index_merge_join=ON) NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id, s1.c FROM sbtest1 s1 WHERE NOT EXISTS (SELECT 1 FROM sbtest1 s2 WHERE s1.id + 1 = s2.id)",
+        ),
+    ];
+
+    // 1. Capture baseline results with default `tidb_enable_index_merge_join = OFF`.
+    let baselines: Vec<Ran> = queries
+        .iter()
+        .map(|(sql, _)| run_sorted(&mut s, sql))
+        .collect();
+
+    // 2. Verify `SET_VAR(tidb_enable_index_merge_join=ON)` + `NO_*` hints plans `IndexMergeJoin_*`
+    // and matches baseline rows and result columns.
+    for ((_, hinted), want) in queries.iter().zip(&baselines) {
+        let plan = explain_rows(&mut s, &format!("EXPLAIN {hinted}"));
+        assert!(
+            plan.iter().any(|r| r[0].contains("IndexMergeJoin_")),
+            "expected IndexMergeJoin_ for `{hinted}`, got:\n{plan:?}"
+        );
+        assert_eq!(&run_sorted(&mut s, hinted), want, "{hinted}");
+        assert!(s.is_idle(), "{hinted}");
+    }
+
+    // 3. Verify session `tidb_enable_index_merge_join = ON` enables `IndexMergeJoin_*` without
+    // `SET_VAR` (when `OFF` and all other join methods are excluded, no physical plan exists).
+    let sysvar_sql = "SELECT /*+ NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'";
+    assert!(
+        run_text(&mut s, &format!("EXPLAIN {sysvar_sql}")).is_err(),
+        "expected no join plan when sysvar=OFF and all other join methods are excluded"
+    );
+    assert!(s.is_idle(), "sysvar=OFF");
+    s.vars_mut()
+        .set_system_var("tidb_enable_index_merge_join", "ON")
+        .unwrap();
+    let plan_on = explain_rows(&mut s, &format!("EXPLAIN {sysvar_sql}"));
+    assert!(
+        plan_on.iter().any(|r| r[0].contains("IndexMergeJoin_")),
+        "expected IndexMergeJoin_ with sysvar=ON for `{sysvar_sql}`, got:\n{plan_on:?}"
+    );
+    assert_eq!(&run_sorted(&mut s, sysvar_sql), &baselines[0], "sysvar=ON");
+    assert!(s.is_idle(), "sysvar=ON");
+
+    // 4. Verify `EXPLAIN ANALYZE` execution info matches Go's `IndexLookUpMergeJoin.Close`
+    // (`defer RuntimeStatsColl.RegisterStats(e.ID(), e.RuntimeStats())`):
+    // - when `IndexMergeJoin` is root: `time:<d>, loops:<n>, Concurrency:<c>, RU:<r>, time:<d>, loops:<n>`
+    // - when `IndexMergeJoin` is non-root (under `Projection`): `time:<d>, loops:<n>, Concurrency:<c>, time:<d>, loops:<n>`
+    let (analyze_cols, analyze_rows) =
+        run_text(&mut s, &format!("EXPLAIN ANALYZE {sysvar_sql}")).unwrap();
+    assert_eq!(analyze_cols[5].name, "execution info");
+    let imj_row = analyze_rows
+        .iter()
+        .find(|r| r[0].contains("IndexMergeJoin_"))
+        .unwrap_or_else(|| panic!("expected IndexMergeJoin_ in EXPLAIN ANALYZE: {analyze_rows:?}"));
+    let exec_info = &imj_row[5];
+    let parts: Vec<&str> = exec_info.split(", ").collect();
+    assert_eq!(
+        parts.len(),
+        6,
+        "expected `time:..., loops:N, Concurrency:C, RU:..., time:..., loops:N`, got `{exec_info}`"
+    );
+    assert!(
+        parts[0].starts_with("time:")
+            && parts[1].starts_with("loops:")
+            && parts[2].starts_with("Concurrency:")
+            && parts[3].starts_with("RU:"),
+        "unexpected root IndexMergeJoin execution info `{exec_info}`"
+    );
+    assert_eq!(
+        (parts[4], parts[5]),
+        (parts[0], parts[1]),
+        "expected trailing re-registered basic stats to match leading stats in `{exec_info}`"
+    );
+    assert!(s.is_idle(), "EXPLAIN ANALYZE (root)");
+
+    let non_root_sql = "SELECT /*+ NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id + 10, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'";
+    let (_, non_root_rows) = run_text(&mut s, &format!("EXPLAIN ANALYZE {non_root_sql}")).unwrap();
+    let imj_non_root = non_root_rows
+        .iter()
+        .find(|r| r[0].contains("IndexMergeJoin_"))
+        .unwrap_or_else(|| {
+            panic!("expected IndexMergeJoin_ in EXPLAIN ANALYZE: {non_root_rows:?}")
+        });
+    let non_root_info = &imj_non_root[5];
+    let nr_parts: Vec<&str> = non_root_info.split(", ").collect();
+    assert_eq!(
+        nr_parts.len(),
+        5,
+        "expected `time:..., loops:N, Concurrency:C, time:..., loops:N`, got `{non_root_info}`"
+    );
+    assert!(
+        nr_parts[0].starts_with("time:")
+            && nr_parts[1].starts_with("loops:")
+            && nr_parts[2].starts_with("Concurrency:"),
+        "unexpected non-root IndexMergeJoin execution info `{non_root_info}`"
+    );
+    assert_eq!(
+        (nr_parts[3], nr_parts[4]),
+        (nr_parts[0], nr_parts[1]),
+        "expected trailing re-registered basic stats to match leading stats in `{non_root_info}`"
+    );
+    assert!(s.is_idle(), "EXPLAIN ANALYZE (non-root)");
+}

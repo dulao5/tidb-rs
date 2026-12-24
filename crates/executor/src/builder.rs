@@ -36,7 +36,9 @@ use tidb_expression::expression::EvalState;
 use tidb_expression::util::extract_cor_columns;
 use tidb_expression::{Column, Expr, ExprRef, Schema};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
-use tidb_infoschema::table::column::get_col_origin_default_value;
+use tidb_infoschema::table::column::{
+    get_col_origin_default_value, get_col_origin_default_value_without_strict_sql_mode,
+};
 use tidb_infoschema::table::{
     ErrNoPartitionForGivenValue, PartitionedTable, PhysicalTable, TableRef,
 };
@@ -104,6 +106,10 @@ use crate::join::index_lookup_join::{
 use crate::join::index_lookup_join_core::{
     IndexJoinLookUpContent, InnerCtx, OuterCtx, OuterFilterCtx,
 };
+use crate::join::index_lookup_merge_join::{
+    IndexLookUpMergeJoin, IndexLookUpMergeJoinParts, InnerMergeCtx, OuterMergeCtx,
+    new_index_look_up_merge_join,
+};
 use crate::join::joiner::{JoinerCtx, new_joiner};
 use crate::join::merge_join::{MergeJoinExec, new_merge_join_exec};
 use crate::join::merge_join_core::{MergeJoinCtx, new_merge_join_core, new_merge_join_table};
@@ -123,7 +129,8 @@ use tidb_planner::core::physical_plans::{
     PhysicalSort, PhysicalStreamAgg, PhysicalTopN, PhysicalWindow,
 };
 use tidb_planner::core::physical_plans::{
-    PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalMergeJoin,
+    PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
+    PhysicalMergeJoin,
 };
 use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use tidb_planner::logicalop::logical_join::JoinType;
@@ -444,7 +451,15 @@ impl ExecutorBuilder {
         }
         if v.kind() == PhysicalKind::IndexMergeJoin {
             // b.buildIndexLookUpMergeJoin(v): `case *plannercore.PhysicalIndexMergeJoin`.
-            return self.build_index_look_up_merge_join(v);
+            let Some(ij) = v.as_any().downcast_ref::<PhysicalIndexMergeJoin>() else {
+                self.err = Some(Error::plain(
+                    "an IndexMergeJoin plan that is not a *core.PhysicalIndexMergeJoin".to_owned(),
+                ));
+                return None;
+            };
+            return Box::pin(self.build_index_look_up_merge_join(sctx, ij))
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
         }
         match v.kind() {
             PhysicalKind::Limit => {
@@ -3730,10 +3745,11 @@ impl ExecutorBuilder {
             }
         };
         let vars = sctx.get_session_vars();
-        let base = new_base_executor_v2(
+        let base = new_base_executor_v2_with_ret_types(
             vars,
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             Vec::new(),
         );
@@ -3899,6 +3915,7 @@ fn build_union_scan_from_reader_inner(
             handle_cols: v.handle_cols.clone(),
         },
         enable_vectorized_expression,
+        row_decoder_meta: v.sealed_row_decoder_meta().cloned(),
     };
 
     // Unwrap optional SelectionExec to inspect/mutate the underlying data source reader.
@@ -3984,9 +4001,11 @@ fn build_union_scan_from_reader_inner(
         us.columns = x.columns.clone();
         us.table = x.table.as_ref().map(Arc::clone);
         us.partition_id_map = x.partition_id_map.clone();
-        let us_schema = us.schema();
-        us.virtual_column_index =
-            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        us.virtual_column_index = if let Some(us_schema) = us.base.base.meta.get_schema() {
+            crate::table_reader::build_virtual_column_index(us_schema, &us.columns)
+        } else {
+            Vec::new()
+        };
         if let Some(pre) = pre_resolved_cache {
             us.cache_table = pre;
         } else if let Some(tbl) = x.table.as_ref().map(Arc::clone) {
@@ -4004,9 +4023,11 @@ fn build_union_scan_from_reader_inner(
         us.partition_id_map = x.partition_id_map.clone();
         us.columns = x.columns.clone();
         us.table = Some(Arc::clone(&x.table));
-        let us_schema = us.schema();
-        us.virtual_column_index =
-            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        us.virtual_column_index = if let Some(us_schema) = us.base.base.meta.get_schema() {
+            crate::table_reader::build_virtual_column_index(us_schema, &us.columns)
+        } else {
+            Vec::new()
+        };
         // Go `builder.go:1517`: IndexMerge does NOT call handleCachedTable; reads TiKV directly.
     } else {
         return Err(Error::plain("unexpected operator under UnionScan"));
@@ -5851,7 +5872,14 @@ pub fn new_row_decoder_with_meta(
         None
     };
     let meta = match sealed_meta {
-        Some(meta) if meta.columns.len() == schema.columns.len() => meta,
+        Some(meta)
+            if meta.columns.len() == schema.columns.len()
+                && meta.table_id == tbl.id
+                && meta.table_revision == tbl.revision
+                && meta.table_update_ts == tbl.update_ts =>
+        {
+            meta
+        }
         _ => Arc::new(tidb_planner::core::point_get_plan::build_chunk_decoder_meta(schema, tbl)),
     };
     // The closure captures the shared immutable `ChunkDecoderMeta` (no `Vec<i64>` allocation),
@@ -5872,6 +5900,73 @@ pub fn new_row_decoder_with_meta(
         // Go dereferences the nil column info of an ID the table does not have (a panic).
         let ci = ci.expect("NewRowDecoder: column info of a schema column");
         let d = get_col_origin_default_value(&*expr_ctx, &ci)?;
+        chk.append_datum(i, &d);
+        Ok(())
+    });
+    new_chunk_decoder_with_meta(meta, Some(def_val), Some(loc))
+}
+
+/// Checks whether a pre-sealed [`ChunkDecoderMeta`] matches `tbl` (logical table ID, revision,
+/// `update_ts`) and `cols_len` (`#658` Item 3, `rs-native-opt`).
+// glue: schema identity check for cached ChunkDecoderMeta reuse (#658 Item 3, rs-native-opt)
+#[inline]
+pub(crate) fn chunk_decoder_meta_matches(
+    meta: &ChunkDecoderMeta,
+    tbl: &TableInfo,
+    cols_len: usize,
+) -> bool {
+    meta.columns.len() == cols_len
+        && meta.table_id == tbl.id
+        && meta.table_revision == tbl.revision
+        && meta.table_update_ts == tbl.update_ts
+}
+
+/// Like [`new_row_decoder_with_meta`] for `MemTableReader` / `MemIndexLookUpReader`
+/// (`#658` Item 3, `rs-native-opt`):
+/// - Reuses `sealed_meta` without calling `schema_fn` (zero `Schema` clone) when logical
+///   `table_id`, `table_revision`, `table_update_ts`, and column count match `tbl`.
+/// - Always binds the per-query `loc` and `expr_ctx` (so `SET time_zone` switches take effect
+///   immediately).
+/// - Uses `get_col_origin_default_value_without_strict_sql_mode`, matching Go's sorted
+///   `mem_reader.go:285,1171` (`buildColIDAndByteDecoder`) path. Note: Go's unsorted
+///   `MemRowsIterForTable` path uses `NewRowDecoder` -> `GetColOriginDefaultValue`
+///   (`builder.go:5531`), which only differs for a `NOT NULL` column with a `nil` origin default.
+// glue: zero-clone ChunkDecoderMeta builder for MemTableReader / MemIndexLookUpReader (#658 Item 3, rs-native-opt)
+pub fn new_mem_row_decoder_with_meta<'a>(
+    expr_ctx: &ExprContextRef,
+    loc: Arc<tidb_base::gostd::time::Location>,
+    schema_fn: impl FnOnce() -> std::borrow::Cow<'a, Schema>,
+    tbl: &Arc<TableInfo>,
+    cols_len: usize,
+    sealed_meta: Option<Arc<ChunkDecoderMeta>>,
+) -> ChunkDecoder {
+    let get_col_info_by_id = |tbl: &TableInfo, col_id: i64| -> Option<Arc<ColumnInfo>> {
+        for col in tbl.columns.iter().flatten() {
+            if col.id == col_id {
+                return Some(Arc::clone(col));
+            }
+        }
+        None
+    };
+    let meta = match sealed_meta {
+        Some(meta) if chunk_decoder_meta_matches(&meta, tbl, cols_len) => meta,
+        _ => {
+            let schema = schema_fn();
+            Arc::new(tidb_planner::core::point_get_plan::build_chunk_decoder_meta(&schema, tbl))
+        }
+    };
+    let def_meta = Arc::clone(&meta);
+    let tbl = Arc::clone(tbl);
+    let expr_ctx = Arc::clone(expr_ctx);
+    let def_val: DefDatumFn = Box::new(move |i: usize, chk: &mut Chunk| -> Result<(), Error> {
+        let col_id = def_meta.columns[i].id;
+        if col_id < 0 {
+            chk.append_null(i);
+            return Ok(());
+        }
+        let ci = get_col_info_by_id(&tbl, col_id)
+            .expect("new_mem_row_decoder_with_meta: column info of a schema column");
+        let d = get_col_origin_default_value_without_strict_sql_mode(&*expr_ctx, &ci)?;
         chk.append_datum(i, &d);
         Ok(())
     });
@@ -5926,21 +6021,10 @@ pub fn get_physical_table_id(t: &dyn tidb_infoschema::table::Table) -> i64 {
 }
 
 impl ExecutorBuilder {
-    /// buildHashJoin builds hash join v1 (`join.HashJoinV1Exec`, D12.6, spec
-    /// `specs/D12.6-hash-join/spec.md` §3) from a `PhysicalHashJoin`.
-    ///
-    /// With `tidb_hash_join_version=optimized` (`UseHashJoinV2`) Go builds hash join v2 when
-    /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()` (an inner, left or right
-    /// outer join with at least one equal key, no null-aware key and no `<=>`); every other
-    /// hash join runs on v1, as here. During Slices S3–S4 (`v2-spec.md` §9.1), a temporary
-    /// spill gate routes to `build_hash_join_v2` only when Go v2 itself cannot spill
-    /// (`!EnableTmpStorageOnOOM || partition_number <= 1`), falling back to v1 otherwise until
-    /// S5 lands full v2 spill/restore. The session values the executor reads are taken here (N2);
-    /// Go's `ChunkAllocPool = e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
-    /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
-    /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
-    /// planner never sets an empty non-nil slice), as for the merge join.
-    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    /// Builds a hash join executor, routing eligible plans to `HashJoinV2Exec` when
+    /// `tidb_hash_join_version = optimized` (`use_hash_join_v2`) and falling back to
+    /// `HashJoinV1Exec` otherwise (Go `executorBuilder.buildHashJoin`).
+    // go: executorBuilder.buildHashJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
     pub async fn build_hash_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -5951,14 +6035,7 @@ impl ExecutorBuilder {
             && crate::join::hash_join_v2_core::is_hash_join_v2_supported()
             && v.can_use_hash_join_v2()
         {
-            let part_num =
-                crate::join::hash_join_v2_core::gen_hash_join_partition_number(v.concurrency);
-            let spill_enabled = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
-                .load(std::sync::atomic::Ordering::SeqCst);
-            // glue: blocked-by:D12.6 (temporary S3/S4 spill gate per v2-spec §9.1: route to v2 only when Go v2 cannot spill, i.e. !EnableTmpStorageOnOOM || partition_number <= 1; removed in S5)
-            if !spill_enabled || part_num <= 1 {
-                return Box::pin(self.build_hash_join_v2(sctx, v)).await;
-            }
+            return Box::pin(self.build_hash_join_v2(sctx, v)).await;
         }
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
         if self.err.is_some() {
@@ -6655,16 +6732,211 @@ impl ExecutorBuilder {
         ))
     }
 
-    /// buildIndexLookUpMergeJoin: the IndexMergeJoin executor is not ported (spec D12.7 §2.1:
-    /// only with `tidb_enable_index_merge_join=ON` or the `INL_MERGE_JOIN` hint).
-    // glue: stub of executorBuilder.buildIndexLookUpMergeJoin, blocked-by:D12.7 (the IndexMergeJoin executor is not ported, spec D12.7 §2.1)
-    pub fn build_index_look_up_merge_join(&mut self, v: &Plan) -> Option<Box<dyn Executor>> {
-        let _ = v;
-        self.err = Some(blocked(
-            "D12.7",
-            "the index merge join executor (IndexMergeJoin)",
-        ));
-        None
+    /// Builds `IndexLookUpMergeJoin` from a `PhysicalIndexMergeJoin` plan.
+    // go: executorBuilder.buildIndexLookUpMergeJoin L2 (session values taken here [M-CTX]; executor counter not ported)
+    pub async fn build_index_look_up_merge_join(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalIndexMergeJoin,
+    ) -> Option<IndexLookUpMergeJoin> {
+        use tidb_expression::expression::Expr;
+        use tidb_planner::PhysicalPlan as _;
+
+        let inner_child_idx = v.inner_child_idx as usize;
+        let outer_plan = Arc::clone(&v.children()[1 - inner_child_idx]);
+        let outer_exec = Box::pin(self.build(sctx, Some(&outer_plan))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let outer_exec = outer_exec?;
+        let outer_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(outer_exec.as_ref())
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+
+        let inner_plan = Arc::clone(&v.children()[inner_child_idx]);
+        let mut inner_types = Vec::with_capacity(inner_plan.schema().len());
+        for col in &inner_plan.schema().columns {
+            let mut t = (*col.ret_type).clone();
+            // Avoid truncation errors when converting outer columns to build lookup keys.
+            if t.eval_type() == tidb_parser::types::ETString {
+                t.set_flen(tidb_parser::types::UnspecifiedLength);
+            }
+            inner_types.push(t);
+        }
+
+        let (outer_filter, left_types, right_types) = if inner_child_idx == 0 {
+            if !v.left_conditions.is_empty() {
+                self.err = Some(tidb_base::errors::annotate(
+                    tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                    "join's inner condition should be empty",
+                ));
+                return None;
+            }
+            (
+                v.right_conditions.clone(),
+                inner_types.clone(),
+                outer_types.clone(),
+            )
+        } else {
+            if !v.right_conditions.is_empty() {
+                self.err = Some(tidb_base::errors::annotate(
+                    tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                    "join's inner condition should be empty",
+                ));
+                return None;
+            }
+            (
+                v.left_conditions.clone(),
+                outer_types.clone(),
+                inner_types.clone(),
+            )
+        };
+
+        let default_values = if v.default_values.is_empty() {
+            vec![tidb_types::datum::Datum::default(); inner_types.len()]
+        } else {
+            v.default_values.clone()
+        };
+
+        let outer_key_cols: Vec<usize> =
+            v.outer_join_keys.iter().map(|c| c.index as usize).collect();
+        let inner_key_cols: Vec<usize> =
+            v.inner_join_keys.iter().map(|c| c.index as usize).collect();
+        let inner_key_col_ids: Vec<i64> = v.inner_join_keys.iter().map(|c| c.id).collect();
+        let key_collators = v
+            .inner_join_keys
+            .iter()
+            .map(|c| tidb_types::collate::get_collator(c.ret_type.get_collate()))
+            .collect();
+
+        let mut reader_builder = match self
+            .new_data_reader_builder(sctx, Some(Arc::clone(&inner_plan)))
+            .await
+        {
+            Ok(rb) => rb,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        match Box::pin(prepare_index_join_inner(
+            &mut reader_builder.builder,
+            sctx,
+            &inner_plan,
+        ))
+        .await
+        {
+            Ok(inner) => {
+                reader_builder.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+            }
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        }
+
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![outer_exec],
+        );
+
+        let mut cols_from_children: &[Arc<Column>] = &v.schema().columns;
+        if v.join_type == JoinType::LeftOuterSemiJoin
+            || v.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_from_children = &cols_from_children[..cols_from_children.len() - 1];
+        }
+        let children_used = mark_children_used_cols(
+            cols_from_children,
+            &[v.children()[0].schema(), v.children()[1].schema()],
+        );
+        let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let concurrency = vars.index_lookup_join_concurrency().max(1) as usize;
+        let joiner_ctx = JoinerCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+        };
+        let mut joiners = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            match new_joiner(
+                &joiner_ctx,
+                v.join_type,
+                inner_child_idx == 0,
+                &default_values,
+                v.other_conditions.clone(),
+                &left_types,
+                &right_types,
+                Some(&children_used),
+                false,
+            ) {
+                Ok(j) => joiners.push(j),
+                Err(err) => {
+                    self.err = Some(err);
+                    return None;
+                }
+            }
+        }
+
+        let outer_join_key_exprs = v
+            .outer_join_keys
+            .iter()
+            .map(|c| Expr::Column((**c).clone()).into_ref())
+            .collect();
+        let inner_join_key_exprs = v
+            .inner_join_keys
+            .iter()
+            .map(|c| Expr::Column((**c).clone()).into_ref())
+            .collect();
+        let key_off2_key_off_order_by_idx: Vec<usize> = v
+            .key_off2_key_off_order_by_idx
+            .iter()
+            .map(|&i| i as usize)
+            .collect();
+
+        let parts = IndexLookUpMergeJoinParts {
+            base,
+            outer_merge_ctx: OuterMergeCtx {
+                row_types: outer_types,
+                join_keys: v.outer_join_keys.clone(),
+                join_key_exprs: outer_join_key_exprs,
+                key_cols: outer_key_cols,
+                filter: outer_filter,
+                need_outer_sort: v.need_outer_sort,
+                compare_funcs: v.outer_compare_funcs.clone(),
+            },
+            inner_merge_ctx: InnerMergeCtx {
+                reader_builder: Arc::new(reader_builder),
+                row_types: inner_types,
+                join_keys: v.inner_join_keys.clone(),
+                join_key_exprs: inner_join_key_exprs,
+                key_cols: Arc::from(inner_key_cols),
+                key_col_ids: Arc::from(inner_key_col_ids),
+                key_collators,
+                compare_funcs: v.compare_funcs.clone(),
+                col_lens: v.idx_col_lens.clone(),
+                desc: v.desc,
+                key_off2_key_off_order_by_idx,
+            },
+            joiners,
+            is_outer_join: v.join_type.is_outer_join(),
+            index_ranges: v.ranges.range().to_vec(),
+            key_off2_idx_off: v.key_off2_idx_off.clone(),
+            last_col_helper: v.compare_filters.clone(),
+            concurrency,
+            max_batch_size: vars.index_join_batch_size.max(0) as usize,
+            outer_filter_ctx: OuterFilterCtx {
+                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                enable_vectorized_expression: vars.enable_vectorized_expression,
+            },
+        };
+        Some(new_index_look_up_merge_join(parts))
     }
 
     /// Builds a [`crate::join::hash_join_v2::HashJoinV2Exec`] from `v` (`tidb_hash_join_version = optimized`).
@@ -8965,18 +9237,15 @@ mod tests {
                 PhysicalKind::IndexHashJoin,
                 "an IndexHashJoin plan that is not a *core.PhysicalIndexHashJoin",
             ),
+            (
+                PhysicalKind::IndexMergeJoin,
+                "an IndexMergeJoin plan that is not a *core.PhysicalIndexMergeJoin",
+            ),
         ] {
             let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
             assert!(b.build(&mut s, Some(&test_plan(kind))).await.is_none());
             assert_eq!(b.err.unwrap().to_string(), msg);
         }
-        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
-        assert!(
-            b.build(&mut s, Some(&test_plan(PhysicalKind::IndexMergeJoin)))
-                .await
-                .is_none()
-        );
-        assert!(b.err.unwrap().to_string().contains("blocked-by:D12.7"));
     }
 
     // ------------------------------------------------------------------ index join ranges
