@@ -467,7 +467,7 @@ fn r29_point_get_table_read_and_overflow_is_table_dual() {
     // Spec §5.2 item 5: resolved db_name is "test", NOT empty tbl_name.schema.o.
     assert_eq!(fp.db_name, "test");
     // Spec §5.2 item 5: WHERE column `a` is preserved despite LogicAnd overflow.
-    assert_eq!(fp.cols_in_where_clause, vec!["a".to_owned()]);
+    assert_eq!(fp.cols_in_where_clause.as_slice(), &["a".to_owned()]);
 
     let vi = get_visit_info(
         "u_colb",

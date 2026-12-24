@@ -50,8 +50,8 @@ use tidb_infoschema::metadef::is_mem_db;
 use tidb_infoschema::table::{ErrNoPartitionForGivenValue, PartitionedTable, TableRef};
 use tidb_kv::key::{Handle, IntHandle, new_handle_map};
 use tidb_model::{
-    ColumnInfo, ExtraHandleName, ExtraRowChecksumID, IndexInfo, PartitionInfo, StatePublic,
-    TableInfo, find_column_info, new_extra_handle_col_info,
+    ColInfos, ColumnInfo, ExtraHandleName, ExtraRowChecksumID, IndexInfo, PartitionInfo,
+    StatePublic, TableInfo, find_column_info, new_extra_handle_col_info,
 };
 use tidb_parser::ast::{
     self, BinaryOperationExpr, ColumnName, Expr, IndexHint, IndexHintScope, IndexHintType, Op,
@@ -63,6 +63,7 @@ use tidb_parser::model::{CIStr, PartitionTypeHash, PartitionTypeKey};
 use tidb_parser::types::{ETString, FieldType};
 use tidb_sessionctx::stmtctx::{StatementContext, TableEntry};
 use tidb_sessionctx::variable::session::SessionVars;
+use tidb_types::CowVec;
 use tidb_types::binary_literal::BinaryLiteral;
 use tidb_types::collate;
 use tidb_types::datum::{
@@ -145,31 +146,31 @@ pub struct PointGetPlan {
     pub handle_col_offset: usize,
     pub index_values: Vec<Datum>,
     /// Go's `[]*expression.Constant` with nil entries (no parameter marker).
-    pub index_constants: Vec<Option<Arc<Constant>>>,
-    pub cols_field_type: Vec<Arc<FieldType>>,
-    pub idx_cols: Vec<Arc<Column>>,
-    pub idx_col_lens: Vec<isize>,
-    pub access_conditions: Vec<ExprRef>,
+    pub index_constants: CowVec<Option<Arc<Constant>>>,
+    pub cols_field_type: CowVec<Arc<FieldType>>,
+    pub idx_cols: CowVec<Arc<Column>>,
+    pub idx_col_lens: CowVec<isize>,
+    pub access_conditions: CowVec<ExprRef>,
     pub unsigned_handle: bool,
     pub is_table_dual: bool,
     pub lock: bool,
     pub output_names: NameSlice,
     pub lock_wait_time: i64,
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: ColInfos,
     pub cost: f64,
 
     /// unfoldFromWildCard indicates whether the FieldName in 'outputNames' is unfolded from wildcard
     /// It is used by checking column privileges. Why do not add the field name to visitInfo onsite?
     /// Because if the PointGetPlan is inside UPDATE or DELETE, we need not to check the SelectPriv of
     /// all output names. In the above two statements, only columns in WHERE clause are needed to check.
-    pub unfold_from_wild_card: Vec<bool>,
-    pub cols_in_where_clause: Vec<String>,
+    pub unfold_from_wild_card: CowVec<bool>,
+    pub cols_in_where_clause: CowVec<String>,
 
     // required by cost model
     // (Go's `planCostInit`, `planCost` and `planCostVer2` are the memo of the embedded
     // `BasePhysicalPlan`, written through `&self` like the other operators'.)
     /// accessCols represents actual columns the PointGet will access, which are used to calculate row-size
-    pub access_cols: Vec<Arc<Column>>,
+    pub access_cols: CowVec<Arc<Column>>,
 }
 
 /// `nameValuePair`: a `column = constant` condition of the WHERE clause.
@@ -636,15 +637,15 @@ pub struct BatchPointGetPlan {
     /// Go points into the handle column's `FieldType`; a copy in an `Arc` here (module doc).
     pub handle_type: Option<Arc<FieldType>>,
     /// record all Parameters for Plan-Cache (Go's nil entries are `None`)
-    pub handle_params: Vec<Option<Arc<Constant>>>,
+    pub handle_params: CowVec<Option<Arc<Constant>>>,
     pub index_values: Vec<Vec<Datum>>,
     /// record all Parameters for Plan-Cache (Go's nil entries are `None`)
-    pub index_value_params: Vec<Vec<Option<Arc<Constant>>>>,
+    pub index_value_params: CowVec<Vec<Option<Arc<Constant>>>>,
     /// Go's `[]*types.FieldType` with nil entries (a literal value has no type here).
-    pub index_col_types: Vec<Option<Arc<FieldType>>>,
-    pub access_conditions: Vec<ExprRef>,
-    pub idx_cols: Vec<Arc<Column>>,
-    pub idx_col_lens: Vec<isize>,
+    pub index_col_types: CowVec<Option<Arc<FieldType>>>,
+    pub access_conditions: CowVec<ExprRef>,
+    pub idx_cols: CowVec<Arc<Column>>,
+    pub idx_col_lens: CowVec<isize>,
     /// Offset to column used for handle
     pub handle_col_offset: usize,
     /// Static prune mode converted to BatchPointGet
@@ -656,22 +657,22 @@ pub struct BatchPointGetPlan {
     pub desc: bool,
     pub lock: bool,
     pub lock_wait_time: i64,
-    pub columns: Vec<Arc<ColumnInfo>>,
+    pub columns: ColInfos,
     pub cost: f64,
 
     /// unfoldFromWildCard indicates whether the FieldName in 'outputNames' is unfolded from wildcard
     /// It is used by checking column privileges. Why do not add the field name to visitInfo onsite?
     /// Because if the BatchPointGetPlan is inside UPDATE or DELETE, we need not to check the SelectPriv of
     /// all output names. In the above two statements, only columns in WHERE clause are needed to check.
-    pub unfold_from_wild_card: Vec<bool>,
+    pub unfold_from_wild_card: CowVec<bool>,
     /// columns in the where clause should be check privilege
-    pub cols_in_where_clause: Vec<String>,
+    pub cols_in_where_clause: CowVec<String>,
 
     // required by cost model
     // (Go's `planCostInit`, `planCost` and `planCostVer2` are the memo of the embedded
     // `BasePhysicalPlan`, as for the point get.)
     /// accessCols represents actual columns the PointGet will access, which are used to calculate row-size
-    pub access_cols: Vec<Arc<Column>>,
+    pub access_cols: CowVec<Arc<Column>>,
 }
 
 /// What `PrunePartitionsAndValues` leaves for the executor: Go writes the pruned values back
@@ -1704,7 +1705,7 @@ fn new_batch_point_get_plan(
         let p = BatchPointGetPlan {
             tbl_info: Arc::clone(tbl),
             handles,
-            handle_params,
+            handle_params: CowVec::from(handle_params),
             handle_type: Some(Arc::new(handle_col.field_type.clone())),
             handle_col_offset: handle_col.offset as usize,
             ..Default::default()
@@ -1879,8 +1880,8 @@ fn new_batch_point_get_plan(
         tbl_info: Arc::clone(tbl),
         index_info: Some(Arc::clone(match_idx_info)),
         index_values,
-        index_value_params,
-        index_col_types: index_types.unwrap_or_default(),
+        index_value_params: CowVec::from(index_value_params),
+        index_col_types: CowVec::from(index_types.unwrap_or_default()),
         ..Default::default()
     };
 
@@ -2008,8 +2009,8 @@ fn try_where_in2_batch_point_get(
         return Ok(None);
     };
     p.db_name = db_name;
-    p.unfold_from_wild_card = unfold;
-    p.cols_in_where_clause = where_col_names;
+    p.unfold_from_wild_card = CowVec::from(unfold);
+    p.cols_in_where_clause = CowVec::from(where_col_names);
     Ok(Some(p))
 }
 
@@ -2113,12 +2114,12 @@ pub fn try_point_get_plan(
         table_dual_where_cols = Some(cols);
     }
     let finish = |mut p: PointGetPlan| {
-        p.cols_in_where_clause = if p.is_table_dual {
+        p.cols_in_where_clause = CowVec::from(if p.is_table_dual {
             table_dual_where_cols.clone().unwrap_or_default()
         } else {
             pairs_to_column_names(&pairs)
-        };
-        p.unfold_from_wild_card = unfold.clone();
+        });
+        p.unfold_from_wild_card = CowVec::from(unfold.clone());
         Some(p)
     };
 
@@ -2377,8 +2378,8 @@ fn check_tbl_index_for_point_plan(
         let mut p = new_point_get_plan(ctx, &db_name, schema, tbl, names);
         p.index_info = Some(Arc::clone(idx_info));
         p.index_values = idx_values;
-        p.index_constants = idx_constant;
-        p.cols_field_type = cols_field_type;
+        p.index_constants = CowVec::from(idx_constant);
+        p.cols_field_type = CowVec::from(cols_field_type);
         p.partition_names = tbl_name_partition_names.to_vec();
         return Ok(Some(p));
     }
@@ -2549,7 +2550,7 @@ pub fn build_schema_from_fields(
 ) -> Option<(Schema, NameSlice, Vec<bool>)> {
     let n = sl(&tbl.columns).len() + 1;
     let mut columns: Vec<Arc<Column>> = Vec::with_capacity(n);
-    let mut names: NameSlice = Vec::with_capacity(n);
+    let mut names: NameSlice = NameSlice::with_capacity(n);
     let mut unfold: Vec<bool> = Vec::with_capacity(n);
     if !fields.is_empty() {
         for field in fields {

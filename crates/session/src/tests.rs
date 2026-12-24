@@ -523,7 +523,8 @@ fn compile_counted(
     stmt.output_names = vec![Arc::new(tidb_types::field_name::FieldName {
         col_name: tidb_parser::model::CIStr::new("a"),
         ..Default::default()
-    })];
+    })]
+    .into();
     (stmt, counters)
 }
 

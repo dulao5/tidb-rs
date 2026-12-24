@@ -589,7 +589,7 @@ impl CopTask {
                     .expect("runtime error: invalid memory address or nil pointer dereference")
                     .clone_schema();
                 let mut proj = PhysicalProjection {
-                    exprs: tidb_expression::column::column2_exprs(&schema.columns),
+                    exprs: tidb_expression::column::column2_exprs(&schema.columns).into(),
                     ..Default::default()
                 }
                 .init(ctx, p_stats, qb_offset, Vec::new());
@@ -641,7 +641,7 @@ impl CopTask {
                     .as_ref()
                     .expect("runtime error: invalid memory address or nil pointer dereference");
                 let mut proj = PhysicalProjection {
-                    exprs: column2_exprs(&origin_schema.columns),
+                    exprs: column2_exprs(&origin_schema.columns).into(),
                     ..Default::default()
                 }
                 .init(

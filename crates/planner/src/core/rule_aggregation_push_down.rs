@@ -738,8 +738,8 @@ impl AggregationPushDownSolver {
             ctx.arena
                 .get(new_children[0])
                 .schema(&ctx.arena)
-                .clone_schema()
-                .columns,
+                .columns
+                .to_vec(),
         );
         {
             let union = ctx
