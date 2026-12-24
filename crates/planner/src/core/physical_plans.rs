@@ -153,6 +153,25 @@ pub struct PhysicalTableReader {
 }
 
 impl PhysicalTableReader {
+    /// Structural path-copy clone replacing `table_plan` and `table_plans` directly, avoiding
+    /// cloning and discarding the old child references on plan-cache rebuild (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_table_plan(
+        &self,
+        table_plan: PhysicalPlanRef,
+        table_plans: Vec<PhysicalPlanRef>,
+    ) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            table_plan: Some(table_plan),
+            table_plans,
+            store_type: self.store_type,
+            read_req_type: self.read_req_type,
+            is_common_handle: self.is_common_handle,
+            plan_part_info: self.plan_part_info.clone(),
+        }
+    }
+
     /// LoadTableStats loads the stats of the table read by this plan.
     // go: PhysicalTableReader.LoadTableStats L1
     pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
@@ -418,13 +437,30 @@ pub struct PhysicalIndexReader {
     pub index_plans: Vec<PhysicalPlanRef>,
 
     /// OutputColumns represents the columns that index reader should return.
-    pub output_columns: Vec<Arc<Column>>,
+    pub output_columns: CowVec<Arc<Column>>,
 
     /// Used by partition table.
     pub plan_part_info: Option<Arc<PhysPlanPartInfo>>,
 }
 
 impl PhysicalIndexReader {
+    /// Structural path-copy clone replacing `index_plan` and `index_plans` directly
+    /// (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_index_plan(
+        &self,
+        index_plan: PhysicalPlanRef,
+        index_plans: Vec<PhysicalPlanRef>,
+    ) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            index_plan: Some(index_plan),
+            index_plans,
+            output_columns: self.output_columns.clone(),
+            plan_part_info: self.plan_part_info.clone(),
+        }
+    }
+
     /// GetIndexPlan exports the indexPlan.
     // glue: accessor matching PhysicalTableReader::get_table_plan
     pub fn get_index_plan(&self) -> Option<&PhysicalPlanRef> {
@@ -552,7 +588,7 @@ impl PhysicalPlan for PhysicalIndexReader {
             sp,
             index_plan: Some(index_plan),
             index_plans,
-            output_columns,
+            output_columns: CowVec::from(output_columns),
             plan_part_info: None,
         };
         Ok(Arc::new(cloned))
@@ -618,7 +654,7 @@ pub struct PhysicalIndexLookUpReader {
     /// IndexPlansUnNatureOrders records the child->parent index mapping for tree push-down plans.
     pub index_plans_un_nature_orders: HashMap<isize, isize>,
     /// TablePlans flats the tablePlan to construct executor pb.
-    pub table_plans: Vec<PhysicalPlanRef>,
+    pub table_plans: CowVec<PhysicalPlanRef>,
 
     /// Paging indicates whether using paging API (sticky in Go's `GetPlanCostVer2`; protected by
     /// `is_sealed()` under A3 §3.6, see #452).
@@ -666,6 +702,33 @@ impl Clone for PhysicalIndexLookUpReader {
 }
 
 impl PhysicalIndexLookUpReader {
+    /// Structural path-copy clone replacing `index_plan`, `index_plans`, and
+    /// `index_plans_un_nature_orders` directly (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_index_plan(
+        &self,
+        index_plan: PhysicalPlanRef,
+        index_plans: Vec<PhysicalPlanRef>,
+        index_plans_un_nature_orders: HashMap<isize, isize>,
+    ) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            index_look_up_push_down: self.index_look_up_push_down,
+            index_plan: Some(index_plan),
+            table_plan: self.table_plan.clone(),
+            index_plans,
+            index_plans_un_nature_orders,
+            table_plans: self.table_plans.clone(),
+            paging: AtomicBool::new(self.paging.load(Ordering::Relaxed)),
+            extra_handle_col: self.extra_handle_col.clone(),
+            pushed_limit: self.pushed_limit,
+            common_handle_cols: self.common_handle_cols.clone(),
+            plan_part_info: self.plan_part_info.clone(),
+            expected_cnt: self.expected_cnt,
+            keep_order: self.keep_order,
+        }
+    }
+
     /// GetIndexNetDataSize return the estimated total size in bytes via network transfer.
     // go: PhysicalIndexLookUpReader.GetIndexNetDataSize L1 [M-CTX]
     pub fn get_index_net_data_size(&self, ctx: &PlanCtx<'_>) -> f64 {
@@ -858,7 +921,7 @@ impl PhysicalPlan for PhysicalIndexLookUpReader {
         let sp = self.sp.clone_with_self()?;
         let index_plans_un_nature_orders = self.index_plans_un_nature_orders.clone();
         let index_plans = clone_physical_plan(&self.index_plans)?;
-        let table_plans = clone_physical_plan(&self.table_plans)?;
+        let table_plans = CowVec::from(clone_physical_plan(&self.table_plans)?);
         let index_plan = self
             .index_plan
             .as_ref()
@@ -1231,16 +1294,16 @@ pub struct PhysicalIndexScan {
     pub sp: PhysicalSchemaProducer,
 
     /// AccessCondition is used to calculate range.
-    pub access_condition: Vec<ExprRef>,
+    pub access_condition: CowVec<ExprRef>,
 
     /// Table.
     pub table: Arc<TableInfo>,
     /// Index.
     pub index: Arc<IndexInfo>,
     /// IdxCols.
-    pub idx_cols: Vec<Arc<Column>>,
+    pub idx_cols: CowVec<Arc<Column>>,
     /// IdxColLens.
-    pub idx_col_lens: Vec<isize>,
+    pub idx_col_lens: CowVec<isize>,
     /// Ranges.
     pub ranges: Vec<Range>,
     /// Columns.
@@ -1310,6 +1373,46 @@ const EMPTY_PHYSICAL_INDEX_SCAN_SIZE: i64 = 560;
 const TABLE_ITEM_ID_SIZE: i64 = 24;
 
 impl PhysicalIndexScan {
+    /// Structural path-copy clone replacing `ranges` and `grouped_ranges` directly, avoiding
+    /// cloning and discarding the old range vectors on plan-cache rebuild (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_ranges(
+        &self,
+        ranges: Vec<Range>,
+        grouped_ranges: Vec<Vec<Range>>,
+    ) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            access_condition: self.access_condition.clone(),
+            table: Arc::clone(&self.table),
+            index: Arc::clone(&self.index),
+            idx_cols: self.idx_cols.clone(),
+            idx_col_lens: self.idx_col_lens.clone(),
+            ranges,
+            columns: self.columns.clone(),
+            db_name: self.db_name.clone(),
+            table_as_name: self.table_as_name.clone(),
+            data_source_schema: self.data_source_schema.clone(),
+            range_info: self.range_info.clone(),
+            physical_table_id: self.physical_table_id,
+            gen_exprs: self.gen_exprs.clone(),
+            is_partition: self.is_partition,
+            desc: self.desc,
+            keep_order: self.keep_order,
+            by_items: self.by_items.clone(),
+            double_read: self.double_read,
+            need_common_handle: self.need_common_handle,
+            tbl_col_hists: self.tbl_col_hists.clone(),
+            pk_is_handle_col: self.pk_is_handle_col.clone(),
+            const_cols_by_cond: self.const_cols_by_cond.clone(),
+            prop: self.prop.clone(),
+            used_stats_info: self.used_stats_info.clone(),
+            grouped_ranges,
+            group_by_col_idxs: self.group_by_col_idxs.clone(),
+            not_always_valid: self.not_always_valid,
+        }
+    }
+
     /// IsPartition returns true and partition ID if it works on a partition.
     // go: PhysicalIndexScan.IsPartition L1
     pub fn is_partition(&self) -> (bool, i64) {
@@ -1371,11 +1474,11 @@ impl PhysicalPlan for PhysicalIndexScan {
     fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
         let mut cloned = self.clone();
         cloned.sp = self.sp.clone_with_self()?;
-        cloned.access_condition = clone_exprs(&self.access_condition);
+        cloned.access_condition = CowVec::from(clone_exprs(&self.access_condition));
         cloned.table = Arc::new((*self.table).clone());
         cloned.index = Arc::new((*self.index).clone());
-        cloned.idx_cols = clone_cols(&self.idx_cols);
-        cloned.idx_col_lens = self.idx_col_lens.clone();
+        cloned.idx_cols = CowVec::from(clone_cols(&self.idx_cols));
+        cloned.idx_col_lens = CowVec::from(self.idx_col_lens.as_slice());
         cloned.ranges = clone_ranges(&self.ranges);
         cloned.columns = self.columns.clone();
         cloned.data_source_schema = self.data_source_schema.as_ref().map(Schema::clone_schema);
@@ -1498,7 +1601,7 @@ pub struct PhysicalTableScan {
     pub sp: PhysicalSchemaProducer,
 
     /// AccessCondition is used to calculate range.
-    pub access_condition: Vec<ExprRef>,
+    pub access_condition: CowVec<ExprRef>,
     /// filterCondition.
     pub filter_condition: Vec<ExprRef>,
     /// LateMaterializationFilterCondition is used to record the filter conditions
@@ -1587,6 +1690,49 @@ pub struct PhysicalTableScan {
 const EMPTY_PHYSICAL_TABLE_SCAN_SIZE: i64 = 640;
 
 impl PhysicalTableScan {
+    /// Structural path-copy clone replacing `ranges` and `grouped_ranges` directly, avoiding
+    /// cloning and discarding the old range vectors on plan-cache rebuild (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_ranges(
+        &self,
+        ranges: Vec<Range>,
+        grouped_ranges: Vec<Vec<Range>>,
+    ) -> Self {
+        Self {
+            sp: self.sp.clone(),
+            access_condition: self.access_condition.clone(),
+            filter_condition: self.filter_condition.clone(),
+            late_materialization_filter_condition: self
+                .late_materialization_filter_condition
+                .clone(),
+            table: Arc::clone(&self.table),
+            columns: self.columns.clone(),
+            db_name: self.db_name.clone(),
+            ranges,
+            table_as_name: self.table_as_name.clone(),
+            physical_table_id: self.physical_table_id,
+            range_info: self.range_info.clone(),
+            handle_idx: self.handle_idx.clone(),
+            handle_cols: self.handle_cols.clone(),
+            store_type: self.store_type,
+            is_mpp_or_batch_cop: self.is_mpp_or_batch_cop,
+            is_partition: self.is_partition,
+            keep_order: self.keep_order,
+            desc: self.desc,
+            by_items: self.by_items.clone(),
+            is_child_of_index_look_up: self.is_child_of_index_look_up,
+            plan_part_info: self.plan_part_info.clone(),
+            tbl_cols: self.tbl_cols.clone(),
+            tbl_col_hists: self.tbl_col_hists.clone(),
+            prop: self.prop.clone(),
+            const_cols_by_cond: self.const_cols_by_cond.clone(),
+            used_stats_info: self.used_stats_info.clone(),
+            grouped_ranges,
+            group_by_col_idxs: self.group_by_col_idxs.clone(),
+            virtual_cols_expanded: Arc::clone(&self.virtual_cols_expanded),
+        }
+    }
+
     /// IsPartition returns true and partition ID if it's actually a partition.
     // go: PhysicalTableScan.IsPartition L1
     pub fn is_partition(&self) -> (bool, i64) {
@@ -1710,7 +1856,7 @@ impl PhysicalPlan for PhysicalTableScan {
         let mut cloned_scan = self.clone();
         let prod = self.sp.clone_with_self()?;
         cloned_scan.sp = prod;
-        cloned_scan.access_condition = clone_exprs(&self.access_condition);
+        cloned_scan.access_condition = CowVec::from(clone_exprs(&self.access_condition));
         cloned_scan.filter_condition = clone_exprs(&self.filter_condition);
         cloned_scan.late_materialization_filter_condition =
             clone_exprs(&self.late_materialization_filter_condition);
@@ -1877,7 +2023,7 @@ pub struct PhysicalProjection {
     pub sp: PhysicalSchemaProducer,
 
     /// Exprs.
-    pub exprs: Vec<ExprRef>,
+    pub exprs: CowVec<ExprRef>,
     /// CalculateNoDelay.
     pub calculate_no_delay: bool,
 
@@ -1926,7 +2072,7 @@ impl PhysicalPlan for PhysicalProjection {
         let mut cloned = self.clone();
         let base = self.sp.clone_with_self()?;
         cloned.sp = base;
-        cloned.exprs = clone_exprs(&self.exprs);
+        cloned.exprs = CowVec::from(clone_exprs(&self.exprs));
         Ok(Arc::new(cloned))
     }
 

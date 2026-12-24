@@ -984,7 +984,7 @@ async fn plan_digest_is_computed_before_execution() {
         params: Vec::new(),
         prep_stmt: Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())),
         plan: Some(Arc::clone(&plan)),
-        output_names: Vec::new(),
+        output_names: tidb_types::field_name::NameSlice::new(),
         stmt_text: String::new(),
     };
     s.vars.stmt_ctx_mut().set_plan(Some(Arc::new(execute)));
@@ -1073,4 +1073,83 @@ async fn mock_plan_and_test_plan_survive_slow_log_encoding() {
     assert!(!plan_d.is_empty());
     crate::select::start();
     crate::select::stop();
+}
+
+/// D02.1 M1 regression: `Stmt::Set` implements Go `ast.SensitiveStmtNode`, so all four
+/// `ExecStmt` text-formatting paths (`get_sql_for_process_info`, `get_text_to_log`,
+/// `get_lazy_stmt_text` / `get_original_sql`, and `update_prev_stmt`) must use `SecureText()`
+/// (redacting `tidb_cloud_storage_uri` credentials and emitting restored SQL for ordinary `SET`).
+#[test]
+fn set_stmt_uses_secure_text_across_all_four_adapter_paths() {
+    let raw_secret = "SET tidb_cloud_storage_uri = 's3://bucket/path?access-key=AKIASECRET&secret-access-key=TOPSECRET&region=us-east-1'";
+    let parsed = tidb_parser::parse(raw_secret, &tidb_parser::ParseOptions::default()).unwrap();
+    let mut stmt = ExecStmt::new(raw_secret.to_owned(), None, None);
+    stmt.stmt_node = Some(Arc::new(parsed.stmts.into_iter().next().unwrap()));
+
+    let mut s = MockSession::new(77);
+    s.vars.stmt_ctx_mut().original_sql = raw_secret.to_owned();
+    let expected_redacted = "SET @@SESSION.`tidb_cloud_storage_uri`=s3://bucket/path?access-key=xxxxxx&region=us-east-1&secret-access-key=xxxxxx";
+
+    for rmode in [
+        tidb_base::errors::RedactLogDisable,
+        tidb_base::errors::RedactLogMarker,
+    ] {
+        s.vars.enable_redact_log = rmode.to_owned();
+        let proc_sql = stmt.get_sql_for_process_info();
+        let log_sql = stmt.get_text_to_log(&s, false);
+        let log_sql_hint = stmt.get_text_to_log(&s, true);
+        let lazy_sql = stmt.get_original_sql(&s).unwrap();
+        stmt.update_prev_stmt(&mut s);
+        let prev_sql = String::from_utf8(
+            tidb_sessionctx::variable::lazy_text::LazyStmtText::string(s.vars.prev_stmt.as_mut()),
+        )
+        .unwrap();
+
+        for (label, got) in [
+            ("process_info", &proc_sql),
+            ("text_to_log(false)", &log_sql),
+            ("text_to_log(true)", &log_sql_hint),
+            ("lazy_stmt_text", &lazy_sql),
+            ("prev_stmt", &prev_sql),
+        ] {
+            assert_eq!(got, expected_redacted, "rmode={rmode} path={label}");
+            assert!(
+                !got.contains("AKIASECRET") && !got.contains("TOPSECRET"),
+                "secret leaked in rmode={rmode} path={label}: {got}"
+            );
+        }
+    }
+
+    // With tidb_redact_log = ON, Go uses the normalized SQL (not SecureText) for logs/lazy/prev,
+    // while process info still uses SecureText.
+    s.vars.enable_redact_log = tidb_base::errors::RedactLogEnable.to_owned();
+    let normalized = s.vars.stmt_ctx().sql_digest().0.to_owned();
+    assert_eq!(stmt.get_sql_for_process_info(), expected_redacted);
+    assert_eq!(stmt.get_text_to_log(&s, false), normalized);
+    assert_eq!(stmt.get_original_sql(&s).unwrap(), normalized);
+    stmt.update_prev_stmt(&mut s);
+    let prev_on = String::from_utf8(tidb_sessionctx::variable::lazy_text::LazyStmtText::string(
+        s.vars.prev_stmt.as_mut(),
+    ))
+    .unwrap();
+    assert_eq!(prev_on, normalized);
+
+    // Ordinary SET shows restored SQL (not original raw SQL) across all four paths, matching Go.
+    let raw_plain = "SET sql_mode = 'STRICT_TRANS_TABLES'";
+    let parsed_plain =
+        tidb_parser::parse(raw_plain, &tidb_parser::ParseOptions::default()).unwrap();
+    let mut stmt_plain = ExecStmt::new(raw_plain.to_owned(), None, None);
+    stmt_plain.stmt_node = Some(Arc::new(parsed_plain.stmts.into_iter().next().unwrap()));
+    s.vars.enable_redact_log = tidb_base::errors::RedactLogDisable.to_owned();
+    s.vars.stmt_ctx_mut().original_sql = raw_plain.to_owned();
+    let expected_plain = "SET @@SESSION.`sql_mode`=_UTF8MB4'STRICT_TRANS_TABLES'";
+    assert_eq!(stmt_plain.get_sql_for_process_info(), expected_plain);
+    assert_eq!(stmt_plain.get_text_to_log(&s, false), expected_plain);
+    assert_eq!(stmt_plain.get_original_sql(&s).unwrap(), expected_plain);
+    stmt_plain.update_prev_stmt(&mut s);
+    let prev_plain = String::from_utf8(tidb_sessionctx::variable::lazy_text::LazyStmtText::string(
+        s.vars.prev_stmt.as_mut(),
+    ))
+    .unwrap();
+    assert_eq!(prev_plain, expected_plain);
 }

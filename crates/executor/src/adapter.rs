@@ -523,7 +523,7 @@ impl ExecStmt {
             phase_open_durations: [Duration::ZERO; 2],
             phase_next_durations: [Duration::ZERO; 2],
             phase_lock_durations: [Duration::ZERO; 2],
-            output_names: Vec::new(),
+            output_names: tidb_types::field_name::NameSlice::new(),
             ps_stmt: None,
             ti: Arc::new(TelemetryInfo::default()),
         }
@@ -952,11 +952,27 @@ impl ExecStmt {
         }
     }
 
-    /// The text shown in the process list. `SecureText` of sensitive statements (user and
-    /// password statements, IMPORT INTO) does not apply: none reaches the new stack (VS1
-    /// router: SELECT only).
-    // go: ExecStmt.getSQLForProcessInfo L2 (no sensitive statement reaches the new stack)
+    /// `ast.SensitiveStmtNode.SecureText()` for sensitive statement variants that can reach the
+    /// new stack (`Stmt::Set`, matching Go's `SetStmt.SecureText`, `pkg/parser/ast/misc.go:1142`).
+    /// Other Go `SensitiveStmtNode` types (`CREATE/ALTER USER`, `SET PASSWORD`, `GRANT`,
+    /// `IMPORT INTO`, `BACKUP/RESTORE`) are write/ACL/BRIE statements rejected before the new
+    /// stack.
+    // glue: ast.SensitiveStmtNode.SecureText dispatch for ExecStmt
+    fn sensitive_secure_text(&self) -> Option<String> {
+        match self.stmt_node.as_deref() {
+            Some(ast::Stmt::Set(set_stmt)) => Some(set_stmt.secure_text()),
+            _ => None,
+        }
+    }
+
+    /// The text shown in the process list. Uses `SecureText` for sensitive statements
+    /// (`Stmt::Set`, redacting `tidb_cloud_storage_uri` and returning restored SQL for `SET`,
+    /// matching Go `ExecStmt.getSQLForProcessInfo`).
+    // go: ExecStmt.getSQLForProcessInfo L2 (SimpleStmt holds no SensitiveStmtNode; SetStmt uses SecureText)
     fn get_sql_for_process_info(&self) -> String {
+        if let Some(secure) = self.sensitive_secure_text() {
+            return secure;
+        }
         self.origin_text().to_owned()
     }
 
@@ -1551,8 +1567,9 @@ impl ExecStmt {
             } else {
                 sess_vars.stmt_ctx().sql_digest().0.to_owned()
             }
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            secure
         } else {
-            // SensitiveStmtNode: none reaches the new stack (VS1 router: SELECT only).
             let mut sql = sess_vars.stmt_ctx().original_sql.clone();
             sql.push_str(&String::from_utf8_lossy(
                 &sess_vars.state.plan_cache_params.lock().string(),
@@ -1564,7 +1581,7 @@ impl ExecStmt {
     /// getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a
     /// shallow copy of `sessVars.PlanCacheParams`, so you can only use the lazy text within the
     /// current stmt context.
-    // go: ExecStmt.getLazyStmtText L2 (no SensitiveStmtNode reaches the new stack)
+    // go: ExecStmt.getLazyStmtText L1
     fn get_lazy_stmt_text(
         &self,
         sctx: &dyn SessionContext,
@@ -1575,8 +1592,9 @@ impl ExecStmt {
         if rmode == tidb_base::errors::RedactLogEnable {
             let (sql, _) = sess_vars.stmt_ctx().sql_digest();
             s.set_text(sql.as_bytes());
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            s.set_text(secure.as_bytes());
         } else {
-            // SensitiveStmtNode: none reaches the new stack.
             s.redact = rmode;
             s.sql = sess_vars.stmt_ctx().original_sql.as_bytes().to_vec();
             s.params = sess_vars.state.plan_cache_params.lock().clone();
@@ -1903,7 +1921,7 @@ impl ExecStmt {
     }
 
     /// updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
-    // go: ExecStmt.updatePrevStmt L2 (no SensitiveStmtNode reaches the new stack)
+    // go: ExecStmt.updatePrevStmt L1
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
         use tidb_sessionctx::variable::lazy_text::LazyStmtText;
         let sess_vars = sctx.get_session_vars_mut();
@@ -1919,9 +1937,9 @@ impl ExecStmt {
         if rmode == tidb_base::errors::RedactLogEnable {
             let (sql, _) = stmt_ctx.sql_digest();
             prev_stmt.set_text(sql.as_bytes());
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            prev_stmt.set_text(secure.as_bytes());
         } else {
-            // ast.SensitiveStmtNode (SecureText): none reaches the new stack (the router
-            // sends SELECT, BEGIN, COMMIT and ROLLBACK only).
             prev_stmt.update(
                 &rmode,
                 stmt_ctx.original_sql.as_bytes(),
