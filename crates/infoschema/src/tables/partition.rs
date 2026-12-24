@@ -197,6 +197,9 @@ pub struct PartitionedTableImpl {
     eval_buffer_types: Vec<FieldType>,
     /// Double-write partitions during DDL reorganize (excluded by `GetAllPartitionIDs`).
     double_write_partitions: HashSet<i64>,
+    /// Cached heap size charged against `tidb_schema_cache_size` (exception A3).
+    /// Computed once at construction so SIEVE insert/evict accounting stays immutable.
+    mem_size: u64,
 }
 
 /// Go `partitionTableWithGivenSets`: wraps a [`PartitionedTableImpl`] restricted to an
@@ -345,13 +348,169 @@ pub fn new_partitioned_table(
         _ => {}
     }
 
+    let mem_size = compute_partitioned_table_mem_size(
+        &common,
+        &partitions,
+        &eval_buffer_types,
+        eval_buffer_types.capacity(),
+        &double_write_partitions,
+        partition_expr_cell.get(),
+    );
+
     Ok(Arc::new(PartitionedTableImpl {
         common,
         partition_expr: partition_expr_cell,
         partitions,
         eval_buffer_types,
         double_write_partitions,
+        mem_size,
     }))
+}
+
+/// Estimates the heap allocation of a `std::collections::HashMap` / `HashSet` (`hashbrown`)
+/// backing buffer with `capacity` usable slots.
+// glue: A3 (hashbrown backing table estimate)
+#[inline]
+fn hash_table_heap<T>(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    // hashbrown allocates power-of-two buckets at 7/8 max load (min 4 buckets for cap <= 3;
+    // 8 buckets for cap <= 7), plus 1 control byte per bucket and a 16-byte SIMD group pad.
+    let buckets = if capacity < 8 {
+        (capacity + 1).next_power_of_two().max(4)
+    } else {
+        ((capacity * 8) / 7).next_power_of_two()
+    };
+    let align = std::mem::align_of::<T>().max(16);
+    let data_bytes = buckets * std::mem::size_of::<T>();
+    let ctrl_bytes = buckets + 16;
+    (data_bytes + ctrl_bytes).div_ceil(align) * align
+}
+
+/// Estimates the owned heap footprint of an eagerly built [`PartitionExpr`].
+// glue: A3 (PartitionExpr heap estimate when built eagerly at table construction)
+fn partition_expr_mem_size(pe: &PartitionExpr) -> usize {
+    use std::mem::size_of;
+    const ARC_OVERHEAD: usize = 16;
+    const BTREE_LEAF_CAP: usize = 11;
+
+    let expr_node_size = size_of::<tidb_expression::expression::Expr>() + ARC_OVERHEAD;
+    let mut n = size_of::<PartitionExpr>()
+        + ARC_OVERHEAD
+        + pe.upper_bounds.capacity() * size_of::<ExprRef>()
+        + pe.upper_bounds.len() * expr_node_size
+        + pe.column_offset.capacity() * size_of::<usize>();
+    if pe.orig_expr.is_some() {
+        n += size_of::<ast::Expr>() + ARC_OVERHEAD;
+    }
+    if pe.expr.is_some() {
+        n += expr_node_size;
+    }
+    if let Some(fk) = &pe.for_key_pruning {
+        n += fk.key_part_cols.capacity() * size_of::<Arc<Column>>()
+            + fk.key_part_cols.len() * (size_of::<Column>() + ARC_OVERHEAD);
+    }
+    if let Some(fr) = &pe.for_range_pruning {
+        n += fr.less_than.capacity() * size_of::<i64>();
+    }
+    if let Some(frc) = &pe.for_range_columns_pruning {
+        n += frc.less_than.capacity() * size_of::<Vec<Option<ExprRef>>>();
+        for row in &frc.less_than {
+            n += row.capacity() * size_of::<Option<ExprRef>>();
+            n += row.iter().filter(|e| e.is_some()).count() * expr_node_size;
+        }
+    }
+    if let Some(fl) = &pe.for_list_pruning {
+        if fl.locate_expr.is_some() {
+            n += expr_node_size;
+        }
+        if fl.prune_expr.is_some() {
+            n += expr_node_size;
+        }
+        n += fl.prune_expr_cols.capacity() * size_of::<Arc<Column>>()
+            + fl.prune_expr_cols.len() * (size_of::<Column>() + ARC_OVERHEAD);
+        if !fl.value_to_partition_idx.is_empty() {
+            let leaf = 16 + BTREE_LEAF_CAP * (size_of::<u64>() + size_of::<usize>());
+            n += fl.value_to_partition_idx.len().div_ceil(BTREE_LEAF_CAP) * leaf;
+        }
+        n += fl.col_prunes.capacity() * size_of::<ForListColumnPruning>();
+        for cp in &fl.col_prunes {
+            n += size_of::<Column>()
+                + ARC_OVERHEAD
+                + hash_table_heap::<(Vec<u8>, ListPartitionLocation)>(cp.value_map.capacity())
+                + cp.schema.columns.capacity() * size_of::<Arc<Column>>()
+                + cp.names.capacity() * size_of::<Arc<FieldName>>();
+            for (k, loc) in &cp.value_map {
+                n += k.capacity() + loc.0.capacity() * size_of::<ListPartitionGroup>();
+                for g in &loc.0 {
+                    n += g.group_idxs.capacity() * size_of::<isize>();
+                }
+            }
+            if !cp.sorted.is_empty() {
+                let leaf = 16
+                    + BTREE_LEAF_CAP * (size_of::<Vec<u8>>() + size_of::<ListPartitionLocation>());
+                n += cp.sorted.len().div_ceil(BTREE_LEAF_CAP) * leaf;
+                for (k, loc) in &cp.sorted {
+                    n += k.capacity() + loc.0.capacity() * size_of::<ListPartitionGroup>();
+                    for g in &loc.0 {
+                        n += g.group_idxs.capacity() * size_of::<isize>();
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Computes the total owned heap size of a [`PartitionedTableImpl`] once at construction so
+/// `Table::mem_size()` is O(1) and immutable (matching SIEVE insert/evict accounting).
+///
+/// In production (`tidb-server` / `tidb-planner`), `BuildSimpleExpr` is registered before
+/// tables are loaded so `partition_expr` is eagerly built and charged here. When
+/// `BuildSimpleExpr` is unregistered (lower-rank `tidb-infoschema` tests), `partition_expr`
+/// starts empty (0 bytes) and any later lazy initialization does not mutate `mem_size`.
+// glue: A3 (complete partitioned-table heap accounting without double-counting shared Arcs)
+fn compute_partitioned_table_mem_size(
+    common: &TableCommon,
+    partitions: &HashMap<i64, Arc<Partition>>,
+    eval_buffer_types: &[FieldType],
+    eval_buffer_cap: usize,
+    double_write_partitions: &HashSet<i64>,
+    partition_expr: Option<&Result<Option<Arc<PartitionExpr>>, Error>>,
+) -> u64 {
+    use std::mem::size_of;
+
+    let mut n = common.mem_size() as usize
+        + size_of::<PartitionedTableImpl>().saturating_sub(size_of::<TableCommon>())
+        + hash_table_heap::<(i64, Arc<Partition>)>(partitions.capacity())
+        + eval_buffer_cap * size_of::<FieldType>()
+        + hash_table_heap::<i64>(double_write_partitions.capacity());
+
+    // `eval_buffer_types` is built with `Vec::with_capacity(num_cols)` and exact length, plus
+    // optional `FieldType.elems` buffers on ENUM/SET columns.
+    for ft in eval_buffer_types {
+        if let Some(elems) = ft.get_elems() {
+            n += elems.len() * (size_of::<Vec<u8>>() + size_of::<bool>());
+            for e in elems {
+                n += e.capacity();
+            }
+        }
+    }
+
+    // Each child `Partition` shares `meta` (`Arc<TableInfo>`) and per-column `Arc<Column>`
+    // pointees with `common`; charge only each partition's own shell, column-cache `Vec`s,
+    // per-partition `IndexImpl`s, and key prefixes.
+    let part_extra = size_of::<Partition>().saturating_sub(size_of::<TableCommon>());
+    for p in partitions.values() {
+        n += p.common.partition_owned_mem_size() + part_extra;
+    }
+
+    if let Some(Ok(Some(pe))) = partition_expr {
+        n += partition_expr_mem_size(pe);
+    }
+
+    n as u64
 }
 
 // go: initPartition L2 (M-SHARE: passes index slice without mutating TableInfo per N13)
@@ -1906,7 +2065,7 @@ impl Table for PartitionedTableImpl {
     }
     // glue: A3
     fn mem_size(&self) -> u64 {
-        self.common.mem_size()
+        self.mem_size
     }
     // glue: type assertion (M-IFACE)
     fn as_any(&self) -> &dyn std::any::Any {
