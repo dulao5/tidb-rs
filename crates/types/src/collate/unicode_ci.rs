@@ -52,7 +52,7 @@ impl<I: UcaImpl> UnicodeCollator<I> {
     /// One instance of the template (Go: one generated file, named by `main`).
     // go: pkg/util/collate/ucaimpl/main.go generateFile L2 (the template is a Rust generic, monomorphized per impl like the generated files)
     // go: pkg/util/collate/ucaimpl/main.go main L2 (the two instances are the type aliases UnicodeCICollator and Unicode0900AICICollator)
-    fn with_impl(imp: I) -> Self {
+    pub(super) const fn with_impl(imp: I) -> Self {
         UnicodeCollator { imp }
     }
 }
