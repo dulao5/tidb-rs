@@ -40,6 +40,7 @@ pub mod cache;
 pub mod cluster;
 pub mod context;
 pub mod error;
+pub(crate) mod index_v2;
 pub mod infoschema;
 pub mod infoschema_v2;
 pub mod memtables;

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::gostd::regexp::Regexp;
 use tidb_expression::{ExprRef, Schema};
-use tidb_model::{ColumnInfo, TableInfo};
+use tidb_model::{ColumnInfo, IndexInfo, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_types::field_name::FieldName;
 
@@ -967,6 +967,7 @@ impl Default for InfoSchemaColumnsExtractor {
 }
 
 impl MemTablePredicateExtractor for InfoSchemaColumnsExtractor {
+    // glue: M-IFACE (delegates to InfoSchemaBaseExtractor.Extract and caches column predicates)
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -984,14 +985,122 @@ impl MemTablePredicateExtractor for InfoSchemaColumnsExtractor {
         Ok(rem)
     }
 
+    // glue: M-IFACE
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         self.base.format_explain_info()
     }
 
+    // glue: M-IFACE
     fn as_any(&self) -> &dyn Any {
         self
     }
 
+    // glue: M-IFACE
+    fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
+        Box::new(self.clone())
+    }
+}
+
+/// Predicate extractor for `information_schema.tidb_index_usage`
+/// (`pkg/planner/core/memtable_infoschema_extractor.go:946-1001`).
+#[derive(Clone, Debug)]
+pub struct InfoSchemaTiDBIndexUsageExtractor {
+    pub base: InfoSchemaBaseExtractor,
+    pred_idx_names: BTreeSet<String>,
+    pred_idx_names_inited: bool,
+}
+
+impl InfoSchemaTiDBIndexUsageExtractor {
+    // go: NewInfoSchemaTiDBIndexUsageExtractor L1
+    pub fn new() -> Self {
+        Self {
+            base: InfoSchemaBaseExtractor {
+                extractable_columns: ExtractableCols {
+                    schema: TableSchema,
+                    table: TableName,
+                    index_name: IndexName,
+                    ..ExtractableCols::default()
+                },
+                col_names: vec![TableSchema, TableName, IndexName],
+                ..InfoSchemaBaseExtractor::default()
+            },
+            pred_idx_names: BTreeSet::new(),
+            pred_idx_names_inited: false,
+        }
+    }
+
+    /// Lists related indexes for `tbl` filtered by extracted `index_name` predicates.
+    /// If no index predicate was extracted, returns all indexes of `tbl`.
+    // go: InfoSchemaTiDBIndexUsageExtractor.ListIndexes L1
+    pub fn list_indexes(&mut self, tbl: &TableInfo) -> Vec<Arc<IndexInfo>> {
+        let idx_key = self.base.extractable_columns.index_name;
+        if !self.pred_idx_names_inited {
+            self.pred_idx_names.clear();
+            for name in self.base.get_schema_object_names(idx_key) {
+                self.pred_idx_names.insert(name.l);
+            }
+            self.pred_idx_names_inited = true;
+        }
+        let regs = self.base.cols_regexp.get(idx_key);
+        let all_indices = tbl.indices.as_deref().unwrap_or(&[]);
+        if self.pred_idx_names.is_empty() && regs.is_none_or(Vec::is_empty) {
+            return all_indices.to_vec();
+        }
+        let mut indexes = Vec::with_capacity(self.pred_idx_names.len());
+        'idx_loop: for index in all_indices {
+            if !self.pred_idx_names.is_empty() && !self.pred_idx_names.contains(&index.name.l) {
+                continue;
+            }
+            if let Some(regs) = regs {
+                for re in regs {
+                    if !re.is_match(index.name.l.as_bytes()) {
+                        continue 'idx_loop;
+                    }
+                }
+            }
+            indexes.push(Arc::clone(index));
+        }
+        indexes
+    }
+}
+
+impl Default for InfoSchemaTiDBIndexUsageExtractor {
+    // glue: Default wrapper for NewInfoSchemaTiDBIndexUsageExtractor
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemTablePredicateExtractor for InfoSchemaTiDBIndexUsageExtractor {
+    // glue: M-IFACE (delegates to InfoSchemaBaseExtractor.Extract and caches index predicates)
+    fn extract(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        schema: &Schema,
+        names: &[Arc<FieldName>],
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let rem = self.base.extract_predicates(ctx, schema, names, predicates);
+        self.pred_idx_names.clear();
+        let idx_key = self.base.extractable_columns.index_name;
+        for name in self.base.get_schema_object_names(idx_key) {
+            self.pred_idx_names.insert(name.l);
+        }
+        self.pred_idx_names_inited = true;
+        Ok(rem)
+    }
+
+    // glue: M-IFACE
+    fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
+        self.base.format_explain_info()
+    }
+
+    // glue: M-IFACE
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    // glue: M-IFACE
     fn clone_box(&self) -> Box<dyn MemTablePredicateExtractor> {
         Box::new(self.clone())
     }
@@ -1023,5 +1132,55 @@ mod tests {
             CIStr::new("1001"),
         ];
         assert_eq!(parse_ids(&ids), vec![7, 42, 1001]);
+    }
+
+    #[test]
+    fn tidb_index_usage_extractor_list_indexes_filters_exact_and_regexp() {
+        let mk_idx = |name: &str| {
+            Arc::new(IndexInfo {
+                name: CIStr::new(name),
+                ..IndexInfo::default()
+            })
+        };
+        let tbl = TableInfo {
+            name: CIStr::new("t"),
+            indices: Some(vec![mk_idx("idx_a"), mk_idx("idx_b"), mk_idx("uniq_a")]),
+            ..TableInfo::default()
+        };
+
+        // No predicates -> returns all indexes.
+        let mut ex = InfoSchemaTiDBIndexUsageExtractor::new();
+        let all: Vec<String> = ex
+            .list_indexes(&tbl)
+            .into_iter()
+            .map(|i| i.name.l.clone())
+            .collect();
+        assert_eq!(all, vec!["idx_a", "idx_b", "uniq_a"]);
+
+        // Exact predicate -> filters to matching index name(s).
+        let mut ex_exact = InfoSchemaTiDBIndexUsageExtractor::new();
+        ex_exact
+            .base
+            .col_predicates
+            .insert(IndexName.to_owned(), BTreeSet::from(["idx_b".to_owned()]));
+        let filtered: Vec<String> = ex_exact
+            .list_indexes(&tbl)
+            .into_iter()
+            .map(|i| i.name.l.clone())
+            .collect();
+        assert_eq!(filtered, vec!["idx_b"]);
+
+        // Regexp predicate -> filters by compiled Go regexp.
+        let mut ex_re = InfoSchemaTiDBIndexUsageExtractor::new();
+        ex_re.base.cols_regexp.insert(
+            IndexName.to_owned(),
+            vec![Regexp::compile(b"^idx_").expect("valid regexp")],
+        );
+        let re_filtered: Vec<String> = ex_re
+            .list_indexes(&tbl)
+            .into_iter()
+            .map(|i| i.name.l.clone())
+            .collect();
+        assert_eq!(re_filtered, vec!["idx_a", "idx_b"]);
     }
 }

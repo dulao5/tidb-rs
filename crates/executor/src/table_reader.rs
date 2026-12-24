@@ -709,7 +709,7 @@ impl TableReaderExecutor {
         Ok(kv_reqs)
     }
 
-    // go-exception: DEF.MPP TableReaderExecutor.buildKVReqForPartitionTableScan (TiFlash BatchCop only, spec §9.5)
+    // TiFlash BatchCop-only path (`TableReaderExecutor.buildKVReqForPartitionTableScan`, reclassified DEF.MPP, spec §9.5) is not ported.
 
     // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing goes through the cached get_ddl_owner of D06.5 Part 2b)
     pub(crate) fn build_kv_req(
