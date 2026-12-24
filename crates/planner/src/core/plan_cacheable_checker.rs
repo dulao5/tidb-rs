@@ -1199,7 +1199,7 @@ pub fn non_prepared_plan_cacheable_with_ctx(
     }
     if !checker.cacheable {
         // this metrics can measure the extra overhead of non-prep plan cache.
-        tidb_metrics::plan_cache_miss_non_prepared_unsupported();
+        super::metrics::get_non_prep_plan_cache_unsupported_counter().inc();
     }
     Ok((checker.cacheable, checker.reason))
 }

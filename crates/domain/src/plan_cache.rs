@@ -138,8 +138,9 @@ async fn plan_cache_metrics_and_vars(domain: Weak<Domain>) {
         // update limits
         update_limits(cache.as_ref());
         // update the metrics
-        tidb_metrics::plan_cache_instance_num(cache.size());
-        tidb_metrics::plan_cache_instance_memory_usage(cache.mem_usage());
+        tidb_metrics::registry::get_plan_cache_instance_num_counter(true).set(cache.size() as f64);
+        tidb_metrics::registry::get_plan_cache_instance_memory_usage(true)
+            .set(cache.mem_usage() as f64);
     }
 }
 
@@ -176,7 +177,7 @@ async fn plan_cache_evict_trigger(domain: Weak<Domain>) {
         else {
             continue;
         };
-        tidb_metrics::plan_cache_instance_last_evict(num_evicted as i64);
+        tidb_metrics::registry::get_plan_cache_instance_evict().set(num_evicted as f64);
         if num_evicted > 0 {
             tidb_base::log_info!(
                 "instance plan eviction",

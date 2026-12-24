@@ -2821,6 +2821,24 @@ mod tests {
                 stmt.start(kind, parse);
             }
         }
+        fn start_new_stack_statement(&mut self, kind: StmtType, parse: Duration) {
+            self.last_parse_dur = Some(parse);
+            if let Some(stmt) = &mut self.stmt {
+                stmt.start_new_stack(kind, parse);
+            }
+        }
+        fn start_fallback_statement(
+            &mut self,
+            kind: StmtType,
+            parse: Duration,
+            stmt_already_counted: bool,
+            compile_already_recorded: bool,
+        ) {
+            self.last_parse_dur = Some(parse);
+            if let Some(stmt) = &mut self.stmt {
+                stmt.start_fallback(kind, parse, stmt_already_counted, compile_already_recorded);
+            }
+        }
         fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
             self.poc_runs += 1;
             self.last_poc_is_select = Some(matches!(lowered.stmt, tidb_sql::Statement::Select(_)));
@@ -5613,6 +5631,8 @@ mod tests {
             self.set_applied = 0;
         }
         fn start_statement(&mut self, _: StmtType, _: Duration) {}
+        fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+        fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
         fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
             let res = self.run_stmt_inner(&lowered.stmt);
             Box::pin(async move { res })
@@ -7652,20 +7672,52 @@ mod tests {
             .map_or(0.0, |v| v.trim().parse().unwrap())
     }
 
+    /// Re-executes `test_name` in an isolated subprocess so concurrent tests in `poc-session`
+    /// cannot bump the process-global Prometheus counters (`tidb_executor_statement_total`,
+    /// `tidb_session_compile_duration_seconds_count`) between before/after snapshots (same
+    /// isolation pattern as `lib.rs` `stmt_metrics_text_max_ts_point_get_commits_prepared_does_not`).
+    /// Returns `true` if the isolated child process ran and succeeded (caller should return).
+    fn run_isolated_metrics_test(test_name: &str) -> bool {
+        const ISOLATED_ENV: &str = "POC_SESSION_SERVER_DRIVER_METRICS_ISOLATED";
+        if std::env::var_os(ISOLATED_ENV).is_some() {
+            return false;
+        }
+        let exe = std::env::current_exe().expect("locate current test binary");
+        let output = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env(ISOLATED_ENV, "1")
+            .output()
+            .expect("spawn isolated metrics test subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "isolated metrics test `{test_name}` failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "expected isolated subprocess to run 1 test `{test_name}`, got stdout:\n{stdout}"
+        );
+        true
+    }
+
     /// A driver's connection setup under `--new-stack=strict`, as PyMySQL connects: the
     /// handshake's database runs `useDB` (a `USE` on the new stack), then the first COM_QUERY
     /// is `SET NAMES utf8mb4`, which the PoC runs. Go v8.5.8 counts the `SET` as a `Set`
     /// statement (`CountStmtNode`) and `clientConn.addMetrics` labels the command
     /// `sql_type="Set"` (`StmtCtx.StmtType`, set by `ExecStmt.Exec`); the COM_QUIT after it
     /// keeps that label. The `USE` of the handshake is a `Use` statement, but no command.
-    /// Only this test records statement and command metrics in this process (StubPoc's and
-    /// TestDualStackCtx's metrics are off elsewhere), so the deltas are exact.
     #[tokio::test]
     async fn connection_setup_set_names_counts_as_set_statement() {
+        if run_isolated_metrics_test(
+            "server_driver::tests::connection_setup_set_names_counts_as_set_statement",
+        ) {
+            return;
+        }
         use tidb_model::{DBInfo, StatePublic};
         use tidb_parser::model::CIStr;
         use tokio::io::AsyncWriteExt;
-
         let stmts = |t: &str| {
             metric_value(&format!(
                 r#"tidb_executor_statement_total{{db="",resource_group="default",type="{t}"}}"#
@@ -7749,6 +7801,319 @@ mod tests {
         // Set commands]: the handshake's USE, the SET, and the COM_QUERY and COM_QUIT
         // labelled `Set` (Go v8.5.8 moves the same four series by 1, 1, 0 and 2).
         assert_eq!((label.as_str(), delta), ("Set", vec![1.0, 1.0, 0.0, 2.0]));
+    }
+
+    /// Regression test for `#1589` M2: through the real `ClientConn` + `Router` path, each
+    /// statement must increment `tidb_executor_statement_total` and
+    /// `tidb_session_compile_duration_seconds_count` exactly once across:
+    /// 1. new-stack execution (`Engine::New`),
+    /// 2. fallback to PoC (`Engine::Poc`), and
+    /// 3. error paths (pre-compile error counts 0 as in Go; post-compile execution error counts 1).
+    #[tokio::test]
+    async fn dual_stack_router_counts_statement_and_compile_once_across_paths() {
+        if run_isolated_metrics_test(
+            "server_driver::tests::dual_stack_router_counts_statement_and_compile_once_across_paths",
+        ) {
+            return;
+        }
+        use tidb_model::{DBInfo, StatePublic};
+        use tidb_parser::model::CIStr;
+        use tokio::io::AsyncWriteExt;
+
+        async fn run_one_query(
+            sql: &[u8],
+            poc_in_txn: bool,
+            expect_err: bool,
+        ) -> (Engine, f64, f64) {
+            let mut ns =
+                NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+            let db = DBInfo {
+                id: 2,
+                name: CIStr::new("test"),
+                state: StatePublic,
+                ..Default::default()
+            };
+            let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+            b.init_with_db_infos(vec![db], vec![], vec![], 1)
+                .await
+                .unwrap();
+            ns.session_mut()
+                .set_domain_info_schema(Arc::new(b.build(1).await));
+            let mut poc = StubPoc::new();
+            poc.schema_version = Some(1);
+            poc.in_txn = poc_in_txn;
+            poc.stmt = Some(crate::StmtMetrics::default());
+            let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+            let mut ctx = TestDualStackCtx::new(router, poc);
+            ctx.command_metrics = true;
+
+            let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+            let mut cc = ClientConn::new(1015);
+            cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+            cc.set_conn(BufferedReadConn::new(server_io));
+            cc.set_ctx(Some(Box::new(ctx)));
+            let conn_task = tokio::spawn(async move {
+                cc.run().await;
+                cc
+            });
+
+            let before_stmt = metric_value(
+                r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+            );
+            let before_compile =
+                metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+
+            let mut payload = vec![mysql::ComQuery];
+            payload.extend_from_slice(sql);
+            let len = payload.len();
+            let hdr = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                0u8,
+            ];
+            client_io.write_all(&hdr).await.unwrap();
+            client_io.write_all(&payload).await.unwrap();
+            client_io.flush().await.unwrap();
+
+            // Drain response packets until terminal OK/ERR/EOF packet.
+            let (_, first) = read_packet(&mut client_io).await;
+            if expect_err {
+                assert_eq!(first[0], 0xff, "expected ERR packet, got {first:?}");
+            } else {
+                assert_ne!(first[0], 0xff, "unexpected ERR packet: {first:?}");
+                if first[0] != 0x00 {
+                    // Result set: read col count, column defs, rows, final EOF/OK (0xfe).
+                    loop {
+                        let (_, pkt) = read_packet(&mut client_io).await;
+                        if pkt.first() == Some(&0xfe) && pkt.len() < 9 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let quit = [1u8, 0, 0, 0, mysql::ComQuit];
+            client_io.write_all(&quit).await.unwrap();
+            client_io.flush().await.unwrap();
+            let cc = conn_task.await.unwrap();
+            let engine = cc
+                .get_ctx()
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TestDualStackCtx>()
+                .unwrap()
+                .router
+                .last_stmt()
+                .engine;
+            let after_stmt = metric_value(
+                r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+            );
+            let after_compile =
+                metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+            (
+                engine,
+                after_stmt - before_stmt,
+                after_compile - before_compile,
+            )
+        }
+
+        // 1. New-stack execution: counted exactly once (no PoC double-count).
+        let (eng, d_stmt, d_compile) = run_one_query(b"SELECT 1", false, false).await;
+        assert_eq!(eng, Engine::New);
+        assert_eq!(
+            (d_stmt, d_compile),
+            (1.0, 1.0),
+            "new-stack SELECT must increment statement_total and compile_duration by 1"
+        );
+
+        // 2. Fallback / routed to PoC (active PoC txn forces Route::Poc): counted once.
+        let (eng, d_stmt, d_compile) = run_one_query(b"SELECT 1", true, false).await;
+        assert_eq!(eng, Engine::Poc);
+        assert_eq!(
+            (d_stmt, d_compile),
+            (1.0, 1.0),
+            "PoC-fallback SELECT must increment statement_total and compile_duration by 1"
+        );
+
+        // 3a. Pre-compile error on new stack (unknown table): Go counts 0.
+        let (eng, d_stmt, d_compile) =
+            run_one_query(b"SELECT * FROM test.no_such_table_m2", false, true).await;
+        assert_eq!(eng, Engine::New);
+        assert_eq!(
+            (d_stmt, d_compile),
+            (0.0, 0.0),
+            "compile error on new stack must not increment statement_total or compile_duration"
+        );
+
+        // 3b. Post-compile execution error on new stack: counted once (not twice).
+        let (eng, d_stmt, d_compile) =
+            run_one_query(b"SELECT JSON_EXTRACT('{bad', '$')", false, true).await;
+        assert_eq!(eng, Engine::New);
+        assert_eq!(
+            (d_stmt, d_compile),
+            (1.0, 1.0),
+            "execution error after compile must increment statement_total and compile_duration by 1"
+        );
+
+        // 4. Post-compile fallback to PoC (T1): new stack compiles (counting statement_total +
+        //    compile_duration_scoped) and then returns `Blocked` during executor build before
+        //    opening any executor, so the router restores the checkpoint, calls
+        //    `start_fallback_statement`, and falls back to the PoC. Both counters must still
+        //    advance by exactly 1 (gutting `start_fallback_statement` causes 2.0 / 2.0).
+        struct PostCompileBlockedNewStack(NewSession);
+        impl crate::router::NewStack for PostCompileBlockedNewStack {
+            fn session(&self) -> &tidb_session::Session {
+                self.0.session()
+            }
+            fn session_mut(&mut self) -> &mut tidb_session::Session {
+                self.0.session_mut()
+            }
+            fn info_schema_version(&self) -> Option<i64> {
+                self.0.info_schema_version()
+            }
+            fn execute<'a>(
+                &'a mut self,
+                _stmt: tidb_parser::ast::Stmt,
+                _sql: &'a str,
+            ) -> crate::router::BoxFut<'a, Result<tidb_mysql_protocol::Response, Error>>
+            {
+                Box::pin(async move {
+                    tidb_metrics::stmt_node_inc("Select", "", tidb_metrics::DEFAULT_RESOURCE_GROUP);
+                    tidb_metrics::compile_duration_scoped(Duration::from_micros(1), false);
+                    let vars = self.0.session_mut().vars_mut();
+                    vars.last_stmt_node_counted = true;
+                    vars.last_compile_duration_recorded = true;
+                    Err(tidb_base::blocked::blocked(
+                        "D12.7",
+                        "simulated post-compile executor-builder block",
+                    ))
+                })
+            }
+            fn execute_streaming<'a>(
+                &'a mut self,
+                _stmt: tidb_server::driver::QueryStmt,
+            ) -> crate::router::BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>>
+            {
+                Box::pin(async move {
+                    tidb_metrics::stmt_node_inc("Select", "", tidb_metrics::DEFAULT_RESOURCE_GROUP);
+                    tidb_metrics::compile_duration_scoped(Duration::from_micros(1), false);
+                    let vars = self.0.session_mut().vars_mut();
+                    vars.last_stmt_node_counted = true;
+                    vars.last_compile_duration_recorded = true;
+                    Err(tidb_base::blocked::blocked(
+                        "D12.7",
+                        "simulated post-compile executor-builder block",
+                    ))
+                })
+            }
+            fn prepare<'a>(
+                &'a mut self,
+                sql: &'a str,
+            ) -> crate::router::BoxFut<'a, Result<crate::router::NewPrepared, Error>> {
+                self.0.prepare(sql)
+            }
+            fn execute_prepared<'a>(
+                &'a mut self,
+                stmt_id: u32,
+                params: &'a [tidb_mysql_protocol::Param],
+                raw: &'a tidb_mysql_protocol::RawParams,
+            ) -> crate::router::BoxFut<'a, Result<tidb_mysql_protocol::Response, Error>>
+            {
+                self.0.execute_prepared(stmt_id, params, raw)
+            }
+            fn close(&mut self, stmt_id: u32) {
+                self.0.close(stmt_id);
+            }
+        }
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        poc.schema_version = Some(1);
+        poc.stmt = Some(crate::StmtMetrics::default());
+        let router = Router::new(
+            NewStackMode::Fallback,
+            Box::new(PostCompileBlockedNewStack(ns)),
+            &poc.values(),
+        );
+        let mut ctx = TestDualStackCtx::new(router, poc);
+        ctx.command_metrics = true;
+
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let mut cc = ClientConn::new(1016);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        let conn_task = tokio::spawn(async move {
+            cc.run().await;
+            cc
+        });
+
+        let before_stmt = metric_value(
+            r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+        );
+        let before_compile =
+            metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+        let mut payload = vec![mysql::ComQuery];
+        payload.extend_from_slice(b"SELECT 1");
+        let len = payload.len();
+        let hdr = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            0u8,
+        ];
+        client_io.write_all(&hdr).await.unwrap();
+        client_io.write_all(&payload).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let (_, first) = read_packet(&mut client_io).await;
+        assert_ne!(first[0], 0xff, "post-compile fallback must succeed on PoC");
+        loop {
+            let (_, pkt) = read_packet(&mut client_io).await;
+            if pkt.first() == Some(&0xfe) && pkt.len() < 9 {
+                break;
+            }
+        }
+        client_io
+            .write_all(&[1u8, 0, 0, 0, mysql::ComQuit])
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+        let cc = conn_task.await.unwrap();
+        let ctx_ref = cc
+            .get_ctx()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestDualStackCtx>()
+            .unwrap();
+        assert_eq!(ctx_ref.router.last_stmt().engine, Engine::Poc);
+        assert_eq!(
+            ctx_ref.poc.poc_runs, 1,
+            "PoC must have executed the fallback"
+        );
+        let after_stmt = metric_value(
+            r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+        );
+        let after_compile =
+            metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+        assert_eq!(
+            (after_stmt - before_stmt, after_compile - before_compile),
+            (1.0, 1.0),
+            "post-compile fallback to PoC must increment statement_total and compile_duration by 1"
+        );
     }
 
     /// Regression test for `#1028`: `COM_STMT_PREPARE` over `ClientConn` must preserve
