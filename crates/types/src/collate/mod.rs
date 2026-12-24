@@ -209,8 +209,10 @@ pub fn restore_collation_id_if_needed(id: i32) -> i32 {
 #[inline]
 pub fn get_collator(collate: &str) -> &'static dyn Collator {
     // Relaxed ordering is sound here:
-    // 1. `newCollationEnabled` is initialized to 1 and never mutated in production (only toggled
-    //    serially in tests via `set_new_collation_enabled_for_test` using SeqCst).
+    // 1. `newCollationEnabled` is written once in production, at bootstrap from `mysql.tidb`
+    //    (`apply_new_collation_enabled`, Go session.go:3703), before the domain starts and any
+    //    session is served. The threads that later run queries synchronize with the bootstrap
+    //    thread when their tasks are handed over, so they see that value. Tests toggle it serially.
     // 2. Neither branch reads any non-atomic state published by `set_new_collation_enabled_for_test`
     //    (in particular, `get_collator` never reads `character_set_infos` mutated by
     //    `switch_default_collation`): the fast-path arms and disabled branch return compile-time
