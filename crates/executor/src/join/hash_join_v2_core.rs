@@ -160,6 +160,17 @@ impl HashTableContext {
         let _ = self.memory_tracker.detach();
     }
 
+    /// Clears all row-table segments and hash-table buckets between restore rounds while keeping
+    /// `memory_tracker` attached and partition slots ready for the next round
+    /// (Go `HashJoinCtxV2.resetHashTableContextForRestore`).
+    // go: HashJoinCtxV2.resetHashTableContextForRestore L2 (A1 TrackedAlloc releases exact bytes on drop/flush without manual Consume(-mem))
+    pub fn reset_for_restore(&mut self) {
+        self.clear_all_segments_in_row_table();
+        self.clear_hash_table();
+        self.tag_helper = TagPtrHelper::default();
+        self.base_alloc.flush();
+    }
+
     /// Sum of memory usage across all partitions of `hash_table`.
     // go: hashTableContext.getAllMemoryUsageInHashTable L1
     pub fn get_all_memory_usage_in_hash_table(&self) -> i64 {
@@ -560,6 +571,17 @@ pub const fn generate_partition_index(hash_value: u64, partition_mask_offset: u3
     } else {
         (hash_value >> partition_mask_offset) as usize
     }
+}
+
+/// Re-hashes `old_hash_value` with FNV-1 64-bit over its native-endian 8-byte representation so
+/// spilled partitions re-distribute across `P` partitions in restore rounds (Go `rehash`).
+// go: rehash L2 (uses old_hash_value.to_ne_bytes() instead of unsafe.Pointer cast)
+#[inline]
+pub fn rehash(old_hash_value: u64) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = tidb_base::gostd::fnv::new64();
+    h.write(&old_hash_value.to_ne_bytes());
+    h.sum64()
 }
 
 /// Checks whether segment counts across partitions are balanced enough for 1 task per partition.

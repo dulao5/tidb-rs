@@ -31,7 +31,8 @@ use std::time::Instant;
 use allocator_api2::vec::Vec as AllocVec;
 use async_trait::async_trait;
 use tidb_base::{Error, mysql};
-use tidb_chunk::chunk::Chunk;
+use tidb_chunk::chunk::{Chunk, new_empty_chunk};
+use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_execdetails::execdetails::RuntimeStatsColl;
 use tidb_expression::ExprRef;
 use tidb_expression::eval::RpnState;
@@ -43,17 +44,20 @@ use tidb_parser::types::FieldType;
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_runtime::WaitGroup;
 use tidb_sessionctx::exprctx::EvalContextRef;
+use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use super::base_join_probe::{JoinProbeV2, new_join_probe};
 use super::hash_join_base::{
     BuildWorkerBase, HashJoinCtxBase, HashjoinWorkerResult, ProbeChkResource,
-    ProbeSideTupleFetcherBase, ProbeWorkerBase, initialize_for_probe,
+    ProbeSideTupleFetcherBase, ProbeWorkerBase, check_and_spill_row_table_if_needed,
+    initialize_for_probe,
 };
 use super::hash_join_spill::{HashJoinSpillAction, new_hash_join_spill_action};
 use super::hash_join_spill_helper::{
-    HashJoinSpillHelper, WorkerRowTablesSlot, new_hash_join_spill_helper,
+    HashJoinSpillHelper, RestorePartition, WorkerRowTablesSlot, close_restored_disk_containers,
+    mark_closed_restored_disk_containers, new_hash_join_spill_helper,
 };
 use super::hash_join_v1::run_in;
 use super::hash_join_v2_core::{
@@ -65,7 +69,7 @@ use super::join_row_table::{RowTable, RowTableSegment};
 use super::join_table_meta::new_table_meta;
 use super::row_table_builder::{RowTableBuilder, create_row_table_builder};
 use super::tagged_ptr::TagPtrHelper;
-use crate::exec::ExecCtx;
+use crate::exec::{ExecCtx, spawn_spill_blocking};
 use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{BaseExecutor, BaseExecutorV2, Executor};
 use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
@@ -74,9 +78,6 @@ use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
 pub struct HashJoinV2Config {
     pub eval_ctx: EvalContextRef,
     pub enable_vectorized_expression: bool,
-    /// Snapshot of `tidb_enable_tmp_storage_on_oom` captured once in `ExecutorBuilder::build_hash_join`
-    /// so `Open` / re-`Open` (e.g. under `ApplyExec`) never observes a mid-query `SET GLOBAL` flip.
-    pub enable_tmp_storage_on_oom: bool,
     pub init_chunk_size: usize,
     pub max_chunk_size: usize,
     pub join_type: JoinType,
@@ -116,6 +117,7 @@ pub struct BuildWorkerV2 {
     pub build_types: Vec<FieldType>,
     pub has_nullable_key: bool,
     pub builder: Option<RowTableBuilder>,
+    pub restored_chk_buf: Option<Chunk>,
     pub eval_state: EvalState,
     pub rpn: RpnState,
 }
@@ -136,6 +138,7 @@ pub fn new_join_build_worker_v2(
         build_types,
         has_nullable_key,
         builder: None,
+        restored_chk_buf: None,
         eval_state: EvalState::new(),
         rpn: RpnState::default(),
     }
@@ -233,6 +236,7 @@ impl BuildWorkerV2 {
     ) -> Result<(), Error> {
         struct SyncerDoneGuard<'a>(Option<&'a WaitGroup>);
         impl Drop for SyncerDoneGuard<'_> {
+            // glue: M-DEFER RAII syncer.Done() on normal return or panic unwind
             fn drop(&mut self) {
                 if let Some(s) = self.0 {
                     s.done();
@@ -331,6 +335,192 @@ impl BuildWorkerV2 {
         Self::update_partition_data(stats, cost);
     }
 
+    /// Re-partitions one restored build chunk from `self.restored_chk_buf` into `worker_tables`
+    /// and updates `cost` in nanoseconds (Go `BuildWorkerV2.processOneRestoredChunk`).
+    // go: BuildWorkerV2.processOneRestoredChunk L1
+    #[allow(clippy::too_many_arguments)]
+    fn process_one_restored_chunk(
+        &mut self,
+        core: &HashJoinCtxV2Core,
+        worker_tables: &mut [Option<RowTable>],
+        worker_alloc: &TrackedAlloc,
+        killer: &tidb_memory::sqlkiller::SqlKiller,
+        cost: &mut i64,
+    ) -> Result<(), Error> {
+        let start = Instant::now();
+        let chk = self
+            .restored_chk_buf
+            .as_ref()
+            .expect("restored_chk_buf must be initialized before process_one_restored_chunk");
+        let builder = self
+            .builder
+            .as_mut()
+            .expect("RowTableBuilder must be initialized before process_one_restored_chunk");
+        let res = builder.process_one_restored_chunk_in(
+            chk,
+            core.partition_mask_offset,
+            core.partition_number,
+            core.hash_table_meta.need_used_flag,
+            worker_tables,
+            worker_alloc,
+            killer,
+        );
+        *cost += start.elapsed().as_nanos() as i64;
+        res
+    }
+
+    /// Single-chunk restore body of `splitPartitionAndAppendToRowTableForRestore`: reads chunk
+    /// `chunk_idx` from `in_disk` on `BlockingPool`, re-partitions it into `worker_slot`, and
+    /// always calls `syncer.done()` via RAII guard (including on panic unwind).
+    // go: BuildWorkerV2.splitPartitionAndAppendToRowTableForRestoreImpl L2 (offloads in_disk.fill_chunk to BlockingPool; panic-safe SyncerDoneGuard; triggerIntest not ported)
+    #[allow(clippy::too_many_arguments)]
+    async fn split_partition_and_append_to_row_table_for_restore_impl(
+        &mut self,
+        chunk_idx: usize,
+        in_disk: &Arc<DataInDiskByChunks>,
+        ctx: &ExecCtx,
+        core: &HashJoinCtxV2Core,
+        worker_slot: &WorkerRowTablesSlot,
+        worker_alloc: &TrackedAlloc,
+        build_spill_field_types: &[FieldType],
+        syncer: Option<&WaitGroup>,
+        share: &Option<Arc<FinalDetach>>,
+        has_err: bool,
+        cost: &mut i64,
+    ) -> Result<(), Error> {
+        struct SyncerDoneGuard<'a>(Option<&'a WaitGroup>);
+        impl Drop for SyncerDoneGuard<'_> {
+            // glue: M-DEFER RAII syncer.Done() on normal return or panic unwind
+            fn drop(&mut self) {
+                if let Some(s) = self.0 {
+                    s.done();
+                }
+            }
+        }
+        let _done_guard = SyncerDoneGuard(syncer);
+        if has_err {
+            return Ok(());
+        }
+        let mut buf = self
+            .restored_chk_buf
+            .take()
+            .unwrap_or_else(|| new_empty_chunk(build_spill_field_types));
+        buf.reset();
+        let disk = Arc::clone(in_disk);
+        let detach = share.clone();
+        let (buf, fill_res) = spawn_spill_blocking(ctx, move || {
+            let _detach = detach;
+            let res = disk.fill_chunk(chunk_idx, &mut buf);
+            (buf, res)
+        })
+        .await?;
+        self.restored_chk_buf = Some(buf);
+        fill_res?;
+
+        let mut guard = worker_slot.lock();
+        self.process_one_restored_chunk(core, &mut guard, worker_alloc, &ctx.killer, cost)
+    }
+
+    /// Consumes per-chunk pacing tokens from `sync_rx`, reads this worker's restored build chunks
+    /// from `in_disk`, re-partitions them into `worker_slot`, waits for `wait_for_controller`
+    /// (after `spill_remaining_rows`), and seals remaining open segments
+    /// (Go `BuildWorkerV2.splitPartitionAndAppendToRowTableForRestore`).
+    // go: BuildWorkerV2.splitPartitionAndAppendToRowTableForRestore L2 (parks on spill_helper Notify while InSpilling; drains remaining tokens on error so syncer.done never leaks)
+    #[allow(clippy::too_many_arguments)]
+    async fn split_partition_and_append_to_row_table_for_restore(
+        &mut self,
+        in_disk: Arc<DataInDiskByChunks>,
+        ctx: &ExecCtx,
+        core: &HashJoinCtxV2Core,
+        worker_slot: &WorkerRowTablesSlot,
+        worker_alloc: &TrackedAlloc,
+        syncer: Option<&WaitGroup>,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        mut close_ch: FinishCh,
+        sync_rx: &Arc<tokio::sync::Mutex<mpsc::Receiver<()>>>,
+        mut wait_for_controller: FinishCh,
+        err_ch: &mpsc::Sender<Error>,
+        done_tx: &watch::Sender<bool>,
+        stats: Option<&HashJoinRuntimeStatsV2>,
+        share: &Option<Arc<FinalDetach>>,
+    ) {
+        let mut cost: i64 = 0;
+        let mut has_err = false;
+        let chunk_num = in_disk.num_chunks();
+        let field_types: Vec<FieldType> = spill_helper
+            .map(|h| h.build_spill_chk_field_types().to_vec())
+            .unwrap_or_default();
+
+        for i in 0..chunk_num {
+            if !has_err && let Some(helper) = spill_helper {
+                helper.wait_for_spill_done(&mut close_ch).await;
+            }
+            let tok = {
+                let mut rx = sync_rx.lock().await;
+                rx.recv().await
+            };
+            if tok.is_none() {
+                break;
+            }
+            let step_res = tidb_base::panic_guard::catch_unwind_future(
+                self.split_partition_and_append_to_row_table_for_restore_impl(
+                    i,
+                    &in_disk,
+                    ctx,
+                    core,
+                    worker_slot,
+                    worker_alloc,
+                    &field_types,
+                    syncer,
+                    share,
+                    has_err,
+                    &mut cost,
+                ),
+            )
+            .await;
+            match step_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    has_err = true;
+                    handle_err(err, err_ch, done_tx).await;
+                }
+                Err((r, _)) => {
+                    has_err = true;
+                    handle_err(get_recover_error(r), err_ch, done_tx).await;
+                }
+            }
+            if !has_err && let Err(err) = ctx.checkpoint().await {
+                has_err = true;
+                handle_err(err, err_ch, done_tx).await;
+                // Keep looping so every token paced by control_workers_for_restore still
+                // triggers syncer.done() via SyncerDoneGuard.
+            }
+        }
+
+        // Wait for controller to finish `spill_remaining_rows` before finalizing open segments.
+        wait_for_controller.closed().await;
+
+        if !has_err && !close_ch.is_closed() {
+            let start = Instant::now();
+            let res = {
+                let mut guard = worker_slot.lock();
+                let builder = self
+                    .builder
+                    .as_mut()
+                    .expect("RowTableBuilder must be initialized");
+                builder.append_remaining_row_locations_in(
+                    &mut guard,
+                    core.hash_table_meta.need_used_flag,
+                )
+            };
+            cost += start.elapsed().as_nanos() as i64;
+            if let Err(err) = res {
+                handle_err(err, err_ch, done_tx).await;
+            }
+        }
+        Self::update_partition_data(stats, cost);
+    }
+
     /// Consumes disjoint bucket-building tasks and inserts valid-key rows into shared partition
     /// bucket arrays (`SubTable::build_segment_slice`, zero `unsafe`).
     // go: BuildWorkerV2.buildHashTable L2 (moves disjoint segment Vecs safely without unsafe; returns built segments for O(segs) reassembly; failpoint/triggerIntest not ported)
@@ -385,10 +575,6 @@ impl BuildWorkerV2 {
 type BuildTaskRx = Arc<tokio::sync::Mutex<mpsc::Receiver<BuildTaskItem>>>;
 type RebuiltSegments = Vec<(usize, usize, Vec<RowTableSegment>)>;
 type ProbeWorkerDone = (ProbeWorkerV2, ProbeWorkerBase, bool);
-type ProbeHandles = (
-    JoinHandle<Owned<Box<dyn Executor>>>,
-    Vec<JoinHandle<Owned<ProbeWorkerDone>>>,
-);
 
 /// Shared read-only bucket arrays for parallel Phase-2 bucket building (zero `unsafe`).
 struct PartitionBuckets {
@@ -427,6 +613,7 @@ pub fn should_limit_probe_fetch_size(join_type: JoinType, right_as_build_side: b
 pub struct ProbeWorkerV2 {
     pub worker_id: usize,
     pub join_probe: JoinProbeV2,
+    pub restored_chk_buf: Option<Chunk>,
     pub eval_state: EvalState,
     pub rpn: RpnState,
 }
@@ -438,9 +625,36 @@ impl ProbeWorkerV2 {
         Self {
             worker_id,
             join_probe,
+            restored_chk_buf: None,
             eval_state: EvalState::new(),
             rpn: RpnState::default(),
         }
+    }
+
+    /// Flushes staged probe spill chunks onto `BlockingPool` and recycles their buffers.
+    // glue: async BlockingPool flush for staged probe spill chunks (Rule 14)
+    async fn flush_probe_spill_chunks(
+        &mut self,
+        chunks: Vec<(usize, Chunk)>,
+        ctx: &ExecCtx,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        share: &Option<Arc<FinalDetach>>,
+    ) -> Result<(), Error> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let Some(helper) = spill_helper else {
+            return Err(Error::plain(
+                "internal error: probe spill chunks staged without spill_helper",
+            ));
+        };
+        for (part_id, chk) in chunks {
+            let recycled = helper
+                .spill_probe_chk_async(ctx, self.worker_id, part_id, chk, share.clone())
+                .await?;
+            self.join_probe.recycle_spill_chunk(recycled);
+        }
+        Ok(())
     }
 
     /// Updates probe runtime statistics matching Go `ProbeWorkerV2.updateProbeStatistic`.
@@ -497,7 +711,8 @@ impl ProbeWorkerV2 {
         }
     }
 
-    /// Loads `probe_chunk` into `self.join_probe` and runs `probe_and_send_result`.
+    /// Loads `probe_chunk` into `self.join_probe`, flushes any staged probe spill chunks onto
+    /// `BlockingPool`, and runs `probe_and_send_result`.
     // go: ProbeWorkerV2.processOneProbeChunk L1
     #[allow(clippy::too_many_arguments)]
     async fn process_one_probe_chunk(
@@ -511,7 +726,8 @@ impl ProbeWorkerV2 {
         published: &PublishedBuildV2,
         base: &HashJoinCtxBase,
         close_ch: &mut FinishCh,
-        spilled_partitions: &[bool],
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        share: &Option<Arc<FinalDetach>>,
     ) -> (bool, i64, HashjoinWorkerResult) {
         let mut join_result = join_result;
         let type_ctx = eval_ctx.type_ctx_ref();
@@ -524,8 +740,16 @@ impl ProbeWorkerV2 {
             core,
             &published.hash_table,
             &published.tag_helper,
-            spilled_partitions,
+            &published.spilled_partitions,
         ) {
+            join_result.err = Some(err);
+            return (false, 0, join_result);
+        }
+        let pending = self.join_probe.take_pending_spill_chunks();
+        if let Err(err) = self
+            .flush_probe_spill_chunks(pending, ctx, spill_helper, share)
+            .await
+        {
             join_result.err = Some(err);
             return (false, 0, join_result);
         }
@@ -538,13 +762,71 @@ impl ProbeWorkerV2 {
             published,
             base,
             close_ch,
+            spill_helper,
+            false,
+        )
+        .await
+    }
+
+    /// Loads `self.restored_chk_buf` into `self.join_probe`, flushes any re-spilled probe chunks
+    /// onto `BlockingPool`, and runs `probe_and_send_result`
+    /// (Go `ProbeWorkerV2.processOneRestoredProbeChunk`).
+    // go: ProbeWorkerV2.processOneRestoredProbeChunk L1
+    #[allow(clippy::too_many_arguments)]
+    async fn process_one_restored_probe_chunk(
+        &mut self,
+        join_result: HashjoinWorkerResult,
+        wb: &mut ProbeWorkerBase,
+        ctx: &ExecCtx,
+        core: &HashJoinCtxV2Core,
+        eval_ctx: &dyn tidb_expression::context::EvalContext,
+        published: &PublishedBuildV2,
+        base: &HashJoinCtxBase,
+        close_ch: &mut FinishCh,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        share: &Option<Arc<FinalDetach>>,
+    ) -> (bool, i64, HashjoinWorkerResult) {
+        let mut join_result = join_result;
+        let restored = self
+            .restored_chk_buf
+            .as_ref()
+            .expect("restored_chk_buf initialized before process_one_restored_probe_chunk");
+        if let Err(err) = self.join_probe.set_restored_chunk_for_probe(
+            restored,
+            core,
+            &published.hash_table,
+            &published.tag_helper,
+            &published.spilled_partitions,
+        ) {
+            join_result.err = Some(err);
+            return (false, 0, join_result);
+        }
+        let pending = self.join_probe.take_pending_spill_chunks();
+        if let Err(err) = self
+            .flush_probe_spill_chunks(pending, ctx, spill_helper, share)
+            .await
+        {
+            join_result.err = Some(err);
+            return (false, 0, join_result);
+        }
+        self.probe_and_send_result(
+            join_result,
+            wb,
+            ctx,
+            core,
+            eval_ctx,
+            published,
+            base,
+            close_ch,
+            spill_helper,
+            true,
         )
         .await
     }
 
     /// Loops `JoinProbeV2::probe` until the current probe chunk finishes, emitting full output
     /// chunks to `join_result_ch` and recycling empty chunks from `join_chk_resource_ch`.
-    // go: ProbeWorkerV2.probeAndSendResult L2 (S3 non-spill path; failpoint not ported)
+    // go: ProbeWorkerV2.probeAndSendResult L2 (skips Probe loop only in restore rounds when all partitions spilled, fixing Go v8.5.8 hash_join_v2.go:935-941 + base_join_probe.go:175-181 wrong-result bug #1564 / R114 that drops Round-0 outer NULL/filtered probe rows; failpoint not ported)
     #[allow(clippy::too_many_arguments)]
     async fn probe_and_send_result(
         &mut self,
@@ -556,7 +838,18 @@ impl ProbeWorkerV2 {
         published: &PublishedBuildV2,
         base: &HashJoinCtxBase,
         close_ch: &mut FinishCh,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        in_restore: bool,
     ) -> (bool, i64, HashjoinWorkerResult) {
+        let all_spilled = !published.spilled_partitions.is_empty()
+            && published.spilled_partitions.iter().all(|&s| s);
+        if in_restore && all_spilled {
+            if let Some(helper) = spill_helper {
+                helper.mark_skip_probe_in_restore_for_test();
+            }
+            return (true, 0, join_result);
+        }
+
         let mut wait_time: i64 = 0;
         while !self.join_probe.is_current_chunk_probe_done() {
             let out_chk = join_result
@@ -590,9 +883,10 @@ impl ProbeWorkerV2 {
         (true, wait_time, join_result)
     }
 
-    /// Main probe worker loop: receives probe chunks from `wb.probe_result_ch`, probes against
-    /// `published_build`, and recycles probe chunks back to `wb.probe_chk_resource_ch`.
-    // go: ProbeWorkerV2.runJoinWorker L2 (S3 non-spill path; yields via ctx.checkpoint().await between chunks; failpoint/triggerIntest not ported)
+    /// Main Round-0 probe worker loop: receives probe chunks from `wb.probe_result_ch`, probes
+    /// against `published_build`, flushes remaining probe spill chunks, and recycles probe chunks
+    /// back to `wb.probe_chk_resource_ch`.
+    // go: ProbeWorkerV2.runJoinWorker L2 (flushes staged probe spill chunks via BlockingPool; yields via ctx.checkpoint().await between chunks; failpoint/triggerIntest not ported)
     #[allow(clippy::too_many_arguments)]
     async fn run_join_worker(
         &mut self,
@@ -603,6 +897,8 @@ impl ProbeWorkerV2 {
         published_slot: &PublishedBuildSlot,
         base: &HashJoinCtxBase,
         stats: Option<&HashJoinRuntimeStatsV2>,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        share: &Option<Arc<FinalDetach>>,
     ) -> bool {
         let start_all = Instant::now();
         let mut probe_time: i64 = 0;
@@ -652,7 +948,8 @@ impl ProbeWorkerV2 {
                     published,
                     base,
                     &mut close_ch,
-                    &published.spilled_partitions,
+                    spill_helper,
+                    share,
                 )
                 .await;
             join_result = next_res;
@@ -679,6 +976,130 @@ impl ProbeWorkerV2 {
             }
         }
 
+        if join_result.err.is_none() && !close_ch.is_closed() {
+            let remaining = self.join_probe.spill_remaining_probe_chunks();
+            if let Err(err) = self
+                .flush_probe_spill_chunks(remaining, ctx, spill_helper, share)
+                .await
+            {
+                join_result.err = Some(err);
+            }
+        }
+
+        let has_err = join_result.err.is_some();
+        if has_err || join_result.chk.as_ref().is_some_and(|c| c.num_rows() > 0) {
+            let _ = base.join_result_ch.send(join_result).await;
+        } else if let Some(chk) = join_result.chk {
+            let _ = wb.join_chk_resource_tx.send(chk).await;
+        }
+        Self::update_probe_statistic(stats, start_all, probe_time);
+        has_err
+    }
+
+    /// Restore-round probe worker loop: reads spilled probe chunks from `in_disk` on
+    /// `BlockingPool`, probes against the rebuilt `published` hash table (re-spilling any newly
+    /// spilled partitions), flushes remaining probe spill chunks, and emits results
+    /// (Go `ProbeWorkerV2.restoreAndProbe`).
+    // go: ProbeWorkerV2.restoreAndProbe L2 (offloads in_disk.fill_chunk and probe spills to BlockingPool; yields via ctx.checkpoint().await; failpoint/triggerIntest not ported)
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_and_probe(
+        &mut self,
+        in_disk: Arc<DataInDiskByChunks>,
+        wb: &mut ProbeWorkerBase,
+        ctx: &ExecCtx,
+        core: &HashJoinCtxV2Core,
+        eval_ctx: &EvalContextRef,
+        published: &PublishedBuildV2,
+        base: &HashJoinCtxBase,
+        stats: Option<&HashJoinRuntimeStatsV2>,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        share: &Option<Arc<FinalDetach>>,
+    ) -> bool {
+        let start_all = Instant::now();
+        let mut probe_time: i64 = 0;
+        let mut close_ch = base.close_ch.clone();
+        let (ok, mut join_result) = Self::get_new_join_result(wb, &mut close_ch).await;
+        if !ok {
+            Self::update_probe_statistic(stats, start_all, probe_time);
+            return false;
+        }
+
+        let chunk_num = in_disk.num_chunks();
+        let field_types: Vec<FieldType> = spill_helper
+            .map(|h| h.probe_spill_field_types().to_vec())
+            .unwrap_or_default();
+
+        for i in 0..chunk_num {
+            if close_ch.is_closed() {
+                Self::update_probe_statistic(stats, start_all, probe_time);
+                return false;
+            }
+            let mut buf = self
+                .restored_chk_buf
+                .take()
+                .unwrap_or_else(|| new_empty_chunk(&field_types));
+            buf.reset();
+            let disk = Arc::clone(&in_disk);
+            let detach = share.clone();
+            let fill_out = spawn_spill_blocking(ctx, move || {
+                let _detach = detach;
+                let res = disk.fill_chunk(i, &mut buf);
+                (buf, res)
+            })
+            .await;
+            match fill_out {
+                Ok((filled, Ok(()))) => {
+                    self.restored_chk_buf = Some(filled);
+                }
+                Ok((filled, Err(err))) => {
+                    self.restored_chk_buf = Some(filled);
+                    join_result.err = Some(err);
+                    break;
+                }
+                Err(err) => {
+                    join_result.err = Some(err);
+                    break;
+                }
+            }
+
+            let start = Instant::now();
+            let (ok, wait_time, next_res) = self
+                .process_one_restored_probe_chunk(
+                    join_result,
+                    wb,
+                    ctx,
+                    core,
+                    &**eval_ctx,
+                    published,
+                    base,
+                    &mut close_ch,
+                    spill_helper,
+                    share,
+                )
+                .await;
+            join_result = next_res;
+            probe_time += start.elapsed().as_nanos() as i64 - wait_time;
+            let _ = self.join_probe.take_current_chunk();
+            if !ok {
+                break;
+            }
+
+            if let Err(err) = ctx.checkpoint().await {
+                join_result.err = Some(err);
+                break;
+            }
+        }
+
+        if join_result.err.is_none() && !close_ch.is_closed() {
+            let remaining = self.join_probe.spill_remaining_probe_chunks();
+            if let Err(err) = self
+                .flush_probe_spill_chunks(remaining, ctx, spill_helper, share)
+                .await
+            {
+                join_result.err = Some(err);
+            }
+        }
+
         let has_err = join_result.err.is_some();
         if has_err || join_result.chk.as_ref().is_some_and(|c| c.num_rows() > 0) {
             let _ = base.join_result_ch.send(join_result).await;
@@ -690,7 +1111,8 @@ impl ProbeWorkerV2 {
     }
 
     /// Scans this worker's assigned slice of `published.hash_table` after all probe workers finish
-    /// to emit unmatched outer-build rows with NULL probe columns.
+    /// to emit unmatched outer-build rows with NULL probe columns. Returns `true` if an error was
+    /// emitted to `join_result_ch`.
     // go: ProbeWorkerV2.scanRowTableAfterProbeDone L2 (triggerIntest not ported; yields via ctx.checkpoint().await)
     async fn scan_row_table_after_probe_done(
         &mut self,
@@ -699,13 +1121,13 @@ impl ProbeWorkerV2 {
         core: &HashJoinCtxV2Core,
         published: &PublishedBuildV2,
         base: &HashJoinCtxBase,
-    ) {
+    ) -> bool {
         self.join_probe
             .init_for_scan_row_table(&published.hash_table, core.concurrency);
         let mut close_ch = base.close_ch.clone();
         let (ok, mut join_result) = Self::get_new_join_result(wb, &mut close_ch).await;
         if !ok {
-            return;
+            return false;
         }
         while !self.join_probe.is_scan_row_table_done() {
             let out_chk = join_result
@@ -718,28 +1140,30 @@ impl ProbeWorkerV2 {
             {
                 join_result.err = Some(err);
                 let _ = base.join_result_ch.send(join_result).await;
-                return;
+                return true;
             }
             if out_chk.is_full() {
                 let _ = base.join_result_ch.send(join_result).await;
                 let (ok, next_res) = Self::get_new_join_result(wb, &mut close_ch).await;
                 join_result = next_res;
                 if !ok {
-                    return;
+                    return false;
                 }
             }
             if let Err(err) = ctx.checkpoint().await {
                 join_result.err = Some(err);
                 let _ = base.join_result_ch.send(join_result).await;
-                return;
+                return true;
             }
         }
 
-        if join_result.err.is_some() || join_result.chk.as_ref().is_some_and(|c| c.num_rows() > 0) {
+        let has_err = join_result.err.is_some();
+        if has_err || join_result.chk.as_ref().is_some_and(|c| c.num_rows() > 0) {
             let _ = base.join_result_ch.send(join_result).await;
         } else if let Some(chk) = join_result.chk {
             let _ = wb.join_chk_resource_tx.send(chk).await;
         }
+        has_err
     }
 }
 
@@ -768,7 +1192,6 @@ impl Drop for HashJoinV2Tasks {
 
 struct RunStateV2 {
     join_result_ch: mpsc::Receiver<HashjoinWorkerResult>,
-    build_finished: Arc<tokio::sync::Mutex<mpsc::Receiver<Error>>>,
     probe_chk_resource_ch: Option<mpsc::Sender<ProbeChkResource>>,
     required_rows: Arc<AtomicI64>,
     tasks: HashJoinV2Tasks,
@@ -803,12 +1226,17 @@ pub struct HashJoinV2Exec {
     stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
     run: Option<RunStateV2>,
     worker_wg: Arc<WaitGroup>,
+    is_memory_cleared_for_test: Arc<AtomicBool>,
     #[cfg(test)]
     last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Test-only hook: when set, flips `finished = true` right before Phase-2 bucket build starts
     /// so tests can deterministically exercise mid-Phase-2 cancellation (M1 regression test).
     #[cfg(test)]
     cancel_before_phase2_for_test: bool,
+    /// Test-only hook: when set, injects a build-side error during the first restore round
+    /// (`build_finished_tx`) so tests can deterministically verify Ruling R115 (#1566).
+    #[cfg(test)]
+    inject_restore_build_error_for_test: bool,
     /// Test-only temp directory override isolating parallel spill tests.
     #[cfg(test)]
     temp_dir_override: Option<std::path::PathBuf>,
@@ -849,10 +1277,13 @@ pub fn new_hash_join_v2_exec(base: BaseExecutor, cfg: HashJoinV2Config) -> HashJ
         stmt_runtime_stats_coll: None,
         run: None,
         worker_wg: Arc::new(WaitGroup::new()),
+        is_memory_cleared_for_test: Arc::new(AtomicBool::new(true)),
         #[cfg(test)]
         last_owner_gone_tx: parking_lot::Mutex::new(None),
         #[cfg(test)]
         cancel_before_phase2_for_test: false,
+        #[cfg(test)]
+        inject_restore_build_error_for_test: false,
         #[cfg(test)]
         temp_dir_override: None,
         final_detach: None,
@@ -905,12 +1336,15 @@ impl HashJoinV2Exec {
         }
     }
 
-    /// Releases any restored disk chunks (no-op in S3 before S5 restore lands).
-    // go: HashJoinV2Exec.releaseDisk L2 (no-op in S3; S5 closes restored DataInDiskByChunks)
+    /// Releases any restored disk chunks held outside the orchestrator (active restore-round
+    /// containers are owned and deterministically closed by `RestoreDiskGuard` inside
+    /// `start_build_and_probe` on both normal round exit and early abort/drop).
+    // go: HashJoinV2Exec.releaseDisk L2 (orchestrator owns active RestoreDiskGuard for Drop safety; Close also calls spill_helper.close)
     pub fn release_disk(&mut self) {}
 
-    /// Resets round-scoped state between restore rounds (Go `HashJoinV2Exec.reset`).
-    // go: HashJoinV2Exec.reset L2 (re-enables spill_helper.can_spill_flag; S5 adds restore context reset)
+    /// Resets round-scoped state between restore rounds (Go `HashJoinV2Exec.reset`), keeping
+    /// `ht_ctx.memory_tracker` attached for subsequent restore rounds.
+    // go: HashJoinV2Exec.reset L1
     fn reset_round(
         probe_workers: &mut [Option<ProbeWorkerV2>],
         ht_ctx: &mut HashTableContext,
@@ -918,7 +1352,7 @@ impl HashJoinV2Exec {
         has_other_cond: bool,
     ) {
         Self::reset_probe_status(probe_workers, has_other_cond);
-        ht_ctx.reset();
+        ht_ctx.reset_for_restore();
         if let Some(helper) = spill_helper {
             helper.set_can_spill_flag(true);
         }
@@ -1031,7 +1465,7 @@ impl HashJoinV2Exec {
             self.initialize_for_probe(probe_child, &join_result_tx);
         let required_rows = Arc::clone(&fetcher.required_rows);
 
-        let mut build_workers: Vec<BuildWorkerV2> = self
+        let build_workers: Vec<BuildWorkerV2> = self
             .build_workers
             .iter_mut()
             .map(|w| {
@@ -1045,16 +1479,6 @@ impl HashJoinV2Exec {
             .expect("checked above")
             .join_probe
             .need_scan_row_table();
-        for bw in &mut build_workers {
-            bw.builder = Some(create_row_table_builder(
-                bw.build_key_col_idx.clone(),
-                self.cfg.build_key_types.clone(),
-                core.partition_number,
-                bw.has_nullable_key,
-                !core.build_filter.is_empty(),
-                need_scan,
-            ));
-        }
         let probe_workers: Vec<ProbeWorkerV2> = self
             .probe_workers
             .iter_mut()
@@ -1065,24 +1489,30 @@ impl HashJoinV2Exec {
             })
             .collect();
 
-        let published_build: PublishedBuildSlot = Arc::new(OnceLock::new());
         let mut tasks = HashJoinV2Tasks::default();
 
         let can_skip = self.can_skip_probe_if_hash_table_is_empty();
         let should_limit =
             should_limit_probe_fetch_size(self.cfg.join_type, self.cfg.right_as_build_side);
         let max_chunk_size = self.cfg.max_chunk_size;
+        let max_spill_round = self.max_spill_round;
+        let build_key_types = self.cfg.build_key_types.clone();
         let eval_ctx = Arc::clone(&self.cfg.eval_ctx);
         let stats = self.stats.clone();
         let spill_helper = self.spill_helper.clone();
         if let Some(helper) = &spill_helper {
             helper.set_can_spill_flag(true);
         }
+        self.is_memory_cleared_for_test
+            .store(true, Ordering::SeqCst);
+        let is_memory_cleared_for_test = Arc::clone(&self.is_memory_cleared_for_test);
         let worker_wg = Arc::clone(&self.worker_wg);
         let aborts = Arc::clone(&tasks.aborts);
 
         #[cfg(test)]
         let cancel_before_phase2 = self.cancel_before_phase2_for_test;
+        #[cfg(test)]
+        let inject_restore_build_error = self.inject_restore_build_error_for_test;
         let orchestrator_fut = OwnedTask::new(
             start_build_and_probe(
                 ctx.clone(),
@@ -1092,23 +1522,27 @@ impl HashJoinV2Exec {
                 ht_ctx,
                 build_child,
                 build_workers,
+                build_key_types,
                 fetcher,
                 probe_workers,
                 worker_bases,
-                Arc::clone(&published_build),
                 build_finished_tx,
                 join_result_tx,
                 can_skip,
                 need_scan,
                 should_limit,
                 max_chunk_size,
+                max_spill_round,
                 stats,
                 spill_helper,
+                is_memory_cleared_for_test,
                 worker_wg,
                 aborts,
                 share.clone(),
                 #[cfg(test)]
                 cancel_before_phase2,
+                #[cfg(test)]
+                inject_restore_build_error,
             ),
             share,
         );
@@ -1121,7 +1555,6 @@ impl HashJoinV2Exec {
 
         self.run = Some(RunStateV2 {
             join_result_ch: join_result_rx,
-            build_finished,
             probe_chk_resource_ch: Some(probe_chk_resource_ch),
             required_rows,
             tasks,
@@ -1178,121 +1611,342 @@ impl HashJoinV2Exec {
     }
 }
 
-/// Top-level build-and-probe coordinator matching Go `HashJoinV2Exec.startBuildAndProbe` (S3
-/// single-round non-spill path; S5 extends with the restore-stack loop).
-// go: HashJoinV2Exec.startBuildAndProbe L2 (S3 single-round non-spill orchestrator; S5 adds restore loop; recovers panic into join_result_ch before closing on drop [M-CH, M-PANIC])
+/// RAII guard owning the active restore round's build/probe `DataInDiskByChunks` containers so
+/// both normal round completion (via [`Self::release_async`]) and early abort/panic/drop close
+/// every file and detach every disk tracker without blocking Tokio workers (`N3 §3.5`).
+struct RestoreDiskGuard {
+    build_disks: Vec<Arc<DataInDiskByChunks>>,
+    probe_disks: Vec<Arc<DataInDiskByChunks>>,
+    final_detach: Option<Arc<FinalDetach>>,
+}
+
+impl RestoreDiskGuard {
+    fn new(final_detach: Option<Arc<FinalDetach>>) -> Self {
+        Self {
+            build_disks: Vec::new(),
+            probe_disks: Vec::new(),
+            final_detach,
+        }
+    }
+
+    fn install(&mut self, part: RestorePartition) {
+        self.build_disks = part.build_side_chunks;
+        self.probe_disks = part.probe_side_chunks;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.build_disks.is_empty() && self.probe_disks.is_empty()
+    }
+
+    async fn release_async(&mut self, ctx: &ExecCtx) {
+        if self.is_empty() {
+            return;
+        }
+        let b = std::mem::take(&mut self.build_disks);
+        let p = std::mem::take(&mut self.probe_disks);
+        let detach = self.final_detach.clone();
+        if let Err(err) = spawn_spill_blocking(ctx, move || {
+            let _detach = detach;
+            close_restored_disk_containers(b, p);
+        })
+        .await
+        {
+            tidb_base::log_warn!(
+                "failed to close restored hash join spill disk containers",
+                "error" => &err
+            );
+        }
+    }
+}
+
+impl Drop for RestoreDiskGuard {
+    fn drop(&mut self) {
+        if !self.is_empty() {
+            let b = std::mem::take(&mut self.build_disks);
+            let p = std::mem::take(&mut self.probe_disks);
+            mark_closed_restored_disk_containers(b, p, self.final_detach.clone());
+        }
+    }
+}
+
+/// Top-level multi-round build-and-probe coordinator matching Go `HashJoinV2Exec.startBuildAndProbe`.
+// go: HashJoinV2Exec.startBuildAndProbe L2 (multi-round spill/restore loop with RestoreDiskGuard RAII teardown; recovers panic into join_result_ch before closing on drop [M-CH, M-PANIC])
 #[allow(clippy::too_many_arguments)]
 async fn start_build_and_probe(
     ctx: ExecCtx,
     base: HashJoinCtxBase,
     core: Arc<HashJoinCtxV2Core>,
     eval_ctx: EvalContextRef,
-    mut ht_ctx: HashTableContext,
+    ht_ctx: HashTableContext,
     build_child: Box<dyn Executor>,
     build_workers: Vec<BuildWorkerV2>,
+    build_key_types: Vec<FieldType>,
     fetcher: ProbeSideTupleFetcherBase,
     probe_workers: Vec<ProbeWorkerV2>,
     worker_bases: Vec<ProbeWorkerBase>,
-    published_build: PublishedBuildSlot,
     build_finished_tx: mpsc::Sender<Error>,
     join_result_tx: mpsc::Sender<HashjoinWorkerResult>,
     can_skip_probe: bool,
     need_scan_row_table: bool,
     should_limit_probe_fetch_size_flag: bool,
     max_chunk_size: usize,
+    max_spill_round: usize,
     stats: Option<Arc<HashJoinRuntimeStatsV2>>,
     spill_helper: Option<Arc<HashJoinSpillHelper>>,
+    is_memory_cleared_for_test: Arc<AtomicBool>,
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) -> OrchestratorOutput {
     let join_result_tx_for_panic = join_result_tx.clone();
     let ret = tidb_base::panic_guard::catch_unwind_future(async move {
-        if base.finished.load(Ordering::SeqCst) {
-            ht_ctx.reset();
-            drop(join_result_tx);
-            return OrchestratorOutput {
-                build_child: Some(build_child),
-                probe_child: Some(fetcher.probe_side_exec),
-                build_workers: build_workers.into_iter().map(Some).collect(),
-                probe_workers: probe_workers.into_iter().map(Some).collect(),
+        let mut active_restore = RestoreDiskGuard::new(share.clone());
+        let mut ht_ctx_opt = Some(ht_ctx);
+        let mut build_child_opt = Some(build_child);
+        let mut build_workers_opt: Vec<Option<BuildWorkerV2>> =
+            build_workers.into_iter().map(Some).collect();
+        let mut fetcher_opt = Some(fetcher);
+        let mut probe_child_saved: Option<Box<dyn Executor>> = None;
+        let mut probe_pairs_opt: Vec<Option<(ProbeWorkerV2, ProbeWorkerBase)>> = probe_workers
+            .into_iter()
+            .zip(worker_bases)
+            .map(Some)
+            .collect();
+        let mut round_build_finished_tx = Some(build_finished_tx);
+        let mut round_base = base;
+        let mut last_round: usize = 0;
+        let mut in_restore = false;
+
+        loop {
+            if round_base.finished.load(Ordering::SeqCst) || round_base.close_ch.is_closed() {
+                break;
+            }
+
+            let bf_tx = match round_build_finished_tx.take() {
+                Some(tx) => tx,
+                None => {
+                    let (tx, rx) = mpsc::channel::<Error>(1);
+                    round_base.build_finished = Arc::new(tokio::sync::Mutex::new(rx));
+                    tx
+                }
             };
-        }
 
-        let build_handle = fetch_and_build_hash_table(
-            ctx.clone(),
-            base.clone(),
-            Arc::clone(&core),
-            Arc::clone(&eval_ctx),
-            ht_ctx,
-            build_child,
-            build_workers,
-            Arc::clone(&published_build),
-            build_finished_tx,
-            stats.clone(),
-            spill_helper.clone(),
-            Arc::clone(&worker_wg),
-            Arc::clone(&aborts),
-            share.clone(),
+            let published_build: PublishedBuildSlot = Arc::new(OnceLock::new());
+            let Some(htc) = ht_ctx_opt.take() else {
+                break;
+            };
+            let bws: Vec<BuildWorkerV2> = build_workers_opt
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect();
+            if bws.len() != core.concurrency {
+                build_workers_opt = bws.into_iter().map(Some).collect();
+                ht_ctx_opt = Some(htc);
+                break;
+            }
+            let mut pws = Vec::with_capacity(core.concurrency);
+            let mut wbs = Vec::with_capacity(core.concurrency);
+            for slot in &mut probe_pairs_opt {
+                if let Some((pw, wb)) = slot.take() {
+                    pws.push(pw);
+                    wbs.push(wb);
+                }
+            }
+            if pws.len() != core.concurrency {
+                probe_pairs_opt = pws.into_iter().zip(wbs).map(Some).collect();
+                build_workers_opt = bws.into_iter().map(Some).collect();
+                ht_ctx_opt = Some(htc);
+                break;
+            }
+
+            let build_source = if in_restore {
+                BuildRoundSource::Restore(active_restore.build_disks.clone())
+            } else {
+                BuildRoundSource::Child(build_child_opt.take().expect("build_child present"))
+            };
+
             #[cfg(test)]
-            cancel_before_phase2,
-        );
-
-        let (probe_fetcher_handle, probe_worker_handles) = fetch_and_probe_hash_table(
-            ctx.clone(),
-            base.clone(),
-            Arc::clone(&core),
-            eval_ctx,
-            fetcher,
-            probe_workers,
-            worker_bases,
-            Arc::clone(&published_build),
-            can_skip_probe,
-            need_scan_row_table,
-            should_limit_probe_fetch_size_flag,
-            max_chunk_size,
-            stats.clone(),
-            spill_helper.clone(),
-            Arc::clone(&worker_wg),
-            Arc::clone(&aborts),
-            share.clone(),
-        );
-
-        let (build_out, probe_child, mut probe_workers_out) = wait_join_workers(
-            ctx,
-            base,
-            Arc::clone(&core),
-            worker_wg,
-            build_handle,
-            probe_fetcher_handle,
-            probe_worker_handles,
-            published_build,
-            need_scan_row_table,
-            stats,
-            aborts,
-            share,
-        )
-        .await;
-
-        let (build_child_back, build_workers_back, mut ht_ctx_back) = build_out;
-        if let Some(ref mut htc) = ht_ctx_back {
-            HashJoinV2Exec::reset_round(
-                &mut probe_workers_out,
+            let cancel_p2 = cancel_before_phase2 && !in_restore;
+            #[cfg(test)]
+            let inject_restore_err = inject_restore_build_error && in_restore;
+            let build_handle = fetch_and_build_hash_table(
+                ctx.clone(),
+                round_base.clone(),
+                Arc::clone(&core),
+                Arc::clone(&eval_ctx),
                 htc,
-                spill_helper.as_deref(),
-                core.has_other_condition(),
+                build_source,
+                bws,
+                build_key_types.clone(),
+                need_scan_row_table,
+                Arc::clone(&published_build),
+                bf_tx,
+                stats.clone(),
+                spill_helper.clone(),
+                Arc::clone(&worker_wg),
+                Arc::clone(&aborts),
+                share.clone(),
+                #[cfg(test)]
+                cancel_p2,
+                #[cfg(test)]
+                inject_restore_err,
             );
-        } else {
-            HashJoinV2Exec::reset_probe_status(&mut probe_workers_out, core.has_other_condition());
+
+            let probe_source = if in_restore {
+                ProbeRoundSource::Restore(active_restore.probe_disks.clone())
+            } else {
+                ProbeRoundSource::Fetcher(fetcher_opt.take().expect("probe fetcher present"))
+            };
+
+            let probe_handles = fetch_and_probe_hash_table(
+                ctx.clone(),
+                round_base.clone(),
+                Arc::clone(&core),
+                Arc::clone(&eval_ctx),
+                probe_source,
+                pws,
+                wbs,
+                Arc::clone(&published_build),
+                can_skip_probe,
+                need_scan_row_table,
+                should_limit_probe_fetch_size_flag,
+                max_chunk_size,
+                stats.clone(),
+                spill_helper.clone(),
+                Arc::clone(&worker_wg),
+                Arc::clone(&aborts),
+                share.clone(),
+            )
+            .await;
+
+            let (build_out, round_probe_child, round_probe_pairs, round_failed) =
+                wait_join_workers(
+                    ctx.clone(),
+                    round_base.clone(),
+                    Arc::clone(&core),
+                    Arc::clone(&worker_wg),
+                    build_handle,
+                    probe_handles,
+                    Arc::clone(&published_build),
+                    need_scan_row_table,
+                    stats.clone(),
+                    Arc::clone(&aborts),
+                    share.clone(),
+                )
+                .await;
+
+            // Drop `published_build` BEFORE `reset_round` so all HashTableV2 segments/buckets and
+            // worker TrackedAlloc accounts release their memory immediately (`bytes_consumed == 0`).
+            drop(published_build);
+
+            let (returned_build_child, returned_build_workers, returned_ht_ctx) = build_out;
+            if let Some(child) = returned_build_child {
+                build_child_opt = Some(child);
+            }
+            if let Some(child) = round_probe_child {
+                probe_child_saved = Some(child);
+            }
+            build_workers_opt = returned_build_workers;
+            ht_ctx_opt = returned_ht_ctx;
+            probe_pairs_opt = round_probe_pairs;
+
+            // Reset per-round probe status, release finished restore disk files, and clear
+            // HashTableContext while keeping `ht_ctx.memory_tracker` attached.
+            let mut probe_worker_opts: Vec<Option<ProbeWorkerV2>> = Vec::new();
+            let mut worker_base_opts: Vec<Option<ProbeWorkerBase>> = Vec::new();
+            for pair in probe_pairs_opt.drain(..) {
+                match pair {
+                    Some((pw, wb)) => {
+                        probe_worker_opts.push(Some(pw));
+                        worker_base_opts.push(Some(wb));
+                    }
+                    None => {
+                        probe_worker_opts.push(None);
+                        worker_base_opts.push(None);
+                    }
+                }
+            }
+            active_restore.release_async(&ctx).await;
+            if let Some(ref mut htc) = ht_ctx_opt {
+                HashJoinV2Exec::reset_round(
+                    &mut probe_worker_opts,
+                    htc,
+                    spill_helper.as_deref(),
+                    core.has_other_condition(),
+                );
+            } else {
+                HashJoinV2Exec::reset_probe_status(
+                    &mut probe_worker_opts,
+                    core.has_other_condition(),
+                );
+            }
+            probe_pairs_opt = probe_worker_opts
+                .into_iter()
+                .zip(worker_base_opts)
+                .map(|(pw, wb)| match (pw, wb) {
+                    (Some(p), Some(b)) => Some((p, b)),
+                    _ => None,
+                })
+                .collect();
+
+            if round_failed
+                || round_base.finished.load(Ordering::SeqCst)
+                || round_base.close_ch.is_closed()
+            {
+                break;
+            }
+
+            let Some(helper) = &spill_helper else {
+                break;
+            };
+            if let Err(err) = helper
+                .prepare_for_restoring_async(&ctx, last_round, max_spill_round, share.clone())
+                .await
+            {
+                round_base.finished.store(true, Ordering::SeqCst);
+                let _ = join_result_tx
+                    .send(HashjoinWorkerResult {
+                        chk: None,
+                        err: Some(err),
+                        src: None,
+                    })
+                    .await;
+                break;
+            }
+
+            let Some(restored_partition) = helper.pop_restore_partition() else {
+                // No more spilled partitions to restore.
+                break;
+            };
+
+            if round_base.mem_tracker.bytes_consumed() != 0 {
+                is_memory_cleared_for_test.store(false, Ordering::SeqCst);
+            }
+
+            last_round = restored_partition.round;
+            active_restore.install(restored_partition);
+            in_restore = true;
         }
-        // Dropping `join_result_tx` closes `join_result_ch` (Go `defer close(e.joinResultCh)`).
+
+        // Final cleanup once all rounds complete: detach `ht_ctx.memory_tracker` and close any
+        // remaining active restore disk containers before closing `join_result_ch`.
+        active_restore.release_async(&ctx).await;
+        if let Some(mut htc) = ht_ctx_opt.take() {
+            htc.reset();
+        }
         drop(join_result_tx);
 
+        let probe_child = probe_child_saved.or_else(|| fetcher_opt.map(|f| f.probe_side_exec));
+        let probe_workers_out: Vec<Option<ProbeWorkerV2>> = probe_pairs_opt
+            .into_iter()
+            .map(|p| p.map(|(pw, _)| pw))
+            .collect();
         OrchestratorOutput {
-            build_child: build_child_back,
+            build_child: build_child_opt,
             probe_child,
-            build_workers: build_workers_back,
+            build_workers: build_workers_opt,
             probe_workers: probe_workers_out,
         }
     })
@@ -1319,6 +1973,26 @@ async fn start_build_and_probe(
     }
 }
 
+enum BuildRoundSource {
+    Child(Box<dyn Executor>),
+    Restore(Vec<Arc<DataInDiskByChunks>>),
+}
+
+enum ProbeRoundSource {
+    Fetcher(ProbeSideTupleFetcherBase),
+    Restore(Vec<Arc<DataInDiskByChunks>>),
+}
+
+enum ProbeRoundHandles {
+    Round0(
+        JoinHandle<Owned<(Box<dyn Executor>, bool)>>,
+        Vec<JoinHandle<Owned<ProbeWorkerDone>>>,
+    ),
+    Restore(Vec<JoinHandle<Owned<ProbeWorkerDone>>>),
+    /// Restore round skipped probe workers because build errored or executor finished.
+    RestoreAborted(Vec<(ProbeWorkerV2, ProbeWorkerBase)>),
+}
+
 type BuildPhaseOutput = (
     Option<Box<dyn Executor>>,
     Vec<Option<BuildWorkerV2>>,
@@ -1334,8 +2008,10 @@ fn fetch_and_build_hash_table(
     core: Arc<HashJoinCtxV2Core>,
     eval_ctx: EvalContextRef,
     ht_ctx: HashTableContext,
-    build_child: Box<dyn Executor>,
+    build_source: BuildRoundSource,
     build_workers: Vec<BuildWorkerV2>,
+    build_key_types: Vec<FieldType>,
+    need_scan_row_table: bool,
     published_build: PublishedBuildSlot,
     build_finished_tx: mpsc::Sender<Error>,
     stats: Option<Arc<HashJoinRuntimeStatsV2>>,
@@ -1344,6 +2020,7 @@ fn fetch_and_build_hash_table(
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) -> JoinHandle<Owned<BuildPhaseOutput>> {
     let wg_for_task = Arc::clone(&worker_wg);
     let aborts_for_task = Arc::clone(&aborts);
@@ -1355,7 +2032,10 @@ fn fetch_and_build_hash_table(
         "hash join v2 build",
         OwnedTask::new(
             async move {
-                let mut build_child_slot: Option<Box<dyn Executor>> = Some(build_child);
+                let (mut build_child_slot, restore_build_disks) = match build_source {
+                    BuildRoundSource::Child(c) => (Some(c), None),
+                    BuildRoundSource::Restore(disks) => (None, Some(disks)),
+                };
                 let mut build_workers_slot: Vec<Option<BuildWorkerV2>> =
                     build_workers.into_iter().map(Some).collect();
                 let mut ht_ctx_slot: Option<HashTableContext> = Some(ht_ctx);
@@ -1367,7 +2047,10 @@ fn fetch_and_build_hash_table(
                         &eval_ctx,
                         &mut ht_ctx_slot,
                         &mut build_child_slot,
+                        restore_build_disks,
                         &mut build_workers_slot,
+                        &build_key_types,
+                        need_scan_row_table,
                         &published_build,
                         &build_finished_tx,
                         stats.as_ref(),
@@ -1377,6 +2060,8 @@ fn fetch_and_build_hash_table(
                         &share_for_task,
                         #[cfg(test)]
                         cancel_before_phase2,
+                        #[cfg(test)]
+                        inject_restore_build_error,
                     ))
                     .await;
                 handle_fetch_and_build_hash_table_panic(
@@ -1401,9 +2086,231 @@ async fn handle_fetch_and_build_hash_table_panic(
     r: Option<Box<dyn std::any::Any + Send>>,
 ) {
     if let Some(r) = r {
-        let _ = build_finished_tx.send(get_recover_error(r)).await;
+        let _ = build_finished_tx.try_send(get_recover_error(r));
     }
     drop(build_finished_tx);
+}
+
+/// Returns the total number of restored build chunks across all worker disk containers
+/// (Go `HashJoinV2Exec.getRestoredBuildChunkNum`).
+// go: HashJoinV2Exec.getRestoredBuildChunkNum L1
+fn get_restored_build_chunk_num(restored_build_in_disk: &[Arc<DataInDiskByChunks>]) -> usize {
+    restored_build_in_disk
+        .iter()
+        .map(|in_disk| in_disk.num_chunks())
+        .sum()
+}
+
+/// Paces restore build workers one chunk token at a time, running `check_and_spill_row_table_if_needed`
+/// between tokens and `spill_remaining_rows` after all workers finish before closing
+/// `wait_for_controller_tx` (Go `HashJoinV2Exec.controlWorkersForRestore`).
+// go: HashJoinV2Exec.controlWorkersForRestore L2 (spawns on ExecPool with catch_unwind_future; always drops sync_tx and signals wait_for_controller_tx so workers never hang; triggerIntest not ported)
+#[allow(clippy::too_many_arguments)]
+fn spawn_control_workers_for_restore(
+    ctx: &ExecCtx,
+    base: &HashJoinCtxBase,
+    chunk_num: usize,
+    syncer: Option<Arc<WaitGroup>>,
+    spill_helper: Option<Arc<HashJoinSpillHelper>>,
+    worker_slots: Vec<WorkerRowTablesSlot>,
+    sync_tx: mpsc::Sender<()>,
+    wait_for_controller_tx: watch::Sender<bool>,
+    err_tx: mpsc::Sender<Error>,
+    done_rx: FinishCh,
+    worker_wg: &Arc<WaitGroup>,
+    aborts: &TaskAborts,
+    share: Option<Arc<FinalDetach>>,
+) -> JoinHandle<Owned<()>> {
+    let ctx2 = ctx.clone();
+    let base2 = base.clone();
+    let share_for_spill = share.clone();
+    let h = run_in(
+        ctx,
+        worker_wg,
+        "hash join v2 restore controller",
+        OwnedTask::new(
+            async move {
+                let mut done_check = done_rx.clone();
+                let mut close_check = base2.close_ch.clone();
+                let mut has_error = false;
+
+                let ret = tidb_base::panic_guard::catch_unwind_future(async {
+                    let mut done_loop = done_rx;
+                    let mut close_loop = base2.close_ch.clone();
+                    for _ in 0..chunk_num {
+                        if base2.finished.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Err(err) = check_and_spill_row_table_if_needed(
+                            &ctx2,
+                            syncer.as_deref(),
+                            spill_helper.as_ref(),
+                            Some(&worker_slots),
+                            &mut done_loop,
+                            &mut close_loop,
+                            share_for_spill.clone(),
+                        )
+                        .await
+                        {
+                            has_error = true;
+                            let _ = err_tx.try_send(err);
+                            return;
+                        }
+                        if let Some(s) = &syncer {
+                            s.add(1);
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = done_loop.closed() => {
+                                if let Some(s) = &syncer {
+                                    s.done();
+                                }
+                                return;
+                            }
+                            _ = close_loop.closed() => {
+                                if let Some(s) = &syncer {
+                                    s.done();
+                                }
+                                return;
+                            }
+                            res = sync_tx.send(()) => {
+                                if res.is_err() {
+                                    if let Some(s) = &syncer {
+                                        s.done();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                })
+                .await;
+
+                // Close `sync_tx` first so all restore workers exit their chunk loop and finish
+                // calling `syncer.done()`, then spill remaining rows before releasing workers.
+                drop(sync_tx);
+
+                if let Err((r, _)) = ret {
+                    has_error = true;
+                    let _ = err_tx.try_send(get_recover_error(r));
+                }
+
+                if let Some(s) = &syncer {
+                    tokio::select! {
+                        biased;
+                        _ = done_check.closed() => {}
+                        _ = close_check.closed() => {}
+                        _ = s.wait() => {
+                            if !has_error
+                                && !base2.finished.load(Ordering::SeqCst)
+                                && let Some(helper) = &spill_helper
+                                && helper.is_spill_triggered()
+                                && let Err(err) = helper
+                                    .spill_remaining_rows(
+                                        &ctx2,
+                                        &worker_slots,
+                                        &ctx2.killer,
+                                        share_for_spill,
+                                    )
+                                    .await
+                            {
+                                let _ = err_tx.try_send(err);
+                            }
+                        }
+                    }
+                }
+
+                // Signal workers that `spill_remaining_rows` is done so they may safely run
+                // `append_remaining_row_locations_in`.
+                wait_for_controller_tx.send_replace(true);
+                drop(wait_for_controller_tx);
+            },
+            share,
+        ),
+    );
+    aborts.lock().push(h.abort_handle());
+    h
+}
+
+/// Spawns `concurrency` restore-round build workers reading from `restored_build_in_disk`.
+// go-part: HashJoinV2Exec.splitAndAppendToRowTable L2 (restore-round branch spawning split_partition_and_append_to_row_table_for_restore)
+#[allow(clippy::too_many_arguments)]
+fn spawn_split_and_append_to_row_table_for_restore(
+    ctx: &ExecCtx,
+    core: &Arc<HashJoinCtxV2Core>,
+    build_workers: &mut [Option<BuildWorkerV2>],
+    restored_build_in_disk: &[Arc<DataInDiskByChunks>],
+    worker_slots: &[WorkerRowTablesSlot],
+    ht_ctx: &HashTableContext,
+    syncer: Option<&Arc<WaitGroup>>,
+    spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+    close_ch: &FinishCh,
+    sync_rx: &Arc<tokio::sync::Mutex<mpsc::Receiver<()>>>,
+    wait_for_controller: &FinishCh,
+    err_tx: &mpsc::Sender<Error>,
+    done_tx: &watch::Sender<bool>,
+    stats: Option<&Arc<HashJoinRuntimeStatsV2>>,
+    worker_wg: &Arc<WaitGroup>,
+    aborts: &TaskAborts,
+    share: &Option<Arc<FinalDetach>>,
+) -> Vec<JoinHandle<Owned<Option<BuildWorkerV2>>>> {
+    let concurrency = core.concurrency;
+    let mut handles = Vec::with_capacity(concurrency);
+    for i in 0..concurrency {
+        let mut bw = build_workers[i].take().expect("build worker present");
+        let in_disk_opt = restored_build_in_disk.get(i).cloned();
+        let ctx2 = ctx.clone();
+        let core2 = Arc::clone(core);
+        let slot = Arc::clone(&worker_slots[i]);
+        let worker_alloc = ht_ctx.worker_alloc();
+        let syncer2 = syncer.cloned();
+        let spill2 = spill_helper.cloned();
+        let close2 = close_ch.clone();
+        let rx = Arc::clone(sync_rx);
+        let wait_ctrl = wait_for_controller.clone();
+        let err_ch = err_tx.clone();
+        let done = done_tx.clone();
+        let st = stats.cloned();
+        let share2 = share.clone();
+        let h = run_in(
+            ctx,
+            worker_wg,
+            "hash join v2 restore split worker",
+            OwnedTask::new(
+                async move {
+                    if let Some(in_disk) = in_disk_opt {
+                        let ret = tidb_base::panic_guard::catch_unwind_future(
+                            bw.split_partition_and_append_to_row_table_for_restore(
+                                in_disk,
+                                &ctx2,
+                                &core2,
+                                &slot,
+                                &worker_alloc,
+                                syncer2.as_deref(),
+                                spill2.as_ref(),
+                                close2,
+                                &rx,
+                                wait_ctrl,
+                                &err_ch,
+                                &done,
+                                st.as_deref(),
+                                &share2,
+                            ),
+                        )
+                        .await;
+                        if let Err((r, _)) = ret {
+                            handle_err(get_recover_error(r), &err_ch, &done).await;
+                        }
+                    }
+                    Some(bw)
+                },
+                share.clone(),
+            ),
+        );
+        aborts.lock().push(h.abort_handle());
+        handles.push(h);
+    }
+    handles
 }
 
 /// Phase-1 build fetcher task (Go `HashJoinV2Exec.fetchBuildSideRows`, non-restore path).
@@ -1710,10 +2617,10 @@ impl Drop for BuildTimeGuard<'_> {
     }
 }
 
-/// Coordinator body for Phase 1 (fetch + split-partition + build-side spill) and Phase 2
+/// Coordinator body for Phase 1 (fetch/restore + split-partition + build-side spill) and Phase 2
 /// (try-to-spill + merge + parallel bucket build), publishing `Arc<PublishedBuildV2>` on success
 /// (Go `fetchAndBuildHashTableImpl`).
-// go: HashJoinV2Exec.fetchAndBuildHashTableImpl L2 (S4 build-side spill + try_to_spill; coordinates Phase-1 worker slots and safe Phase-2 segment reassembly)
+// go: HashJoinV2Exec.fetchAndBuildHashTableImpl L2 (supports both Round-0 fetch and S5 restore rounds; recreates RowTableBuilder per round; coordinates Phase-1 worker slots and safe Phase-2 segment reassembly)
 #[allow(clippy::too_many_arguments)]
 async fn fetch_and_build_hash_table_impl(
     ctx: &ExecCtx,
@@ -1722,7 +2629,10 @@ async fn fetch_and_build_hash_table_impl(
     eval_ctx: &EvalContextRef,
     ht_ctx_slot: &mut Option<HashTableContext>,
     build_child_slot: &mut Option<Box<dyn Executor>>,
+    restore_build_disks: Option<Vec<Arc<DataInDiskByChunks>>>,
     build_workers_slot: &mut [Option<BuildWorkerV2>],
+    build_key_types: &[FieldType],
+    need_scan_row_table: bool,
     published_build: &PublishedBuildSlot,
     build_finished_tx: &mpsc::Sender<Error>,
     stats: Option<&Arc<HashJoinRuntimeStatsV2>>,
@@ -1731,19 +2641,36 @@ async fn fetch_and_build_hash_table_impl(
     aborts: &TaskAborts,
     share: &Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) {
     let _build_time_guard = BuildTimeGuard {
         stats,
         start: Instant::now(),
     };
+    #[cfg(test)]
+    if inject_restore_build_error && restore_build_disks.is_some() {
+        let _ = build_finished_tx.try_send(Error::plain("injected restore build error"));
+        return;
+    }
     let concurrency = core.concurrency;
     let partition_number = core.partition_number;
     let ht_ctx = ht_ctx_slot.as_mut().expect("ht_ctx present");
 
-    // Phase 1: fetch build chunks -> N parallel split-and-append workers.
+    // Re-create per-worker RowTableBuilder at the start of every round (Go hash_join_v2.go:1264)
+    // so no stale per-segment row counters carry across restore rounds.
+    for bw in build_workers_slot.iter_mut().flatten() {
+        bw.builder = Some(create_row_table_builder(
+            bw.build_key_col_idx.clone(),
+            build_key_types.to_vec(),
+            partition_number,
+            bw.has_nullable_key,
+            !core.build_filter.is_empty(),
+            need_scan_row_table,
+        ));
+    }
+
+    // Phase 1: fetch (or restore) build chunks -> N parallel split-and-append workers.
     let fetcher_and_worker_syncer = spill_helper.map(|_| Arc::new(WaitGroup::new()));
-    let (src_chk_tx, src_chk_rx) = mpsc::channel::<Chunk>(1);
-    let src_chk_rx = Arc::new(tokio::sync::Mutex::new(src_chk_rx));
     let (err_tx, mut err_rx) = mpsc::channel::<Error>(1 + concurrency);
     let (done_tx, done_rx) = new_finish_ch();
 
@@ -1755,49 +2682,100 @@ async fn fetch_and_build_hash_table_impl(
         })
         .collect();
 
-    let build_child = build_child_slot.take().expect("build_child present");
-    let fetcher_handle = spawn_fetch_build_side_rows(
-        ctx,
-        base,
-        build_child,
-        fetcher_and_worker_syncer.clone(),
-        spill_helper.cloned(),
-        worker_slots.clone(),
-        src_chk_tx,
-        err_tx.clone(),
-        done_rx,
-        worker_wg,
-        aborts,
-        share.clone(),
-    );
+    if let Some(restored_disks) = restore_build_disks {
+        let chunk_num = get_restored_build_chunk_num(&restored_disks);
+        let (sync_tx, sync_rx) = mpsc::channel::<()>(1);
+        let sync_rx = Arc::new(tokio::sync::Mutex::new(sync_rx));
+        let (wait_ctrl_tx, wait_ctrl_rx) = new_finish_ch();
+        let ctrl_handle = spawn_control_workers_for_restore(
+            ctx,
+            base,
+            chunk_num,
+            fetcher_and_worker_syncer.clone(),
+            spill_helper.cloned(),
+            worker_slots.clone(),
+            sync_tx,
+            wait_ctrl_tx,
+            err_tx.clone(),
+            done_rx,
+            worker_wg,
+            aborts,
+            share.clone(),
+        );
+        let split_handles = spawn_split_and_append_to_row_table_for_restore(
+            ctx,
+            core,
+            build_workers_slot,
+            &restored_disks,
+            &worker_slots,
+            ht_ctx,
+            fetcher_and_worker_syncer.as_ref(),
+            spill_helper,
+            &base.close_ch,
+            &sync_rx,
+            &wait_ctrl_rx,
+            &err_tx,
+            &done_tx,
+            stats,
+            worker_wg,
+            aborts,
+            share,
+        );
+        drop(err_tx);
 
-    let split_handles = spawn_split_and_append_to_row_table(
-        ctx,
-        core,
-        eval_ctx,
-        build_workers_slot,
-        &worker_slots,
-        ht_ctx,
-        fetcher_and_worker_syncer.as_ref(),
-        spill_helper,
-        &base.close_ch,
-        &src_chk_rx,
-        &err_tx,
-        &done_tx,
-        stats,
-        worker_wg,
-        aborts,
-        share,
-    );
-    drop(err_tx);
+        let _ = ctrl_handle.await;
+        for (i, h) in split_handles.into_iter().enumerate() {
+            if let Ok(Some(bw)) = h.await.map(Owned::into_value) {
+                build_workers_slot[i] = Some(bw);
+            }
+        }
+    } else {
+        let (src_chk_tx, src_chk_rx) = mpsc::channel::<Chunk>(1);
+        let src_chk_rx = Arc::new(tokio::sync::Mutex::new(src_chk_rx));
+        let build_child = build_child_slot.take().expect("build_child present");
+        let fetcher_handle = spawn_fetch_build_side_rows(
+            ctx,
+            base,
+            build_child,
+            fetcher_and_worker_syncer.clone(),
+            spill_helper.cloned(),
+            worker_slots.clone(),
+            src_chk_tx,
+            err_tx.clone(),
+            done_rx,
+            worker_wg,
+            aborts,
+            share.clone(),
+        );
 
-    // Join fetcher + all split workers so children and workers always return cleanly.
-    if let Ok(child) = fetcher_handle.await.map(Owned::into_value) {
-        *build_child_slot = Some(child);
-    }
-    for (i, h) in split_handles.into_iter().enumerate() {
-        if let Ok(Some(bw)) = h.await.map(Owned::into_value) {
-            build_workers_slot[i] = Some(bw);
+        let split_handles = spawn_split_and_append_to_row_table(
+            ctx,
+            core,
+            eval_ctx,
+            build_workers_slot,
+            &worker_slots,
+            ht_ctx,
+            fetcher_and_worker_syncer.as_ref(),
+            spill_helper,
+            &base.close_ch,
+            &src_chk_rx,
+            &err_tx,
+            &done_tx,
+            stats,
+            worker_wg,
+            aborts,
+            share,
+        );
+        drop(err_tx);
+
+        // Join fetcher + all split workers so children and workers always return cleanly.
+        if let Ok(child) = fetcher_handle.await.map(Owned::into_value) {
+            *build_child_slot = Some(child);
+        }
+        for (i, h) in split_handles.into_iter().enumerate() {
+            if let Ok(Some(bw)) = h.await.map(Owned::into_value) {
+                build_workers_slot[i] = Some(bw);
+            }
         }
     }
 
@@ -1957,7 +2935,7 @@ fn start_probe_fetcher(
     worker_wg: &Arc<WaitGroup>,
     aborts: &TaskAborts,
     share: Option<Arc<FinalDetach>>,
-) -> JoinHandle<Owned<Box<dyn Executor>>> {
+) -> JoinHandle<Owned<(Box<dyn Executor>, bool)>> {
     let ctx2 = ctx.clone();
     let base2 = base.clone();
     let h = run_in(
@@ -1988,11 +2966,12 @@ fn start_probe_fetcher(
                         &base2,
                     ))
                     .await;
+                let panicked = ret.is_err();
                 fetcher
                     .handle_probe_side_fetcher_panic(ret.err().map(|(r, _)| r))
                     .await;
                 drop(base2);
-                fetcher.probe_side_exec
+                (fetcher.probe_side_exec, fetcher.fetch_errored || panicked)
             },
             share,
         ),
@@ -2001,8 +2980,8 @@ fn start_probe_fetcher(
     h
 }
 
-/// Spawns `concurrency` probe workers (Go `HashJoinV2Exec.startProbeJoinWorkers`).
-// go: HashJoinV2Exec.startProbeJoinWorkers L2 (S3 non-restore path; workers return ProbeWorkerV2 + ProbeWorkerBase for post-probe scan and Close recovery)
+/// Spawns `concurrency` Round-0 probe workers (Go `HashJoinV2Exec.startProbeJoinWorkers`).
+// go: HashJoinV2Exec.startProbeJoinWorkers L2 (supports both Round-0 run_join_worker and S5 restore_and_probe; forwards restore build errors to join_result_ch so errors are never dropped; workers return ProbeWorkerV2 + ProbeWorkerBase for scan and next restore round)
 #[allow(clippy::too_many_arguments)]
 fn start_probe_join_workers(
     ctx: &ExecCtx,
@@ -2013,6 +2992,7 @@ fn start_probe_join_workers(
     worker_bases: Vec<ProbeWorkerBase>,
     published_build: &PublishedBuildSlot,
     stats: Option<&Arc<HashJoinRuntimeStatsV2>>,
+    spill_helper: Option<&Arc<HashJoinSpillHelper>>,
     worker_wg: &Arc<WaitGroup>,
     aborts: &TaskAborts,
     share: &Option<Arc<FinalDetach>>,
@@ -2025,6 +3005,8 @@ fn start_probe_join_workers(
         let eval_ctx2 = Arc::clone(eval_ctx);
         let pub_slot = Arc::clone(published_build);
         let st = stats.cloned();
+        let spill2 = spill_helper.cloned();
+        let share2 = share.clone();
         let h = run_in(
             ctx,
             worker_wg,
@@ -2039,6 +3021,8 @@ fn start_probe_join_workers(
                         &pub_slot,
                         &base2,
                         st.as_deref(),
+                        spill2.as_ref(),
+                        &share2,
                     ))
                     .await;
                     let has_err = match ret {
@@ -2060,15 +3044,122 @@ fn start_probe_join_workers(
     handles
 }
 
-/// Starts the probe fetcher and probe workers (Go `HashJoinV2Exec.fetchAndProbeHashTable`).
-// go: HashJoinV2Exec.fetchAndProbeHashTable L2 (returns join handles awaited by wait_join_workers [M-GO, M-WG])
+/// Awaits the restore build, forwards any restore build error to `join_result_ch`, and spawns
+/// `concurrency` restore probe workers reading `restored_probe_disks`.
+// go-part: HashJoinV2Exec.startProbeJoinWorkers L2 (inRestore branch; forwards restore build_finished errors to join_result_ch instead of dropping them per Ruling R115 / #1566, fixing Go hash_join_v2.go:821-828)
 #[allow(clippy::too_many_arguments)]
-fn fetch_and_probe_hash_table(
+async fn start_restore_probe_join_workers(
+    ctx: &ExecCtx,
+    base: &HashJoinCtxBase,
+    core: &Arc<HashJoinCtxV2Core>,
+    eval_ctx: &EvalContextRef,
+    restored_probe_disks: Vec<Arc<DataInDiskByChunks>>,
+    probe_workers: Vec<ProbeWorkerV2>,
+    worker_bases: Vec<ProbeWorkerBase>,
+    published_build: &PublishedBuildSlot,
+    stats: Option<&Arc<HashJoinRuntimeStatsV2>>,
+    spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+    worker_wg: &Arc<WaitGroup>,
+    aborts: &TaskAborts,
+    share: &Option<Arc<FinalDetach>>,
+) -> ProbeRoundHandles {
+    let build_err = {
+        let mut rx = base.build_finished.lock().await;
+        let mut close_ch = base.close_ch.clone();
+        tokio::select! {
+            biased;
+            _ = close_ch.closed() => None,
+            err = rx.recv() => err,
+        }
+    };
+    if let Some(err) = build_err {
+        base.finished.store(true, Ordering::SeqCst);
+        let _ = base
+            .join_result_ch
+            .send(HashjoinWorkerResult {
+                chk: None,
+                err: Some(err),
+                src: None,
+            })
+            .await;
+        return ProbeRoundHandles::RestoreAborted(
+            probe_workers.into_iter().zip(worker_bases).collect(),
+        );
+    }
+    if base.finished.load(Ordering::SeqCst) || base.close_ch.is_closed() {
+        return ProbeRoundHandles::RestoreAborted(
+            probe_workers.into_iter().zip(worker_bases).collect(),
+        );
+    }
+    let Some(published_arc) = published_build.get().cloned() else {
+        return ProbeRoundHandles::RestoreAborted(
+            probe_workers.into_iter().zip(worker_bases).collect(),
+        );
+    };
+
+    let mut handles = Vec::with_capacity(probe_workers.len());
+    for (i, (mut pw, mut wb)) in probe_workers.into_iter().zip(worker_bases).enumerate() {
+        let in_disk_opt = restored_probe_disks.get(i).cloned();
+        let ctx2 = ctx.clone();
+        let base2 = base.clone();
+        let core2 = Arc::clone(core);
+        let eval_ctx2 = Arc::clone(eval_ctx);
+        let pub_arc = Arc::clone(&published_arc);
+        let st = stats.cloned();
+        let spill2 = spill_helper.cloned();
+        let share2 = share.clone();
+        let h = run_in(
+            ctx,
+            worker_wg,
+            "hash join v2 restore probe worker",
+            OwnedTask::new(
+                async move {
+                    let has_err = if let Some(in_disk) = in_disk_opt {
+                        let ret =
+                            tidb_base::panic_guard::catch_unwind_future(pw.restore_and_probe(
+                                in_disk,
+                                &mut wb,
+                                &ctx2,
+                                &core2,
+                                &eval_ctx2,
+                                &pub_arc,
+                                &base2,
+                                st.as_deref(),
+                                spill2.as_ref(),
+                                &share2,
+                            ))
+                            .await;
+                        match ret {
+                            Ok(err_flag) => err_flag,
+                            Err((r, _)) => {
+                                ProbeWorkerV2::handle_probe_worker_panic(&base2, Some(r)).await;
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    drop(base2);
+                    (pw, wb, has_err)
+                },
+                share.clone(),
+            ),
+        );
+        aborts.lock().push(h.abort_handle());
+        handles.push(h);
+    }
+    ProbeRoundHandles::Restore(handles)
+}
+
+/// Starts the probe fetcher (Round 0) and probe workers (Go `HashJoinV2Exec.fetchAndProbeHashTable`).
+// go: HashJoinV2Exec.fetchAndProbeHashTable L2 (returns ProbeRoundHandles awaited by wait_join_workers [M-GO, M-WG])
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_probe_hash_table(
     ctx: ExecCtx,
     base: HashJoinCtxBase,
     core: Arc<HashJoinCtxV2Core>,
     eval_ctx: EvalContextRef,
-    fetcher: ProbeSideTupleFetcherBase,
+    probe_source: ProbeRoundSource,
     probe_workers: Vec<ProbeWorkerV2>,
     worker_bases: Vec<ProbeWorkerBase>,
     published_build: PublishedBuildSlot,
@@ -2081,35 +3172,58 @@ fn fetch_and_probe_hash_table(
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
-) -> ProbeHandles {
-    let probe_fetcher = start_probe_fetcher(
-        &ctx,
-        &base,
-        fetcher,
-        Arc::clone(&published_build),
-        can_skip_probe,
-        need_scan_row_table,
-        should_limit_probe_fetch_size_flag,
-        max_chunk_size,
-        spill_helper,
-        &worker_wg,
-        &aborts,
-        share.clone(),
-    );
-    let probe_handles = start_probe_join_workers(
-        &ctx,
-        &base,
-        &core,
-        &eval_ctx,
-        probe_workers,
-        worker_bases,
-        &published_build,
-        stats.as_ref(),
-        &worker_wg,
-        &aborts,
-        &share,
-    );
-    (probe_fetcher, probe_handles)
+) -> ProbeRoundHandles {
+    match probe_source {
+        ProbeRoundSource::Fetcher(fetcher) => {
+            let probe_fetcher = start_probe_fetcher(
+                &ctx,
+                &base,
+                fetcher,
+                Arc::clone(&published_build),
+                can_skip_probe,
+                need_scan_row_table,
+                should_limit_probe_fetch_size_flag,
+                max_chunk_size,
+                spill_helper.clone(),
+                &worker_wg,
+                &aborts,
+                share.clone(),
+            );
+            let probe_handles = start_probe_join_workers(
+                &ctx,
+                &base,
+                &core,
+                &eval_ctx,
+                probe_workers,
+                worker_bases,
+                &published_build,
+                stats.as_ref(),
+                spill_helper.as_ref(),
+                &worker_wg,
+                &aborts,
+                &share,
+            );
+            ProbeRoundHandles::Round0(probe_fetcher, probe_handles)
+        }
+        ProbeRoundSource::Restore(restored_probe_disks) => {
+            start_restore_probe_join_workers(
+                &ctx,
+                &base,
+                &core,
+                &eval_ctx,
+                restored_probe_disks,
+                probe_workers,
+                worker_bases,
+                &published_build,
+                stats.as_ref(),
+                spill_helper.as_ref(),
+                &worker_wg,
+                &aborts,
+                &share,
+            )
+            .await
+        }
+    }
 }
 
 /// Panic handler for outer-build row-table scan workers (Go `HashJoinV2Exec.handleJoinWorkerPanic`).
@@ -2129,10 +3243,11 @@ async fn handle_join_worker_panic(
     }
 }
 
-/// Awaits build, probe fetcher, and probe workers; aggregates `probe_collision` stats; and runs
-/// parallel unmatched outer-build scans when `need_scan_row_table` is true
+/// Awaits build, probe fetcher, and probe workers; aggregates `probe_collision` stats (and resets
+/// per-worker counters so subsequent restore rounds do not double-count); and runs parallel
+/// unmatched outer-build scans when `need_scan_row_table` is true
 /// (Go `HashJoinV2Exec.waitJoinWorkers`).
-// go: HashJoinV2Exec.waitJoinWorkers L2 (awaits JoinHandles and runs parallel scanRowTableAfterProbeDone only when build succeeded, no probe worker errored, and executor is not finished; Go hash_join_v2.go:873 omits those guards)
+// go: HashJoinV2Exec.waitJoinWorkers L2 (awaits JoinHandles and runs parallel scanRowTableAfterProbeDone only when build succeeded, no probe worker errored, and executor is not finished; returns ProbeWorkerBase pairs for multi-round restore; Go hash_join_v2.go:873 omits those guards)
 #[allow(clippy::too_many_arguments)]
 async fn wait_join_workers(
     ctx: ExecCtx,
@@ -2140,8 +3255,7 @@ async fn wait_join_workers(
     core: Arc<HashJoinCtxV2Core>,
     worker_wg: Arc<WaitGroup>,
     build_handle: JoinHandle<Owned<BuildPhaseOutput>>,
-    probe_fetcher_handle: JoinHandle<Owned<Box<dyn Executor>>>,
-    probe_worker_handles: Vec<JoinHandle<Owned<ProbeWorkerDone>>>,
+    probe_handles: ProbeRoundHandles,
     published_build: PublishedBuildSlot,
     need_scan_row_table: bool,
     stats: Option<Arc<HashJoinRuntimeStatsV2>>,
@@ -2150,40 +3264,73 @@ async fn wait_join_workers(
 ) -> (
     BuildPhaseOutput,
     Option<Box<dyn Executor>>,
-    Vec<Option<ProbeWorkerV2>>,
+    Vec<Option<(ProbeWorkerV2, ProbeWorkerBase)>>,
+    bool,
 ) {
-    let build_out = build_handle
-        .await
-        .map(Owned::into_value)
-        .unwrap_or_else(|_| (None, Vec::new(), None));
-    let probe_child = probe_fetcher_handle.await.map(Owned::into_value).ok();
+    let (build_out, build_join_err) = match build_handle.await.map(Owned::into_value) {
+        Ok(out) => (out, false),
+        Err(_) => ((None, Vec::new(), None), true),
+    };
+    let build_failed = build_join_err || published_build.get().is_none();
 
-    let mut pairs: Vec<(ProbeWorkerV2, ProbeWorkerBase)> =
-        Vec::with_capacity(probe_worker_handles.len());
-    let mut any_probe_err = false;
-    for h in probe_worker_handles {
-        match h.await.map(Owned::into_value) {
-            Ok((pw, wb, err_flag)) => {
-                any_probe_err |= err_flag;
-                pairs.push((pw, wb));
+    let (probe_child, mut pairs, any_probe_err) = match probe_handles {
+        ProbeRoundHandles::Round0(fetcher_h, worker_hs) => {
+            let (probe_child, fetch_err) = match fetcher_h.await.map(Owned::into_value) {
+                Ok((child, errored)) => (Some(child), errored),
+                Err(_) => (None, true),
+            };
+            let mut pairs = Vec::with_capacity(worker_hs.len());
+            let mut any_err = fetch_err;
+            for h in worker_hs {
+                match h.await.map(Owned::into_value) {
+                    Ok((pw, wb, err_flag)) => {
+                        any_err |= err_flag;
+                        pairs.push((pw, wb));
+                    }
+                    Err(_) => {
+                        any_err = true;
+                    }
+                }
             }
-            Err(_) => {
-                any_probe_err = true;
-            }
+            (probe_child, pairs, any_err)
         }
-    }
+        ProbeRoundHandles::Restore(worker_hs) => {
+            let mut pairs = Vec::with_capacity(worker_hs.len());
+            let mut any_err = false;
+            for h in worker_hs {
+                match h.await.map(Owned::into_value) {
+                    Ok((pw, wb, err_flag)) => {
+                        any_err |= err_flag;
+                        pairs.push((pw, wb));
+                    }
+                    Err(_) => {
+                        any_err = true;
+                    }
+                }
+            }
+            (None, pairs, any_err)
+        }
+        ProbeRoundHandles::RestoreAborted(pairs) => (None, pairs, true),
+    };
     worker_wg.wait().await;
 
     if let Some(s) = &stats {
         let mut total_collisions = 0i64;
-        for (pw, _) in &pairs {
+        for (pw, _) in &mut pairs {
             total_collisions += pw.join_probe.get_probe_collision() as i64;
+            pw.join_probe.reset_probe_collision();
         }
         s.probe_collision
             .fetch_add(total_collisions, Ordering::SeqCst);
+    } else {
+        for (pw, _) in &mut pairs {
+            pw.join_probe.reset_probe_collision();
+        }
     }
 
-    let probe_workers_out: Vec<Option<ProbeWorkerV2>> = if need_scan_row_table
+    let mut any_scan_err = false;
+    let probe_pairs_out: Vec<Option<(ProbeWorkerV2, ProbeWorkerBase)>> = if need_scan_row_table
+        && !build_failed
         && !any_probe_err
         && !base.finished.load(Ordering::SeqCst)
         && let Some(published) = published_build.get()
@@ -2206,9 +3353,15 @@ async fn wait_join_workers(
                             ),
                         )
                         .await;
-                        handle_join_worker_panic(&base2, ret.err().map(|(r, _)| r)).await;
+                        let scan_err = match ret {
+                            Ok(err_flag) => err_flag,
+                            Err((r, _)) => {
+                                handle_join_worker_panic(&base2, Some(r)).await;
+                                true
+                            }
+                        };
                         drop(base2);
-                        pw
+                        (pw, wb, scan_err)
                     },
                     share.clone(),
                 ),
@@ -2218,15 +3371,25 @@ async fn wait_join_workers(
         }
         let mut out = Vec::with_capacity(scan_handles.len());
         for h in scan_handles {
-            out.push(h.await.map(Owned::into_value).ok());
+            match h.await.map(Owned::into_value) {
+                Ok((pw, wb, err_flag)) => {
+                    any_scan_err |= err_flag;
+                    out.push(Some((pw, wb)));
+                }
+                Err(_) => {
+                    any_scan_err = true;
+                    out.push(None);
+                }
+            }
         }
         worker_wg.wait().await;
         out
     } else {
-        pairs.into_iter().map(|(pw, _)| Some(pw)).collect()
+        pairs.into_iter().map(Some).collect()
     };
 
-    (build_out, probe_child, probe_workers_out)
+    let round_failed = build_failed || any_probe_err || any_scan_err;
+    (build_out, probe_child, probe_pairs_out, round_failed)
 }
 
 #[async_trait]
@@ -2249,7 +3412,7 @@ impl Executor for HashJoinV2Exec {
     /// Opens children, constructs `JoinTableMeta` + `HashJoinCtxV2Core` + `ProbeWorkerV2`s,
     /// attaches memory/disk trackers, registers `HashJoinSpillAction` if enabled by builder config,
     /// and prepares runtime stats (Go `HashJoinV2Exec.Open`).
-    // go: HashJoinV2Exec.Open L2 (statement trackers from ExecCtx, N2; reads builder-captured enable_tmp_storage_on_oom instead of re-reading global atomic so mid-query SET GLOBAL cannot activate spill on an executor built under OFF)
+    // go: HashJoinV2Exec.Open L2 (statement trackers from ExecCtx, N2; reads EnableTmpStorageOnOOM directly matching Go hash_join_v2.go:747)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if let Err(err) = self.base.base.open(ctx).await {
             self.close_ch = None;
@@ -2399,8 +3562,14 @@ impl Executor for HashJoinV2Exec {
             String::new(),
         );
 
+        let probe_spill_types = spill_helper.probe_spill_field_types().to_vec();
+        for pw in self.probe_workers.iter_mut().flatten() {
+            pw.join_probe
+                .set_probe_spill_field_types(probe_spill_types.clone());
+        }
+
         self.max_spill_round = 1;
-        if self.cfg.enable_tmp_storage_on_oom && partition_number > 1 {
+        if EnableTmpStorageOnOOM.load(Ordering::SeqCst) && partition_number > 1 {
             self.init_max_spill_round(partition_number);
             if let Some(sess_tracker) = ctx.session_mem_tracker() {
                 let action = new_hash_join_spill_action(Arc::clone(&spill_helper));
@@ -2466,10 +3635,6 @@ impl Executor for HashJoinV2Exec {
         if self.prepared
             && let Some(mut run) = self.run.take()
         {
-            {
-                let mut build_finished = run.build_finished.lock().await;
-                tidb_runtime::channel::clear(&mut build_finished).await;
-            }
             tidb_runtime::channel::clear(&mut run.join_result_ch).await;
             run.probe_chk_resource_ch = None;
             let mut tasks = std::mem::take(&mut run.tasks);
@@ -2537,11 +3702,15 @@ impl HashJoinV2Exec {
         self.spill_helper.clone()
     }
 
-    // glue: test accessor
+    // glue: test accessor verifying EnableTmpStorageOnOOM spill_action registration in Open
     pub(crate) fn has_spill_action_for_test(&self) -> bool {
         self.spill_action.is_some()
     }
 
+    // glue: test accessor matching Go HashJoinV2Exec.isAllMemoryClearedForTest
+    pub(crate) fn is_all_memory_cleared_for_test(&self) -> bool {
+        self.is_memory_cleared_for_test.load(Ordering::SeqCst)
+    }
     // glue: test hook isolating spill temp files per test
     pub(crate) fn set_temp_dir_for_test(&mut self, dir: std::path::PathBuf) {
         self.temp_dir_override = Some(dir);
@@ -2550,6 +3719,11 @@ impl HashJoinV2Exec {
     // glue: test hook for M1 Phase-2 cancellation regression test
     pub(crate) fn set_cancel_before_phase2_for_test(&mut self, cancel: bool) {
         self.cancel_before_phase2_for_test = cancel;
+    }
+
+    // glue: test hook for Ruling R115 (#1566) restore-round build error propagation test
+    pub(crate) fn set_inject_restore_build_error_for_test(&mut self, inject: bool) {
+        self.inject_restore_build_error_for_test = inject;
     }
 
     // glue: test hook of FinalDetach

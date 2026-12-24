@@ -85,6 +85,7 @@ pub struct ProbeSideTupleFetcherBase {
     pub probe_result_chs: Vec<mpsc::Sender<Chunk>>,
     pub required_rows: Arc<AtomicI64>,
     pub join_result_channel: Option<mpsc::Sender<HashjoinWorkerResult>>,
+    pub(crate) fetch_errored: bool,
 }
 
 /// The other ends of the channels `initializeForProbeBase` makes: the senders of
@@ -111,6 +112,7 @@ impl ProbeSideTupleFetcherBase {
             probe_result_chs: Vec::new(),
             required_rows: Arc::new(AtomicI64::new(0)),
             join_result_channel: None,
+            fetch_errored: false,
         }
     }
 
@@ -232,6 +234,7 @@ impl ProbeSideTupleFetcherBase {
             if let Err(err) =
                 exec::next(ctx, self.probe_side_exec.as_mut(), &mut probe_side_result).await
             {
+                self.fetch_errored = true;
                 let _ = hash_join_ctx
                     .join_result_ch
                     .send(HashjoinWorkerResult {

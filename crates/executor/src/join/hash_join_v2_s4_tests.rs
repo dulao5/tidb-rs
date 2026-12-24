@@ -265,7 +265,6 @@ fn build_padded_v2_exec(
     let cfg = HashJoinV2Config {
         eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
         enable_vectorized_expression: sctx.vars.enable_vectorized_expression,
-        enable_tmp_storage_on_oom: true,
         init_chunk_size: sctx.vars.init_chunk_size as usize,
         max_chunk_size: sctx.vars.max_chunk_size as usize,
         join_type,
@@ -470,63 +469,34 @@ async fn test_build_side_spill_3col_format_all_worker_prealloc_and_cleanup() {
             .spill_helper_for_test()
             .expect("spill helper initialized in Open");
 
+        let mut total_out_rows = 0usize;
         let mut out = exec::new_first_chunk(&exec);
         loop {
             exec.next(&ctx, &mut out).await.unwrap();
             if out.num_rows() == 0 {
                 break;
             }
+            total_out_rows += out.num_rows();
         }
 
-        // Before Close: spill must have triggered and written 3-col chunks to disk.
+        // S5 completes all restore rounds before returning EOF from Next: verify spill triggered
+        // during build, disk was actually used (peak > 0), all memory/disk released cleanly, and
+        // complete restored rows were emitted.
         assert!(
             helper.is_spill_triggered_for_test(),
             "{join_type:?}: expected build-side spill to trigger"
         );
-        let spilled_parts = helper.get_spilled_partitions();
         assert!(
-            !spilled_parts.is_empty(),
-            "{join_type:?}: expected at least 1 spilled partition"
+            exec.is_all_memory_cleared_for_test(),
+            "{join_type:?}: expected memory cleared between restore rounds"
         );
         assert!(
-            exec.disk_tracker_for_test().unwrap().bytes_consumed() > 0,
-            "{join_type:?}: expected non-zero disk usage before Close"
+            exec.disk_tracker_for_test().unwrap().max_consumed() > 0,
+            "{join_type:?}: expected non-zero peak disk usage from spill"
         );
-
-        // Verify ALL 4 workers pre-allocated both build and probe containers for every spilled
-        // partition, and read back 3-column build rows verifying non-empty payload & valid flags.
-        let mut total_spilled_rows = 0usize;
-        let build_types = helper.build_spill_chk_field_types().to_vec();
-        for &part_id in &spilled_parts {
-            for wid in 0..4 {
-                let (b_disk, p_disk) = helper.disk_containers_for_test(wid, part_id);
-                let b_disk = b_disk.unwrap_or_else(|| {
-                    panic!("worker {wid} part {part_id} missing pre-allocated build_rows_in_disk")
-                });
-                assert!(
-                    p_disk.is_some(),
-                    "worker {wid} part {part_id} missing pre-allocated probe_rows_in_disk"
-                );
-                let mut chk = new_empty_chunk(&build_types);
-                for ci in 0..b_disk.num_chunks() {
-                    b_disk.fill_chunk(ci, &mut chk).unwrap();
-                    assert_eq!(chk.num_cols(), 3);
-                    for r in 0..chk.num_rows() {
-                        let valid = chk.get_row(r).get_bytes(1);
-                        let row_bytes = chk.get_row(r).get_bytes(2);
-                        assert_eq!(valid, &[1u8], "all non-null int keys must be valid");
-                        assert!(
-                            row_bytes.len() > 1024,
-                            "spilled row payload should contain padded varchar"
-                        );
-                        total_spilled_rows += 1;
-                    }
-                }
-            }
-        }
         assert!(
-            total_spilled_rows > 0,
-            "{join_type:?}: expected spilled rows readable from disk"
+            total_out_rows >= 128,
+            "{join_type:?}: expected complete restored join output (>= 128 rows), got {total_out_rows}"
         );
 
         exec.close().await.unwrap();
@@ -1146,7 +1116,6 @@ async fn test_inner_and_outer_join_v2_under_apply_exec() {
         let cfg = HashJoinV2Config {
             eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
             enable_vectorized_expression: sctx.vars.enable_vectorized_expression,
-            enable_tmp_storage_on_oom: false,
             init_chunk_size: 16,
             max_chunk_size: 16,
             join_type,
@@ -1298,12 +1267,13 @@ async fn test_inner_and_outer_join_v2_under_apply_exec() {
     }
 }
 
-/// Regression test for M1: `ExecutorBuilder::build_hash_join` captures `EnableTmpStorageOnOOM`
-/// once into `HashJoinV2Config::enable_tmp_storage_on_oom`. Flipping `EnableTmpStorageOnOOM`
-/// from `OFF` to `ON` between `build_hash_join` and `Open` (or between Apply re-`Open`s) must
-/// NOT register a live `HashJoinSpillAction` on an executor built under `OFF`.
+/// Verifies Go v8.5.8 L1 semantics (`hash_join_v2.go:747`): `HashJoinV2Exec::open` reads
+/// `EnableTmpStorageOnOOM` on every `Open` / re-`Open` (including under `ApplyExec`). Flipping
+/// `EnableTmpStorageOnOOM` from `OFF` to `ON` between `build_hash_join` and `Open` registers
+/// `HashJoinSpillAction` in `Open` and still produces complete, exact join results once S5
+/// probe spill and multi-round restore are active.
 #[tokio::test]
-async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
+async fn test_open_reads_oom_spill_flag_go_l1_parity_and_correct_results() {
     use tidb_planner::PhysicalPlan as _;
     use tidb_planner::core::physical_plans::PhysicalHashJoin;
     use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
@@ -1312,7 +1282,7 @@ async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
     use crate::builder::new_executor_builder;
     use crate::testutil::TmpStorageOomOffGuard;
 
-    let (mut sctx, _sess_tracker) = make_session_with_quota(64, 1024);
+    let (mut sctx, _sess_tracker) = make_session_with_quota(64, 1024 * 1024);
     sctx.vars.use_hash_join_v2 = true;
     let ft = new_field_type(TypeLonglong);
     let expr_ctx = sctx.get_expr_ctx();
@@ -1364,7 +1334,7 @@ async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
     ]));
     hj.base_join.sp.base.children = vec![l_plan, r_plan];
 
-    // 1. Build under EnableTmpStorageOnOOM = OFF -> routes to HashJoinV2Exec with flag captured false.
+    // 1. Build under EnableTmpStorageOnOOM = OFF -> routes directly to HashJoinV2Exec.
     let mut exec = {
         let _off = TmpStorageOomOffGuard::acquire().await;
         let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
@@ -1372,31 +1342,23 @@ async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
     };
     assert_eq!(exec.go_type_name(), "*join.HashJoinV2Exec");
 
-    // 2. Flip global EnableTmpStorageOnOOM = ON before Open (simulating concurrent SET GLOBAL).
+    // 2. Flip global EnableTmpStorageOnOOM = ON before Open -> Open reads it (Go L1 parity),
+    //    registers HashJoinSpillAction, and produces exact results across Open + re-Open.
     let _on = SpillGlobalsFixture::acquire().await;
     assert!(
         EnableTmpStorageOnOOM.load(Ordering::SeqCst),
         "global EnableTmpStorageOnOOM must be ON before Open"
     );
 
-    // 3. Open (and re-Open, as under ApplyExec): must NOT register HashJoinSpillAction.
     let ctx = make_exec_ctx(&sctx);
-    for round in 0..2 {
-        exec.open(&ctx).await.unwrap();
-        let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.as_ref().unwrap();
-        let err = stmt_tracker.consume(2048).unwrap_err();
-        assert_eq!(
-            err.code(),
-            8175,
-            "round {round}: executor built under OFF must escalate to 8175 (no spill action registered) even after global flip to ON: {err}"
-        );
-        let _ = stmt_tracker.consume(-2048);
-        exec.close().await.unwrap();
-    }
-
-    // 4. Also verify direct HashJoinV2Exec::has_spill_action_for_test() stays false when built
-    //    with enable_tmp_storage_on_oom = false while global EnableTmpStorageOnOOM is ON.
     let mut b2 = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+    let make_int_chunks = |vals: &[i64]| -> Vec<Chunk> {
+        let mut c = new_chunk_with_capacity(std::slice::from_ref(&ft), vals.len().max(1));
+        for &v in vals {
+            c.append_int64(0, v);
+        }
+        vec![c]
+    };
     let l_mock = Box::new(MockBatchExec::new(
         &sctx,
         new_schema(vec![Arc::new(Column {
@@ -1405,7 +1367,7 @@ async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
             ret_type: Arc::new(ft.clone()),
             ..Column::default()
         })]),
-        Vec::new(),
+        make_int_chunks(&[1, 2, 3, 4, 5]),
         None,
     ));
     let r_mock = Box::new(MockBatchExec::new(
@@ -1413,19 +1375,36 @@ async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
         new_schema(vec![Arc::new(Column {
             unique_id: 2,
             index: 0,
-            ret_type: Arc::new(ft),
+            ret_type: Arc::new(ft.clone()),
             ..Column::default()
         })]),
-        Vec::new(),
+        make_int_chunks(&[2, 4, 6]),
         None,
     ));
     let mut v2_direct = b2
-        .build_hash_join_v2_from_child_execs(&mut sctx, &hj, l_mock, r_mock, false)
+        .build_hash_join_v2_from_child_execs(&mut sctx, &hj, l_mock, r_mock)
         .unwrap();
-    v2_direct.open(&ctx).await.unwrap();
-    assert!(
-        !v2_direct.has_spill_action_for_test(),
-        "HashJoinV2Exec built with enable_tmp_storage_on_oom=false must not register spill_action even when global flag is ON"
-    );
-    v2_direct.close().await.unwrap();
+    for _round in 0..2 {
+        v2_direct.open(&ctx).await.unwrap();
+        assert!(
+            v2_direct.has_spill_action_for_test(),
+            "HashJoinV2Exec::open must read EnableTmpStorageOnOOM directly (Go hash_join_v2.go:747)"
+        );
+        let mut out = exec::new_first_chunk(&v2_direct);
+        let mut got = Vec::new();
+        loop {
+            v2_direct.next(&ctx, &mut out).await.unwrap();
+            if out.num_rows() == 0 {
+                break;
+            }
+            for r in 0..out.num_rows() {
+                got.push((out.get_row(r).get_int64(0), out.get_row(r).get_int64(1)));
+            }
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![(2, 2), (4, 4)]);
+        v2_direct.close().await.unwrap();
+    }
+    exec.open(&ctx).await.unwrap();
+    exec.close().await.unwrap();
 }

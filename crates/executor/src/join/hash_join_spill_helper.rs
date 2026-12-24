@@ -112,6 +112,8 @@ struct SpillDiskState {
     spill_triggered_in_building_stage_for_test: bool,
     spill_triggered_before_building_hash_table_for_test: bool,
     all_partitions_spilled_for_test: bool,
+    spill_round_for_test: usize,
+    skip_probe_in_restore_for_test: bool,
 }
 
 /// Coordinates Hash Join v2 build-side (S4) and probe-side/restore (S5) spilling.
@@ -188,6 +190,8 @@ pub fn new_hash_join_spill_helper(
             spill_triggered_in_building_stage_for_test: false,
             spill_triggered_before_building_hash_table_for_test: false,
             all_partitions_spilled_for_test: false,
+            spill_round_for_test: 0,
+            skip_probe_in_restore_for_test: false,
         }),
     })
 }
@@ -580,12 +584,15 @@ impl HashJoinSpillHelper {
                 build_disk
                     .get_disk_tracker()
                     .attach_to(&self.disk_tracker)?;
-                d.build_rows_in_disk[worker_id][part_id] = Some(Arc::clone(&build_disk));
 
                 let probe_disk = Arc::new(self.new_disk_container(&self.probe_spill_field_types));
-                probe_disk
-                    .get_disk_tracker()
-                    .attach_to(&self.disk_tracker)?;
+                if let Err(err) = probe_disk.get_disk_tracker().attach_to(&self.disk_tracker) {
+                    build_disk.close();
+                    let _ = Tracker::zero_and_detach_keeping_max(build_disk.get_disk_tracker());
+                    return Err(err);
+                }
+
+                d.build_rows_in_disk[worker_id][part_id] = Some(Arc::clone(&build_disk));
                 d.probe_rows_in_disk[worker_id][part_id] = Some(probe_disk);
             }
             let build_disk = Arc::clone(
@@ -951,44 +958,232 @@ impl HashJoinSpillHelper {
             .await
     }
 
+    /// Resets per-round spill tracking and returns any remaining unmoved disk containers so async
+    /// callers can close them off-thread on `BlockingPool` (`NoSteal` safe).
+    // glue: non-blocking core of reset() returning leftover containers for BlockingPool close
+    fn reset_take_leftovers(&self) -> (DiskContainerGrid, DiskContainerGrid) {
+        let mut d = self.disk.lock();
+        let mut lb = Vec::new();
+        for row in &mut d.build_rows_in_disk {
+            let mut r = Vec::new();
+            for slot in row.iter_mut() {
+                if let Some(io) = slot.take() {
+                    r.push(Some(io));
+                }
+            }
+            if !r.is_empty() {
+                lb.push(r);
+            }
+        }
+        let mut lp = Vec::new();
+        for row in &mut d.probe_rows_in_disk {
+            let mut r = Vec::new();
+            for slot in row.iter_mut() {
+                if let Some(io) = slot.take() {
+                    r.push(Some(io));
+                }
+            }
+            if !r.is_empty() {
+                lp.push(r);
+            }
+        }
+        d.spilled_partitions.fill(false);
+        d.spill_triggered = false;
+        (lb, lp)
+    }
+
     /// Resets per-round spill tracking before entering a restore round (Go `hashJoinSpillHelper.reset`).
     /// Any remaining disk containers not already moved into `RestoreStack` are closed and their
     /// child disk trackers detached while preserving peak disk usage.
     // go: hashJoinSpillHelper.reset L1
     pub fn reset(&self) {
-        let (leftover_build, leftover_probe) = {
-            let mut d = self.disk.lock();
-            let mut lb = Vec::new();
-            for row in &mut d.build_rows_in_disk {
-                let mut r = Vec::new();
-                for slot in row.iter_mut() {
-                    if let Some(io) = slot.take() {
-                        r.push(Some(io));
-                    }
-                }
-                if !r.is_empty() {
-                    lb.push(r);
-                }
-            }
-            let mut lp = Vec::new();
-            for row in &mut d.probe_rows_in_disk {
-                let mut r = Vec::new();
-                for slot in row.iter_mut() {
-                    if let Some(io) = slot.take() {
-                        r.push(Some(io));
-                    }
-                }
-                if !r.is_empty() {
-                    lp.push(r);
-                }
-            }
-            d.spilled_partitions.fill(false);
-            d.spill_triggered = false;
-            (lb, lp)
-        };
+        let (leftover_build, leftover_probe) = self.reset_take_leftovers();
         if !leftover_build.is_empty() || !leftover_probe.is_empty() {
             close_disk_containers(leftover_build, leftover_probe, Vec::new());
         }
+    }
+
+    /// Appends one staged probe-side spill chunk to `probe_rows_in_disk[worker_id][part_id]`
+    /// (Go `hashJoinSpillHelper.spillProbeChk`).
+    // go: hashJoinSpillHelper.spillProbeChk L1
+    pub fn spill_probe_chk(
+        &self,
+        worker_id: usize,
+        part_id: usize,
+        chk: &Chunk,
+    ) -> Result<(), Error> {
+        let disk = {
+            let d = self.disk.lock();
+            d.probe_rows_in_disk
+                .get(worker_id)
+                .and_then(|row| row.get(part_id))
+                .and_then(|slot| slot.as_ref())
+                .cloned()
+        };
+        let Some(io) = disk else {
+            return Err(Error::plain(format!(
+                "internal error: probe spill container missing for worker {worker_id} partition {part_id}"
+            )));
+        };
+        io.add(chk)
+    }
+
+    /// Offloads [`Self::spill_probe_chk`] onto `BlockingPool` (`BlockingKind::Spill`), returning
+    /// the reset chunk for buffer reuse so Tokio workers never block on disk I/O (`NoSteal` safe).
+    // glue: async BlockingPool wrapper around spill_probe_chk
+    pub(crate) async fn spill_probe_chk_async(
+        self: &Arc<Self>,
+        ctx: &ExecCtx,
+        worker_id: usize,
+        part_id: usize,
+        mut chk: Chunk,
+        final_detach: Option<Arc<FinalDetach>>,
+    ) -> Result<Chunk, Error> {
+        let helper = Arc::clone(self);
+        spawn_spill_blocking(ctx, move || {
+            let _detach = final_detach;
+            helper.spill_probe_chk(worker_id, part_id, &chk)?;
+            chk.reset();
+            Ok(chk)
+        })
+        .await?
+    }
+
+    /// Pushes all partitions spilled in `last_round` onto the LIFO restore stack and resets
+    /// per-round tracking, returning any leftover/unpaired disk containers for closing.
+    // glue: non-blocking core of prepare_for_restoring
+    fn prepare_for_restoring_take_leftovers(
+        &self,
+        last_round: usize,
+        max_spill_round: usize,
+    ) -> Result<(DiskContainerGrid, DiskContainerGrid), Error> {
+        let mut unpaired_build: Vec<Option<Arc<DataInDiskByChunks>>> = Vec::new();
+        let mut unpaired_probe: Vec<Option<Arc<DataInDiskByChunks>>> = Vec::new();
+        {
+            let mut d = self.disk.lock();
+            d.spill_round_for_test = d.spill_round_for_test.max(last_round);
+            // Match Go pkg/executor/join/hash_join_spill_helper.go:510-516: check
+            // `last_round + 1 > max_spill_round` unconditionally before checking whether
+            // `build_rows_in_disk` was populated in this round.
+            if last_round + 1 > max_spill_round {
+                return Err(Error::plain(exceedMaxSpillRoundErrInfo));
+            }
+            if d.build_rows_in_disk.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+
+            let part_num = self.partition_number;
+            let concurrency = self.concurrency;
+            for part_id in 0..part_num {
+                if !d.spilled_partitions[part_id] {
+                    continue;
+                }
+                let mut build_in_disks = Vec::with_capacity(concurrency);
+                let mut probe_in_disks = Vec::with_capacity(concurrency);
+                for worker_id in 0..concurrency {
+                    let b_opt = d
+                        .build_rows_in_disk
+                        .get_mut(worker_id)
+                        .and_then(|row| row.get_mut(part_id))
+                        .and_then(Option::take);
+                    let p_opt = d
+                        .probe_rows_in_disk
+                        .get_mut(worker_id)
+                        .and_then(|row| row.get_mut(part_id))
+                        .and_then(Option::take);
+                    match (b_opt, p_opt) {
+                        (Some(b), Some(p)) => {
+                            build_in_disks.push(b);
+                            probe_in_disks.push(p);
+                        }
+                        (Some(b), None) => unpaired_build.push(Some(b)),
+                        (None, Some(p)) => unpaired_probe.push(Some(p)),
+                        (None, None) => {}
+                    }
+                }
+                if build_in_disks.is_empty() {
+                    continue;
+                }
+                d.stack.push(RestorePartition {
+                    build_side_chunks: build_in_disks,
+                    probe_side_chunks: probe_in_disks,
+                    round: last_round + 1,
+                });
+            }
+        }
+        // Reset per-round flags so a restore round can trigger a fresh re-spill cleanly.
+        let (mut lb, mut lp) = self.reset_take_leftovers();
+        if !unpaired_build.is_empty() {
+            lb.push(unpaired_build);
+        }
+        if !unpaired_probe.is_empty() {
+            lp.push(unpaired_probe);
+        }
+        Ok((lb, lp))
+    }
+
+    /// Pushes all partitions spilled in `last_round` onto the LIFO restore stack and resets
+    /// per-round tracking for the next restore round (Go `hashJoinSpillHelper.prepareForRestoring`).
+    // go: hashJoinSpillHelper.prepareForRestoring L2 (triggerIntest not ported)
+    pub fn prepare_for_restoring(
+        &self,
+        last_round: usize,
+        max_spill_round: usize,
+    ) -> Result<(), Error> {
+        let (lb, lp) = self.prepare_for_restoring_take_leftovers(last_round, max_spill_round)?;
+        if !lb.is_empty() || !lp.is_empty() {
+            close_disk_containers(lb, lp, Vec::new());
+        }
+        Ok(())
+    }
+
+    /// Async `NoSteal`-safe wrapper around [`Self::prepare_for_restoring`] that offloads any
+    /// leftover container cleanup to `BlockingPool` (`BlockingKind::Spill`).
+    // glue: async BlockingPool leftover cleanup wrapper for start_build_and_probe
+    pub(crate) async fn prepare_for_restoring_async(
+        self: &Arc<Self>,
+        ctx: &ExecCtx,
+        last_round: usize,
+        max_spill_round: usize,
+        final_detach: Option<Arc<FinalDetach>>,
+    ) -> Result<(), Error> {
+        let (lb, lp) = self.prepare_for_restoring_take_leftovers(last_round, max_spill_round)?;
+        if (!lb.is_empty() || !lp.is_empty())
+            && let Err(err) = spawn_spill_blocking(ctx, move || {
+                let _detach = final_detach;
+                close_disk_containers(lb, lp, Vec::new());
+            })
+            .await
+        {
+            tidb_base::log_warn!(
+                "failed to close leftover hash join spill disk containers",
+                "error" => &err
+            );
+        }
+        Ok(())
+    }
+
+    /// Pops the next spilled partition to restore from the LIFO stack, if any.
+    // glue: thread-safe pop from RestoreStack
+    pub fn pop_restore_partition(&self) -> Option<RestorePartition> {
+        self.disk.lock().stack.pop()
+    }
+
+    /// Records that probing was skipped during a restore round because all partitions re-spilled.
+    pub fn mark_skip_probe_in_restore_for_test(&self) {
+        self.disk.lock().skip_probe_in_restore_for_test = true;
+    }
+
+    /// Test helper: returns whether a re-spill (restore round > 1) occurred.
+    #[cfg(test)]
+    pub fn is_respill_triggered_for_test(&self) -> bool {
+        self.disk.lock().spill_round_for_test > 1
+    }
+
+    /// Test helper: returns whether probe was skipped during a restore round due to all partitions spilling.
+    #[cfg(test)]
+    pub fn is_probe_skipped_in_restore_for_test(&self) -> bool {
+        self.disk.lock().skip_probe_in_restore_for_test
     }
 
     /// Test helper: finishes a manually entered `InSpilling` state via `InSpillingGuard`
@@ -1061,6 +1256,42 @@ impl HashJoinSpillHelper {
             .and_then(|o| o.as_ref())
             .cloned();
         (b, p)
+    }
+}
+
+/// Closes a flat list of restored build/probe disk containers and detaches their disk trackers
+/// while preserving peak disk usage (`HashJoinV2Exec::release_disk`).
+// glue: shared helper for releasing active restored partition containers
+pub(crate) fn close_restored_disk_containers(
+    build_disks: Vec<Arc<DataInDiskByChunks>>,
+    probe_disks: Vec<Arc<DataInDiskByChunks>>,
+) {
+    for io in build_disks.into_iter().chain(probe_disks) {
+        io.close();
+        let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
+    }
+}
+
+/// Non-blocking teardown for active restored disk containers on early `Drop` (`NoSteal` safe).
+// glue: N3 §3.5 non-blocking Drop teardown for restored partition containers
+pub(crate) fn mark_closed_restored_disk_containers(
+    build_disks: Vec<Arc<DataInDiskByChunks>>,
+    probe_disks: Vec<Arc<DataInDiskByChunks>>,
+    final_detach: Option<Arc<FinalDetach>>,
+) {
+    if build_disks.is_empty() && probe_disks.is_empty() {
+        return;
+    }
+    for io in build_disks.iter().chain(probe_disks.iter()) {
+        io.mark_closed();
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _detach = final_detach;
+            close_restored_disk_containers(build_disks, probe_disks);
+        });
+    } else {
+        close_restored_disk_containers(build_disks, probe_disks);
     }
 }
 
