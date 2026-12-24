@@ -470,7 +470,8 @@ fn extract_outer_apply_correlated_cols_filters_inner_apply_scope() {
     sel.conditions = vec![
         Expr::CorrelatedColumn(CorrelatedColumn::new((*outer_col).clone())).into_ref(),
         Expr::CorrelatedColumn(CorrelatedColumn::new((*inner_outer_col).clone())).into_ref(),
-    ];
+    ]
+    .into();
     sel.set_children(vec![Arc::new(dual_leaf)]);
 
     let hj = PhysicalHashJoin::default().init(&ctx, None, 0, vec![]);

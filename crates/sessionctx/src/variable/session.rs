@@ -346,6 +346,10 @@ pub struct SessionState {
     pub prepared_stmts: HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>,
     /// PreparedStmtNameToID maps a prepared statement name to its ID.
     pub prepared_stmt_name_to_id: HashMap<String, u32>,
+    /// Transient prepared-statement encoding result populated by
+    /// `TiDBContext::encode_session_states` before executing `SHOW SESSION_STATES` (`D03.1`).
+    pub server_encoded_prepared_stmts:
+        Option<Result<HashMap<u32, crate::sessionstates::PreparedStmtInfo>, tidb_base::Error>>,
     /// PlanID is the unique id of logical and physical plan.
     pub plan_id: super::session_state::AtomicI32Field,
     /// PlanColumnID is the unique id for column when building plan.
@@ -428,6 +432,7 @@ impl Default for SessionState {
             ),
             prepared_stmts: HashMap::new(),
             prepared_stmt_name_to_id: HashMap::new(),
+            server_encoded_prepared_stmts: None,
             plan_id: Default::default(),
             plan_column_id: Default::default(),
             map_scalar_sub_q: Vec::new(),

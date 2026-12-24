@@ -98,11 +98,26 @@ fn inner_plans(p: &dyn PhysicalPlan) -> Vec<&crate::PhysicalPlanRef> {
     }
 }
 
+/// Freezes immutable execution metadata (`sealed_ret_field_types`, and `ChunkDecoderMeta` on
+/// point-get plans) across every node of a finalized physical plan without flipping `is_sealed()`
+/// (`rs-native-opt`).
+// glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+pub fn seal_exec_meta_tree(p: &dyn PhysicalPlan) {
+    p.seal_exec_meta();
+    for c in p.children() {
+        seal_exec_meta_tree(c.as_ref());
+    }
+    for inner in inner_plans(p) {
+        seal_exec_meta_tree(inner.as_ref());
+    }
+}
+
 /// Seals every node of the plan (A3 spec §3.6): the children, the probe parents and the
 /// reader's pushed-down plan(s).
 // glue: A3 spec §3.6
 pub fn seal_plan(p: &dyn PhysicalPlan) {
-    p.base_physical().seal();
+    p.seal_exec_meta();
+    p.seal_node();
     for c in p.children() {
         seal_plan(c.as_ref());
     }
@@ -192,6 +207,32 @@ impl HeapSizer {
             && self.first(stats)
         {
             self.bytes += std::mem::size_of_val(stats.as_ref()) as i64 + ARC_HEADER;
+        }
+        if let Some(meta) = base.sealed_node_meta()
+            && self.first(meta)
+        {
+            self.bytes += size_of::<crate::physicalop::base_physical_plan::SealedNodeMeta>() as i64
+                + ARC_HEADER;
+        }
+        if let Some(fts) = base.sealed_ret_field_types()
+            && self.first(fts)
+        {
+            self.bytes += (fts.len() * size_of::<Arc<FieldType>>()) as i64 + ARC_HEADER;
+            for ft in fts.iter() {
+                self.field_type(ft);
+            }
+        }
+        if let Some(dec) = base.sealed_row_decoder_meta()
+            && self.first(dec)
+        {
+            self.bytes += size_of::<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>() as i64
+                + ARC_HEADER
+                + (dec.columns.len() * size_of::<tidb_tablecodec::rowcodec::decoder::ColInfo>())
+                    as i64
+                + (dec.handle_col_ids.len() * size_of::<i64>()) as i64;
+            for col in dec.columns.iter() {
+                self.field_type(&col.ft);
+            }
         }
         let any = p.as_any();
         match p.kind() {
@@ -968,4 +1009,135 @@ pub fn plan_structure_hash(p: &dyn PhysicalPlan) -> u64 {
         }
     }
     h.finish()
+}
+
+#[cfg(test)]
+mod seal_exec_meta_tests {
+    use std::sync::Arc;
+
+    use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeVarchar};
+    use tidb_expression::{Column, new_schema};
+    use tidb_model::{ColumnInfo, TableInfo};
+    use tidb_types::field_type::new_field_type;
+
+    use crate::PhysicalPlan;
+    use crate::core::physical_plans::{PhysicalProjection, PhysicalTableReader, PhysicalTableScan};
+    use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
+
+    use super::{seal_exec_meta_tree, seal_plan};
+
+    fn make_wide_schema(ncols: usize) -> tidb_expression::Schema {
+        let mut pk_ft = new_field_type(TypeLonglong);
+        pk_ft.add_flag(PriKeyFlag);
+        let mut cols = Vec::with_capacity(ncols);
+        for i in 0..ncols {
+            let ft = if i == 0 {
+                pk_ft.clone()
+            } else {
+                new_field_type(TypeVarchar)
+            };
+            cols.push(Arc::new(Column {
+                id: (i + 1) as i64,
+                unique_id: (i + 1) as i64,
+                index: i as isize,
+                ret_type: Arc::new(ft),
+                ..Column::default()
+            }));
+        }
+        new_schema(cols)
+    }
+
+    fn make_wide_table(ncols: usize) -> Arc<TableInfo> {
+        let mut cols = Vec::with_capacity(ncols);
+        for i in 0..ncols {
+            cols.push(Arc::new(ColumnInfo {
+                id: (i + 1) as i64,
+                offset: i as isize,
+                ..ColumnInfo::default()
+            }));
+        }
+        Arc::new(TableInfo {
+            id: 42,
+            pk_is_handle: true,
+            columns: Some(cols),
+            ..TableInfo::default()
+        })
+    }
+
+    #[test]
+    fn seal_exec_meta_tree_populates_ret_field_types_and_decoder_meta_and_preserves_across_clone() {
+        let schema = make_wide_schema(16);
+        let tbl = make_wide_table(16);
+
+        // 1. PointGetPlan: seal_exec_meta_tree populates both OnceLocks without flipping is_sealed.
+        let pg = PointGetPlan {
+            schema: schema.clone(),
+            tbl_info: Arc::clone(&tbl),
+            ..PointGetPlan::default()
+        };
+        assert!(!pg.base.is_sealed());
+        assert!(pg.sealed_ret_field_types().is_none());
+        assert!(pg.sealed_row_decoder_meta().is_none());
+
+        seal_exec_meta_tree(&pg);
+        assert!(!pg.base.is_sealed());
+        let pg_ret = pg.sealed_ret_field_types().expect("ret_field_types sealed");
+        let pg_meta = pg.sealed_row_decoder_meta().expect("decoder_meta sealed");
+        assert_eq!(pg_ret.len(), 16);
+        assert_eq!(pg_meta.columns.len(), 16);
+        assert_eq!(&*pg_meta.handle_col_ids, &[1]);
+        for (ft, col) in pg_ret.iter().zip(&schema.columns) {
+            assert!(Arc::ptr_eq(ft, &col.ret_type));
+        }
+        for (ci, col) in pg_meta.columns.iter().zip(&schema.columns) {
+            assert_eq!(ci.id, col.id);
+            assert!(Arc::ptr_eq(&ci.ft, &col.ret_type));
+        }
+
+        // Cloning preserves both frozen Arcs in O(1) (same Arc pointer).
+        let pg_clone = pg.clone();
+        assert!(Arc::ptr_eq(
+            pg_ret,
+            pg_clone.sealed_ret_field_types().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            pg_meta,
+            pg_clone.sealed_row_decoder_meta().unwrap()
+        ));
+
+        // 2. BatchPointGetPlan: seal_plan flips is_sealed and populates both OnceLocks.
+        let bpg = BatchPointGetPlan {
+            schema: schema.clone(),
+            tbl_info: Arc::clone(&tbl),
+            ..BatchPointGetPlan::default()
+        };
+        seal_plan(&bpg);
+        assert!(bpg.base.is_sealed());
+        assert_eq!(bpg.sealed_ret_field_types().unwrap().len(), 16);
+        assert_eq!(bpg.sealed_row_decoder_meta().unwrap().columns.len(), 16);
+        assert_eq!(
+            &*bpg.sealed_row_decoder_meta().unwrap().handle_col_ids,
+            &[1]
+        );
+
+        // 3. Projection -> TableReader -> inner TableScan: walks children and inner_plans.
+        let mut scan = PhysicalTableScan::default();
+        scan.set_schema(schema.clone());
+        let scan_ref: crate::PhysicalPlanRef = Arc::new(scan);
+
+        let mut reader = PhysicalTableReader::default();
+        reader.set_schema(schema.clone());
+        reader.table_plan = Some(Arc::clone(&scan_ref));
+        reader.table_plans = vec![Arc::clone(&scan_ref)];
+        let reader_ref: crate::PhysicalPlanRef = Arc::new(reader);
+
+        let mut proj = PhysicalProjection::default();
+        proj.set_schema(schema);
+        proj.set_children(vec![Arc::clone(&reader_ref)]);
+
+        seal_exec_meta_tree(&proj);
+        assert_eq!(proj.sealed_ret_field_types().unwrap().len(), 16);
+        assert_eq!(reader_ref.sealed_ret_field_types().unwrap().len(), 16);
+        assert_eq!(scan_ref.sealed_ret_field_types().unwrap().len(), 16);
+    }
 }

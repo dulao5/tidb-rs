@@ -1969,7 +1969,7 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
         let tr_ref: PhysicalPlanRef = Arc::new(tr);
 
         let mut sel = PhysicalSelection {
-            conditions: vec![Arc::clone(&cond)],
+            conditions: vec![Arc::clone(&cond)].into(),
             ..PhysicalSelection::default()
         };
         sel.base.set_children(vec![tr_ref]);

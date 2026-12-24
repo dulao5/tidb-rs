@@ -724,14 +724,15 @@ impl ExecStmt {
     /// RebuildPlan rebuilds current execute statement plan.
     /// It returns the current information schema version that 'a' is using.
     ///
-    /// Needs the preprocessor and `planner.Optimize` (VS1-10).
-    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:D09.0)
+    /// Unique Go caller is `Session.retry` (`pkg/session/session.go:1097`, optimistic write-conflict
+    /// transaction retry), which is unreachable on a read-only node (out of scope `X`).
+    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:X)
     pub fn rebuild_plan(&mut self) -> Result<i64, Error> {
-        // glue: stub, blocked-by:D09.0 (preprocess and optimize, VS1-10)
-        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:D09.0
+        // glue: stub, blocked-by:X (Session.retry optimistic write-conflict retry only, pkg/session/session.go:1097)
+        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:X
         Err(blocked(
-            "D09.0",
-            "rebuilding the plan of a retried statement",
+            "X",
+            "rebuilding the plan of a retried write transaction (Session.retry)",
         ))
     }
 
@@ -1356,6 +1357,23 @@ impl ExecStmt {
         ));
     }
 
+    /// Returns raw SQL and plan digest bytes for Top SQL observation (Go `ExecStmt.getSQLPlanDigest`).
+    // go: ExecStmt.getSQLPlanDigest L1
+    pub(crate) fn get_sql_plan_digest(&self, sctx: &dyn SessionContext) -> (Vec<u8>, Vec<u8>) {
+        let sc = sctx.get_session_vars().stmt_ctx();
+        let (_, sql_digest) = sc.sql_digest();
+        let sql_bytes = if sql_digest.string().is_empty() {
+            Vec::new()
+        } else {
+            sql_digest.bytes().to_vec()
+        };
+        let (_, plan_digest) = sc.get_plan_digest();
+        let plan_bytes = plan_digest
+            .filter(|d| !d.string().is_empty())
+            .map_or_else(Vec::new, |d| d.bytes().to_vec());
+        (sql_bytes, plan_bytes)
+    }
+
     /// Observes statement completion for Top SQL (Go `observeStmtFinishedForTopSQL`).
     // go: ExecStmt.observeStmtFinishedForTopSQL L2 (honors N9 D3 per-statement sampling snapshot)
     fn observe_stmt_finished_for_top_sql(&self, sctx: &dyn SessionContext) {
@@ -1365,23 +1383,13 @@ impl ExecStmt {
         let Some(stats) = sctx.get_stmt_stats() else {
             return;
         };
+        let (sql_bytes, plan_bytes) = self.get_sql_plan_digest(sctx);
         let vars = sctx.get_session_vars();
-        let sc = vars.stmt_ctx();
-        let (_, sql_digest) = sc.sql_digest();
-        let sql_bytes = if sql_digest.string().is_empty() {
-            &[][..]
-        } else {
-            sql_digest.bytes()
-        };
-        let (_, plan_digest) = sc.get_plan_digest();
-        let plan_bytes = plan_digest
-            .filter(|d| !d.string().is_empty())
-            .map_or(&[][..], |d| d.bytes());
         let exec_duration_ns = vars.get_total_cost_duration();
         let out_bytes = vars.out_packet_bytes.load(Ordering::Relaxed);
         stats.on_execution_finished_ns_weighted(
-            sql_bytes,
-            plan_bytes,
+            &sql_bytes,
+            &plan_bytes,
             exec_duration_ns,
             out_bytes,
             self.topsql_sample_weight,

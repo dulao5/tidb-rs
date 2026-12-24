@@ -1164,7 +1164,25 @@ impl NewStack for NewSession {
     }
 
     fn close(&mut self, stmt_id: u32) {
-        let _ = self.ctx.session_mut().drop_prepared_stmt(stmt_id);
+        let se = self.ctx.session_mut();
+        if se.vars().in_txn() || se.vars().state.txn_ctx.could_retry {
+            let _ = se.drop_prepared_stmt(stmt_id);
+        } else {
+            if se.vars().enable_prepared_plan_cache
+                && let Some(ptr) = se.vars().state.prepared_stmts.get(&stmt_id).cloned()
+                && let Ok(plan_cache_stmt) = ptr
+                    .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+                && let Ok((cache_key, ..)) =
+                    tidb_planner::core::plan_cache_utils::session_plan_cache_key(
+                        &plan_cache_stmt.lock(),
+                    )
+                && !se.vars().ignore_prepared_cache_close_stmt
+                && let Some(cache) = se.get_session_plan_cache()
+            {
+                cache.delete(&cache_key);
+            }
+            se.vars_mut().remove_prepared_stmt(stmt_id);
+        }
     }
 }
 
