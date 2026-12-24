@@ -141,11 +141,18 @@ impl Context {
         next
     }
 
-    /// `tracing.ContextWithTraceInfo(ctx, info)` (`M-GOCTX`, `#1454`).
-    // glue: Go tracing.ContextWithTraceInfo for TiKV SourceStmt propagation into tidb-kv (M-GOCTX)
+    /// ContextWithTraceInfo creates a new `model.TraceInfo` for context
+    ///
+    /// Go `tracing.ContextWithTraceInfo(ctx, info)` (mapping rule M-GOCTX: the context value is
+    /// this field). A nil `info` returns the context unchanged, as in Go: it does not clear the
+    /// trace info a parent context carries.
+    // go: pkg/util/tracing/util.go ContextWithTraceInfo L1 [M-GOCTX]
     pub fn with_trace_info(&self, info: Option<TraceInfo>) -> Context {
+        let Some(info) = info else {
+            return self.clone();
+        };
         let mut next = self.clone();
-        next.trace_info = info;
+        next.trace_info = Some(info);
         next
     }
 
@@ -191,8 +198,10 @@ impl Context {
         self.trace_span.as_ref()
     }
 
-    /// `tracing.TraceInfoFromContext(ctx)` (`M-GOCTX`, `#1454`).
-    // glue: Go tracing.TraceInfoFromContext reader (M-GOCTX)
+    /// TraceInfoFromContext returns the `model.TraceInfo` in context
+    ///
+    /// Go `tracing.TraceInfoFromContext(ctx)` (mapping rule M-GOCTX).
+    // go: pkg/util/tracing/util.go TraceInfoFromContext L1 [M-GOCTX]
     pub fn trace_info(&self) -> Option<&TraceInfo> {
         self.trace_info.as_ref()
     }
@@ -206,4 +215,58 @@ pub fn with_internal_source_type(ctx: &Context, source: &str) -> Context {
         request_source_type: source.to_owned(),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    /// Go `pkg/util/tracing/util_test.go` `TestTraceInfoFromContext`: the context value `"val1"`
+    /// is the request source and the cancellation is the kill handle (mapping rule M-GOCTX).
+    #[test]
+    fn trace_info_from_context() {
+        let ctx = Context::background();
+        // get info from a non-tracing context
+        assert_eq!(ctx.trace_info(), None);
+        // ContextWithTraceInfo with a nil info will return the original context
+        assert_eq!(ctx.with_trace_info(None).trace_info(), None);
+        // create a context with trace info
+        let signal = Arc::new(AtomicU32::new(0));
+        let ctx = ctx
+            .with_request_source(RequestSource {
+                request_source_type: "a".to_owned(),
+                ..Default::default()
+            })
+            .with_kill_cancel(KillCancel::new(Arc::clone(&signal)));
+        let ctx = ctx.with_trace_info(Some(TraceInfo {
+            connection_id: 12345,
+            session_alias: "alias1".to_owned(),
+        }));
+        // new context should have the same value as the original one
+        let info = ctx.trace_info().expect("trace info");
+        assert_eq!(info.connection_id, 12345);
+        assert_eq!(info.session_alias, "alias1");
+        assert_eq!(
+            ctx.request_source().map(|s| s.request_source_type.as_str()),
+            Some("a")
+        );
+        let kill = ctx.kill_cancel().expect("kill handle");
+        assert!(!kill.is_killed());
+        signal.store(1, Ordering::SeqCst);
+        assert!(kill.is_killed());
+    }
+
+    /// A nil info does not clear the trace info that the parent context carries (Go returns the
+    /// parent context itself).
+    #[test]
+    fn context_with_nil_trace_info_keeps_the_parent_info() {
+        let info = TraceInfo {
+            connection_id: 7,
+            session_alias: "s".to_owned(),
+        };
+        let ctx = Context::background().with_trace_info(Some(info.clone()));
+        assert_eq!(ctx.with_trace_info(None).trace_info(), Some(&info));
+    }
 }
