@@ -1046,7 +1046,7 @@ impl SessionVars {
 /// `tidb_enable_top_sql` is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal`
 /// hook for it: `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer`
 /// (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 40] = [
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 39] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1076,7 +1076,6 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 40] = [
     "tidb_stats_load_pseudo_timeout",
     "tidb_stats_load_sync_wait",
     "tidb_mem_quota_binding_cache",
-    "tidb_load_binding_timeout",
     "tidb_schema_version_cache_limit",
     "tidb_max_delta_schema_count",
     "max_user_connections",

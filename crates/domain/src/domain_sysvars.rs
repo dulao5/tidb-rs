@@ -500,14 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn sync_readonly_globals_updates_schema_version_cache_stats_quota_binding_timeout_and_alarms() {
+    fn sync_readonly_globals_updates_schema_version_cache_stats_quota_and_alarms() {
         let _hook_guard = super::DOMAIN_SYSVAR_HOOK_LOCK.lock();
         type ResizeHook = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
         type StatsCapHook = std::sync::Arc<dyn Fn(i64) + Send + Sync>;
         struct Restore {
             ver_limit: i64,
             stats_quota: i64,
-            binding_timeout: u64,
             alarm_ratio: f64,
             alarm_keep: i64,
             resize_hook: Option<ResizeHook>,
@@ -517,7 +516,6 @@ mod tests {
             fn drop(&mut self) {
                 tidb_vars::SchemaVersionCacheLimit.store(self.ver_limit, Ordering::SeqCst);
                 tidb_vars::StatsCacheMemQuota.store(self.stats_quota, Ordering::SeqCst);
-                tidb_vars::LoadBindingTimeout.store(self.binding_timeout, Ordering::SeqCst);
                 tidb_vars::MemoryUsageAlarmRatio.store(self.alarm_ratio);
                 tidb_vars::MemoryUsageAlarmKeepRecordNum.store(self.alarm_keep, Ordering::SeqCst);
                 *hook_state::ResizeSchemaVersionCache.write() = self.resize_hook.take();
@@ -527,7 +525,6 @@ mod tests {
         let _restore = Restore {
             ver_limit: tidb_vars::SchemaVersionCacheLimit.load(Ordering::SeqCst),
             stats_quota: tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst),
-            binding_timeout: tidb_vars::LoadBindingTimeout.load(Ordering::SeqCst),
             alarm_ratio: tidb_vars::MemoryUsageAlarmRatio.load(),
             alarm_keep: tidb_vars::MemoryUsageAlarmKeepRecordNum.load(Ordering::SeqCst),
             resize_hook: hook_state::ResizeSchemaVersionCache.read().clone(),
@@ -540,7 +537,6 @@ mod tests {
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
             "tidb_schema_version_cache_limit" => Some("24".to_owned()),
             "tidb_stats_cache_mem_quota" => Some("67108864".to_owned()),
-            "tidb_load_binding_timeout" => Some("450".to_owned()),
             "tidb_memory_usage_alarm_ratio" => Some("0.75".to_owned()),
             "tidb_memory_usage_alarm_keep_record_num" => Some("12".to_owned()),
             _ => None,
@@ -553,7 +549,6 @@ mod tests {
             tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst),
             67_108_864
         );
-        assert_eq!(tidb_vars::LoadBindingTimeout.load(Ordering::SeqCst), 450);
         assert!((tidb_vars::MemoryUsageAlarmRatio.load() - 0.75).abs() < 1e-9);
         assert_eq!(
             tidb_vars::MemoryUsageAlarmKeepRecordNum.load(Ordering::SeqCst),

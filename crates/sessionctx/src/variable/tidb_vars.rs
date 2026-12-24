@@ -400,10 +400,6 @@ pub static TiFlashEnablePipelineMode: AtomicBool =
 pub static ServiceScope: GoAtomicString = GoAtomicString::new_lazy(|| "".to_owned());
 /// SchemaVersionCacheLimit.
 pub static SchemaVersionCacheLimit: AtomicI64 = AtomicI64::new(DefTiDBSchemaVersionCacheLimit as _);
-/// Global cluster value of `tidb_load_binding_timeout` (ms) synced from `mysql.global_variables`
-/// so read-only sessions honor cluster updates (`#1602`).
-// glue: global atomic mirror of ScopeGlobal tidb_load_binding_timeout
-pub static LoadBindingTimeout: AtomicU64 = AtomicU64::new(DefTiDBLoadBindingTimeout as _);
 /// CloudStorageURI.
 pub static CloudStorageURI: GoAtomicString = GoAtomicString::new_lazy(|| "".to_owned());
 /// IgnoreInlistPlanDigest.

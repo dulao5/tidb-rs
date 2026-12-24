@@ -6528,8 +6528,7 @@ impl Session {
         let Some(fd) = fuzzy_digest else {
             return;
         };
-        let timeout_ms = tidb_sessionctx::variable::tidb_vars::LoadBindingTimeout
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let timeout_ms = self.core.sctx.vars.load_binding_timeout;
         if let Some(warn_msg) = domain.preload_evicted_bindings(&fd, timeout_ms).await {
             self.core.sctx.vars.binding_preloaded_from_storage = true;
             self.core

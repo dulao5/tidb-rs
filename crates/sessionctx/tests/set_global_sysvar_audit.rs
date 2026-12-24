@@ -176,11 +176,6 @@ const AUDIT: &[(&str, SyncDisposition, &str)] = &[
         "Synced to MemQuotaBindingCache",
     ),
     (
-        "tidb_load_binding_timeout",
-        SyncedInWhitelist,
-        "Synced to LoadBindingTimeout atomic read by evicted binding preloader",
-    ),
-    (
         "tidb_schema_version_cache_limit",
         SyncedInWhitelist,
         "Synced to SchemaVersionCacheLimit + Domain InfoCache::re_size",
@@ -705,6 +700,11 @@ const AUDIT: &[(&str, SyncDisposition, &str)] = &[
         "tidb_enable_paging",
         NoImpact,
         "SetGlobal mutates only the calling session; new sessions inherit via SysVarCache",
+    ),
+    (
+        "tidb_load_binding_timeout",
+        NoImpact,
+        "Matches Go v8.5.8: SetGlobal mutates only the calling session and new sessions always start at 200ms (session.go:2389), so cluster global does not propagate",
     ),
     (
         "tiflash_compute_dispatch_policy",

@@ -612,9 +612,8 @@ pub(super) fn sg_tidb_row_format_version(_s: &mut SessionVars, val: &str) -> Res
 
 // go-part: defaultSysVars (sysvar.go:L1705 tidb_load_binding_timeout SetGlobal closure) L1
 pub(super) fn sg_tidb_load_binding_timeout(vars: &mut SessionVars, s: &str) -> Result<(), Error> {
-    let timeout_ms = tidb_opt_positive_int32(s, DefTiDBLoadBindingTimeout as isize) as u64;
-    vars.load_binding_timeout = timeout_ms;
-    LoadBindingTimeout.store(timeout_ms, SeqCst);
+    let timeout_ms = tidb_opt_positive_int32(s, DefTiDBLoadBindingTimeout as isize);
+    vars.load_binding_timeout = timeout_ms as u64;
     Ok(())
 }
 

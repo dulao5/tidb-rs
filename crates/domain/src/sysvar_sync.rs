@@ -370,8 +370,6 @@ async fn run_async(
             "tidb_enable_metadata_lock".to_owned(),
             tidb_sessionctx::variable::varsutil::bool_to_on_off(effective_mdl).to_owned(),
         );
-        let had_schema_cache_row =
-            rows.contains_key(tidb_sessionctx::variable::names::TiDBSchemaCacheSize);
         let mut once = Some(rows);
         let res = cache.rebuild(None, &mut || {
             Ok(once.take().expect("SysVarCache::rebuild calls fetch once"))
@@ -387,9 +385,10 @@ async fn run_async(
             guard.clear_systable_refusal(SystableSource::SysVar);
         }
         // Read-only startup fallback for `tidb_schema_cache_size` (Go `LoadSchemaCacheSize`):
-        // seed from persisted TiKV meta `mSchemaCacheSize` on initial load before running
-        // `sync_readonly_memory_globals`, so an invalid or absent `mysql.global_variables` row
-        // falls back to the cluster's persisted meta value without ever writing TiKV meta.
+        // seed from persisted TiKV meta `mSchemaCacheSize` once before the initial sync. When
+        // `mysql.global_variables` has an invalid value, `SetGlobal` rejects it and preserves
+        // this seeded value across subsequent rebuilds; when the row is absent, `SysVarCache`
+        // fills the Go default (`512MB`, `sysvar_cache.go:124`) and applies it normally.
         if is_initial && let Some(meta_size) = mdl_snapshot.meta_schema_cache_size {
             tidb_sessionctx::variable::tidb_vars::SchemaCacheSize
                 .store(meta_size, Ordering::SeqCst);
@@ -403,13 +402,6 @@ async fn run_async(
         // Sync the read-only global atomics (memory/OOM/log, binary plan) AND `require_secure_transport`
         // without running write/DDL/PD hooks.
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
-            if is_initial
-                && !had_schema_cache_row
-                && name == tidb_sessionctx::variable::names::TiDBSchemaCacheSize
-                && let Some(meta_size) = mdl_snapshot.meta_schema_cache_size
-            {
-                return Some(meta_size.to_string());
-            }
             cache.global_var(name).ok()
         });
         let gc_max_wait_secs = gc_max_wait_time_secs(Some(&cache));
@@ -679,8 +671,16 @@ async fn fetch_cluster_sysvar_state(
                 let meta_mdl = (!mdl_is_null).then_some(mdl_enabled);
                 let (meta_scs_val, meta_scs_is_null, meta_scs_err) =
                     meta_reader.get_schema_cache_size().await;
-                meta_scs_err.map_err(SystableLoadError::Retryable)?;
-                let meta_schema_cache_size = (!meta_scs_is_null).then_some(meta_scs_val);
+                let meta_schema_cache_size = match meta_scs_err {
+                    Ok(()) => (!meta_scs_is_null).then_some(meta_scs_val),
+                    Err(err) => {
+                        tidb_base::log_warn!(
+                            "failed to read mSchemaCacheSize from TiKV meta; ignoring fallback",
+                            "error" => &err,
+                        );
+                        None
+                    }
+                };
                 let has_running_ddl_jobs = match tables.get("tidb_ddl_job") {
                     Some(job_tbl) => table_has_any_record(
                         store,
@@ -1371,7 +1371,10 @@ mod tests {
 
         // Case 1: `mysql.global_variables` carries an invalid `tidb_schema_cache_size` value
         // ("not_a_size"). Initial load must seed from TiKV meta `mSchemaCacheSize` (96 MiB)
-        // and preserve it when `SetGlobal` rejects the invalid string.
+        // and preserve it on both the initial load AND subsequent rebuilds (never reverting to
+        // the compiled 512 MiB default).
+        let mode1 = Arc::new(Mutex::new("INVALID_SCS_1".to_owned()));
+        let mode1_r = Arc::clone(&mode1);
         let mdl_state = Arc::new(Mutex::new(MdlClusterState::default()));
         let mdl_writer = Arc::clone(&mdl_state);
         let fetch = sync_fetch(move || {
@@ -1379,12 +1382,12 @@ mod tests {
                 meta_schema_cache_size: Some(96 << 20),
                 ..Default::default()
             };
-            let mut m = table("INVALID_SCS");
+            let mut m = table(&mode1_r.lock());
             m.insert("tidb_schema_cache_size".to_owned(), "not_a_size".to_owned());
             Ok(m)
         });
         let (stop, _) = tokio::sync::watch::channel(false);
-        let (sync, _tx) = SysVarSync::start_with_tables_and_guard(
+        let (sync, tx) = SysVarSync::start_with_tables_and_guard(
             fetch,
             Arc::new(RwLock::new(HashMap::new())),
             mdl_state,
@@ -1394,7 +1397,7 @@ mod tests {
             None,
         );
         eventually_on(&rt, || {
-            sync.cache().global_var("sql_mode").ok().as_deref() == Some("INVALID_SCS")
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("INVALID_SCS_1")
         });
         assert_eq!(
             tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.load(SeqCst),
@@ -1405,11 +1408,26 @@ mod tests {
             applied.lock().contains(&(96 << 20)),
             "ChangeSchemaCacheSize callback must receive persisted TiKV meta fallback"
         );
+        // Second rebuild with the same invalid value must keep preserving 96 MiB.
+        *mode1.lock() = "INVALID_SCS_2".to_owned();
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("INVALID_SCS_2")
+        });
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.load(SeqCst),
+            96 << 20,
+            "subsequent rebuild with invalid tidb_schema_cache_size must keep preserving meta fallback"
+        );
         stop_and_join(&rt, sync);
 
         // Case 2: `mysql.global_variables` omits `tidb_schema_cache_size`, while TiKV meta
-        // persists 80 MiB. Initial load must fall back to 80 MiB instead of default 512 MiB.
+        // persists 80 MiB. Per Go `sysvar_cache.go:124`, an absent row uses the default (512 MiB)
+        // on both the initial load and subsequent rebuilds.
         applied.lock().clear();
+        let default_scs = tidb_sessionctx::variable::tidb_defs::DefTiDBSchemaCacheSize as u64;
+        let mode2 = Arc::new(Mutex::new("MISSING_SCS_1".to_owned()));
+        let mode2_r = Arc::clone(&mode2);
         let mdl_state2 = Arc::new(Mutex::new(MdlClusterState::default()));
         let mdl_writer2 = Arc::clone(&mdl_state2);
         let fetch2 = sync_fetch(move || {
@@ -1417,10 +1435,10 @@ mod tests {
                 meta_schema_cache_size: Some(80 << 20),
                 ..Default::default()
             };
-            Ok(table("MISSING_SCS"))
+            Ok(table(&mode2_r.lock()))
         });
         let (stop2, _) = tokio::sync::watch::channel(false);
-        let (sync2, _tx2) = SysVarSync::start_with_tables_and_guard(
+        let (sync2, tx2) = SysVarSync::start_with_tables_and_guard(
             fetch2,
             Arc::new(RwLock::new(HashMap::new())),
             mdl_state2,
@@ -1430,12 +1448,22 @@ mod tests {
             None,
         );
         eventually_on(&rt, || {
-            sync2.cache().global_var("sql_mode").ok().as_deref() == Some("MISSING_SCS")
+            sync2.cache().global_var("sql_mode").ok().as_deref() == Some("MISSING_SCS_1")
         });
         assert_eq!(
             tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.load(SeqCst),
-            80 << 20,
-            "absent startup tidb_schema_cache_size must fall back to persisted TiKV meta value"
+            default_scs,
+            "absent tidb_schema_cache_size row must use Go default (512 MiB) on initial load"
+        );
+        *mode2.lock() = "MISSING_SCS_2".to_owned();
+        tx2.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            sync2.cache().global_var("sql_mode").ok().as_deref() == Some("MISSING_SCS_2")
+        });
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.load(SeqCst),
+            default_scs,
+            "absent tidb_schema_cache_size row must remain at Go default on second rebuild"
         );
         stop_and_join(&rt, sync2);
     }
@@ -2000,7 +2028,38 @@ mod tests {
         );
         assert_eq!(mdl.meta_mdl, Some(true));
         assert!(mdl.has_running_ddl_jobs);
+        assert_eq!(mdl.meta_schema_cache_size, None);
         assert_eq!(store.ts_calls.load(SeqCst), 3);
+
+        // Invalid/unparseable TiKV meta `mSchemaCacheSize` must warn and be ignored without
+        // failing sysvar sync for other global variables.
+        data.lock().insert(
+            encoder.encode_string_data_key(b"SchemaCacheSize"),
+            b"corrupt_size".to_vec(),
+        );
+        let (globals_bad_meta, _tidb, mdl_bad_meta) =
+            fetch_cluster_sysvar_state(&store, &fast_policy, Duration::from_secs(15), None)
+                .await
+                .expect("invalid mSchemaCacheSize must not fail fetch_cluster_sysvar_state");
+        assert_eq!(
+            globals_bad_meta.get("sql_mode").map(String::as_str),
+            Some("STRICT_ALL_TABLES")
+        );
+        assert_eq!(mdl_bad_meta.meta_mdl, Some(true));
+        assert_eq!(mdl_bad_meta.meta_schema_cache_size, None);
+
+        // Valid TiKV meta `mSchemaCacheSize` is parsed and returned.
+        data.lock().insert(
+            encoder.encode_string_data_key(b"SchemaCacheSize"),
+            b"67108864".to_vec(),
+        );
+        let (_globals_ok_meta, _tidb, mdl_ok_meta) =
+            fetch_cluster_sysvar_state(&store, &fast_policy, Duration::from_secs(15), None)
+                .await
+                .unwrap();
+        assert_eq!(mdl_ok_meta.meta_schema_cache_size, Some(67_108_864));
+        data.lock()
+            .remove(&encoder.encode_string_data_key(b"SchemaCacheSize"));
 
         let recorded = std::mem::take(&mut *store.recorded.lock());
         for (kind, opts) in recorded {
