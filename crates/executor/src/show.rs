@@ -1773,13 +1773,13 @@ pub(crate) fn collect_show_session_states(
 
     let vars = sctx.get_session_vars_mut();
 
-    // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-458).
-    // `param_types` stays empty because `tidb-session`'s `prepared_stmts` only stores SQL-text
-    // `PREPARE` statements; binary `COM_STMT_PREPARE` protocol parameter metadata lives in the
-    // server layer (`D03.1`) / PoC server rather than `SessionVars`.
+    // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-476).
+    // Binary protocol `COM_STMT_PREPARE` metadata (`param_types`, `bound_params`, `cursor_active`)
+    // is synced from `TiDBContext` / `PocSessionCtx` into `vars.state.binary_prepared_stmt_meta`
+    // before executing `SHOW SESSION_STATES`.
+    let mut pstmts: HashMap<u32, PreparedStmtInfo> =
+        HashMap::with_capacity(vars.state.prepared_stmts.len());
     if !vars.state.prepared_stmts.is_empty() {
-        let mut pstmts: HashMap<u32, PreparedStmtInfo> =
-            HashMap::with_capacity(vars.state.prepared_stmts.len());
         for (&id, obj) in &vars.state.prepared_stmts {
             if let Some(ps_mutex) =
                 obj.downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
@@ -1804,6 +1804,8 @@ pub(crate) fn collect_show_session_states(
                         param_types: Vec::new(),
                     },
                 );
+            } else {
+                return Err(tidb_base::errors::new("invalid PlanCacheStmt type"));
             }
         }
         for (name, &id) in &vars.state.prepared_stmt_name_to_id {
@@ -1811,9 +1813,36 @@ pub(crate) fn collect_show_session_states(
                 info.name = name.clone();
             }
         }
-        if !pstmts.is_empty() {
-            states.prepared_stmts = Some(pstmts);
+    }
+    if let Some(ref binary_meta) = vars.state.binary_prepared_stmt_meta {
+        let mut ids: Vec<u32> = binary_meta.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let meta = &binary_meta[&id];
+            let Some(info) = pstmts.get_mut(&id) else {
+                return Err(tidb_base::errors::new(format!(
+                    "prepared statement {id} not found"
+                )));
+            };
+            if meta.has_bound_params {
+                return Err(
+                    tidb_privilege::ErrCannotMigrateSession.gen_with_stack_by_args(
+                        tidb_base::go_args!["prepared statements have bound params"],
+                    ),
+                );
+            }
+            if meta.cursor_active {
+                return Err(
+                    tidb_privilege::ErrCannotMigrateSession.gen_with_stack_by_args(
+                        tidb_base::go_args!["prepared statements have unfetched rows"],
+                    ),
+                );
+            }
+            info.param_types = meta.param_types.clone();
         }
+    }
+    if !pstmts.is_empty() {
+        states.prepared_stmts = Some(pstmts);
     }
 
     let state_bytes = states.marshal_json()?;

@@ -838,6 +838,21 @@ pub trait QueryCtx: Send {
         false
     }
 
+    /// Syncs server-layer binary prepared statement metadata (`param_types`, `bound_params`,
+    /// `cursor_active`) into `SessionVars` before executing `SHOW SESSION_STATES` (including an
+    /// optional currently checked-out statement when `SHOW SESSION_STATES` itself runs via
+    /// `COM_STMT_EXECUTE`).
+    // glue: server-layer binary prepared stmt sync for TiDBContext.EncodeSessionStates
+    fn sync_binary_prepared_stmts_for_session_states(
+        &mut self,
+        _active: Option<&dyn PreparedStatement>,
+    ) {
+    }
+
+    /// Clears transient server-layer binary prepared statement metadata after `SHOW SESSION_STATES`.
+    // glue: clear transient binary prepared stmt sync after SHOW SESSION_STATES
+    fn clear_binary_prepared_stmts_for_session_states(&mut self) {}
+
     /// Downcast hook for driver-specific adapters (such as `PocSessionCtx`).
     // glue: Any downcast hook
     fn as_any(&self) -> &dyn Any;

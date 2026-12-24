@@ -2542,7 +2542,7 @@ impl ClientConn {
 
     /// Raw-bytes entry point for switching the active database (`COM_INIT_DB`, handshake default
     /// database, `COM_CHANGE_USER`, and `COM_RESET_CONNECTION`; `#582`).
-    // go: clientConn.useDB L1 (raw-byte entry point)
+    // go: clientConn.useDB L2 (raw-byte entry point passing wire bytes to per-token charset parser per #582)
     pub async fn use_db_bytes(&mut self, db: &[u8]) -> Result<(), Error> {
         let start = Instant::now();
         let mut sql = Vec::with_capacity(6 + db.len());
@@ -3022,7 +3022,7 @@ impl ClientConn {
     /// Raw-bytes entry point for `COM_FIELD_LIST` (`#582`): splits on `0x00` without
     /// `character_set_client` decoding or `1300`, converting the table name via per-byte `U+FFFD`
     /// replacement (`go_utf8_replace_per_byte`) to match Go's `CIStr` lookup (`session.go:440-469`).
-    // go: clientConn.handleFieldList L1 (raw-byte entry point)
+    // go: clientConn.handleFieldList L2 (raw-byte entry point avoiding whole-payload charset decode per #582)
     pub async fn handle_field_list_bytes(&mut self, payload: &[u8]) -> Result<(), Error> {
         let table_bytes = payload.split(|&b| b == 0).next().unwrap_or(&[]);
         let table = match std::str::from_utf8(table_bytes) {

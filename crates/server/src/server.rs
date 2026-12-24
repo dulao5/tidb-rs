@@ -1413,6 +1413,7 @@ impl Server {
 
     /// Returns the active `instance.max-connections` limit: a per-server test override if set,
     /// otherwise the live global config updated by startup config and `SET GLOBAL max_connections`.
+    // glue: live instance.max-connections lookup with per-server test override
     fn effective_max_connections(&self) -> u32 {
         let local = self.max_connections_override.load(Ordering::SeqCst);
         if local != NO_MAX_CONNECTIONS_OVERRIDE {

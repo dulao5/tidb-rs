@@ -28,7 +28,9 @@ use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
-use tidb_sessionctx::sessionstates::{SessionStates, TombstonePreparedStmt};
+use tidb_sessionctx::sessionstates::{
+    BinaryPreparedStmtMeta, PreparedStmtInfo, SessionStates, TombstonePreparedStmt,
+};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessionctx::variable::tidb_defs::DefWaitTimeout;
 use tidb_sessiontxn::sctx::Oracle;
@@ -855,7 +857,7 @@ impl PreparedStatement for TombstonePreparedStatement {
 
 impl TiDBDriver {
     /// Opens a new [`TiDBContext`] configured with connection ID, capability, collation, and TLS state.
-    // go: TiDBDriver.OpenCtx L2 (session-state migration handler and extensions deferred; read-only node)
+    // go: TiDBDriver.OpenCtx L2 (extensions deferred per #448; session-state encode/decode wired directly on TiDBContext)
     pub fn open_tidb_ctx(
         &self,
         conn_id: u64,
@@ -1059,6 +1061,10 @@ impl TiDBContext {
                 }
             };
         }
+        let sync_session_states = !self.stmts.is_empty() && stmt_may_encode_session_states(&node);
+        if sync_session_states {
+            self.sync_binary_prepared_stmts_for_session_states(None);
+        }
         let stmt_orig = if orig_bytes.is_empty() {
             raw_sql.as_bytes()
         } else {
@@ -1067,11 +1073,14 @@ impl TiDBContext {
         let span_bytes = source_bytes
             .or(self.last_parsed_sql_bytes.as_deref())
             .unwrap_or(stmt_orig);
-        let rs = match self
+        let exec_res = self
             .session
             .execute_stmt_with_raw_span(*node, &raw_sql, span_bytes, client_enc)
-            .await
-        {
+            .await;
+        if sync_session_states {
+            self.clear_binary_prepared_stmts_for_session_states();
+        }
+        let rs = match exec_res {
             Ok(rs) => rs,
             Err(err) => {
                 self.session.vars().stmt_ctx().append_error(err.clone());
@@ -1197,7 +1206,7 @@ impl TiDBContext {
     }
 
     /// Prepares a binary-protocol SQL statement from raw wire bytes (`#582`).
-    // go: TiDBContext.Prepare L1 (raw-byte entry point)
+    // go: TiDBContext.Prepare L2 (raw-byte entry point accepting wire bytes for per-token charset parsing per #582)
     pub async fn prepare_bytes(
         &mut self,
         sql: &[u8],
@@ -1242,6 +1251,73 @@ impl TiDBContext {
     // glue: return checked-out statement to TiDBContext.stmts
     pub fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
         self.stmts.insert(stmt.id(), stmt);
+    }
+
+    /// Encodes all prepared statements (text `PREPARE` and binary `COM_STMT_PREPARE`) into
+    /// `session_states` (Go `pkg/server/driver_tidb.go:440-476`). Rejects migration with
+    /// `ErrCannotMigrateSession` (8146) when any binary prepared statement has unbound
+    /// `COM_STMT_SEND_LONG_DATA` parameter buffers or an active cursor with unfetched rows.
+    // go: TiDBContext.EncodeSessionStates L1
+    pub fn encode_session_states(&self, session_states: &mut SessionStates) -> Result<(), Error> {
+        let session_vars = self.session.vars();
+        let mut prepared_stmts: HashMap<u32, PreparedStmtInfo> =
+            HashMap::with_capacity(session_vars.state.prepared_stmts.len());
+        for (&prepared_id, prepared_obj) in &session_vars.state.prepared_stmts {
+            if let Some(ps_mutex) = prepared_obj.downcast_ref::<parking_lot::Mutex<PlanCacheStmt>>()
+            {
+                let ps = ps_mutex.lock();
+                prepared_stmts.insert(
+                    prepared_id,
+                    PreparedStmtInfo {
+                        name: String::new(),
+                        stmt_text: ps.stmt_text.clone(),
+                        stmt_db: ps.stmt_db.clone(),
+                        param_types: Vec::new(),
+                    },
+                );
+            } else if let Some(tomb) = prepared_obj.downcast_ref::<TombstonePreparedStmt>() {
+                prepared_stmts.insert(
+                    prepared_id,
+                    PreparedStmtInfo {
+                        name: String::new(),
+                        stmt_text: tomb.sql.clone(),
+                        stmt_db: String::new(),
+                        param_types: Vec::new(),
+                    },
+                );
+            } else {
+                return Err(tidb_base::errors::new("invalid PlanCacheStmt type"));
+            }
+        }
+        for (name, &id) in &session_vars.state.prepared_stmt_name_to_id {
+            // Only text protocol statements have names.
+            if let Some(info) = prepared_stmts.get_mut(&id) {
+                info.name = name.clone();
+            }
+        }
+        let mut stmt_ids: Vec<u32> = self.stmts.keys().copied().collect();
+        stmt_ids.sort_unstable();
+        for id in stmt_ids {
+            let stmt = &self.stmts[&id];
+            // Only binary protocol statements have paramTypes.
+            let Some(prepared_stmt_info) = prepared_stmts.get_mut(&id) else {
+                return Err(tidb_base::errors::new(format!(
+                    "prepared statement {id} not found"
+                )));
+            };
+            // Bound params are sent by COM_STMT_SEND_LONG_DATA, the proxy can wait for COM_STMT_EXECUTE.
+            if stmt.bound_params().iter().any(|p| p.is_some()) {
+                return Err(tidb_privilege::ErrCannotMigrateSession
+                    .gen_with_stack_by_args(go_args!["prepared statements have bound params"]));
+            }
+            if stmt.get_cursor_active() {
+                return Err(tidb_privilege::ErrCannotMigrateSession
+                    .gen_with_stack_by_args(go_args!["prepared statements have unfetched rows"]));
+            }
+            prepared_stmt_info.param_types = stmt.get_params_type().to_vec();
+        }
+        session_states.prepared_stmts = Some(prepared_stmts);
+        Ok(())
     }
 
     /// Restores prepared statements from `session_states` (Go `pkg/server/driver_tidb.go:480-520`):
@@ -2002,6 +2078,20 @@ impl QueryCtx for TiDBContext {
         vec![self.session.vars().live_mdl_slot()]
     }
 
+    // glue: QueryCtx.sync_binary_prepared_stmts_for_session_states
+    fn sync_binary_prepared_stmts_for_session_states(
+        &mut self,
+        active: Option<&dyn PreparedStatement>,
+    ) {
+        let meta = snapshot_binary_prepared_stmts(&self.stmts, active, false);
+        self.session.vars_mut().state.binary_prepared_stmt_meta = Some(meta);
+    }
+
+    // glue: QueryCtx.clear_binary_prepared_stmts_for_session_states
+    fn clear_binary_prepared_stmts_for_session_states(&mut self) {
+        self.session.vars_mut().state.binary_prepared_stmt_meta = None;
+    }
+
     // glue: QueryCtx.as_any
     fn as_any(&self) -> &dyn Any {
         self
@@ -2011,6 +2101,50 @@ impl QueryCtx for TiDBContext {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+}
+
+/// Returns true when `stmt` may invoke `SHOW SESSION_STATES` (directly or via SQL `EXECUTE`).
+// glue: pre-filter for syncing server-layer binary prepared statements before SHOW SESSION_STATES
+pub fn stmt_may_encode_session_states(stmt: &tidb_parser::ast::Stmt) -> bool {
+    matches!(
+        stmt,
+        tidb_parser::ast::Stmt::Show(s) if s.tp == tidb_parser::ast::ShowStmtType::SessionStates
+    ) || matches!(stmt, tidb_parser::ast::Stmt::Execute(_))
+}
+
+/// Captures a snapshot of server-layer binary prepared statement metadata (`param_types`,
+/// `bound_params`, `cursor_active`) for `SHOW SESSION_STATES` (`TiDBContext.EncodeSessionStates`).
+/// When `use_cache_stmt_id` is true (used by `PocSessionCtx`), keys each entry by
+/// `stmt.cache_stmt_id().unwrap_or_else(|| stmt.id())` to match `SessionVars.prepared_stmts`.
+// glue: snapshot server-layer binary prepared statements for SessionVars.binary_prepared_stmt_meta
+pub fn snapshot_binary_prepared_stmts(
+    stmts: &HashMap<u32, Box<dyn PreparedStatement>>,
+    active: Option<&dyn PreparedStatement>,
+    use_cache_stmt_id: bool,
+) -> HashMap<u32, BinaryPreparedStmtMeta> {
+    let mut out = HashMap::with_capacity(stmts.len() + usize::from(active.is_some()));
+    let mut insert_one = |stmt: &dyn PreparedStatement| {
+        let key = if use_cache_stmt_id {
+            stmt.cache_stmt_id().unwrap_or_else(|| stmt.id())
+        } else {
+            stmt.id()
+        };
+        out.insert(
+            key,
+            BinaryPreparedStmtMeta {
+                param_types: stmt.get_params_type().to_vec(),
+                has_bound_params: stmt.bound_params().iter().any(|p| p.is_some()),
+                cursor_active: stmt.get_cursor_active(),
+            },
+        );
+    };
+    for stmt in stmts.values() {
+        insert_one(stmt.as_ref());
+    }
+    if let Some(stmt) = active {
+        insert_one(stmt);
+    }
+    out
 }
 
 #[async_trait]

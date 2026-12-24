@@ -1562,6 +1562,11 @@ impl PocSessionCtx {
             return Ok(None);
         }
         let resp = if self.session.router.is_some() {
+            let sync_session_states = !self.stmts.is_empty()
+                && tidb_server::driver_tidb::stmt_may_encode_session_states(&stmt.node);
+            if sync_session_states {
+                self.sync_binary_prepared_stmts_for_session_states(None);
+            }
             let (outcome, engine_is_new) = {
                 let mut router = RouterGuard::take(&mut self.session.router)
                     .expect("checked router.is_some() above");
@@ -1577,6 +1582,9 @@ impl PocSessionCtx {
                 let engine_is_new = router.last_stmt().engine == Engine::New;
                 (outcome, engine_is_new)
             };
+            if sync_session_states {
+                self.clear_binary_prepared_stmts_for_session_states();
+            }
             match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
                 StreamingAdapterAction::Return(rs) => return Ok(rs),
                 StreamingAdapterAction::PocResponse(resp) => resp,
@@ -2646,6 +2654,29 @@ impl QueryCtx for PocSessionCtx {
             .router
             .as_mut()
             .map(|r| r.new_stack_mut().session_mut())
+    }
+
+    fn sync_binary_prepared_stmts_for_session_states(
+        &mut self,
+        active: Option<&dyn PreparedStatement>,
+    ) {
+        let mut meta =
+            tidb_server::driver_tidb::snapshot_binary_prepared_stmts(&self.stmts, active, true);
+        if let Some(se) = self.as_tidb_session_mut() {
+            let vars = se.vars_mut();
+            // Keep entries backed by `SessionVars.prepared_stmts`, plus any PoC-only statement
+            // with bound long data or an active cursor so migration still rejects safely.
+            meta.retain(|id, m| {
+                vars.state.prepared_stmts.contains_key(id) || m.has_bound_params || m.cursor_active
+            });
+            vars.state.binary_prepared_stmt_meta = Some(meta);
+        }
+    }
+
+    fn clear_binary_prepared_stmts_for_session_states(&mut self) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().state.binary_prepared_stmt_meta = None;
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

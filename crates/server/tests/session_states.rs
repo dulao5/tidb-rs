@@ -1406,3 +1406,391 @@ async fn d132_s2_stmt_summary_records_explain_matching_go() {
     tidb_sessionctx::variable::hook_state::stmt_summary::EnableInternalQuery
         .store(prev_internal, Ordering::SeqCst);
 }
+
+#[tokio::test]
+async fn encode_session_states_binary_prepared_stmts_and_rejections() {
+    let mut ctx = make_binding_review_ctx().await;
+
+    // 1. Prepare one named text statement and one binary statement with recorded `param_types`.
+    exec_review_stmt(&mut ctx, "PREPARE ps_txt FROM 'SELECT ? + 1'")
+        .await
+        .expect("text PREPARE succeeds");
+    let (bin_id, _cols, _params) = ctx
+        .prepare("SELECT ? + 10")
+        .await
+        .expect("binary prepare succeeds");
+    {
+        let mut stmt = ctx
+            .take_statement(bin_id)
+            .expect("binary statement registered");
+        stmt.set_params_type(vec![mysql::TypeLonglong, 0x00]);
+        ctx.put_statement(stmt);
+    }
+
+    // 2. Direct `TiDBContext::encode_session_states` matches Go `driver_tidb.go:440-476`.
+    let mut direct_states = tidb_sessionctx::sessionstates::SessionStates::default();
+    ctx.encode_session_states(&mut direct_states)
+        .expect("encode_session_states succeeds");
+    let pstmts = direct_states
+        .prepared_stmts
+        .as_ref()
+        .expect("prepared_stmts populated");
+    assert_eq!(pstmts.len(), 2);
+    let txt_info = pstmts
+        .values()
+        .find(|info| info.name == "ps_txt")
+        .expect("named text statement encoded");
+    assert_eq!(txt_info.stmt_text, "SELECT ? + 1");
+    assert!(txt_info.param_types.is_empty());
+    let bin_info = pstmts.get(&bin_id).expect("binary statement encoded");
+    assert!(bin_info.name.is_empty());
+    assert_eq!(bin_info.stmt_text, "SELECT ? + 10");
+    assert_eq!(bin_info.param_types, vec![mysql::TypeLonglong, 0x00]);
+    let direct_json = String::from_utf8(direct_states.marshal_json().unwrap()).unwrap();
+    // Base64 of [0x08, 0x00] (TypeLonglong, signed) is "CAA=".
+    assert!(
+        direct_json.contains("\"types\":\"CAA=\""),
+        "encoded JSON must base64-encode param_types like Go encoding/json: {direct_json}"
+    );
+
+    // 3. `SHOW SESSION_STATES` runs `collect_show_session_states` with synced binary metadata,
+    //    and its JSON output round-trips cleanly onto a fresh `TiDBContext`.
+    async fn run_show_session_states(
+        ctx: &mut tidb_server::driver_tidb::TiDBContext,
+    ) -> Result<String, Error> {
+        let (stmts, _) = ctx.parse("SHOW SESSION_STATES")?;
+        let rs = ctx
+            .execute_stmt(stmts.into_iter().next().unwrap())
+            .await?
+            .expect("SHOW SESSION_STATES returns result set");
+        let mut rs = rs;
+        let mut chk = rs.new_chunk()?;
+        rs.next(ctx.session_mut(), &mut chk).await?;
+        let state_json = if chk.num_rows() > 0 {
+            let fts = rs.field_types(ctx.session())?;
+            let d = chk.get_row(0).get_datum(0, &fts[0]);
+            d.get_mysql_json().to_string()
+        } else {
+            String::new()
+        };
+        rs.close(ctx.session_mut()).await?;
+        Ok(state_json)
+    }
+
+    let exported = run_show_session_states(&mut ctx)
+        .await
+        .expect("SHOW SESSION_STATES succeeds");
+    assert!(
+        exported.contains("\"types\": \"CAA=\""),
+        "SHOW SESSION_STATES must include binary param_types: {exported}"
+    );
+    assert!(
+        exported.contains("\"name\": \"ps_txt\""),
+        "SHOW SESSION_STATES must include named text statement: {exported}"
+    );
+
+    // Restore onto a fresh TiDBContext and verify param_types & text statement both survived.
+    let mut fresh = make_binding_review_ctx().await;
+    let escaped = exported.replace('\\', "\\\\").replace('\'', "\\'");
+    exec_review_stmt(&mut fresh, &format!("SET SESSION_STATES '{escaped}'"))
+        .await
+        .expect("fresh context imports SHOW SESSION_STATES");
+    let restored_bin = fresh
+        .get_statement(bin_id)
+        .expect("binary statement restored with original id");
+    assert_eq!(restored_bin.get_params_type(), &[mysql::TypeLonglong, 0x00]);
+    assert!(
+        fresh
+            .session()
+            .vars()
+            .state
+            .prepared_stmt_name_to_id
+            .contains_key("ps_txt"),
+        "named text statement restored"
+    );
+
+    // 4. Rejection 1: COM_STMT_SEND_LONG_DATA bound params -> ErrCannotMigrateSession (8146).
+    {
+        let mut stmt = ctx.take_statement(bin_id).unwrap();
+        stmt.append_param(&ctx, 0, b"payload").unwrap();
+        ctx.put_statement(stmt);
+    }
+    let err_direct = ctx
+        .encode_session_states(&mut tidb_sessionctx::sessionstates::SessionStates::default())
+        .expect_err("bound params must reject direct encode_session_states");
+    assert_eq!(err_direct.code(), errno::ErrCannotMigrateSession as isize);
+    assert!(
+        err_direct
+            .to_string()
+            .contains("prepared statements have bound params"),
+        "unexpected bound-params error: {err_direct}"
+    );
+    let err_sql = run_show_session_states(&mut ctx)
+        .await
+        .expect_err("bound params must reject SHOW SESSION_STATES");
+    assert_eq!(err_sql.code(), errno::ErrCannotMigrateSession as isize);
+    assert!(
+        err_sql
+            .to_string()
+            .contains("prepared statements have bound params"),
+        "unexpected SHOW SESSION_STATES bound-params error: {err_sql}"
+    );
+    // Reset clears bound params and restores migratability.
+    {
+        let mut stmt = ctx.take_statement(bin_id).unwrap();
+        stmt.reset(&mut ctx).await.unwrap();
+        ctx.put_statement(stmt);
+    }
+    run_show_session_states(&mut ctx)
+        .await
+        .expect("SHOW SESSION_STATES succeeds after reset");
+
+    // 5. Rejection 2: active cursor with unfetched rows -> ErrCannotMigrateSession (8146).
+    {
+        let mut stmt = ctx.take_statement(bin_id).unwrap();
+        stmt.set_cursor_active(true);
+        ctx.put_statement(stmt);
+    }
+    let err_cur_direct = ctx
+        .encode_session_states(&mut tidb_sessionctx::sessionstates::SessionStates::default())
+        .expect_err("active cursor must reject direct encode_session_states");
+    assert_eq!(
+        err_cur_direct.code(),
+        errno::ErrCannotMigrateSession as isize
+    );
+    assert!(
+        err_cur_direct
+            .to_string()
+            .contains("prepared statements have unfetched rows"),
+        "unexpected cursor error: {err_cur_direct}"
+    );
+    let err_cur_sql = run_show_session_states(&mut ctx)
+        .await
+        .expect_err("active cursor must reject SHOW SESSION_STATES");
+    assert_eq!(err_cur_sql.code(), errno::ErrCannotMigrateSession as isize);
+    assert!(
+        err_cur_sql
+            .to_string()
+            .contains("prepared statements have unfetched rows"),
+        "unexpected SHOW SESSION_STATES cursor error: {err_cur_sql}"
+    );
+    {
+        let mut stmt = ctx.take_statement(bin_id).unwrap();
+        stmt.set_cursor_active(false);
+        ctx.put_statement(stmt);
+    }
+
+    // 6. Missing `SessionVars.prepared_stmts` entry -> "prepared statement <id> not found".
+    ctx.session_mut()
+        .vars_mut()
+        .state
+        .prepared_stmts
+        .remove(&bin_id);
+    let err_missing = ctx
+        .encode_session_states(&mut tidb_sessionctx::sessionstates::SessionStates::default())
+        .expect_err("missing SessionVars entry must error");
+    assert!(
+        err_missing
+            .to_string()
+            .contains(&format!("prepared statement {bin_id} not found")),
+        "unexpected missing-stmt error: {err_missing}"
+    );
+}
+
+fn read_lenenc_str(buf: &[u8]) -> (String, &[u8]) {
+    let first = buf[0];
+    let (len, rest) = match first {
+        0..=0xfa => (usize::from(first), &buf[1..]),
+        0xfc => (usize::from(u16::from_le_bytes([buf[1], buf[2]])), &buf[3..]),
+        0xfd => (
+            usize::from(buf[1]) | (usize::from(buf[2]) << 8) | (usize::from(buf[3]) << 16),
+            &buf[4..],
+        ),
+        _ => panic!("unexpected lenenc prefix {first:#x}"),
+    };
+    let s = String::from_utf8(rest[..len].to_vec()).expect("valid utf8");
+    (s, &rest[len..])
+}
+
+#[tokio::test]
+async fn wire_show_session_states_binary_prepared_roundtrip_and_rejections() {
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+
+    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+        .with_info_schema(is)
+        .with_privilege_handle(priv_handle);
+    let srv = Server::new(Arc::new(driver), ServerSessionManager::new_simple(), None);
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+
+    async fn spawn_conn(
+        srv: &Arc<Server>,
+        conn_id: u64,
+        cap: u32,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let mut ctx = srv
+            .driver()
+            .open_ctx(conn_id, cap, mysql::DefaultCollationID as u8, "", None)
+            .await
+            .unwrap();
+        let (cli, server_stream) = tokio::io::duplex(256 * 1024);
+        let mut cc = ClientConn::with_server(
+            conn_id,
+            Arc::clone(srv),
+            BufferedReadConn::new(server_stream),
+        );
+        cc.set_capability(cap);
+        cc.set_user("root".to_owned());
+        assert!(
+            ctx.auth_without_verification(&tidb_parser::auth::UserIdentity {
+                username: "root".to_owned(),
+                hostname: "127.0.0.1".to_owned(),
+                auth_username: "root".to_owned(),
+                auth_hostname: "%".to_owned(),
+                ..Default::default()
+            })
+        );
+        cc.set_ctx(Some(ctx));
+        let task = tokio::spawn(async move {
+            cc.run().await;
+        });
+        (cli, task)
+    }
+
+    let (mut cli1, task1) = spawn_conn(&srv, 201, cap).await;
+
+    // 1. COM_STMT_PREPARE("SELECT ? + 100") on conn1.
+    let mut prep_pkt = vec![mysql::ComStmtPrepare];
+    prep_pkt.extend_from_slice(b"SELECT ? + 100");
+    send_pkt(&mut cli1, 0, &prep_pkt).await;
+    let (_, prep_ok) = recv_pkt(&mut cli1).await;
+    assert_eq!(prep_ok[0], mysql::OKHeader, "prepare failed: {prep_ok:?}");
+    let stmt_id = u32::from_le_bytes(prep_ok[1..5].try_into().unwrap());
+    let num_cols = u16::from_le_bytes(prep_ok[5..7].try_into().unwrap());
+    let num_params = u16::from_le_bytes(prep_ok[7..9].try_into().unwrap());
+    assert_eq!(num_params, 1);
+    for _ in 0..(num_params + num_cols) {
+        let _ = recv_pkt(&mut cli1).await;
+    }
+
+    // 2. COM_STMT_EXECUTE with new_params_bound_flag = 1 (BIGINT 42) -> records param_types [0x08, 0x00].
+    let mut exec1 = vec![mysql::ComStmtExecute];
+    exec1.extend_from_slice(&stmt_id.to_le_bytes());
+    exec1.push(0x00); // flags
+    exec1.extend_from_slice(&1u32.to_le_bytes());
+    exec1.push(0x00); // null_bitmap
+    exec1.push(0x01); // new_params_bound_flag = 1
+    exec1.extend_from_slice(&[mysql::TypeLonglong, 0x00]);
+    exec1.extend_from_slice(&42i64.to_le_bytes());
+    send_pkt(&mut cli1, 0, &exec1).await;
+    let (_, cnt) = recv_pkt(&mut cli1).await;
+    assert_eq!(cnt, vec![1]);
+    let _ = recv_pkt(&mut cli1).await; // col def
+    let (_, row1) = recv_pkt(&mut cli1).await;
+    assert_eq!(i64::from_le_bytes(row1[2..10].try_into().unwrap()), 142);
+    let (_, eof1) = recv_pkt(&mut cli1).await;
+    assert_eq!(eof1[0], mysql::EOFHeader);
+
+    // 3. COM_QUERY("SHOW SESSION_STATES") returns JSON containing base64 `"types":"CAA="`.
+    send_query(&mut cli1, "SHOW SESSION_STATES").await;
+    let (_, cnt_ss) = recv_pkt(&mut cli1).await;
+    assert_eq!(cnt_ss, vec![2]);
+    let _ = recv_pkt(&mut cli1).await; // Session_states col def
+    let _ = recv_pkt(&mut cli1).await; // Session_token col def
+    let (_, row_ss) = recv_pkt(&mut cli1).await;
+    let (exported_json, _) = read_lenenc_str(&row_ss);
+    let (_, eof_ss) = recv_pkt(&mut cli1).await;
+    assert_eq!(eof_ss[0], mysql::EOFHeader);
+    assert!(
+        exported_json.contains("\"types\": \"CAA=\""),
+        "wire SHOW SESSION_STATES must encode binary param_types: {exported_json}"
+    );
+
+    // 4. COM_STMT_SEND_LONG_DATA -> wire SHOW SESSION_STATES fails with 8146.
+    let mut long_pkt = vec![mysql::ComStmtSendLongData];
+    long_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+    long_pkt.extend_from_slice(&0u16.to_le_bytes());
+    long_pkt.extend_from_slice(b"abc");
+    send_pkt(&mut cli1, 0, &long_pkt).await;
+
+    send_query(&mut cli1, "SHOW SESSION_STATES").await;
+    let (_, err_pkt) = recv_pkt(&mut cli1).await;
+    assert_eq!(err_pkt[0], mysql::ErrHeader, "expected ERR: {err_pkt:?}");
+    assert_eq!(parse_err_code(&err_pkt), errno::ErrCannotMigrateSession);
+    let err_msg = String::from_utf8_lossy(&err_pkt[9..]);
+    assert!(
+        err_msg.contains("prepared statements have bound params"),
+        "unexpected bound-params wire error: {err_msg}"
+    );
+
+    // 5. COM_STMT_RESET clears long data -> SHOW SESSION_STATES succeeds again.
+    let mut rst_pkt = vec![mysql::ComStmtReset];
+    rst_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+    send_pkt(&mut cli1, 0, &rst_pkt).await;
+    let (_, rst_ok) = recv_pkt(&mut cli1).await;
+    assert_eq!(rst_ok[0], mysql::OKHeader);
+
+    // 6. Active cursor (COM_STMT_EXECUTE with CURSOR_TYPE_READ_ONLY) -> wire SHOW SESSION_STATES fails with 8146.
+    let mut cur_exec = vec![mysql::ComStmtExecute];
+    cur_exec.extend_from_slice(&stmt_id.to_le_bytes());
+    cur_exec.push(mysql::CursorTypeReadOnly as u8);
+    cur_exec.extend_from_slice(&1u32.to_le_bytes());
+    cur_exec.push(0x00); // null_bitmap
+    cur_exec.push(0x00); // reuse param_types
+    cur_exec.extend_from_slice(&7i64.to_le_bytes());
+    send_pkt(&mut cli1, 0, &cur_exec).await;
+    let (_, cur_cnt) = recv_pkt(&mut cli1).await;
+    assert_eq!(cur_cnt, vec![1]);
+    let _ = recv_pkt(&mut cli1).await; // col def
+    let (_, cur_eof) = recv_pkt(&mut cli1).await;
+    assert_eq!(cur_eof[0], mysql::EOFHeader);
+
+    send_query(&mut cli1, "SHOW SESSION_STATES").await;
+    let (_, cur_err_pkt) = recv_pkt(&mut cli1).await;
+    assert_eq!(cur_err_pkt[0], mysql::ErrHeader);
+    assert_eq!(parse_err_code(&cur_err_pkt), errno::ErrCannotMigrateSession);
+    let cur_err_msg = String::from_utf8_lossy(&cur_err_pkt[9..]);
+    assert!(
+        cur_err_msg.contains("prepared statements have unfetched rows"),
+        "unexpected cursor wire error: {cur_err_msg}"
+    );
+
+    send_pkt(&mut cli1, 0, &[mysql::ComQuit]).await;
+    drop(cli1);
+    let _ = task1.await;
+
+    // 7. Migrate exported JSON onto a fresh connection (conn2) and execute stmt_id with
+    //    new_params_bound_flag = 0 (proving Go-compatible param_types round-trip over wire).
+    let (mut cli2, task2) = spawn_conn(&srv, 202, cap).await;
+    let escaped = exported_json.replace('\\', "\\\\").replace('\'', "\\'");
+    send_query(&mut cli2, &format!("SET SESSION_STATES '{escaped}'")).await;
+    let (_, set_ok) = recv_pkt(&mut cli2).await;
+    assert_eq!(
+        set_ok[0],
+        mysql::OKHeader,
+        "SET SESSION_STATES failed: {set_ok:?}"
+    );
+
+    let mut exec2 = vec![mysql::ComStmtExecute];
+    exec2.extend_from_slice(&stmt_id.to_le_bytes());
+    exec2.push(0x00);
+    exec2.extend_from_slice(&1u32.to_le_bytes());
+    exec2.push(0x00); // null_bitmap
+    exec2.push(0x00); // new_params_bound_flag = 0 (must use migrated param_types!)
+    exec2.extend_from_slice(&7i64.to_le_bytes());
+    send_pkt(&mut cli2, 0, &exec2).await;
+    let (_, cnt2) = recv_pkt(&mut cli2).await;
+    assert_eq!(cnt2, vec![1]);
+    let _ = recv_pkt(&mut cli2).await;
+    let (_, row2) = recv_pkt(&mut cli2).await;
+    assert_eq!(i64::from_le_bytes(row2[2..10].try_into().unwrap()), 107);
+    let (_, eof2) = recv_pkt(&mut cli2).await;
+    assert_eq!(eof2[0], mysql::EOFHeader);
+
+    send_pkt(&mut cli2, 0, &[mysql::ComQuit]).await;
+    drop(cli2);
+    let _ = task2.await;
+}

@@ -44,6 +44,15 @@ pub struct PreparedStmtInfo {
     pub param_types: Vec<u8>,
 }
 
+/// Server-layer binary prepared statement metadata synced into `SessionState` while executing
+/// `SHOW SESSION_STATES` (Go `TiDBContext.EncodeSessionStates`, `pkg/server/driver_tidb.go:440-476`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinaryPreparedStmtMeta {
+    pub param_types: Vec<u8>,
+    pub has_bound_params: bool,
+    pub cursor_active: bool,
+}
+
 /// QueryInfo represents the information of last executed query. It's used to expose
 /// information for test purpose.
 #[derive(Clone, Debug, Default, PartialEq)]
