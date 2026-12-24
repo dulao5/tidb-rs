@@ -188,3 +188,117 @@ fn govec_preprocess() {
         "blocked records: {blocked:?}"
     );
 }
+
+#[test]
+fn preprocess_lock_clause_tables() {
+    use tidb_base::dbterror::plannererrors::ErrUnknownTable;
+    use tidb_parser::ast::Stmt;
+
+    let run_lock = |sql: &str| {
+        let mut stmts = parse(sql, &ParseOptions::default()).expect("parse");
+        let mut stmt = stmts.stmts.pop().unwrap();
+        let mut vars = SessionVars::new(Box::new(Acc));
+        vars.current_db = "test".into();
+        let mut node_w = new_node_w(&mut stmt);
+        let ctx = node_w.get_resolve_context();
+        let opt = with_preprocessor_return(PreprocessorReturn {
+            info_schema: Some(InfoSchemaHandle(Arc::new(GeneratorTables))),
+            ..Default::default()
+        });
+        let (_ret, res) = preprocess(&mut vars, &mut node_w, vec![opt]);
+        let warnings: Vec<String> = vars
+            .stmt_ctx()
+            .get_warnings()
+            .into_iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        (res, warnings, stmt, ctx)
+    };
+
+    // 1. Unaliased table in FOR UPDATE OF
+    let (res, warns, stmt, ctx) = run_lock("SELECT * FROM t FOR UPDATE OF t");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    if let Stmt::Select(sel) = &stmt {
+        let lock_tn = &sel.lock_info.as_ref().unwrap().tables[0];
+        assert!(!lock_tn.is_alias);
+        let tw = ctx.lock().get_table_name(lock_tn).cloned().unwrap();
+        assert_eq!(tw.table_info.name.l, "t");
+    } else {
+        panic!("expected Select");
+    }
+
+    // 2. Aliased table referenced by alias
+    let (res, warns, stmt, ctx) = run_lock("SELECT * FROM t AS a FOR UPDATE OF a");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    if let Stmt::Select(sel) = &stmt {
+        let lock_tn = &sel.lock_info.as_ref().unwrap().tables[0];
+        assert!(lock_tn.is_alias);
+        let tw = ctx.lock().get_table_name(lock_tn).cloned().unwrap();
+        assert_eq!(tw.table_info.name.l, "t");
+    }
+
+    // 3. Qualified alias (`OF test.a`)
+    let (res, warns, stmt, _) = run_lock("SELECT * FROM test.t AS a FOR UPDATE OF test.a");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    if let Stmt::Select(sel) = &stmt {
+        assert!(sel.lock_info.as_ref().unwrap().tables[0].is_alias);
+    }
+
+    // 4. Backward-compatibility fallback to base name on aliased table emits deduplicated warning
+    let (res, warns, stmt, _) = run_lock("SELECT * FROM t AS a FOR UPDATE OF t, t");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert_eq!(warns.len(), 1, "expected 1 deduplicated warning: {warns:?}");
+    assert!(
+        warns[0].contains("Use the alias 'a' in OF"),
+        "unexpected warning: {}",
+        warns[0]
+    );
+    if let Stmt::Select(sel) = &stmt {
+        assert!(!sel.lock_info.as_ref().unwrap().tables[0].is_alias);
+    }
+
+    // 5. Exact unaliased match wins over aliased entry with same base name
+    let (res, warns, stmt, _) = run_lock("SELECT * FROM t AS a, t FOR UPDATE OF t");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+    if let Stmt::Select(sel) = &stmt {
+        assert!(!sel.lock_info.as_ref().unwrap().tables[0].is_alias);
+    }
+
+    // 6. Unknown table in locking clause (unqualified and qualified)
+    let (res, _, _, _) = run_lock("SELECT * FROM t FOR UPDATE OF missing");
+    let err = res.expect_err("expected ErrUnknownTable");
+    assert!(ErrUnknownTable.equal(&err), "got {err}");
+    assert!(
+        err.to_string()
+            .contains("Unknown table 'missing' in locking clause"),
+        "got {err}"
+    );
+    let (res, _, _, _) = run_lock("SELECT * FROM t FOR UPDATE OF other.t");
+    let err = res.expect_err("expected ErrUnknownTable");
+    assert!(ErrUnknownTable.equal(&err), "got {err}");
+    assert!(
+        err.to_string()
+            .contains("Unknown table 'other.t' in locking clause"),
+        "got {err}"
+    );
+
+    // 7. CTE in FOR UPDATE OF is accepted without error (skipped in resolve_ctx)
+    let (res, warns, _, _) = run_lock("WITH c AS (SELECT 1) SELECT * FROM c FOR UPDATE OF c");
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    assert!(warns.is_empty(), "unexpected warnings: {warns:?}");
+
+    // 8. Nested subquery lock contexts are isolated per SELECT
+    let (res, _, _, _) = run_lock(
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM person FOR UPDATE OF person) FOR UPDATE OF t",
+    );
+    assert!(res.is_ok(), "unexpected err: {res:?}");
+    let (res, _, _, _) = run_lock(
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM person FOR UPDATE OF t) FOR UPDATE OF t",
+    );
+    let err = res.expect_err("inner SELECT must not see outer FROM table");
+    assert!(ErrUnknownTable.equal(&err), "got {err}");
+}

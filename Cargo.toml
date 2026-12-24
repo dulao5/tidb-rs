@@ -252,9 +252,10 @@ tidb-server = { path = "crates/server" }
 # `Config::with_tikv_dial_timeout` (`DEFAULT_TIKV_DIAL_TIMEOUT = 5s`, `client-rust#153`,
 # ea22de20, tidb-rs#1511), Go `net/http` error text parity in `DiagHttpClient` (`client-rust#154`,
 # c86ca847, tidb-rs#1491), PD-backed `ResourceGroupController` / `RUDetails` / `override_priority`
-# / `Error::ResourceGroupError` (`client-rust#155`, 6ba48091, D15.2 S2a), and `WeakPdProvider`
-# breaking the `PdRpcClient <-> ResourceGroupController` Arc cycle (`client-rust#156`, 99d8185f).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "81eaf30e82dd979025b552c19903b0d931057dea", default-features = false, features = ["client-go-metrics"] }
+# / `Error::ResourceGroupError` (`client-rust#155`, 6ba48091, D15.2 S2a), `WeakPdProvider`
+# breaking the `PdRpcClient <-> ResourceGroupController` Arc cycle (`client-rust#156`, 99d8185f),
+# and wait-free `RegionCache` / `store_cache` read snapshots (`client-rust#158`, 3321c5f8, tidb-rs#658).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "3321c5f82039336ef0e3b11d3799890e0b911b9c", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

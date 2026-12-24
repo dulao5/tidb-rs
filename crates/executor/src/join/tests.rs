@@ -1832,7 +1832,11 @@ fn hash_join_plan(
         ..PhysicalHashJoin::default()
     };
     p.join_type = join_type;
-    p.inner_child_idx = 1;
+    p.inner_child_idx = if join_type == JoinType::RightOuterJoin {
+        0
+    } else {
+        1
+    };
     if let Some((func, na)) = key {
         let cond = new_function(
             &*sctx.get_expr_ctx(),
@@ -1973,23 +1977,35 @@ async fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
     let plan = hash_join_plan(&sctx, JoinType::InnerJoin, None);
     assert_eq!(build_and_run(&mut sctx, &plan).await.unwrap().len(), 15);
 
-    // Go runs these on v2: not ported yet, so the builder stops before building a child.
+    // Go runs these on v2: during S3-S4 (v2-spec §9.1), EnableTmpStorageOnOOM=ON with P>1
+    // falls back to v1, while EnableTmpStorageOnOOM=OFF runs on v2; both match legacy rows.
     for tp in [
         JoinType::InnerJoin,
         JoinType::LeftOuterJoin,
         JoinType::RightOuterJoin,
     ] {
         let plan = hash_join_plan(&sctx, tp, eq);
-        let err = build_and_run(&mut sctx, &plan).await.unwrap_err();
-        assert_eq!(
-            tidb_base::blocked::blocked_by(&err),
-            Some("D12.6"),
-            "{tp:?}: {err:?}"
-        );
-        // With the default `legacy` the same plan runs on v1.
         let mut legacy = session();
         assert!(!legacy.vars.use_hash_join_v2);
-        assert!(!build_and_run(&mut legacy, &plan).await.unwrap().is_empty());
+        let want = build_and_run(&mut legacy, &plan).await.unwrap();
+        assert!(!want.is_empty(), "{tp:?}");
+        {
+            let _read = crate::testutil::SpillGlobalsFixture::acquire().await;
+            let got = build_and_run(&mut sctx, &plan).await.unwrap();
+            assert_eq!(got, want, "{tp:?} (S3/S4 spill-gated fallback)");
+        }
+        {
+            let _off = crate::testutil::TmpStorageOomOffGuard::acquire().await;
+            let mut b = crate::builder::new_executor_builder(
+                &sctx,
+                None,
+                Arc::new(crate::adapter::TelemetryInfo::default()),
+            );
+            let exec = b.build(&mut sctx, Some(&plan)).await.unwrap();
+            assert_eq!(exec.go_type_name(), "*join.HashJoinV2Exec", "{tp:?}");
+            let got = build_and_run(&mut sctx, &plan).await.unwrap();
+            assert_eq!(got, want, "{tp:?} (HashJoinV2Exec)");
+        }
     }
 }
 
