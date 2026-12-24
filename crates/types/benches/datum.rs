@@ -74,6 +74,36 @@ fn bench(c: &mut Criterion) {
             black_box(&x);
         })
     });
+    let names = [
+        "utf8mb4_bin",
+        "binary",
+        "utf8mb4_general_ci",
+        "utf8mb4_0900_ai_ci",
+        "utf8_bin",
+    ];
+    c.bench_function("get_collator_common5", |bn| {
+        let mut i = 0usize;
+        bn.iter(|| {
+            let name = black_box(names[i % names.len()]);
+            i = i.wrapping_add(1);
+            black_box(collate::get_collator(name))
+        })
+    });
+    let ids = [46isize, 63, 45, 255, 83];
+    c.bench_function("get_collator_by_id_common5", |bn| {
+        let mut i = 0usize;
+        bn.iter(|| {
+            let id = black_box(ids[i % ids.len()]);
+            i = i.wrapping_add(1);
+            black_box(collate::get_collator_by_id(id))
+        })
+    });
+    c.bench_function("get_collator_utf8mb4_bin", |bn| {
+        bn.iter(|| black_box(collate::get_collator(black_box("utf8mb4_bin"))))
+    });
+    c.bench_function("get_collator_by_id_46", |bn| {
+        bn.iter(|| black_box(collate::get_collator_by_id(black_box(46))))
+    });
 }
 
 criterion_group!(benches, bench);

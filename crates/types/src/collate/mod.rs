@@ -62,6 +62,20 @@ static newCollationEnabled: AtomicI32 = AtomicI32::new(1);
 // binCollatorInstance is a singleton used for all collations when newCollationEnabled is false.
 static binCollatorInstance: DerivedBinCollator = DerivedBinCollator::new();
 
+// Compile-time immutable static singletons for the 5 common collations (`rs-native-opt`, #658 item 5),
+// bypassing `LazyLock` + SipHash13 `HashMap` lookup in `get_collator` and `get_collator_by_id`.
+static BIN_COLLATOR: BinCollator = BinCollator;
+static BIN_PADDING_COLLATOR: BinPaddingCollator = BinPaddingCollator;
+static GENERAL_CI_COLLATOR: GeneralCICollator = GeneralCICollator;
+static UNICODE_0900_AI_CI_COLLATOR: Unicode0900AICICollator =
+    Unicode0900AICICollator::with_impl(unicode_0900_ai_ci_impl::Unicode0900Impl);
+
+const COLLATION_ID_UTF8MB4_GENERAL_CI: isize = 45;
+const COLLATION_ID_UTF8MB4_BIN: isize = mysql::UTF8MB4DefaultCollationID as isize;
+const COLLATION_ID_BINARY: isize = mysql::BinaryDefaultCollationID as isize;
+const COLLATION_ID_UTF8_BIN: isize = mysql::UTF8DefaultCollationID as isize;
+const COLLATION_ID_UTF8MB4_0900_AI_CI: isize = 255;
+
 /// ErrUnsupportedCollation is returned when an unsupported collation is specified.
 pub static ErrUnsupportedCollation: LazyLock<Error> = LazyLock::new(|| {
     dbterror::ClassDDL.new_std_err(
@@ -191,28 +205,50 @@ pub fn restore_collation_id_if_needed(id: i32) -> i32 {
 }
 
 /// GetCollator get the collator according to collate, it will return the binary collator if the corresponding collator doesn't exist.
-// go: GetCollator L1
+// go: GetCollator L2 (rs-native-opt #658 item 5: Relaxed atomic load + direct match on 5 common collations, avoiding SipHash HashMap lookup; departs from pkg/util/collate/collate.go:164-179)
+#[inline]
 pub fn get_collator(collate: &str) -> &'static dyn Collator {
-    if newCollationEnabled.load(AtomicOrdering::SeqCst) == 1 {
-        let m = &newCollators.0;
-        return match m.get(collate) {
-            Some(ctor) => ctor.as_ref(),
-            None => {
-                if !collate.is_empty() {
-                    let stack = tidb_base::errors::format_backtrace_string(
-                        &std::backtrace::Backtrace::force_capture(),
-                    );
-                    tidb_base::log_warn!(
-                        "Unable to get collator by name, use binCollator instead.",
-                        "name" => collate,
-                        "stack" => &stack,
-                    );
-                }
-                m[gocharset::CollationUTF8MB4].as_ref()
-            }
-        };
+    // Relaxed ordering is sound here:
+    // 1. `newCollationEnabled` is initialized to 1 and never mutated in production (only toggled
+    //    serially in tests via `set_new_collation_enabled_for_test` using SeqCst).
+    // 2. Neither branch reads any non-atomic state published by `set_new_collation_enabled_for_test`
+    //    (in particular, `get_collator` never reads `character_set_infos` mutated by
+    //    `switch_default_collation`): the fast-path arms and disabled branch return compile-time
+    //    immutable statics, and the slow-path `LazyLock` provides its own Acquire/Release sync.
+    // 3. Relaxed still guarantees atomicity and single-thread program-order coherence for tests.
+    if newCollationEnabled.load(AtomicOrdering::Relaxed) == 1 {
+        match collate {
+            "utf8mb4_bin" | "utf8_bin" => return &BIN_PADDING_COLLATOR,
+            "binary" => return &BIN_COLLATOR,
+            "utf8mb4_general_ci" => return &GENERAL_CI_COLLATOR,
+            "utf8mb4_0900_ai_ci" => return &UNICODE_0900_AI_CI_COLLATOR,
+            _ => return get_collator_slow(collate),
+        }
     }
     &binCollatorInstance
+}
+
+// go-part: GetCollator
+#[cold]
+#[inline(never)]
+fn get_collator_slow(collate: &str) -> &'static dyn Collator {
+    let m = &newCollators.0;
+    match m.get(collate) {
+        Some(ctor) => ctor.as_ref(),
+        None => {
+            if !collate.is_empty() {
+                let stack = tidb_base::errors::format_backtrace_string(
+                    &std::backtrace::Backtrace::force_capture(),
+                );
+                tidb_base::log_warn!(
+                    "Unable to get collator by name, use binCollator instead.",
+                    "name" => collate,
+                    "stack" => &stack,
+                );
+            }
+            m[gocharset::CollationUTF8MB4].as_ref()
+        }
+    }
 }
 
 /// GetBinaryCollator gets the binary collator, it is often used when we want to apply binary compare.
@@ -237,25 +273,41 @@ pub fn get_binary_collator_slice(n: usize) -> Vec<&'static dyn Collator> {
 }
 
 /// GetCollatorByID get the collator according to id, it will return the binary collator if the corresponding collator doesn't exist.
-// go: GetCollatorByID L1
+// go: GetCollatorByID L2 (rs-native-opt #658 item 5: Relaxed atomic load + direct match on 5 common collations, avoiding SipHash HashMap lookup; departs from pkg/util/collate/collate.go:195-208)
+#[inline]
 pub fn get_collator_by_id(id: isize) -> &'static dyn Collator {
-    if newCollationEnabled.load(AtomicOrdering::SeqCst) == 1 {
-        return match newCollators.1.get(&id) {
-            Some(ctor) => ctor.as_ref(),
-            None => {
-                let stack = tidb_base::errors::format_backtrace_string(
-                    &std::backtrace::Backtrace::force_capture(),
-                );
-                tidb_base::log_warn!(
-                    "Unable to get collator by ID, use binCollator instead.",
-                    "ID" => id,
-                    "stack" => &stack,
-                );
-                newCollators.0["utf8mb4_bin"].as_ref()
-            }
-        };
+    // Same Relaxed ordering soundness as `get_collator`: only returns compile-time immutable
+    // statics or `LazyLock`-synchronized statics and never reads `character_set_infos`.
+    if newCollationEnabled.load(AtomicOrdering::Relaxed) == 1 {
+        match id {
+            COLLATION_ID_UTF8MB4_BIN | COLLATION_ID_UTF8_BIN => return &BIN_PADDING_COLLATOR,
+            COLLATION_ID_BINARY => return &BIN_COLLATOR,
+            COLLATION_ID_UTF8MB4_GENERAL_CI => return &GENERAL_CI_COLLATOR,
+            COLLATION_ID_UTF8MB4_0900_AI_CI => return &UNICODE_0900_AI_CI_COLLATOR,
+            _ => return get_collator_by_id_slow(id),
+        }
     }
     &binCollatorInstance
+}
+
+// go-part: GetCollatorByID
+#[cold]
+#[inline(never)]
+fn get_collator_by_id_slow(id: isize) -> &'static dyn Collator {
+    match newCollators.1.get(&id) {
+        Some(ctor) => ctor.as_ref(),
+        None => {
+            let stack = tidb_base::errors::format_backtrace_string(
+                &std::backtrace::Backtrace::force_capture(),
+            );
+            tidb_base::log_warn!(
+                "Unable to get collator by ID, use binCollator instead.",
+                "ID" => id,
+                "stack" => &stack,
+            );
+            newCollators.0["utf8mb4_bin"].as_ref()
+        }
+    }
 }
 
 /// CollationID2Name return the collation name by the given id.
@@ -555,4 +607,195 @@ fn init() -> CollatorMaps {
         Box::new(GbkChineseCICollator)
     });
     (new_collator_map, new_collator_id_map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NewCollationGuard(bool);
+    impl NewCollationGuard {
+        fn set(enabled: bool) -> Self {
+            let prev = new_collation_enabled();
+            set_new_collation_enabled_for_test(enabled);
+            Self(prev)
+        }
+    }
+    impl Drop for NewCollationGuard {
+        fn drop(&mut self) {
+            set_new_collation_enabled_for_test(self.0);
+        }
+    }
+
+    fn assert_collator_equivalent(label: &str, got: &dyn Collator, expected: &dyn Collator) {
+        assert_eq!(
+            got.as_any().type_id(),
+            expected.as_any().type_id(),
+            "{label}: concrete collator TypeId mismatch"
+        );
+        assert_eq!(
+            can_use_raw_mem_as_key(got),
+            can_use_raw_mem_as_key(expected),
+            "{label}: can_use_raw_mem_as_key mismatch"
+        );
+        // `utf8mb4_zh_pinyin_tidb_as_cs` intentionally panics("implement me") in Go/Rust; verify
+        // exact pointer identity with the registry entry instead of invoking its methods.
+        if got.as_any().is::<ZhPinyinTiDBASCSCollator>() {
+            assert!(
+                std::ptr::eq(
+                    got as *const dyn Collator as *const (),
+                    expected as *const dyn Collator as *const (),
+                ),
+                "{label}: pinyin collator must resolve to the exact registry instance"
+            );
+            return;
+        }
+        let samples: &[(&[u8], &[u8])] = &[
+            (b"abc", b"ABC"),
+            (b"abc", b"abc   "),
+            (b"a", b"b"),
+            ("café".as_bytes(), "cafe".as_bytes()),
+            ("中文".as_bytes(), "中国".as_bytes()),
+            (&[0xff, 0xfe], b"a"),
+        ];
+        for &(a, b) in samples {
+            assert_eq!(
+                got.compare(a, b),
+                expected.compare(a, b),
+                "{label}: compare mismatch for ({a:?}, {b:?})"
+            );
+            assert_eq!(
+                got.key(a),
+                expected.key(a),
+                "{label}: key mismatch for {a:?}"
+            );
+            assert_eq!(
+                got.key_without_trim_right_space(a),
+                expected.key_without_trim_right_space(a),
+                "{label}: key_without_trim_right_space mismatch for {a:?}"
+            );
+        }
+        let mut p_got = got.pattern();
+        let mut p_exp = expected.pattern();
+        p_got.compile(b"a%c", b'\\');
+        p_exp.compile(b"a%c", b'\\');
+        for s in [b"abc".as_slice(), b"ABC", b"axxxc", b"ab"] {
+            assert_eq!(
+                p_got.do_match(s),
+                p_exp.do_match(s),
+                "{label}: pattern do_match mismatch for {s:?}"
+            );
+        }
+    }
+
+    /// Verifies fast-path and slow-path parity across ALL registered collations (by name and by ID)
+    /// and unknown-input fallbacks with `newCollationEnabled` both enabled and disabled.
+    #[test]
+    fn get_collator_fastpath_matches_registry_for_all_collations_and_modes() {
+        // 1. Verify fast-path ID constants match `gocharset` / `collation_name2_id`.
+        assert_eq!(COLLATION_ID_UTF8MB4_BIN, collation_name2_id("utf8mb4_bin"));
+        assert_eq!(COLLATION_ID_BINARY, collation_name2_id("binary"));
+        assert_eq!(
+            COLLATION_ID_UTF8MB4_GENERAL_CI,
+            collation_name2_id("utf8mb4_general_ci")
+        );
+        assert_eq!(
+            COLLATION_ID_UTF8MB4_0900_AI_CI,
+            collation_name2_id("utf8mb4_0900_ai_ci")
+        );
+        assert_eq!(COLLATION_ID_UTF8_BIN, collation_name2_id("utf8_bin"));
+
+        let (name_map, id_map) = &*newCollators;
+        assert_eq!(name_map.len(), 14, "expected all 14 registered collations");
+        assert_eq!(id_map.len(), 14, "expected all 14 registered collation IDs");
+
+        let unknown_names = ["", "nonexistent_collation", "UTF8MB4_BIN", "utf8mb4_bin "];
+        let unknown_ids = [0isize, -1, -46, 99_999];
+
+        // 2. newCollationEnabled = true: every registered name & ID matches registry; unknown falls
+        //    back to `utf8mb4_bin` (`BinPaddingCollator`).
+        {
+            let _guard = NewCollationGuard::set(true);
+            for (&name, expected) in name_map.iter() {
+                assert_collator_equivalent(
+                    &format!("enabled by_name({name})"),
+                    get_collator(name),
+                    expected.as_ref(),
+                );
+            }
+            for (&id, expected) in id_map.iter() {
+                assert_collator_equivalent(
+                    &format!("enabled by_id({id})"),
+                    get_collator_by_id(id),
+                    expected.as_ref(),
+                );
+            }
+            let fallback = name_map[gocharset::CollationUTF8MB4].as_ref();
+            for &unk in &unknown_names {
+                assert_collator_equivalent(
+                    &format!("enabled unknown_name({unk:?})"),
+                    get_collator(unk),
+                    fallback,
+                );
+            }
+            for &unk_id in &unknown_ids {
+                assert_collator_equivalent(
+                    &format!("enabled unknown_id({unk_id})"),
+                    get_collator_by_id(unk_id),
+                    fallback,
+                );
+            }
+        }
+
+        // 3. newCollationEnabled = false: ALL registered names, registered IDs, and unknown inputs
+        //    must return `&binCollatorInstance` (`DerivedBinCollator`).
+        {
+            let _guard = NewCollationGuard::set(false);
+            let disabled_expected: &dyn Collator = &binCollatorInstance;
+            for &name in name_map.keys() {
+                let got = get_collator(name);
+                assert!(
+                    std::ptr::eq(
+                        got as *const dyn Collator as *const (),
+                        disabled_expected as *const dyn Collator as *const ()
+                    ),
+                    "disabled by_name({name}) must return binCollatorInstance"
+                );
+                assert_collator_equivalent(
+                    &format!("disabled by_name({name})"),
+                    got,
+                    disabled_expected,
+                );
+            }
+            for &id in id_map.keys() {
+                let got = get_collator_by_id(id);
+                assert!(
+                    std::ptr::eq(
+                        got as *const dyn Collator as *const (),
+                        disabled_expected as *const dyn Collator as *const ()
+                    ),
+                    "disabled by_id({id}) must return binCollatorInstance"
+                );
+                assert_collator_equivalent(
+                    &format!("disabled by_id({id})"),
+                    got,
+                    disabled_expected,
+                );
+            }
+            for &unk in &unknown_names {
+                assert_collator_equivalent(
+                    &format!("disabled unknown_name({unk:?})"),
+                    get_collator(unk),
+                    disabled_expected,
+                );
+            }
+            for &unk_id in &unknown_ids {
+                assert_collator_equivalent(
+                    &format!("disabled unknown_id({unk_id})"),
+                    get_collator_by_id(unk_id),
+                    disabled_expected,
+                );
+            }
+        }
+    }
 }
