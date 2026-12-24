@@ -471,8 +471,8 @@ fn striped_cache_hit_counters_flush_to_gather_text_and_prometheus_gather() {
             s.spawn(move || {
                 for i in 0..ITERS {
                     read_from_table_cache_inc();
-                    plan_cache_hit_prepared();
-                    plan_cache_hit_non_prepared();
+                    plan_cache_hit_counter(false).inc();
+                    plan_cache_hit_counter(true).inc();
                     // Alternate between two InfoSchemaV2CacheMetrics instances to verify they
                     // share the same registered striped hit counter.
                     if i % 2 == 0 {

@@ -222,9 +222,15 @@ async fn load_schema_duration_matches_go_semantics() {
         "diff fallback to full load must observe total and load-all (not load-diff)"
     );
 
-    // 5. Snapshot full load (`is_snapshot = true` on a version not in InfoCache): total +1, load-diff +0, load-all +1.
-    let snap_domain = new_domain(Arc::clone(&inner) as Arc<dyn Storage>);
+    // 5. Snapshot full load (`is_snapshot = true` on a version not in InfoCache):
+    //    total +1, load-diff +0, load-all +1, load_schema_total{type="snapshot"} +1.
+    let m = tidb_infoschema::metrics_vars::metrics_vars();
+    let snap_domain = tidb_domain::new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_millis(10),
+    );
     let before = counts();
+    let snap_before = m.load_schema_counter_snapshot.get();
     let snap_is = snap_domain.get_snapshot_info_schema(10).await.unwrap();
     assert_eq!(snap_is.schema_meta_version(), 1);
     let after = counts();
@@ -232,6 +238,32 @@ async fn load_schema_duration_matches_go_semantics() {
         (after.0 - before.0, after.1 - before.1, after.2 - before.2),
         (1, 0, 1),
         "snapshot full load must observe total and load-all only"
+    );
+    assert_eq!(
+        m.load_schema_counter_snapshot.get() - snap_before,
+        1,
+        "snapshot cache miss must increment tidb_domain_load_schema_total{{type=\"snapshot\"}}"
+    );
+
+    // 5b. Snapshot cache hit (`get_by_snapshot_ts` hits existing entry with non-zero schema_ts):
+    //     neither `load_schema_duration` nor `load_schema_total{type="snapshot"}` increments.
+    //     (`MemSnap` returns commit_ts=0, so seed an explicit schema_ts=30 entry directly.)
+    let hit_domain = new_domain(Arc::clone(&inner) as Arc<dyn Storage>);
+    hit_domain.info_cache().insert(Arc::clone(&r.is), 30);
+    let before = counts();
+    let snap_before = m.load_schema_counter_snapshot.get();
+    let hit_is = hit_domain.get_snapshot_info_schema(30).await.unwrap();
+    assert_eq!(hit_is.schema_meta_version(), 3);
+    let after = counts();
+    assert_eq!(
+        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        (0, 0, 0),
+        "snapshot cache hit must not call load_info_schema"
+    );
+    assert_eq!(
+        m.load_schema_counter_snapshot.get() - snap_before,
+        0,
+        "snapshot cache hit must not increment load_schema_total{{type=\"snapshot\"}}"
     );
 
     // 6. Early failure on GetSchemaVersionWithNonEmptyDiff: total +1, load-diff +0, load-all +0.
@@ -266,9 +298,13 @@ async fn load_schema_duration_matches_go_semantics() {
         "full-load fetch failure must observe total only (not load-all)"
     );
 
-    // 8. Snapshot full-load fetch failure: total +1, load-diff +0, load-all +0.
+    // 8. Snapshot full-load fetch failure via `get_snapshot_info_schema`:
+    //    total +1, load-diff +0, load-all +0, load_schema_total{type="snapshot"} +1 (matches Go
+    //    `pkg/domain/domain.go:715-717`, which increments snapshot counter unconditionally after
+    //    `loadInfoSchema`).
     let before = counts();
-    let err = domain.load_info_schema(50, true).await;
+    let snap_before = m.load_schema_counter_snapshot.get();
+    let err = snap_domain.get_snapshot_info_schema(50).await;
     assert!(err.is_err());
     let after = counts();
     assert_eq!(
@@ -276,9 +312,14 @@ async fn load_schema_duration_matches_go_semantics() {
         (1, 0, 0),
         "snapshot full-load fetch failure must observe total only (not load-all)"
     );
+    assert_eq!(
+        m.load_schema_counter_snapshot.get() - snap_before,
+        1,
+        "snapshot fetch failure still increments load_schema_total{{type=\"snapshot\"}}"
+    );
     store.fail_iter.store(false, Ordering::Release);
 
-    // Ensure non-empty Prometheus text export contains all three action series.
+    // Ensure non-empty Prometheus text export contains all three action series and snapshot total.
     let encoded = tidb_metrics::gather_text();
     for action in ["total", "load-diff", "load-all"] {
         let needle =
@@ -288,4 +329,8 @@ async fn load_schema_duration_matches_go_semantics() {
             "missing `{needle}` in Prometheus scrape"
         );
     }
+    assert!(
+        encoded.contains(r#"tidb_domain_load_schema_total{type="snapshot"}"#),
+        "missing snapshot series in Prometheus scrape"
+    );
 }

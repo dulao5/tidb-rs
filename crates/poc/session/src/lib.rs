@@ -3657,14 +3657,14 @@ impl PocState {
     }
 }
 
-/// Resolves a database's `(db_name, collation_database)` directly from `Domain::info_schema()`
+/// Resolves a database's `(db_name, collation_database)` directly from `Domain::info_schema_uncounted()`
 /// without triggering a legacy `SchemaCache::info_schema_at()` full-catalog load (#1612).
 /// Returns `Ok(None)` when `Domain` has no loaded `InfoSchema` yet.
 fn resolve_use_db_from_domain(
     domain: &Domain,
     db: &str,
 ) -> Result<Option<(String, String)>, SqlError> {
-    let Some(dom_is) = domain.info_schema() else {
+    let Some(dom_is) = domain.info_schema_uncounted() else {
         return Ok(None);
     };
     let Some(dbinfo) = dom_is.schema_by_name(&tidb_parser::model::CIStr::new(db)) else {
@@ -3684,7 +3684,7 @@ fn check_standby_prepare_incompat_from_domain(
     let Some(from) = &sel.from else {
         return Ok(());
     };
-    let Some(dom_is) = domain.info_schema() else {
+    let Some(dom_is) = domain.info_schema_uncounted() else {
         return Ok(());
     };
     let db = if from.schema.is_empty() {

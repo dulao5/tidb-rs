@@ -114,6 +114,13 @@ impl JsonPathCache {
         any_const.then(|| Arc::new(JsonPathCache { slots }))
     }
 
+    /// Owned heap bytes of the slot table in this cache.
+    // glue: A3 (recursive Expr heap accounting for SigExtra::JsonPathCache)
+    pub(crate) fn heap_size(&self) -> usize {
+        self.slots.capacity()
+            * std::mem::size_of::<Option<OnceLock<Result<JSONPathExpression, Error>>>>()
+    }
+
     /// Parses `raw` as a [`JSONPathExpression`], caching the `Result` in slot `idx` when constant.
     // glue: lazy lookup/parse in per-signature JsonPathCache (A4 §5.6)
     pub(crate) fn parse(&self, idx: usize, raw: &[u8]) -> Result<JSONPathExpression, Error> {

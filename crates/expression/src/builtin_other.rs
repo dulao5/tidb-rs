@@ -85,6 +85,31 @@ impl InHashSet {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Owned heap bytes of the backing hash table and its key/value buffers.
+    // glue: A3 (recursive Expr heap accounting for SigExtra::In)
+    pub fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        // SwissTable (`hashbrown`) allocates `buckets * (size_of::<Entry>() + 1) + 16` bytes
+        // when `cap > 0`, where `buckets = ((cap * 8) / 7).next_power_of_two().max(4)`.
+        fn raw_table_bytes<T>(cap: usize) -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let buckets = (cap * 8 / 7).next_power_of_two().max(4);
+            buckets * (size_of::<T>() + 1) + 16
+        }
+        match self {
+            InHashSet::Int(m) => raw_table_bytes::<(i64, bool)>(m.capacity()),
+            InHashSet::String(s) | InHashSet::Decimal(s) => {
+                raw_table_bytes::<Vec<u8>>(s.capacity())
+                    + s.iter().map(Vec::capacity).sum::<usize>()
+            }
+            InHashSet::Real(s) => raw_table_bytes::<Float64Key>(s.capacity()),
+            InHashSet::Time(s) => raw_table_bytes::<u64>(s.capacity()),
+            InHashSet::Duration(s) => raw_table_bytes::<i64>(s.capacity()),
+        }
+    }
 }
 
 /// A lookup in a `set.Float64Set` (`Float64Set.Exist`): Go's map keys float64s by `==`, so

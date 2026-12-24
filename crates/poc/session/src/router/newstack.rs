@@ -956,7 +956,7 @@ impl NewStack for NewSession {
     }
 
     fn refresh_info_schema(&mut self) {
-        if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema()) {
+        if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema_uncounted()) {
             self.ctx.session_mut().set_domain_info_schema(is);
         }
     }

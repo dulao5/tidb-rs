@@ -726,14 +726,14 @@ fn bench_cache_get_only(
                     let id = pc.with_cached_value(&key, &param_types, |v| v.plan.id());
                     debug_assert!(id.is_some());
                     if with_metric {
-                        tidb_metrics::plan_cache_hit_non_prepared();
+                        tidb_metrics::plan_cache_hit_counter(true).inc();
                     }
                     std::hint::black_box(id);
                 } else {
                     let v = pc.get(&key, &param_types);
                     debug_assert!(v.is_some());
                     if with_metric {
-                        tidb_metrics::plan_cache_hit_non_prepared();
+                        tidb_metrics::plan_cache_hit_counter(true).inc();
                     }
                     std::hint::black_box(v);
                 }

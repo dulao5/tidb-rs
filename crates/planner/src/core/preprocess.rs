@@ -1862,6 +1862,10 @@ fn try_lock_mdl_inner(
         mdl.0.lock().insert(table_info.id, 0);
         *locked_id = table_info.id;
     }
+    // Go: pkg/planner/core/preprocess.go:2122 (`domainSchema := dom.InfoSchema()`)
+    if let Some(accessor) = domain_accessor {
+        accessor.note_domain_info_schema_access();
+    }
     // Go (`pkg/planner/core/preprocess.go:2118-2133`) reads `domain.GetDomain(sctx).InfoSchema()`
     // *after* writing `0` into `relatedTableForMDL`. When a concurrent DDL has already advanced
     // `Domain` past the statement-start `domain_is` (`live_ver > domain_is.schema_meta_version()`),

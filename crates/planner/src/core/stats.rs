@@ -653,6 +653,10 @@ pub(crate) fn get_tbl_info_for_used_stats_by_physical_id(
     id: i64,
 ) -> (String, Option<Arc<TableInfo>>) {
     let mut full_name = format!("tableID {id}");
+    // Go: pkg/planner/core/stats.go:488 (`domain.GetDomain(sctx).InfoSchema()`)
+    if let Some(accessor) = &ctx.domain_accessor {
+        accessor.note_domain_info_schema_access();
+    }
     let Some(is) = ctx.domain_info_schema.as_ref() else {
         return (full_name, None);
     };
