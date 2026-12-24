@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 
 use crate::autoid::Requirement;
@@ -81,6 +82,10 @@ pub type GcOldVersionTrigger = Arc<dyn Fn(i64) + Send + Sync>;
 /// It only promised to cache the infoschema, if it is newer than all the cached.
 pub struct InfoCache {
     mu: RwLock<Inner>,
+    /// Wait-free mirror of `mu.cache.first()`, updated under `mu.write()` on every cache
+    /// mutation (`insert`, `upsert`, `reset`, `re_size`) so `get_latest`, `latest_schema_ts`,
+    /// and steady-state `resolve_for_external_ts` never contend on `mu` (`rs-native-opt`).
+    latest: ArcSwapOption<SchemaAndTimestamp>,
     r: Option<Arc<dyn Requirement>>,
     gc_trigger: RwLock<Option<GcOldVersionTrigger>>,
     /// `Data`: shared by every version the domain builds.
@@ -100,6 +105,7 @@ pub fn new_cache(r: Option<Arc<dyn Requirement>>, capacity: usize) -> InfoCache 
             last_check_version: 0,
             last_check_time: None,
         }),
+        latest: ArcSwapOption::empty(),
         r,
         gc_trigger: RwLock::new(None),
         data: info_data,
@@ -116,6 +122,14 @@ fn search_version(cache: &[SchemaAndTimestamp], version: i64) -> usize {
 }
 
 impl InfoCache {
+    /// Publishes `h.cache.first()` into the wait-free `latest` slot while holding `mu.write()`.
+    // glue: wait-free latest-snapshot mirror sync (rs-native-opt)
+    #[inline]
+    fn sync_latest_locked(&self, h: &Inner) {
+        self.latest
+            .store(h.cache.first().map(|e| Arc::new(e.clone())));
+    }
+
     /// GetAndResetRecentInfoSchemaTS provides the min start ts for infosync.InfoSyncer.
     /// Every round of ReportMinStartTS(), the minimal known TS used be InfoSchemaV2 APIs
     /// will be reported.
@@ -137,6 +151,7 @@ impl InfoCache {
         h.capacity = capacity;
         h.cache = Vec::with_capacity(capacity);
         h.cache.extend(old_cache.into_iter().take(capacity));
+        self.sync_latest_locked(&h);
     }
 
     /// Size returns the size of the cache, export for test.
@@ -151,6 +166,7 @@ impl InfoCache {
         let mut h = self.mu.write();
         h.cache = Vec::with_capacity(capacity);
         h.capacity = capacity;
+        self.sync_latest_locked(&h);
     }
 
     /// Upsert is Resert and Insert combined, used during infoschema v1 v2 switch (never in
@@ -167,6 +183,7 @@ impl InfoCache {
             timestamp: schema_ts as i64,
         });
         h.first_known_schema_version = version;
+        self.sync_latest_locked(&h);
         move || {
             drop(old);
             tidb_base::log_info!(
@@ -178,8 +195,8 @@ impl InfoCache {
     /// GetLatest gets the newest information schema.
     // go: InfoCache.GetLatest L1
     pub fn get_latest(&self) -> Option<Arc<InfoSchemaV2>> {
-        let h = self.mu.read();
-        h.cache.first().map(|e| Arc::clone(&e.infoschema))
+        let guard = self.latest.load();
+        guard.as_deref().map(|e| Arc::clone(&e.infoschema))
     }
 
     /// Len returns the size of the cache
@@ -295,9 +312,9 @@ impl InfoCache {
     /// unknown.
     // glue: latest synced schema commit timestamp for external read-ts drift checks
     pub fn latest_schema_ts(&self) -> u64 {
-        let h = self.mu.read();
-        h.cache
-            .first()
+        let guard = self.latest.load();
+        guard
+            .as_deref()
             .map_or(0, |e| u64::try_from(e.timestamp).unwrap_or(0))
     }
 
@@ -305,6 +322,17 @@ impl InfoCache {
     /// querying TiKV metadata (`specs/tiproxy-shadow-reads/brief.md` §3.2 #2(a)).
     // glue: O(1) in-memory external-ts schema drift resolution over InfoCache
     pub fn resolve_for_external_ts(&self, ts: u64) -> ExternalTsSchema {
+        // Wait-free steady-state fast path: when `latest` has a known commit ts and `ts >= latest_ts`,
+        // no concurrent DDL drift occurred and `latest` is directly usable without locking `mu`.
+        {
+            let guard = self.latest.load();
+            if let Some(latest) = guard.as_deref() {
+                let latest_ts = u64::try_from(latest.timestamp).unwrap_or(0);
+                if latest_ts > 0 && ts >= latest_ts {
+                    return ExternalTsSchema::Latest(Arc::clone(&latest.infoschema));
+                }
+            }
+        }
         let h = self.mu.read();
         let Some(latest) = h.cache.first() else {
             return ExternalTsSchema::Empty;
@@ -365,39 +393,43 @@ impl InfoCache {
             // assume this is the timestamp order as well
             let i = search_version(&h.cache, version);
 
-            // cached entry
-            if i < h.cache.len() && h.cache[i].infoschema.schema_meta_version() == version {
-                // IsV2 is true for both (spec §1.2).
-                // update timestamp if it is not 0 and cached one is 0
-                if schema_ts > 0 && h.cache[i].timestamp == 0 {
-                    h.cache[i].timestamp = schema_ts as i64;
-                } else {
-                    // update infoschema if it's infoschema v2
-                    h.cache[i].infoschema = is;
-                }
-                true
-            } else {
-                let entry = SchemaAndTimestamp {
-                    infoschema: is,
-                    timestamp: schema_ts as i64,
-                };
-                if h.cache.len() < h.capacity {
-                    // has free space, grown the slice
-                    h.cache.insert(i, entry);
-                    if h.cache.len() == 1 {
-                        h.first_known_schema_version = version;
+            let inserted =
+                if i < h.cache.len() && h.cache[i].infoschema.schema_meta_version() == version {
+                    // IsV2 is true for both (spec §1.2).
+                    // update timestamp if it is not 0 and cached one is 0
+                    if schema_ts > 0 && h.cache[i].timestamp == 0 {
+                        h.cache[i].timestamp = schema_ts as i64;
+                    } else {
+                        // update infoschema if it's infoschema v2
+                        h.cache[i].infoschema = is;
                     }
                     true
-                } else if i < h.cache.len() {
-                    // drop older schema
-                    h.cache.pop();
-                    h.cache.insert(i, entry);
-                    true
                 } else {
-                    // older than all cached schemas, refuse to cache it
-                    false
-                }
+                    let entry = SchemaAndTimestamp {
+                        infoschema: is,
+                        timestamp: schema_ts as i64,
+                    };
+                    if h.cache.len() < h.capacity {
+                        // has free space, grown the slice
+                        h.cache.insert(i, entry);
+                        if h.cache.len() == 1 {
+                            h.first_known_schema_version = version;
+                        }
+                        true
+                    } else if i < h.cache.len() {
+                        // drop older schema
+                        h.cache.pop();
+                        h.cache.insert(i, entry);
+                        true
+                    } else {
+                        // older than all cached schemas, refuse to cache it
+                        false
+                    }
+                };
+            if inserted {
+                self.sync_latest_locked(&h);
             }
+            inserted
         };
 
         if let Some(current_version) = trigger_gc_version
@@ -1132,5 +1164,96 @@ mod tests {
             .version,
             200
         );
+    }
+
+    #[test]
+    fn lock_free_latest_stays_in_sync_across_insert_upsert_reset_resize_and_concurrency() {
+        let ic = Arc::new(new_cache(None, 4));
+        assert!(ic.get_latest().is_none());
+        assert_eq!(ic.latest_schema_ts(), 0);
+        assert!(matches!(
+            ic.resolve_for_external_ts(100),
+            ExternalTsSchema::Empty
+        ));
+
+        let make_ver = |ver: i64| {
+            let mut is = new_info_schema_v2(None, None, Arc::clone(&ic.data));
+            Arc::make_mut(&mut is.misc).schema_meta_version = ver;
+            Arc::new(is)
+        };
+
+        assert!(ic.insert(make_ver(1), 100));
+        assert_eq!(ic.get_latest().unwrap().schema_meta_version(), 1);
+        assert_eq!(ic.latest_schema_ts(), 100);
+        assert!(matches!(
+            ic.resolve_for_external_ts(100),
+            ExternalTsSchema::Latest(ref is) if is.schema_meta_version() == 1
+        ));
+
+        // Insert newer version -> latest advances immediately.
+        assert!(ic.insert(make_ver(2), 200));
+        assert_eq!(ic.get_latest().unwrap().schema_meta_version(), 2);
+        assert_eq!(ic.latest_schema_ts(), 200);
+        // Historical ts < 200 falls back to mu.read() and finds v1 snapshot.
+        assert!(matches!(
+            ic.resolve_for_external_ts(150),
+            ExternalTsSchema::CachedSnapshot(ref is) if is.schema_meta_version() == 1
+        ));
+
+        // ReSize to 0 clears latest; Reset clears latest; Upsert replaces latest.
+        ic.re_size(0);
+        assert!(ic.get_latest().is_none());
+        assert_eq!(ic.latest_schema_ts(), 0);
+        ic.re_size(4);
+        let drop_old = ic.upsert(make_ver(5), 500);
+        drop_old();
+        assert_eq!(ic.get_latest().unwrap().schema_meta_version(), 5);
+        assert_eq!(ic.latest_schema_ts(), 500);
+        ic.reset(4);
+        assert!(ic.get_latest().is_none());
+        assert_eq!(ic.latest_schema_ts(), 0);
+
+        // Concurrent readers against concurrent insert/upsert/reset/re_size writers.
+        assert!(ic.insert(make_ver(10), 1000));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let ic = Arc::clone(&ic);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut seen = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(is) = ic.get_latest() {
+                        assert!(is.schema_meta_version() >= 10);
+                    }
+                    let ts = ic.latest_schema_ts();
+                    let _ = ic.resolve_for_external_ts(ts.saturating_add(10));
+                    seen += 1;
+                }
+                seen
+            }));
+        }
+        for v in 11..200i64 {
+            let ts = (v as u64) * 100;
+            if v % 53 == 0 {
+                ic.reset(4);
+                ic.insert(make_ver(v), ts);
+            } else if v % 41 == 0 {
+                ic.re_size(2);
+                ic.re_size(4);
+                ic.insert(make_ver(v), ts);
+            } else if v % 37 == 0 {
+                let f = ic.upsert(make_ver(v), ts);
+                f();
+            } else {
+                ic.insert(make_ver(v), ts);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        assert_eq!(ic.get_latest().unwrap().schema_meta_version(), 199);
+        assert_eq!(ic.latest_schema_ts(), 19900);
     }
 }
