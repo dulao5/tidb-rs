@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/rand"
 	"os"
@@ -618,6 +619,28 @@ func seededTableRef(idx, numDBs int) string {
 	return fmt.Sprintf("e2e_db_%03d.tbl_%06d", d, idx)
 }
 
+// workerSeed derives a deterministic PRNG seed for a load-client worker.
+// When seedSalt is non-empty (two-phase cold/stabilization/steady runs), a 64-bit
+// domain-separated FNV-1a hash mixes (regime, seedSalt, wid, record) so no two
+// phases, stabilization windows, or workers share or collide on a table sequence,
+// while both engines receive the exact same sequence for the same salt.
+func workerSeed(regime, seedSalt string, wid int, record bool) int64 {
+	if seedSalt == "" {
+		seed := int64(100000 + wid*997 + len(regime)*31)
+		if !record {
+			seed += 77777
+		}
+		return seed
+	}
+	h := fnv.New64a()
+	mode := "rec"
+	if !record {
+		mode = "warm"
+	}
+	_, _ = fmt.Fprintf(h, "e2e-seed-v2\x00%s\x00%s\x00%d\x00%s", regime, seedSalt, wid, mode)
+	return int64(h.Sum64() & 0x7fffffffffffffff)
+}
+
 func readSelfCPUsAllowed() string {
 	b, err := os.ReadFile("/proc/self/status")
 	if err != nil {
@@ -650,6 +673,7 @@ func runLoadClient(t *testing.T) {
 	readySignalFile := envStr("IS_E2E_READY_SIGNAL_FILE", "")
 	goSignalFile := envStr("IS_E2E_GO_SIGNAL_FILE", "")
 	startSignalFile := envStr("IS_E2E_START_SIGNAL_FILE", "")
+	seedSalt := envStr("IS_E2E_SEED_SALT", "")
 
 	dsn := fmt.Sprintf("root@tcp(%s:%d)/e2e_work?timeout=30s&readTimeout=60s&writeTimeout=30s&interpolateParams=true", host, port)
 	db, err := sql.Open("mysql", dsn)
@@ -738,10 +762,7 @@ func runLoadClient(t *testing.T) {
 			doneWG.Add(1)
 			go func(wid int, cn *sql.Conn) {
 				defer doneWG.Done()
-				seed := int64(100000 + wid*997 + len(regime)*31)
-				if !record {
-					seed += 77777
-				}
+				seed := workerSeed(regime, seedSalt, wid, record)
 				rng := rand.New(rand.NewSource(seed))
 				var zipf *rand.Zipf
 				if tables > 1 {
@@ -972,6 +993,7 @@ func runLoadClient(t *testing.T) {
 	out := map[string]any{
 		"cmd":                              "load-client",
 		"regime":                           regime,
+		"seed_salt":                        seedSalt,
 		"pid":                              os.Getpid(),
 		"cpus_allowed":                     readSelfCPUsAllowed(),
 		"readers":                          readers,
@@ -1027,5 +1049,101 @@ func TestInfoSchema700kE2EMetaHelper(t *testing.T) {
 		}
 	default:
 		t.Fatalf("unknown IS_E2E_CMD=%q", cmd)
+	}
+}
+
+func TestWorkerSeedAndSequenceSeparation(t *testing.T) {
+	salts := []string{
+		"",
+		"cold_uniform:cold",
+		"cold_uniform:stab:1",
+		"cold_uniform:stab:2",
+		"cold_uniform:stab:3",
+		"cold_uniform:stab:4",
+		"cold_uniform:stab:5",
+		"cold_uniform:steady",
+		"cold_zipf:cold",
+		"cold_zipf:stab:1",
+		"cold_zipf:stab:2",
+		"cold_zipf:steady",
+	}
+
+	// 1. All (regime, salt, wid, record) combinations must produce distinct seeds (no collision
+	//    with wid*997, +77777 warmup offset, or across phases/windows).
+	seen := make(map[int64]string)
+	for _, regime := range []string{"cold_uniform", "cold_zipf"} {
+		for _, salt := range salts {
+			for wid := 0; wid < 16; wid++ {
+				for _, record := range []bool{true, false} {
+					s := workerSeed(regime, salt, wid, record)
+					key := fmt.Sprintf("%s|%s|w=%d|rec=%v", regime, salt, wid, record)
+					if prev, ok := seen[s]; ok {
+						t.Fatalf("seed collision %d between %q and %q", s, prev, key)
+					}
+					seen[s] = key
+				}
+			}
+		}
+	}
+
+	// 2. Same salt produces identical seeds and table sequences (Go vs Rust comparability).
+	seqUniform := func(salt string, n int) []int {
+		rng := rand.New(rand.NewSource(workerSeed("cold_uniform", salt, 0, true)))
+		out := make([]int, n)
+		for i := 0; i < n; i++ {
+			out[i] = rng.Intn(700000)
+		}
+		return out
+	}
+	seqZipf := func(salt string, n int) []int {
+		rng := rand.New(rand.NewSource(workerSeed("cold_zipf", salt, 0, true)))
+		z := rand.NewZipf(rng, 1.05, 1.0, uint64(700000-1))
+		out := make([]int, n)
+		for i := 0; i < n; i++ {
+			out[i] = int(z.Uint64())
+		}
+		return out
+	}
+
+	a1 := seqUniform("cold_uniform:steady", 20)
+	a2 := seqUniform("cold_uniform:steady", 20)
+	for i := range a1 {
+		if a1[i] != a2[i] {
+			t.Fatalf("same salt sequence diverged at %d: %d vs %d", i, a1[i], a2[i])
+		}
+	}
+
+	// 3. Different phases/windows must produce different first-20 table sequences.
+	phaseUniform := []string{"cold_uniform:cold", "cold_uniform:stab:1", "cold_uniform:stab:2", "cold_uniform:steady"}
+	for i := 0; i < len(phaseUniform); i++ {
+		for j := i + 1; j < len(phaseUniform); j++ {
+			s1 := seqUniform(phaseUniform[i], 20)
+			s2 := seqUniform(phaseUniform[j], 20)
+			same := 0
+			for k := range s1 {
+				if s1[k] == s2[k] {
+					same++
+				}
+			}
+			if same == len(s1) {
+				t.Fatalf("uniform sequences identical for %q and %q", phaseUniform[i], phaseUniform[j])
+			}
+		}
+	}
+	phaseZipf := []string{"cold_zipf:cold", "cold_zipf:stab:1", "cold_zipf:stab:2", "cold_zipf:steady"}
+	for i := 0; i < len(phaseZipf); i++ {
+		for j := i + 1; j < len(phaseZipf); j++ {
+			s1 := seqZipf(phaseZipf[i], 20)
+			s2 := seqZipf(phaseZipf[j], 20)
+			same := 0
+			for k := range s1 {
+				if s1[k] == s2[k] {
+					same++
+				}
+			}
+			if same == len(s1) {
+				t.Fatalf("zipf sequences identical for %q and %q", phaseZipf[i], phaseZipf[j])
+			}
+		}
 	}
 }

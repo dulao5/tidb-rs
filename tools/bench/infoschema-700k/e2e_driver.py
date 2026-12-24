@@ -447,6 +447,72 @@ def parse_byte_size_str(val) -> int:
     return int(num * mults[unit])
 
 
+def cmd_set_cache_mb(args):
+    conn = connect(args.host, args.port)
+    cur = conn.cursor()
+    cur.execute(f"SET GLOBAL tidb_schema_cache_size = {int(args.cache_mb) * 1024 * 1024}")
+    cur.close()
+    conn.close()
+    print(json.dumps({"cmd": "set-cache-mb", "cache_mb": args.cache_mb}), flush=True)
+
+
+def seeded_table_ref(idx, num_dbs):
+    d = idx % num_dbs
+    if idx % 10 == 0:
+        return f"e2e_db_{d:03d}.Tbl_{idx:06d}"
+    return f"e2e_db_{d:03d}.tbl_{idx:06d}"
+
+
+def evaluate_stabilization_window(
+    windows,
+    stable_windows=3,
+    max_delta_pp=1.0,
+    fill_ratio_threshold=0.95,
+    full_fit_hit_rate_pp=99.0,
+    min_lookups=5000,
+):
+    """Return True when the cache has filled (or fits the full working set) and the
+    trailing `stable_windows` filled windows:
+      1. each observed at least `min_lookups` cache lookups (`hits + misses`),
+      2. have hit-rate spread `< max_delta_pp`,
+      3. have net drift `abs(last - first) < max_delta_pp / 2.0`, and
+      4. are not strictly monotonic in one direction (guards against slow convergence drift).
+    """
+    if stable_windows < 2 or len(windows) < stable_windows:
+        return False
+    tail = windows[-stable_windows:]
+    for w in tail:
+        hr = w.get("hit_rate_pct")
+        if hr is None:
+            return False
+        lookups = w.get("lookups")
+        if lookups is None:
+            h, m = w.get("hits"), w.get("misses")
+            if h is not None and m is not None:
+                lookups = h + m
+        if min_lookups > 0 and (lookups is None or lookups < min_lookups):
+            return False
+        lim = w.get("cache_limit_mb")
+        sz = w.get("cache_size_mb")
+        tot_ev = w.get("total_evicts") or 0
+        filled = (
+            (lim is not None and lim > 0 and sz is not None and (sz / lim) >= fill_ratio_threshold)
+            or (tot_ev > 0)
+            or (hr >= full_fit_hit_rate_pp)
+        )
+        if not filled:
+            return False
+    hrs = [w["hit_rate_pct"] for w in tail]
+    if (max(hrs) - min(hrs)) >= max_delta_pp:
+        return False
+    if abs(hrs[-1] - hrs[0]) >= (max_delta_pp / 2.0):
+        return False
+    deltas = [hrs[i + 1] - hrs[i] for i in range(len(hrs) - 1)]
+    if all(d > 0 for d in deltas) or all(d < 0 for d in deltas):
+        return False
+    return True
+
+
 def cmd_verify(args):
     conn = connect(args.host, args.port)
     cur = conn.cursor()
@@ -492,6 +558,33 @@ def cmd_verify(args):
     if cur.fetchone()[0] != 0:
         raise RuntimeError("expected 0 rows in empty seeded table e2e_db_000.Tbl_000000")
 
+    # Clean single-connection probe of up to 100 untouched seeded tables (indices 1..100:
+    # 99 regular + 1 partitioned at i=100, matching the exact 1% partitioned seed ratio) to
+    # measure accounted bytes/table directly from `tidb_domain_infoschema_v2_cache_size` with
+    # zero evictions (independent of cumulative miss - evict).
+    probe_tables = 0
+    probe_evicts = None
+    measured_bytes_per_table = None
+    status_port = getattr(args, "status_port", 0) or 0
+    if status_port and args.tables > 1:
+        probe_n = min(100, args.tables - 1)
+        m_p0 = scrape_metrics(status_port)
+        for idx in range(1, 1 + probe_n):
+            cur.execute(f"SELECT id FROM {seeded_table_ref(idx, args.dbs)} WHERE id = 1")
+            cur.fetchall()
+        m_p1 = scrape_metrics(status_port)
+        probe_tables = probe_n
+        if "is_cache_evict" in m_p0 and "is_cache_evict" in m_p1:
+            probe_evicts = int(round(max(0.0, m_p1["is_cache_evict"] - m_p0["is_cache_evict"])))
+        if (
+            "is_cache_size_bytes" in m_p0
+            and "is_cache_size_bytes" in m_p1
+            and (probe_evicts is None or probe_evicts == 0)
+        ):
+            delta_b = m_p1["is_cache_size_bytes"] - m_p0["is_cache_size_bytes"]
+            if delta_b > 0 and probe_n > 0:
+                measured_bytes_per_table = round(delta_b / probe_n, 1)
+
     rss_mb, hwm_mb = parse_proc_status_mb(args.pid)
     cg_rel, cg_mem_max = read_cgroup_info(args.pid)
     target_cpus_allowed = read_proc_cpus_allowed(args.pid)
@@ -518,9 +611,15 @@ def cmd_verify(args):
         "cgroup_memory_max": cg_mem_max,
         "point_plan": point_plan,
         "range_plan": range_plan,
+        "startup_ready_ms": round(args.startup_ready_ms, 2)
+        if getattr(args, "startup_ready_ms", None) is not None
+        else None,
         "startup_full_load_ms": startup_full_load_ms,
         "startup_rss_mb": round(rss_mb, 2) if rss_mb is not None else None,
         "startup_hwm_mb": round(hwm_mb, 2) if hwm_mb is not None else None,
+        "probe_tables": probe_tables,
+        "probe_evicts": probe_evicts,
+        "measured_bytes_per_table": measured_bytes_per_table,
     }
     print(json.dumps(rec), flush=True)
     if args.out:
@@ -528,7 +627,7 @@ def cmd_verify(args):
             f.write(json.dumps(rec) + "\n")
 
 
-def run_single_regime(args, regime):
+def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_salt=""):
     bg_stop = threading.Event()
     stats_lock = threading.Lock()
     ddl_stats = {"ops": 0, "errors": 0, "last_err": None}
@@ -741,6 +840,8 @@ def run_single_regime(args, regime):
             lenv["IS_E2E_READY_SIGNAL_FILE"] = ready_file
             lenv["IS_E2E_GO_SIGNAL_FILE"] = go_file
             lenv["IS_E2E_START_SIGNAL_FILE"] = sig_file
+            if seed_salt:
+                lenv["IS_E2E_SEED_SALT"] = seed_salt
 
             load_cmd = taskset_prefix(args.other_cpus) + [
                 args.meta_helper,
@@ -909,6 +1010,11 @@ def run_single_regime(args, regime):
         if "is_cache_limit_bytes" in metrics_after
         else None
     )
+    cache_retained_end = (
+        round(metrics_after["is_cache_miss"] - metrics_after["is_cache_evict"], 0)
+        if "is_cache_miss" in metrics_after and "is_cache_evict" in metrics_after
+        else None
+    )
     # Approximate working set size of N seeded tables (~4.8 KiB/table observed in Go v8.5.8 SIEVE cache).
     est_working_set_mb = round((args.tables * 4.8) / 1024.0, 2)
 
@@ -929,7 +1035,10 @@ def run_single_regime(args, regime):
         "kind": "regime",
         "engine": args.engine,
         "round": args.round,
-        "regime": regime,
+        "regime": record_regime or regime,
+        "base_regime": regime,
+        "seed_salt": seed_salt or None,
+        "phase_meta": phase_meta,
         "tables": args.tables,
         "dbs": args.dbs,
         "cache_mb": args.cache_mb,
@@ -965,6 +1074,7 @@ def run_single_regime(args, regime):
         "cache_hits": mdelta("is_cache_hit"),
         "cache_misses": mdelta("is_cache_miss"),
         "cache_evicts": mdelta("is_cache_evict"),
+        "cache_retained_end": cache_retained_end,
         "cache_size_start_mb": cache_size_start_mb,
         "cache_size_end_mb": cache_size_end_mb,
         "cache_limit_mb": cache_limit_mb,
@@ -988,14 +1098,202 @@ def run_single_regime(args, regime):
     return rec
 
 
+def run_stabilization_window(args, regime, window_s, seed_salt=""):
+    """Run one short load-client burst of `window_s` seconds (0s warmup) and return
+    window-level cache metrics for steady-state stabilization checks.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"e2e-stab-{regime}-") as tmpdir:
+        res_file = os.path.join(tmpdir, "load_result.json")
+        ready_file = os.path.join(tmpdir, "ready.txt")
+        go_file = os.path.join(tmpdir, "go.txt")
+        sig_file = os.path.join(tmpdir, "start_ns.txt")
+
+        lenv = os.environ.copy()
+        lenv["IS_E2E_CMD"] = "load-client"
+        lenv["IS_E2E_HOST"] = args.host
+        lenv["IS_E2E_PORT"] = str(args.port)
+        lenv["IS_E2E_REGIME"] = regime
+        lenv["IS_E2E_READERS"] = str(args.readers)
+        lenv["IS_E2E_DURATION_S"] = str(int(max(1, round(window_s))))
+        lenv["IS_E2E_WARMUP_S"] = "0"
+        lenv["IS_E2E_TABLES"] = str(args.tables)
+        lenv["IS_E2E_DBS"] = str(args.dbs)
+        lenv["IS_E2E_HOT_TABLES"] = str(args.hot_tables)
+        lenv["IS_E2E_ROWS_PER_TABLE"] = str(args.rows_per_table)
+        lenv["IS_E2E_RANGE_WIDTH"] = str(args.range_width)
+        lenv["IS_E2E_COLD_WARMUP_TABLES"] = "0"
+        lenv["IS_E2E_ZIPF_S"] = str(args.zipf_s)
+        lenv["IS_E2E_RESULT_FILE"] = res_file
+        lenv["IS_E2E_READY_SIGNAL_FILE"] = ready_file
+        lenv["IS_E2E_GO_SIGNAL_FILE"] = go_file
+        lenv["IS_E2E_START_SIGNAL_FILE"] = sig_file
+        if seed_salt:
+            lenv["IS_E2E_SEED_SALT"] = seed_salt
+
+        load_cmd = taskset_prefix(args.other_cpus) + [
+            args.meta_helper,
+            "-test.run",
+            "^TestInfoSchema700kE2EMetaHelper$",
+            "-test.timeout",
+            "60m",
+        ]
+        load_proc = subprocess.Popen(
+            load_cmd,
+            env=lenv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        sig_deadline = time.time() + max(60.0, window_s + 60.0)
+        while not os.path.exists(ready_file):
+            if load_proc.poll() is not None:
+                so, se = load_proc.communicate()
+                raise RuntimeError(
+                    f"stabilize load-client failed before ready (rc={load_proc.returncode}): {(se or so)[-600:]}"
+                )
+            if time.time() > sig_deadline:
+                load_proc.kill()
+                raise RuntimeError("timed out waiting for stabilize load-client ready")
+            time.sleep(0.01)
+
+        m_before = scrape_metrics(args.status_port)
+        with open(go_file, "w", encoding="utf-8") as f:
+            f.write("go\n")
+        so, se = load_proc.communicate()
+        if load_proc.returncode != 0:
+            raise RuntimeError(
+                f"stabilize load-client failed (rc={load_proc.returncode}): {(se or so)[-600:]}"
+            )
+        m_after = scrape_metrics(args.status_port)
+
+    hits = max(0.0, m_after.get("is_cache_hit", 0.0) - m_before.get("is_cache_hit", 0.0))
+    misses = max(0.0, m_after.get("is_cache_miss", 0.0) - m_before.get("is_cache_miss", 0.0))
+    evicts = max(0.0, m_after.get("is_cache_evict", 0.0) - m_before.get("is_cache_evict", 0.0))
+    total_evicts = m_after.get("is_cache_evict", 0.0)
+    hit_rate_pct = round(100.0 * hits / (hits + misses), 2) if (hits + misses) > 0 else None
+    cache_size_mb = (
+        round(m_after["is_cache_size_bytes"] / (1024 * 1024), 2)
+        if "is_cache_size_bytes" in m_after
+        else None
+    )
+    cache_limit_mb = (
+        round(m_after["is_cache_limit_bytes"] / (1024 * 1024), 2)
+        if "is_cache_limit_bytes" in m_after
+        else None
+    )
+    fill_pct = (
+        round(100.0 * cache_size_mb / cache_limit_mb, 1)
+        if (cache_size_mb is not None and cache_limit_mb is not None and cache_limit_mb > 0)
+        else None
+    )
+    return {
+        "seed_salt": seed_salt or None,
+        "hits": int(round(hits)),
+        "misses": int(round(misses)),
+        "lookups": int(round(hits + misses)),
+        "evicts": int(round(evicts)),
+        "total_evicts": int(round(total_evicts)),
+        "hit_rate_pct": hit_rate_pct,
+        "cache_size_mb": cache_size_mb,
+        "cache_limit_mb": cache_limit_mb,
+        "fill_pct": fill_pct,
+    }
+
+
+def run_two_phase_cold_regime(args, regime):
+    """Run a cold-start regime in two strictly separated phases without restarting in between:
+    1. `<regime>:cold` starting from an empty cache (`warmup_s = 0`), seeded with `<regime>:cold`.
+    2. Stabilization loop (capped at `steady_max_wait_s`) with a distinct seed salt per window
+       (`<regime>:stab:<idx>`) until cache is filled (or full-fit hit rate >= 99%) and
+       `steady_stable_windows` consecutive windows pass lookup count, spread, net-drift, and
+       non-monotonicity checks.
+    3. `<regime>:steady` timed for `steady_duration_s` (`warmup_s = 0`), seeded with
+       `<regime>:steady` and tagged with `steady_reached: true|false` so unstabilized runs are
+       never misreported as steady state.
+    """
+    cold_salt = f"{regime}:cold"
+    cold_args = argparse.Namespace(**vars(args))
+    cold_args.warmup_s = 0.0
+    cold_args.duration_s = args.cold_phase_s if args.cold_phase_s > 0 else args.duration_s
+    run_single_regime(
+        cold_args,
+        regime,
+        record_regime=f"{regime}:cold",
+        phase_meta={"phase": "cold", "seed_salt": cold_salt},
+        seed_salt=cold_salt,
+    )
+
+    t_stab_start = time.perf_counter()
+    windows = []
+    steady_reached = False
+    min_lookups = getattr(args, "steady_min_lookups", 5000)
+    while True:
+        elapsed = time.perf_counter() - t_stab_start
+        if elapsed >= args.steady_max_wait_s:
+            break
+        win_idx = len(windows) + 1
+        win_salt = f"{regime}:stab:{win_idx}"
+        w = run_stabilization_window(args, regime, args.steady_window_s, seed_salt=win_salt)
+        w["window_idx"] = win_idx
+        w["elapsed_s"] = round(time.perf_counter() - t_stab_start, 2)
+        windows.append(w)
+        print(
+            f"[E2E] stabilize {args.engine} {regime} win={w['window_idx']} salt={win_salt} "
+            f"elapsed={w['elapsed_s']}s lookups={w['lookups']} hit={w['hit_rate_pct']}% "
+            f"cache={w['cache_size_mb']}/{w['cache_limit_mb']}MiB "
+            f"ev={w['evicts']} (tot_ev={w['total_evicts']})",
+            file=sys.stderr,
+            flush=True,
+        )
+        if evaluate_stabilization_window(
+            windows,
+            stable_windows=args.steady_stable_windows,
+            max_delta_pp=args.steady_delta_pp,
+            min_lookups=min_lookups,
+        ):
+            steady_reached = True
+            break
+
+    stabilize_wait_s = round(time.perf_counter() - t_stab_start, 2)
+    steady_salt = f"{regime}:steady"
+    steady_args = argparse.Namespace(**vars(args))
+    steady_args.warmup_s = 0.0
+    steady_args.duration_s = args.steady_duration_s if args.steady_duration_s > 0 else args.duration_s
+    steady_args.restarted_before_regime = False
+    run_single_regime(
+        steady_args,
+        regime,
+        record_regime=f"{regime}:steady",
+        phase_meta={
+            "phase": "steady",
+            "seed_salt": steady_salt,
+            "steady_reached": steady_reached,
+            "stabilize_wait_s": stabilize_wait_s,
+            "steady_max_wait_s": args.steady_max_wait_s,
+            "steady_window_s": args.steady_window_s,
+            "steady_stable_windows": args.steady_stable_windows,
+            "steady_delta_pp": args.steady_delta_pp,
+            "steady_min_lookups": min_lookups,
+            "stabilize_windows": windows,
+        },
+        seed_salt=steady_salt,
+    )
+
+
 def cmd_run_regime(args):
-    run_single_regime(args, args.regime)
+    if args.two_phase_cold and args.regime in ("cold_uniform", "cold_zipf"):
+        run_two_phase_cold_regime(args, args.regime)
+    else:
+        run_single_regime(args, args.regime)
 
 
 def cmd_run(args):
     regimes = [r.strip() for r in args.regimes.split(",") if r.strip()]
     for regime in regimes:
-        run_single_regime(args, regime)
+        if args.two_phase_cold and regime in ("cold_uniform", "cold_zipf"):
+            run_two_phase_cold_regime(args, regime)
+        else:
+            run_single_regime(args, regime)
 
 
 def add_run_common_args(p):
@@ -1028,6 +1326,14 @@ def add_run_common_args(p):
     p.add_argument("--cold-warmup-tables", type=int, default=0)
     p.add_argument("--zipf-s", type=float, default=1.05)
     p.add_argument("--restarted-before-regime", action="store_true")
+    p.add_argument("--two-phase-cold", action="store_true")
+    p.add_argument("--cold-phase-s", type=int, default=0)
+    p.add_argument("--steady-duration-s", type=int, default=60)
+    p.add_argument("--steady-window-s", type=float, default=10.0)
+    p.add_argument("--steady-stable-windows", type=int, default=3)
+    p.add_argument("--steady-delta-pp", type=float, default=1.0)
+    p.add_argument("--steady-min-lookups", type=int, default=5000)
+    p.add_argument("--steady-max-wait-s", type=float, default=180.0)
     p.add_argument("--out", default="")
 
 
@@ -1042,15 +1348,22 @@ def main():
     p_setup.add_argument("--rows-per-table", type=int, default=2000)
     p_setup.add_argument("--cache-mb", type=int, default=512)
 
+    p_set_cache = sub.add_parser("set-cache-mb")
+    p_set_cache.add_argument("--host", default="127.0.0.1")
+    p_set_cache.add_argument("--port", type=int, required=True)
+    p_set_cache.add_argument("--cache-mb", type=int, required=True)
+
     p_ver = sub.add_parser("verify")
     p_ver.add_argument("--engine", required=True)
     p_ver.add_argument("--round", type=int, default=1)
     p_ver.add_argument("--host", default="127.0.0.1")
     p_ver.add_argument("--port", type=int, required=True)
+    p_ver.add_argument("--status-port", type=int, default=0)
     p_ver.add_argument("--pid", type=int, default=0)
     p_ver.add_argument("--target-cpus", default="")
     p_ver.add_argument("--other-cpus", default="")
     p_ver.add_argument("--log-file", default="")
+    p_ver.add_argument("--startup-ready-ms", type=float, default=None)
     p_ver.add_argument("--tables", type=int, required=True)
     p_ver.add_argument("--dbs", type=int, required=True)
     p_ver.add_argument("--range-width", type=int, default=50)
@@ -1070,6 +1383,8 @@ def main():
     args = p.parse_args()
     if args.cmd == "setup-data":
         cmd_setup_data(args)
+    elif args.cmd == "set-cache-mb":
+        cmd_set_cache_mb(args)
     elif args.cmd == "verify":
         cmd_verify(args)
     elif args.cmd == "run":
