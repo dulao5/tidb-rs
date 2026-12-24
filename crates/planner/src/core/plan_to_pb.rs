@@ -461,23 +461,26 @@ impl PhysicalIndexScan {
         _ctx: &BuildPBContext,
         _store_type: StoreType,
     ) -> Result<tipb::Executor, Error> {
-        let mut owned_cols: Vec<Arc<ColumnInfo>> = Vec::with_capacity(self.schema().len());
+        // Borrow `&ColumnInfo` directly instead of cloning `Arc<ColumnInfo>` per column
+        // (`rs-native-opt`); lazily synthesize extra handle/phys-id infos only when present.
+        let extra_handle_info = std::cell::LazyCell::new(new_extra_handle_col_info);
+        let extra_phys_tbl_id_info = std::cell::LazyCell::new(new_extra_phys_tbl_id_col_info);
+        let mut col_refs: Vec<&ColumnInfo> = Vec::with_capacity(self.schema().len());
         let public_cols = self.table.cols();
         for col in &self.schema().columns {
             if col.id == ExtraHandleID as i64 {
-                owned_cols.push(Arc::new(new_extra_handle_col_info()));
+                col_refs.push(&*extra_handle_info);
             } else if col.id == ExtraPhysTblID as i64 {
-                owned_cols.push(Arc::new(new_extra_phys_tbl_id_col_info()));
+                col_refs.push(&*extra_phys_tbl_id_info);
             } else {
                 let info = public_cols
                     .iter()
                     .flatten()
                     .find(|info| info.id == col.id)
                     .expect("runtime error: invalid memory address or nil pointer dereference");
-                owned_cols.push(Arc::clone(info));
+                col_refs.push(info.as_ref());
             }
         }
-        let col_refs: Vec<&ColumnInfo> = owned_cols.iter().map(|c| &**c).collect();
         let mut pk_col_ids: Vec<i64> = Vec::new();
         if self.need_common_handle {
             pk_col_ids = try_get_common_pk_column_ids(&self.table).unwrap_or_default();
