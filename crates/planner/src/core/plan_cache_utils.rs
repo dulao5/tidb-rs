@@ -2586,7 +2586,7 @@ mod vs2_09_tests {
             );
         }
 
-        // Verify BEGIN ... AS OF returns blocked-by:D05.4.
+        // Verify BEGIN ... AS OF uses prefetched_begin_stale_ts and fails closed if missing.
         let mut vars = new_vars();
         let mut stmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
         let mut nw = new_node_w(&mut stmt);
@@ -2594,8 +2594,45 @@ mod vs2_09_tests {
         let mut pctx = new_ctx(&mut vars);
         let err = optimize_stmt(&mut pctx, &mut nw, &is, None)
             .err()
-            .expect("AS OF must be blocked by D05.4");
-        assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+            .expect("unprefetched AS OF BEGIN must return internal error");
+        assert!(
+            blocked_by(&err).is_none() && err.to_string().contains("not prefetched"),
+            "{err}"
+        );
+        vars.state.prefetched_begin_stale_ts = Some(Ok(424242));
+        let mut stmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut nw = new_node_w(&mut stmt);
+        nw.set_text("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut pctx = new_ctx(&mut vars);
+        let (plan, _) = optimize_stmt(&mut pctx, &mut nw, &is, None)
+            .expect("prefetched AS OF BEGIN must plan cleanly");
+        match plan {
+            crate::optimize::OptimizedPlan::Physical(p) => {
+                let s = p
+                    .as_any()
+                    .downcast_ref::<crate::core::common_plans::Simple>()
+                    .expect("expected Simple physical plan");
+                assert_eq!(s.stale_txn_start_ts, 424242);
+            }
+            _ => panic!("expected Physical(Simple) plan"),
+        }
+        // Verify preprocess sets StmtCtx.IsStaleness for `BEGIN ... AS OF`.
+        let mut pvars = new_vars();
+        let mut pstmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut pnw = new_node_w(&mut pstmt);
+        let (pret, pres) = crate::core::preprocess::preprocess(
+            &mut pvars,
+            &mut pnw,
+            vec![crate::core::preprocess::with_preprocessor_return(
+                crate::core::preprocess::PreprocessorReturn {
+                    info_schema: Some(crate::core::preprocess::InfoSchemaHandle(Arc::new(EmptyIs))),
+                    ..Default::default()
+                },
+            )],
+        );
+        pres.expect("preprocess BEGIN AS OF");
+        assert!(pvars.stmt_ctx().is_staleness);
+        assert!(pret.is_staleness);
 
         // Verify Fix49736 forces stmt_cacheable=true at prepare time, while Simple still
         // refuses instance caching.
