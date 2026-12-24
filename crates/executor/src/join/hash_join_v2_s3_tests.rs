@@ -962,8 +962,9 @@ async fn test_v2_shell_cancel_during_phase2_no_panic() {
 }
 
 /// S2 Go v8.5.8 parity test: `HashJoinV2Exec` creates `self.stats` once on first `Open`, reuses
-/// the same object across re-`Open`s (as under `ApplyExec`), and re-registers it on every `Close`
-/// so `RuntimeStatsColl` merges the accumulated counters (`C` after 1st close, `3*C` after 2nd).
+/// the same shared `Arc` across re-`Open`s (as under `ApplyExec`), and registers a pointer-style
+/// handle (`SharedHashJoinRuntimeStatsV2`) on every `Close` — matching Go's `RegisterStats(id, e.stats)`
+/// where the 2nd execution accumulates in-place (`2*c1`) and the 2nd `Close` self-merges (`4*c1`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_v2_shell_reopen_reuses_runtime_stats_go_parity() {
     let _off = TmpStorageOomOffGuard::acquire().await;
@@ -1011,8 +1012,8 @@ async fn test_v2_shell_reopen_reuses_runtime_stats_go_parity() {
     let c1 = parse_collision(&s1);
     assert!(c1 > 0, "expected non-zero probe_collision, got {s1}");
 
-    // 2nd execution (re-Open without recreating exec): Go reuses e.stats (now 2*c1) and
-    // RuntimeStatsColl::register_stats merges it into existing c1 -> 3*c1.
+    // 2nd execution (re-Open without recreating exec): Go's RegisterStats stores the same e.stats
+    // pointer, so the 2nd run updates it in-place to 2*c1 and the 2nd Close self-merges -> 4*c1.
     exec.open(&ctx).await.unwrap();
     let r2 = drain_int4(&ctx, &mut exec).await.unwrap();
     exec.close().await.unwrap();
@@ -1021,8 +1022,8 @@ async fn test_v2_shell_reopen_reuses_runtime_stats_go_parity() {
     let c2 = parse_collision(&s2);
     assert_eq!(
         c2,
-        c1 * 3,
-        "Go v8.5.8 stats reuse + self-merge on re-Open must yield 3*c1 (s1={s1}, s2={s2})"
+        c1 * 4,
+        "Go v8.5.8 shared pointer stats + self-merge on re-Open must yield 4*c1 (s1={s1}, s2={s2})"
     );
 }
 

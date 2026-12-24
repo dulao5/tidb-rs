@@ -620,6 +620,72 @@ impl HashJoinRuntimeStatsV2 {
             max_build_hash_table: AtomicI64::new(self.max_build_hash_table.load(Ordering::SeqCst)),
         }
     }
+
+    /// Atomically merges `other`'s counters into `self`, reading all fields of `other` before
+    /// updating `self` so self-merge (`ptr::eq(self, other)`, matching Go's pointer-based
+    /// `RegisterStats` on re-`Open` + `Close`) is race-free and exact.
+    // glue: atomic merge supporting Go pointer self-merge on re-Open
+    pub fn merge_atomic(&self, other: &HashJoinRuntimeStatsV2) {
+        let fetch_and_build = other.base.fetch_and_build_hash_table.load(Ordering::SeqCst);
+        let build_ht = other.build_hash_table.load(Ordering::SeqCst);
+        let max_build = other.max_build_hash_table.load(Ordering::SeqCst);
+        let part_data = other.partition_data.load(Ordering::SeqCst);
+        let max_part = other.max_partition_data.load(Ordering::SeqCst);
+        let probe_coll = other.probe_collision.load(Ordering::SeqCst);
+        let fetch_and_probe = other.base.fetch_and_probe.load(Ordering::SeqCst);
+        let probe = other.base.probe.load(Ordering::SeqCst);
+        let max_probe = other.base.max_fetch_and_probe.load(Ordering::SeqCst);
+
+        self.base
+            .fetch_and_build_hash_table
+            .fetch_add(fetch_and_build, Ordering::SeqCst);
+        self.build_hash_table.fetch_add(build_ht, Ordering::SeqCst);
+        set_max_value(&self.max_build_hash_table, max_build);
+        self.partition_data.fetch_add(part_data, Ordering::SeqCst);
+        set_max_value(&self.max_partition_data, max_part);
+        self.probe_collision.fetch_add(probe_coll, Ordering::SeqCst);
+        self.base
+            .fetch_and_probe
+            .fetch_add(fetch_and_probe, Ordering::SeqCst);
+        self.base.probe.fetch_add(probe, Ordering::SeqCst);
+        set_max_value(&self.base.max_fetch_and_probe, max_probe);
+    }
+}
+
+/// Thin `RuntimeStats` handle wrapping a shared `Arc<HashJoinRuntimeStatsV2>`, matching Go's
+/// pointer registration (`RegisterStats(e.ID(), e.stats)` at `hash_join_v2.go:702`).
+#[derive(Clone, Debug)]
+pub struct SharedHashJoinRuntimeStatsV2(pub Arc<HashJoinRuntimeStatsV2>);
+
+impl RuntimeStats for SharedHashJoinRuntimeStatsV2 {
+    // glue: delegates to HashJoinRuntimeStatsV2::tp
+    fn tp(&self) -> i64 {
+        self.0.tp()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::string
+    fn string(&self) -> String {
+        self.0.string()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::clone_stats (returns owned snapshot)
+    fn clone_stats(&self) -> Box<dyn RuntimeStats> {
+        self.0.clone_stats()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::merge_atomic (safe for self-merge)
+    fn merge(&mut self, rs: &dyn RuntimeStats) {
+        if let Some(other) = rs.as_any().downcast_ref::<SharedHashJoinRuntimeStatsV2>() {
+            self.0.merge_atomic(&other.0);
+        } else if let Some(other) = rs.as_any().downcast_ref::<HashJoinRuntimeStatsV2>() {
+            self.0.merge_atomic(other);
+        }
+    }
+
+    // glue: type assertion support
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 impl RuntimeStats for HashJoinRuntimeStatsV2 {
@@ -676,36 +742,18 @@ impl RuntimeStats for HashJoinRuntimeStatsV2 {
 
     // go: hashJoinRuntimeStatsV2.Merge L1
     fn merge(&mut self, rs: &dyn RuntimeStats) {
-        let Some(tmp) = rs.as_any().downcast_ref::<HashJoinRuntimeStatsV2>() else {
+        let tmp = if let Some(owned) = rs.as_any().downcast_ref::<HashJoinRuntimeStatsV2>() {
+            owned
+        } else if let Some(shared) = rs.as_any().downcast_ref::<SharedHashJoinRuntimeStatsV2>() {
+            &shared.0
+        } else {
             return;
         };
-        let add = |a: &AtomicI64, b: &AtomicI64| {
-            a.fetch_add(b.load(Ordering::SeqCst), Ordering::SeqCst);
-        };
-        add(
-            &self.base.fetch_and_build_hash_table,
-            &tmp.base.fetch_and_build_hash_table,
-        );
-        add(&self.build_hash_table, &tmp.build_hash_table);
-        set_max_value(
-            &self.max_build_hash_table,
-            tmp.max_build_hash_table.load(Ordering::SeqCst),
-        );
-        add(&self.partition_data, &tmp.partition_data);
-        set_max_value(
-            &self.max_partition_data,
-            tmp.max_partition_data.load(Ordering::SeqCst),
-        );
-        self.base.hash_stat.build_table_elapse += tmp.base.hash_stat.build_table_elapse;
+        let tmp_build_elapse = tmp.base.hash_stat.build_table_elapse;
         let tmp_coll = tmp.probe_collision.load(Ordering::SeqCst);
-        self.probe_collision.fetch_add(tmp_coll, Ordering::SeqCst);
+        self.merge_atomic(tmp);
+        self.base.hash_stat.build_table_elapse += tmp_build_elapse;
         self.base.hash_stat.probe_collision += tmp_coll;
-        add(&self.base.fetch_and_probe, &tmp.base.fetch_and_probe);
-        add(&self.base.probe, &tmp.base.probe);
-        set_max_value(
-            &self.base.max_fetch_and_probe,
-            tmp.base.max_fetch_and_probe.load(Ordering::SeqCst),
-        );
     }
 
     // glue: type assertion support

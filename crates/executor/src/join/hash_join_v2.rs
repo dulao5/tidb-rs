@@ -53,8 +53,8 @@ use super::hash_join_base::{
 };
 use super::hash_join_v1::run_in;
 use super::hash_join_v2_core::{
-    BuildTask, HashJoinCtxV2Core, HashJoinRuntimeStatsV2, HashTableContext, create_build_task_list,
-    set_max_value, setup_partition_info,
+    BuildTask, HashJoinCtxV2Core, HashJoinRuntimeStatsV2, HashTableContext,
+    SharedHashJoinRuntimeStatsV2, create_build_task_list, set_max_value, setup_partition_info,
 };
 use super::hash_table_v2::{HashTableV2, SubTable};
 use super::join_row_table::{RowTable, RowTableSegment};
@@ -2300,9 +2300,13 @@ impl Executor for HashJoinV2Exec {
             drop(run);
         }
 
-        // S2 (Go v8.5.8 parity, hash_join_v2.go:689): keep self.stats across re-Opens and
-        // register its accumulated snapshot on every Close (merging into RuntimeStatsColl).
-        let registered = self.stats.as_ref().map(|s| s.snapshot());
+        // S2 (Go v8.5.8 parity, hash_join_v2.go:702): register a thin handle wrapping the shared
+        // Arc<HashJoinRuntimeStatsV2> (matching Go's pointer registration) so re-Open updates the
+        // same instance and a second Close self-merges it (`2*(c1+c2)`).
+        let registered = self
+            .stats
+            .as_ref()
+            .map(|s| SharedHashJoinRuntimeStatsV2(Arc::clone(s)));
         self.release_disk();
         let closed = self.base.base.close().await;
         if let Some(s) = registered
