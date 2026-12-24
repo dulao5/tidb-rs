@@ -33,6 +33,12 @@ RE_SQL_TYPE_LABEL = re.compile(r'sql_type="([^"]+)"')
 RE_TYPE_LABEL = re.compile(r'type="([^"]+)"')
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
+try:
+    PAGE_SIZE = os.sysconf("SC_PAGESIZE")
+except (AttributeError, ValueError, OSError):
+    PAGE_SIZE = 4096
+# Default host swap I/O noise threshold in pages (256 * 4 KiB = 1 MiB on 4 KiB-page hosts).
+DEFAULT_SWAP_HOST_THRESHOLD_PAGES = 256
 
 
 def connect(host, port, user="root", db=None, timeout=60):
@@ -168,11 +174,52 @@ def read_host_swap_used_mb():
     return max(0.0, (total_kb - free_kb) / 1024.0)
 
 
-def evaluate_swap_growth(host_swap_delta_mb, target_vmswap_delta_mb, host_threshold_mb=1.0):
-    """Returns True if swap grew materially during a regime (invalidating latency/QPS numbers)."""
+def read_vmstat_swap_pages(path="/proc/vmstat"):
+    """Returns cumulative host `(pswpin, pswpout)` page counts from `/proc/vmstat`, or `(None, None)`."""
+    pswpin = None
+    pswpout = None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("pswpin "):
+                    pswpin = int(line.split()[1])
+                elif line.startswith("pswpout "):
+                    pswpout = int(line.split()[1])
+    except (OSError, IndexError, ValueError):
+        return None, None
+    if pswpin is None or pswpout is None:
+        return None, None
+    return pswpin, pswpout
+
+
+def read_proc_majflt(pid):
+    """Returns process cumulative major page faults (`majflt`, field 12) from `/proc/<pid>/stat`."""
+    if not pid or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # After '(comm) ', field 3 is index 0; majflt is field 12 (idx 9).
+        return int(fields[9])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def evaluate_swap_activity(
+    host_swap_io_pages,
+    target_vmswap_delta_mb,
+    host_threshold_pages=DEFAULT_SWAP_HOST_THRESHOLD_PAGES,
+):
+    """Returns True if target VmSwap grew (>0) or host cumulative `pswpin + pswpout` delta
+    exceeded `host_threshold_pages` during the measured window (invalidating latency/QPS numbers).
+    """
     if target_vmswap_delta_mb is not None and target_vmswap_delta_mb > 0.0:
         return True
-    if host_swap_delta_mb is not None and host_swap_delta_mb > host_threshold_mb:
+    if host_swap_io_pages is not None and host_swap_io_pages > host_threshold_pages:
         return True
     return False
 
@@ -957,7 +1004,9 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
             metrics_before = scrape_metrics(args.status_port)
             rss_start, _ = parse_proc_status_mb(args.pid)
             target_vmswap_start = read_proc_vmswap_mb(args.pid)
+            target_majflt_start = read_proc_majflt(args.pid)
             host_swap_start = read_host_swap_used_mb()
+            host_pswpin_start, host_pswpout_start = read_vmstat_swap_pages()
             cpu_before = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
             proc_cpus_allowed = {
                 k: read_proc_cpus_allowed(p) for k, p in tracked_pids.items()
@@ -992,7 +1041,9 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
             cpu_after = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
             rss_end, hwm_end = parse_proc_status_mb(args.pid)
             target_vmswap_end = read_proc_vmswap_mb(args.pid)
+            target_majflt_end = read_proc_majflt(args.pid)
             host_swap_end = read_host_swap_used_mb()
+            host_pswpin_end, host_pswpout_end = read_vmstat_swap_pages()
             if rss_end is not None:
                 rss_samples.append(rss_end)
             if hwm_end is not None:
@@ -1103,12 +1154,44 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         if target_vmswap_start is not None and target_vmswap_end is not None
         else None
     )
+    target_majflt_delta = (
+        max(0, target_majflt_end - target_majflt_start)
+        if target_majflt_start is not None and target_majflt_end is not None
+        else None
+    )
     host_swap_delta = (
         round(host_swap_end - host_swap_start, 2)
         if host_swap_start is not None and host_swap_end is not None
         else None
     )
-    swap_growth_detected = evaluate_swap_growth(host_swap_delta, target_vmswap_delta)
+    host_pswpin_delta = (
+        max(0, host_pswpin_end - host_pswpin_start)
+        if host_pswpin_start is not None and host_pswpin_end is not None
+        else None
+    )
+    host_pswpout_delta = (
+        max(0, host_pswpout_end - host_pswpout_start)
+        if host_pswpout_start is not None and host_pswpout_end is not None
+        else None
+    )
+    host_swap_io_pages = (
+        host_pswpin_delta + host_pswpout_delta
+        if host_pswpin_delta is not None and host_pswpout_delta is not None
+        else None
+    )
+    host_swap_io_mb = (
+        round((host_swap_io_pages * PAGE_SIZE) / (1024.0 * 1024.0), 3)
+        if host_swap_io_pages is not None
+        else None
+    )
+    swap_host_threshold_pages = int(
+        getattr(args, "swap_host_threshold_pages", DEFAULT_SWAP_HOST_THRESHOLD_PAGES)
+    )
+    swap_activity_detected = evaluate_swap_activity(
+        host_swap_io_pages,
+        target_vmswap_delta,
+        host_threshold_pages=swap_host_threshold_pages,
+    )
 
     rec = {
         "kind": "regime",
@@ -1153,10 +1236,17 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         "target_vmswap_start_mb": round(target_vmswap_start, 2) if target_vmswap_start is not None else None,
         "target_vmswap_end_mb": round(target_vmswap_end, 2) if target_vmswap_end is not None else None,
         "target_vmswap_delta_mb": target_vmswap_delta,
+        "target_majflt_delta": target_majflt_delta,
         "host_swap_start_mb": round(host_swap_start, 2) if host_swap_start is not None else None,
         "host_swap_end_mb": round(host_swap_end, 2) if host_swap_end is not None else None,
         "host_swap_delta_mb": host_swap_delta,
-        "swap_growth_detected": swap_growth_detected,
+        "host_pswpin_delta": host_pswpin_delta,
+        "host_pswpout_delta": host_pswpout_delta,
+        "host_swap_io_pages": host_swap_io_pages,
+        "host_swap_io_mb": host_swap_io_mb,
+        "page_size_bytes": PAGE_SIZE,
+        "swap_host_threshold_pages": swap_host_threshold_pages,
+        "swap_activity_detected": swap_activity_detected,
         "cache_hits": mdelta("is_cache_hit"),
         "cache_misses": mdelta("is_cache_miss"),
         "cache_evicts": mdelta("is_cache_evict"),
@@ -1190,6 +1280,8 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
 def run_stabilization_window(args, regime, window_s, seed_salt=""):
     """Run one short load-client burst of `window_s` seconds (0s warmup) and return
     window-level cache metrics for steady-state stabilization checks.
+    Stabilization windows are not checked for swap because only the measured `:cold`
+    and `:steady` regimes are reported.
     """
     with tempfile.TemporaryDirectory(prefix=f"e2e-stab-{regime}-") as tmpdir:
         res_file = os.path.join(tmpdir, "load_result.json")
@@ -1422,6 +1514,12 @@ def add_run_common_args(p):
     p.add_argument("--steady-delta-pp", type=float, default=1.0)
     p.add_argument("--steady-min-lookups", type=int, default=5000)
     p.add_argument("--steady-max-wait-s", type=float, default=180.0)
+    p.add_argument(
+        "--swap-host-threshold-pages",
+        type=int,
+        default=DEFAULT_SWAP_HOST_THRESHOLD_PAGES,
+        help="Max allowed host /proc/vmstat (pswpin + pswpout) page delta treated as background noise.",
+    )
     p.add_argument("--out", default="")
 
 
