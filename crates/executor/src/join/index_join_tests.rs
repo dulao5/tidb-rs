@@ -175,7 +175,8 @@ impl IndexJoinExecutorBuilder for MockInner {
             }
             // Without a join key the lookup keys are empty: every inner row is read (the
             // ranges come from the inner side's own conditions).
-            let no_keys = lookup_contents.iter().all(|c| c.keys.is_empty());
+            let no_keys =
+                !lookup_contents.is_empty() && lookup_contents.iter().all(|c| c.keys.is_empty());
             let keys: HashSet<i64> = lookup_contents
                 .iter()
                 .filter(|c| !c.keys.is_empty())
@@ -2615,4 +2616,271 @@ fn both_shells_are_correct_when_every_yield_point_suspends() {
             assert_eq!(inner_worker_bytes(&mem), 0, "{what}");
         }
     });
+}
+
+// ---------------------------------------------------------------------------------------
+// IndexLookUpMergeJoin (D12.7 close-out)
+// ---------------------------------------------------------------------------------------
+
+fn build_merge_join(
+    sctx: &MockSession,
+    case: &Case,
+    desc: bool,
+    need_outer_sort: bool,
+) -> Built<super::index_lookup_merge_join::IndexLookUpMergeJoin> {
+    use tidb_expression::builtin_compare::CompareFunc;
+    use tidb_expression::column::Column;
+    use tidb_expression::expression::Expr;
+
+    use super::index_lookup_merge_join::{
+        IndexLookUpMergeJoinParts, InnerMergeCtx, OuterMergeCtx, new_index_look_up_merge_join,
+    };
+
+    let outer_batches = case
+        .outer
+        .chunks(case.outer_chunk_rows)
+        .flat_map(|c| chunks(&[c]))
+        .collect();
+    let mut outer = source(sctx, outer_batches, case.outer_err_at, 1);
+    outer.gate = case.outer_gate.clone().map(|g| (1, g));
+    let outer_flags = outer.flags.clone();
+
+    let mut inner_rows = case.inner.clone();
+    inner_rows.sort_by(|a, b| {
+        let ord = a.0.cmp(&b.0);
+        if desc { ord.reverse() } else { ord }
+    });
+    let inner = Arc::new(MockInner {
+        base: parking_lot::Mutex::new(
+            source(sctx, Vec::new(), None, 2)
+                .base
+                .clone_without_children(),
+        ),
+        rows: inner_rows,
+        chunk_rows: case.inner_chunk_rows,
+        calls: AtomicUsize::new(0),
+        err_at: case.inner_err_at,
+        panic_at: case.inner_panic_at,
+        built: parking_lot::Mutex::new(Vec::new()),
+        gate: parking_lot::Mutex::new(None),
+        gated: parking_lot::Mutex::new(None),
+    });
+
+    let base = new_base_executor(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(schema_of(&case.out_types())),
+        3,
+        vec![Box::new(outer)],
+    );
+    let key_col = Arc::new(Column {
+        ret_type: Arc::new(new_field_type(TypeLonglong)),
+        unique_id: 1,
+        id: 1,
+        index: 0,
+        ..Default::default()
+    });
+    let key_expr = Expr::Column((*key_col).clone()).into_ref();
+    let outer_ctx = case.outer_ctx(sctx);
+    let concurrency = case.concurrency.max(1);
+    let joiners = (0..concurrency).map(|_| case.joiner(sctx)).collect();
+
+    let e = new_index_look_up_merge_join(IndexLookUpMergeJoinParts {
+        base,
+        outer_merge_ctx: OuterMergeCtx {
+            row_types: side_types(),
+            join_keys: vec![Arc::clone(&key_col)],
+            join_key_exprs: vec![Arc::clone(&key_expr)],
+            key_cols: vec![0],
+            filter: outer_ctx.filter,
+            need_outer_sort,
+            compare_funcs: vec![CompareFunc::Int],
+        },
+        inner_merge_ctx: InnerMergeCtx {
+            reader_builder: Arc::clone(&inner) as Arc<dyn IndexJoinExecutorBuilder>,
+            row_types: side_types(),
+            join_keys: vec![key_col],
+            join_key_exprs: vec![key_expr],
+            key_cols: Arc::from(vec![0usize]),
+            key_col_ids: Arc::from(vec![3i64]),
+            key_collators: vec![get_collator("binary")],
+            compare_funcs: vec![CompareFunc::Int],
+            col_lens: vec![UnspecifiedLength],
+            desc,
+            key_off2_key_off_order_by_idx: vec![0],
+        },
+        joiners,
+        is_outer_join: case.join_type.is_outer_join(),
+        index_ranges: Vec::new(),
+        key_off2_idx_off: vec![0],
+        last_col_helper: None,
+        concurrency,
+        max_batch_size: case.max_batch_size,
+        outer_filter_ctx: OuterFilterCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: true,
+        },
+    });
+    Built {
+        e,
+        outer: outer_flags,
+        inner,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_join_all_joiners_asc_and_desc_sorted_and_unsorted_outer() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    for jt in ALL_TYPES {
+        for desc in [false, true] {
+            for need_outer_sort in [false, true] {
+                for (concurrency, batch) in [(1, 25000), (3, 2)] {
+                    let mut case = Case::new(jt);
+                    if !need_outer_sort {
+                        case.outer.sort_by(|a, b| {
+                            let ord = a.0.cmp(&b.0);
+                            if desc { ord.reverse() } else { ord }
+                        });
+                    }
+                    case.concurrency = concurrency;
+                    case.max_batch_size = batch;
+                    let expected = case.expected();
+                    let mut b = build_merge_join(&sctx, &case, desc, need_outer_sort);
+                    b.e.open(&ctx).await.unwrap();
+                    let (rows, err) = run(&ctx, &mut b.e).await;
+                    let what = format!(
+                        "{jt:?} desc={desc} sort={need_outer_sort} conc={concurrency} batch={batch}"
+                    );
+                    assert!(err.is_none(), "{what}: {err:?}");
+                    // When `need_outer_sort` sorts within a task, output matches multiset; when
+                    // outer is already ordered, exact order is preserved.
+                    assert_result(&rows, &expected, !need_outer_sort, &what);
+                    b.e.close().await.unwrap();
+                    assert!(b.outer.closed.load(Ordering::SeqCst), "{what}");
+                    for f in b.inner.built.lock().iter() {
+                        assert!(f.closed.load(Ordering::SeqCst), "{what}");
+                    }
+                    assert_eq!(b.e.joiners.len(), concurrency, "{what}: joiners returned");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_join_small_chunks_and_multi_chunk_same_key_group() {
+    let sctx = session_with(2, 2);
+    let ctx = exec_ctx(&sctx);
+    for jt in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+    ] {
+        for desc in [false, true] {
+            let mut case = Case::new(jt);
+            // Duplicate outer keys + 15 inner rows for key 2 spanning 5 inner chunks of 3 rows.
+            case.outer = vec![
+                (Some(1), 10),
+                (Some(2), 20),
+                (Some(2), 21),
+                (None, 22),
+                (Some(3), 30),
+                (Some(4), 40),
+            ];
+            case.inner = (0..15)
+                .map(|i| (Some(2), 100 + i))
+                .chain(std::iter::once((Some(4), 400)))
+                .collect();
+            case.outer_chunk_rows = 2;
+            case.inner_chunk_rows = 3;
+            case.concurrency = 2;
+            let expected = case.expected();
+            let mut b = build_merge_join(&sctx, &case, desc, true);
+            b.e.open(&ctx).await.unwrap();
+            let (rows, err) = run(&ctx, &mut b.e).await;
+            let what = format!("multi-chunk {jt:?} desc={desc}");
+            assert!(err.is_none(), "{what}: {err:?}");
+            assert_result(&rows, &expected, false, &what);
+            b.e.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_join_outer_filter_and_other_conditions() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    for jt in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::AntiSemiJoin,
+    ] {
+        let mut case = Case::new(jt);
+        case.outer_filter_gt = Some(35);
+        let expected = case.expected();
+        let mut b = build_merge_join(&sctx, &case, false, true);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{jt:?}: {err:?}");
+        assert_result(&rows, &expected, false, &format!("filter+other {jt:?}"));
+        b.e.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn merge_join_errors_panics_close_and_reopen() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+
+    // 1. Outer child error propagates to Next and Close still closes outer child.
+    {
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.outer_err_at = Some(0);
+        let mut b = build_merge_join(&sctx, &case, false, true);
+        b.e.open(&ctx).await.unwrap();
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_some(), "outer error must reach Next");
+        b.e.close().await.unwrap();
+        assert!(b.outer.closed.load(Ordering::SeqCst));
+    }
+
+    // 2. Inner build error propagates to Next.
+    {
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.inner_err_at = Some(0);
+        let mut b = build_merge_join(&sctx, &case, false, true);
+        b.e.open(&ctx).await.unwrap();
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_some(), "inner build error must reach Next");
+        b.e.close().await.unwrap();
+        assert!(b.outer.closed.load(Ordering::SeqCst));
+    }
+
+    // 3. Inner panic is recovered and returned as an Error instead of crashing.
+    {
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.inner_panic_at = Some(0);
+        let mut b = build_merge_join(&sctx, &case, false, true);
+        b.e.open(&ctx).await.unwrap();
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_some(), "inner panic must reach Next as Error");
+        b.e.close().await.unwrap();
+        assert!(b.outer.closed.load(Ordering::SeqCst));
+    }
+
+    // 4. Clean Close + reopen executes a second time identically.
+    {
+        let case = Case::new(JoinType::LeftOuterJoin);
+        let expected = case.expected();
+        let mut b = build_merge_join(&sctx, &case, false, true);
+        for round in 0..2 {
+            b.e.open(&ctx).await.unwrap();
+            let (rows, err) = run(&ctx, &mut b.e).await;
+            assert!(err.is_none(), "round {round}: {err:?}");
+            assert_result(&rows, &expected, false, &format!("reopen round {round}"));
+            b.e.close().await.unwrap();
+        }
+    }
 }

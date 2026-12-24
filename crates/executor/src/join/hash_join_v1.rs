@@ -698,6 +698,8 @@ async fn fetch_and_build_hash_table_body(
                 &base2,
                 None,
                 None,
+                None,
+                None,
                 build_side_result_tx,
                 &ok_tx,
                 done_ch,

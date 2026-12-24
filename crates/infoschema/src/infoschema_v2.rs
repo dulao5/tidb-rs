@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -327,6 +327,11 @@ pub struct Data {
     /// Single-flight flag for off-lock delta compaction ([`Self::try_compact_delta`]).
     compacting: AtomicBool,
 
+    /// Lock-free mirror of active [`FullReloadGuard`]s checked per shard / per DB inside
+    /// `DeltaIndex::build_compacted_base` so off-lock compaction aborts early instead of building
+    /// a transient third `BaseIndex` (~200 MiB at 700k tables) when a full reload starts.
+    full_reload_in_flight_count: AtomicUsize,
+
     /// Optional test hook invoked per shard inside `DeltaIndex::build_compacted_base` to
     /// deterministically exercise compaction race guards (S1/S2/S3).
     #[cfg(test)]
@@ -551,6 +556,7 @@ pub fn new_data() -> Arc<Data> {
         index: ArcSwap::from_pointee(IndexState::new()),
         reload_write_mu: Mutex::new(WriteCoord::new()),
         compacting: AtomicBool::new(false),
+        full_reload_in_flight_count: AtomicUsize::new(0),
         #[cfg(test)]
         compact_mid_scan_hook: Mutex::new(None),
         db_interner: RwLock::new(HashMap::new()),
@@ -1522,7 +1528,14 @@ pub(crate) struct FullReloadGuard {
 
 impl Drop for FullReloadGuard {
     fn drop(&mut self) {
-        self.data.reload_write_mu.lock().full_reload_in_flight = false;
+        let mut coord = self.data.reload_write_mu.lock();
+        let prev = self
+            .data
+            .full_reload_in_flight_count
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            coord.full_reload_in_flight = false;
+        }
     }
 }
 
@@ -1551,7 +1564,11 @@ impl Drop for CompactionGuard<'_> {
 impl Data {
     /// Marks a full reload as in-flight until the returned RAII guard drops.
     pub(crate) fn begin_full_reload_guard(data: &Arc<Data>) -> FullReloadGuard {
-        data.reload_write_mu.lock().full_reload_in_flight = true;
+        let mut coord = data.reload_write_mu.lock();
+        data.full_reload_in_flight_count
+            .fetch_add(1, Ordering::AcqRel);
+        coord.full_reload_in_flight = true;
+        drop(coord);
         FullReloadGuard {
             data: Arc::clone(data),
         }
@@ -1886,14 +1903,25 @@ impl Data {
             };
 
             // Phase 2: 100% off-lock merge of `base` + `delta[base.base_version..=compact_ver]`.
+            // Aborts early if a concurrent full reload starts so memory never holds a third copy.
             #[cfg(test)]
             let hook_opt = self.compact_mid_scan_hook.lock().clone();
-            let new_base = Arc::new(delta.build_compacted_base(
+            let Some(new_base) = delta.build_compacted_base(
                 &base,
                 compact_ver,
+                &self.full_reload_in_flight_count,
                 #[cfg(test)]
                 hook_opt.as_deref(),
-            ));
+            ) else {
+                drop(base);
+                self.index
+                    .load()
+                    .delta
+                    .compaction_aborts
+                    .fetch_add(1, Ordering::Relaxed);
+                return CompactOutcome::SkippedBusy;
+            };
+            let new_base = Arc::new(new_base);
             drop(base);
 
             // Phase 3: short lock (< 10 us) to verify race guards and swap atomically.
@@ -9470,5 +9498,124 @@ mod tests {
         let v5 = s6b_probe_view(&data, 5);
         assert!(v5.table_by_name_resident(&ci("d"), &ci("snap_t")).is_err());
         assert!(v5.table_item_by_id(7400).is_none());
+    }
+
+    /// Follow-up to #1587 (item 1): when a full reload begins while `build_compacted_base` is
+    /// scanning delta shards off-lock, compaction must abort immediately at the next shard
+    /// boundary (returning `SkippedBusy` without finishing the remaining shards or building a
+    /// transient third `BaseIndex` copy), increment `compaction_aborts`, clean up all compaction
+    /// state, and allow a subsequent compaction once the `FullReloadGuard` drops.
+    #[test]
+    fn s6b_compaction_aborts_early_when_full_reload_starts_mid_scan() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 10, &[(1, "seed")]);
+        data.add(
+            s6b_probe_item("d", 1, "t11", 7500, 11),
+            make_versioned_table(1, 7500, "t11", 11),
+        );
+        data.set_delta_compact_config(1, Duration::ZERO);
+
+        let visited_shards = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let held_guard: Arc<Mutex<Option<FullReloadGuard>>> = Arc::new(Mutex::new(None));
+        let visited_c = Arc::clone(&visited_shards);
+        let held_c = Arc::clone(&held_guard);
+        let data_c = Arc::clone(&data);
+        *data.compact_mid_scan_hook.lock() = Some(Arc::new(move |s| {
+            visited_c.lock().push(s);
+            if s == 2 {
+                *held_c.lock() = Some(Data::begin_full_reload_guard(&data_c));
+            }
+        }));
+
+        let outcome = data.try_compact_delta();
+        *data.compact_mid_scan_hook.lock() = None;
+
+        assert_eq!(
+            outcome,
+            CompactOutcome::SkippedBusy,
+            "compaction must abort early with SkippedBusy when full reload starts mid-scan"
+        );
+        assert_eq!(
+            *visited_shards.lock(),
+            vec![0, 1, 2],
+            "build_compacted_base must stop right at shard 2 instead of scanning shards 3..64"
+        );
+        assert_eq!(data.generation_count(), 1);
+        assert_eq!(data.compaction_aborts(), 1);
+        assert!(!data.compacting.load(Ordering::Acquire));
+        assert!(data.reload_write_mu.lock().active_compact_ver.is_none());
+
+        // While the guard is still held, another compaction attempt is rejected immediately.
+        assert_eq!(data.try_compact_delta(), CompactOutcome::SkippedBusy);
+
+        // Once the FullReloadGuard drops, compaction succeeds cleanly.
+        drop(held_guard.lock().take());
+        assert_eq!(data.full_reload_in_flight_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 11 }
+        );
+        assert_eq!(data.generation_count(), 2);
+    }
+
+    /// Follow-up to #1587 (item 2): mutation-catching test for the strict `<` shard gate
+    /// (`max_v < floor_ver`) inside `DeltaIndex::build_compacted_base`. Places a write at
+    /// `ver == base_version` (`10`) in DB `"d_exact"` (shard `s1`) and the newer `compact_ver`
+    /// (`11`) write in a DIFFERENT DB `"d_other"` (shard `s2 != s1`), so shard `s1` retains
+    /// `max_ver == 10 == floor_ver` during compaction. Mutating `max_v < floor_ver` to
+    /// `max_v <= floor_ver` skips shard `s1` and loses `"d_exact.exact_tbl"` after `gc_old_version(11)`.
+    #[test]
+    fn s6b_mutation_guard_build_compacted_base_scan_gate_strict_lt_cross_shard() {
+        let data = new_data();
+        let db_exact = "d_exact";
+        let db_other = (0..64)
+            .map(|i| format!("d_other_{i}"))
+            .find(|name| crate::index_v2::name_shard(name) != crate::index_v2::name_shard(db_exact))
+            .expect("distinct shard db name");
+        let s_exact = crate::index_v2::name_shard(db_exact);
+        let s_other = crate::index_v2::name_shard(&db_other);
+        assert_ne!(s_exact, s_other);
+
+        s6b_probe_full(&data, db_exact, 1, 10, &[(1, "seed")]);
+        // Write at EXACTLY base_version = 10 into shard `s_exact`.
+        data.add(
+            s6b_probe_item(db_exact, 1, "exact_tbl", 7600, 10),
+            make_versioned_table(1, 7600, "exact_tbl", 10),
+        );
+        // Write at v11 into a DIFFERENT shard `s_other`, leaving `s_exact`'s max_ver == 10 == floor_ver!
+        data.add(
+            s6b_probe_item(&db_other, 2, "v11_tbl", 7601, 11),
+            make_versioned_table(2, 7601, "v11_tbl", 11),
+        );
+
+        data.set_delta_compact_config(1, Duration::ZERO);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 11 }
+        );
+        // Drain BaseIndex(10) and all delta entries <= 11 so reads MUST be served from BaseIndex(11).
+        data.gc_old_version(11);
+        assert_eq!(data.generation_count(), 1);
+        assert_eq!(data.latest_base_version(), Some(11));
+
+        let v11 = s6b_probe_view(&data, 11);
+        assert_eq!(
+            v11.table_by_name_resident(&ci(db_exact), &ci("exact_tbl"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7600),
+            "cross-shard write at exact floor_ver must survive into BaseIndex(11) (fails under <=)"
+        );
+        assert_eq!(
+            v11.table_item_by_id(7600).map(|t| t.table_name.l),
+            Some("exact_tbl".to_owned()),
+            "by_id must preserve cross-shard exact floor_ver write in BaseIndex(11)"
+        );
+        assert_eq!(
+            v11.table_by_name_resident(&ci(&db_other), &ci("v11_tbl"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7601)
+        );
     }
 }

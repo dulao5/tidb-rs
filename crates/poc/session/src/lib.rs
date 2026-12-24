@@ -7241,6 +7241,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 _: &'a Lowered,
@@ -8252,6 +8254,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -8514,6 +8518,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -8770,6 +8776,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9048,6 +9056,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9278,6 +9288,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9584,6 +9596,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9884,6 +9898,9 @@ mod kill_and_guard_tests {
                 }
                 fn begin_command(&mut self) {}
                 fn start_statement(&mut self, _: StmtType, _: Duration) {}
+                fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+                fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {
+                }
                 fn run<'a>(
                     &'a mut self,
                     lowered: &'a Lowered,
@@ -10184,6 +10201,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(&'a mut self, l: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
                 self.set_applied = 0;
                 let res = match &l.stmt {

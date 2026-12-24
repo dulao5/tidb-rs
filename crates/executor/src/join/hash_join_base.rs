@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::alloc::Allocator;
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_execdetails::execdetails::{RuntimeStats, TpHashJoinRuntimeStats, format_duration};
@@ -86,6 +85,7 @@ pub struct ProbeSideTupleFetcherBase {
     pub probe_result_chs: Vec<mpsc::Sender<Chunk>>,
     pub required_rows: Arc<AtomicI64>,
     pub join_result_channel: Option<mpsc::Sender<HashjoinWorkerResult>>,
+    pub(crate) fetch_errored: bool,
 }
 
 /// The other ends of the channels `initializeForProbeBase` makes: the senders of
@@ -112,6 +112,7 @@ impl ProbeSideTupleFetcherBase {
             probe_result_chs: Vec::new(),
             required_rows: Arc::new(AtomicI64::new(0)),
             join_result_channel: None,
+            fetch_errored: false,
         }
     }
 
@@ -233,6 +234,7 @@ impl ProbeSideTupleFetcherBase {
             if let Err(err) =
                 exec::next(ctx, self.probe_side_exec.as_mut(), &mut probe_side_result).await
             {
+                self.fetch_errored = true;
                 let _ = hash_join_ctx
                     .join_result_ch
                     .send(HashjoinWorkerResult {
@@ -386,71 +388,128 @@ pub fn syncer_done(syncer: Option<&WaitGroup>) {
     }
 }
 
-/// The spill helper of hash join v2 (`*hashJoinSpillHelper`, VS-HashJoinV2).
-// glue: the type hashJoinSpillHelper is not ported, blocked-by:D12.6 (hash join v2's spill, VS-HashJoinV2: v1 passes nil)
-#[derive(Debug)]
-pub enum HashJoinSpillHelper {}
+/// The spill helper of hash join v2 (`*hashJoinSpillHelper`).
+pub use super::hash_join_spill_helper::{HashJoinSpillHelper, WorkerRowTablesSlot};
+
+/// Waits for all Phase-1 build workers to finish their in-flight chunks and spills selected
+/// partitions to disk whenever `spill_helper.is_spill_needed()` is true
+/// (Go `checkAndSpillRowTableIfNeeded`).
+// go: checkAndSpillRowTableIfNeeded L2 (selects on done_ch/close_ch alongside syncer.wait to stay deadlock-free on worker error/panic; offloads disk I/O to BlockingPool)
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_and_spill_row_table_if_needed(
+    ctx: &ExecCtx,
+    fetcher_and_worker_syncer: Option<&WaitGroup>,
+    spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+    worker_slots: Option<&[WorkerRowTablesSlot]>,
+    done_ch: &mut FinishCh,
+    close_ch: &mut FinishCh,
+    final_detach: Option<Arc<crate::final_detach::FinalDetach>>,
+) -> Result<(), Error> {
+    let (Some(syncer), Some(helper), Some(slots)) =
+        (fetcher_and_worker_syncer, spill_helper, worker_slots)
+    else {
+        return Ok(());
+    };
+    if helper.is_spill_needed() {
+        tokio::select! {
+            biased;
+            _ = done_ch.closed() => return Ok(()),
+            _ = close_ch.closed() => return Ok(()),
+            _ = syncer.wait() => {}
+        }
+        return helper
+            .spill_row_table_from_slots(ctx, slots, &ctx.killer, final_detach)
+            .await;
+    }
+    Ok(())
+}
 
 impl BuildWorkerBase {
     /// fetchBuildSideRows fetches all rows from build side executor, and append them
     /// to e.buildSideResult.
     ///
     /// `chk_ch` is dropped (closed) when the function returns, after the deferred spill of
-    /// v2 (not ported: hash join v1 passes no syncer). A panic of the body is sent to
-    /// `err_ch`, as Go's deferred `recover` does. The failpoints and `triggerIntest` are
-    /// not ported.
+    /// remaining rows for already-spilled partitions (Go `hash_join_base.go:262-285`). A panic
+    /// of the body is sent to `err_ch`, as Go's deferred `recover` does. Failpoints and
+    /// `triggerIntest` are not ported.
     #[allow(clippy::too_many_arguments)]
-    // go: buildWorkerBase.fetchBuildSideRows L2 (the v2 spill branch is blocked-by:D12.6; failpoints and triggerIntest not ported; chkCh is closed by its drop [M-CH, M-DEFER, M-PANIC])
-    pub async fn fetch_build_side_rows(
+    // go: buildWorkerBase.fetchBuildSideRows L2 (failpoints and triggerIntest not ported; chkCh is closed by its drop after spillRemainingRows [M-CH, M-DEFER, M-PANIC])
+    pub(crate) async fn fetch_build_side_rows(
         &mut self,
         ctx: &ExecCtx,
         hash_join_ctx: &HashJoinCtxBase,
         fetcher_and_worker_syncer: Option<&WaitGroup>,
-        spill_helper: Option<&HashJoinSpillHelper>,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        worker_slots: Option<&[WorkerRowTablesSlot]>,
+        final_detach: Option<Arc<crate::final_detach::FinalDetach>>,
         chk_ch: mpsc::Sender<Chunk>,
         err_ch: &mpsc::Sender<Error>,
         done_ch: FinishCh,
     ) {
         // We must put the close of chkCh after the place of spilling remaining rows or there will be data race
         let chk_ch = chk_ch;
-        if let Some(h) = spill_helper {
-            match *h {}
-        }
-        if fetcher_and_worker_syncer.is_some() {
-            // glue: blocked-by:D12.6 (hash join v2's build side spill, VS-HashJoinV2; v1 passes nil, so it is not reached)
-            let _ = err_ch
-                .send(blocked(
-                    "D12.6",
-                    "hash join v2 build side spill (VS-HashJoinV2)",
-                ))
-                .await;
-            return;
-        }
+        let mut done_check = done_ch.clone();
+        let mut close_check = hash_join_ctx.close_ch.clone();
+        let mut has_error = false;
 
         let ret = tidb_base::panic_guard::catch_unwind_future(self.fetch_build_side_rows_body(
             ctx,
             hash_join_ctx,
+            fetcher_and_worker_syncer,
+            spill_helper,
+            worker_slots,
+            final_detach.clone(),
             &chk_ch,
             err_ch,
             done_ch,
+            &mut has_error,
         ))
         .await;
         if let Err((r, _)) = ret {
-            let _ = err_ch.send(get_recover_error(r)).await;
+            has_error = true;
+            let _ = err_ch.try_send(get_recover_error(r));
         }
-        // hasError, and the v2 spill of the remaining rows: no syncer in v1.
+
+        if !has_error
+            && !hash_join_ctx.finished.load(Ordering::SeqCst)
+            && !done_check.is_closed()
+            && !close_check.is_closed()
+            && let (Some(syncer), Some(helper), Some(slots)) =
+                (fetcher_and_worker_syncer, spill_helper, worker_slots)
+            && helper.is_spill_triggered()
+        {
+            let synced = tokio::select! {
+                biased;
+                _ = done_check.closed() => false,
+                _ = close_check.closed() => false,
+                _ = syncer.wait() => true,
+            };
+            if synced
+                && let Err(err) = helper
+                    .spill_remaining_rows(ctx, slots, &ctx.killer, final_detach)
+                    .await
+            {
+                let _ = err_ch.try_send(err);
+            }
+        }
         drop(chk_ch);
     }
 
     /// The loop of `fetchBuildSideRows` under its deferred `recover`.
     // glue: the body of fetchBuildSideRows under its deferred recover (M-PANIC)
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_build_side_rows_body(
         &mut self,
         ctx: &ExecCtx,
         hash_join_ctx: &HashJoinCtxBase,
+        fetcher_and_worker_syncer: Option<&WaitGroup>,
+        spill_helper: Option<&Arc<HashJoinSpillHelper>>,
+        worker_slots: Option<&[WorkerRowTablesSlot]>,
+        final_detach: Option<Arc<crate::final_detach::FinalDetach>>,
         chk_ch: &mpsc::Sender<Chunk>,
         err_ch: &mpsc::Sender<Error>,
         mut done_ch: FinishCh,
+        has_error: &mut bool,
     ) {
         let mut next_chunk_cap = hash_join_ctx.init_chunk_size;
         let max_chunk_size = hash_join_ctx.max_chunk_size;
@@ -459,7 +518,21 @@ impl BuildWorkerBase {
         }
         let mut close_ch = hash_join_ctx.close_ch.clone();
         loop {
-            // checkAndSpillRowTableIfNeeded: no syncer in v1 (it returns nil).
+            if let Err(err) = check_and_spill_row_table_if_needed(
+                ctx,
+                fetcher_and_worker_syncer,
+                spill_helper,
+                worker_slots,
+                &mut done_ch,
+                &mut close_ch,
+                final_detach.clone(),
+            )
+            .await
+            {
+                *has_error = true;
+                let _ = err_ch.try_send(err);
+                return;
+            }
             if hash_join_ctx.finished.load(Ordering::SeqCst) {
                 return;
             }
@@ -471,7 +544,8 @@ impl BuildWorkerBase {
                 max_chunk_size,
             );
             if let Err(err) = exec::next(ctx, self.build_side_exec.as_mut(), &mut chk).await {
-                let _ = err_ch.send(err).await;
+                *has_error = true;
+                let _ = err_ch.try_send(err);
                 return;
             }
 
@@ -483,18 +557,19 @@ impl BuildWorkerBase {
             if rows >= chk_cap && next_chunk_cap < max_chunk_size {
                 next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
             }
-            syncer_add(None);
+            syncer_add(fetcher_and_worker_syncer);
             tokio::select! {
                 _ = done_ch.closed() => {
-                    syncer_done(None);
+                    syncer_done(fetcher_and_worker_syncer);
                     return;
                 }
                 _ = close_ch.closed() => {
-                    syncer_done(None);
+                    syncer_done(fetcher_and_worker_syncer);
                     return;
                 }
                 sent = chk_ch.send(chk) => {
                     if sent.is_err() {
+                        syncer_done(fetcher_and_worker_syncer);
                         // glue: the build task is gone (the executor was dropped, which
                         // aborts this task too).
                         return;

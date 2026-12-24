@@ -2105,6 +2105,9 @@ fn test_probe_spill_seam_killer_and_probe_only_other_condition() {
         vec![int_tp.clone()],
         true,
     );
+    probe.set_probe_spill_field_types(super::hash_join_v2_core::get_probe_spill_chunk_field_types(
+        &[int_tp.clone(), int_tp.clone()],
+    ));
 
     // All partitions spilled -> immediately done, 0 rows emitted.
     let all_spilled = vec![true; partition_number];

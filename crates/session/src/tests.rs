@@ -1119,20 +1119,6 @@ fn every_fallback_point_restores_the_session() {
             "D09.15"
         }),
         (
-            "after Compile (index merge join executor boundary stub)",
-            |s| {
-                // With `tidb_enable_index_merge_join = ON` (set below, before the snapshot) an
-                // index join over an ordered inner side is planned as an index merge join, whose
-                // executor is not ported (D12.7); the statement stops at the executor builder
-                // before any executor opens. With the default OFF it runs as an index join (see
-                // `joins_return_go_rows_and_columns`).
-                let sql = "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'";
-                let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-                assert_eq!(blocked(&e), Some("D12.7"), "{e:?}");
-                "D12.7"
-            },
-        ),
-        (
             "after Compile (derived table: FOR UPDATE lock boundary stub)",
             |s| {
                 // A derived table is built on the new stack (buildResultSetNode); a locking
@@ -1163,13 +1149,6 @@ fn every_fallback_point_restores_the_session() {
         } else {
             session(&store)
         };
-        if name.contains("index merge join") {
-            // The condition on `c` needs the column's collation.
-            s.set_domain_info_schema(sbtest_info_schema_collated());
-            s.vars_mut()
-                .set_system_var("tidb_enable_index_merge_join", "ON")
-                .unwrap();
-        }
         // Some state left by earlier statements.
         s.vars_mut().last_found_rows = 3;
         s.vars().stmt_ctx().append_warning(Error::plain("earlier"));
