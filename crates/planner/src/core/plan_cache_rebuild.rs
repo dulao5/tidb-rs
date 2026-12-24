@@ -104,12 +104,16 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 .downcast_ref::<PhysicalTableScan>()
                 .expect("PhysicalTableScan");
             if let Some((ranges, grouped_ranges)) = build_range_for_table_scan(ctx, ts)? {
-                let ts = make_mut_plan(p)
-                    .as_any_mut()
-                    .downcast_mut::<PhysicalTableScan>()
-                    .expect("PhysicalTableScan");
-                ts.ranges = ranges;
-                ts.grouped_ranges = grouped_ranges;
+                if Arc::strong_count(p) == 1 {
+                    let ts = make_mut_plan(p)
+                        .as_any_mut()
+                        .downcast_mut::<PhysicalTableScan>()
+                        .expect("PhysicalTableScan");
+                    ts.ranges = ranges;
+                    ts.grouped_ranges = grouped_ranges;
+                } else {
+                    *p = Arc::new(ts.clone_with_ranges(ranges, grouped_ranges));
+                }
             }
         }
         PhysicalKind::IndexScan => {
@@ -118,12 +122,16 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 .downcast_ref::<PhysicalIndexScan>()
                 .expect("PhysicalIndexScan");
             if let Some((ranges, grouped_ranges)) = build_range_for_index_scan(ctx, is)? {
-                let is = make_mut_plan(p)
-                    .as_any_mut()
-                    .downcast_mut::<PhysicalIndexScan>()
-                    .expect("PhysicalIndexScan");
-                is.ranges = ranges;
-                is.grouped_ranges = grouped_ranges;
+                if Arc::strong_count(p) == 1 {
+                    let is = make_mut_plan(p)
+                        .as_any_mut()
+                        .downcast_mut::<PhysicalIndexScan>()
+                        .expect("PhysicalIndexScan");
+                    is.ranges = ranges;
+                    is.grouped_ranges = grouped_ranges;
+                } else {
+                    *p = Arc::new(is.clone_with_ranges(ranges, grouped_ranges));
+                }
             }
         }
         PhysicalKind::TableReader => {
@@ -139,12 +147,17 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
             let mut new_chain = Arc::clone(chain);
             rebuild_chain_bottom(ctx, &mut new_chain)?;
             if !Arc::ptr_eq(&new_chain, chain) {
-                let x = make_mut_plan(p)
-                    .as_any_mut()
-                    .downcast_mut::<PhysicalTableReader>()
-                    .expect("PhysicalTableReader");
-                x.table_plans = flatten_list_push_down_plan(&new_chain);
-                x.table_plan = Some(new_chain);
+                let table_plans = flatten_list_push_down_plan(&new_chain);
+                if Arc::strong_count(p) == 1 {
+                    let x = make_mut_plan(p)
+                        .as_any_mut()
+                        .downcast_mut::<PhysicalTableReader>()
+                        .expect("PhysicalTableReader");
+                    x.table_plans = table_plans;
+                    x.table_plan = Some(new_chain);
+                } else {
+                    *p = Arc::new(x.clone_with_table_plan(new_chain, table_plans));
+                }
             }
         }
         PhysicalKind::IndexReader => {
@@ -160,12 +173,17 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
             let mut new_chain = Arc::clone(chain);
             rebuild_chain_bottom(ctx, &mut new_chain)?;
             if !Arc::ptr_eq(&new_chain, chain) {
-                let x = make_mut_plan(p)
-                    .as_any_mut()
-                    .downcast_mut::<PhysicalIndexReader>()
-                    .expect("PhysicalIndexReader");
-                x.index_plans = flatten_list_push_down_plan(&new_chain);
-                x.index_plan = Some(new_chain);
+                let index_plans = flatten_list_push_down_plan(&new_chain);
+                if Arc::strong_count(p) == 1 {
+                    let x = make_mut_plan(p)
+                        .as_any_mut()
+                        .downcast_mut::<PhysicalIndexReader>()
+                        .expect("PhysicalIndexReader");
+                    x.index_plans = index_plans;
+                    x.index_plan = Some(new_chain);
+                } else {
+                    *p = Arc::new(x.clone_with_index_plan(new_chain, index_plans));
+                }
             }
         }
         PhysicalKind::IndexLookUpReader => {
@@ -183,14 +201,19 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
             let mut new_chain = Arc::clone(chain);
             rebuild_chain_bottom(ctx, &mut new_chain)?;
             if !Arc::ptr_eq(&new_chain, chain) {
-                let x = make_mut_plan(p)
-                    .as_any_mut()
-                    .downcast_mut::<crate::core::physical_plans::PhysicalIndexLookUpReader>()
-                    .expect("PhysicalIndexLookUpReader");
                 let (flat, uno) = crate::core::initialize::flatten_tree_push_down_plan(&new_chain);
-                x.index_plans = flat;
-                x.index_plans_un_nature_orders = uno.unwrap_or_default();
-                x.index_plan = Some(new_chain);
+                let uno = uno.unwrap_or_default();
+                if Arc::strong_count(p) == 1 {
+                    let x = make_mut_plan(p)
+                        .as_any_mut()
+                        .downcast_mut::<crate::core::physical_plans::PhysicalIndexLookUpReader>()
+                        .expect("PhysicalIndexLookUpReader");
+                    x.index_plans = flat;
+                    x.index_plans_un_nature_orders = uno;
+                    x.index_plan = Some(new_chain);
+                } else {
+                    *p = Arc::new(x.clone_with_index_plan(new_chain, flat, uno));
+                }
             }
         }
         PhysicalKind::IndexMergeReader => {
@@ -323,7 +346,7 @@ fn rebuild_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
             }
             if let Some(pk_col) = pk_col {
                 let (ranges, access_conds, remaining_conds) =
-                    build_table_range(x.access_conditions.clone(), &rctx, &pk_col.ret_type, 0)?;
+                    build_table_range(x.access_conditions.to_vec(), &rctx, &pk_col.ret_type, 0)?;
                 let res = DetachRangeResult {
                     ranges,
                     access_conds,
@@ -440,7 +463,7 @@ fn rebuild_batch_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Re
             }
             if let Some(pk_col) = pk_col {
                 let (ranges, access_conds, remaining_conds) =
-                    build_table_range(x.access_conditions.clone(), &rctx, &pk_col.ret_type, 0)?;
+                    build_table_range(x.access_conditions.to_vec(), &rctx, &pk_col.ret_type, 0)?;
                 let res = DetachRangeResult {
                     ranges,
                     access_conds,
@@ -626,7 +649,7 @@ pub fn build_range_for_table_scan(
         }
         if let Some(pk_col) = pk_col {
             let (new_ranges, access_conds, remaining_conds) =
-                build_table_range(ts.access_condition.clone(), &rctx, &pk_col.ret_type, 0)?;
+                build_table_range(ts.access_condition.to_vec(), &rctx, &pk_col.ret_type, 0)?;
             // Go checks the cached ranges here (`Ranges: ts.Ranges`), not the new ones.
             let check = DetachRangeResult {
                 ranges: ts.ranges.clone(),

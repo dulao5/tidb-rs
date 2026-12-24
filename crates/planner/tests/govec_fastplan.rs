@@ -297,8 +297,11 @@ fn plan_out(p: &PointGetPlan, vars: &SessionVars) -> Value {
         ),
     );
     o.insert("names".into(), names_out(&p.output_names));
-    o.insert("unfold".into(), json!(p.unfold_from_wild_card));
-    o.insert("where_cols".into(), json!(p.cols_in_where_clause));
+    o.insert("unfold".into(), json!(p.unfold_from_wild_card.as_slice()));
+    o.insert(
+        "where_cols".into(),
+        json!(p.cols_in_where_clause.as_slice()),
+    );
     o.insert(
         "stmt_tables".into(),
         Value::Array(
@@ -435,7 +438,7 @@ fn batch_out(p: &BatchPointGetPlan, ctx: &PlanCtx<'_>) -> Value {
         "idx_cols".into(),
         Value::Array(p.idx_cols.iter().map(|c| json!(c.unique_id)).collect()),
     );
-    o.insert("idx_col_lens".into(), json!(p.idx_col_lens));
+    o.insert("idx_col_lens".into(), json!(p.idx_col_lens.as_slice()));
     o.insert(
         "access_cols".into(),
         Value::Array(p.access_cols.iter().map(|c| json!(c.unique_id)).collect()),
@@ -462,8 +465,11 @@ fn batch_out(p: &BatchPointGetPlan, ctx: &PlanCtx<'_>) -> Value {
         ),
     );
     o.insert("names".into(), names_out(&p.names));
-    o.insert("unfold".into(), json!(p.unfold_from_wild_card));
-    o.insert("where_cols".into(), json!(p.cols_in_where_clause));
+    o.insert("unfold".into(), json!(p.unfold_from_wild_card.as_slice()));
+    o.insert(
+        "where_cols".into(),
+        json!(p.cols_in_where_clause.as_slice()),
+    );
     o.insert(
         "stmt_tables".into(),
         Value::Array(

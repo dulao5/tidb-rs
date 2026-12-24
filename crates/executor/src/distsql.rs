@@ -3533,7 +3533,7 @@ mod tests {
         let mut reader = PhysicalIndexReader {
             index_plan: Some(Arc::clone(&scan_ref)),
             index_plans: vec![scan_ref],
-            output_columns,
+            output_columns: output_columns.into(),
             ..Default::default()
         };
         reader.set_id(11);
@@ -4011,7 +4011,8 @@ mod tests {
                     ..Default::default()
                 }))
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
             plan.index_plans = vec![scan_ref];
@@ -4376,7 +4377,7 @@ mod tests {
             table_plan: Some(Arc::clone(table_plans.last().unwrap())),
             index_plans,
             index_plans_un_nature_orders: un_nature,
-            table_plans,
+            table_plans: table_plans.into(),
             extra_handle_col: Some(Arc::clone(&tbl_col_id)),
             keep_order,
             index_look_up_push_down: push_down,
@@ -4983,7 +4984,8 @@ mod tests {
                     ..Default::default()
                 }))
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
             plan.index_plans = vec![scan_ref];

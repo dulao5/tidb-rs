@@ -227,7 +227,7 @@ fn plan_as(
         plan_cache_stale_read: None,
     };
     let (_plan, names) = optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)?;
-    Ok(names)
+    Ok(names.into_vec())
 }
 
 /// Pins ruling R32 across regular SELECT, PointGet fast path, and derived tables.

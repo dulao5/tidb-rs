@@ -42,6 +42,7 @@ use tidb_parser::types::UnspecifiedLength;
 use tidb_sessionctx::planbase::PlanCounterTp;
 use tidb_sessionctx::ranger::Range;
 use tidb_statistics::Table;
+use tidb_types::CowVec;
 use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
 
@@ -3728,9 +3729,9 @@ fn get_original_physical_index_scan(
         db_name: ds.db_name.clone(),
         columns: ds.columns.clone(),
         index: Arc::clone(&idx),
-        idx_cols: path.idx_cols.clone(),
-        idx_col_lens: path.idx_col_lens.clone(),
-        access_condition: path.access_conds.clone(),
+        idx_cols: CowVec::from(path.idx_cols.clone()),
+        idx_col_lens: CowVec::from(path.idx_col_lens.clone()),
+        access_condition: CowVec::from(path.access_conds.clone()),
         ranges: path.ranges.clone(),
         data_source_schema: Some(ds.schema(&ctx.arena).clone_schema()),
         is_partition: ds.partition_def_idx.is_some(),
@@ -4194,13 +4195,13 @@ fn convert_to_point_get(
     let access_cnt = candidate.path.count_after_access.min(1.0);
     let table_stats = ds.table_stats.as_ref().expect("initStats");
     let mut point_get_plan = PointGetPlan {
-        access_conditions: candidate.path.access_conds.clone(),
+        access_conditions: CowVec::from(candidate.path.access_conds.clone()),
         schema: ds.schema(&ctx.arena).clone_schema(),
         db_name: ds.db_name.l.clone(),
         tbl_info: Arc::clone(&ds.table_info),
         output_names: ds.output_names(&ctx.arena).clone(),
         lock_wait_time: ctx.vars.lock_wait_timeout,
-        columns: ds.columns.to_vec(),
+        columns: ds.columns.clone(),
         ..Default::default()
     }
     .init(
@@ -4224,7 +4225,7 @@ fn convert_to_point_get(
                 .expect("the int handle column"),
         );
         point_get_plan.unsigned_handle = has_unsigned_flag(handle_col.ret_type.get_flag());
-        point_get_plan.access_cols = ds.tbl_cols.to_vec();
+        point_get_plan.access_cols = ds.tbl_cols.clone();
         let mut found = false;
         for c in &ds.columns {
             if c.id == handle_col.id {
@@ -4242,13 +4243,13 @@ fn convert_to_point_get(
         }
     } else {
         point_get_plan.index_info = candidate.path.index.clone();
-        point_get_plan.idx_cols = candidate.path.idx_cols.clone();
-        point_get_plan.idx_col_lens = candidate.path.idx_col_lens.clone();
+        point_get_plan.idx_cols = CowVec::from(candidate.path.idx_cols.clone());
+        point_get_plan.idx_col_lens = CowVec::from(candidate.path.idx_col_lens.clone());
         point_get_plan.index_values = candidate.path.ranges[0].low_val.clone();
         if candidate.path.is_single_scan {
-            point_get_plan.access_cols = candidate.path.idx_cols.clone();
+            point_get_plan.access_cols = CowVec::from(candidate.path.idx_cols.clone());
         } else {
-            point_get_plan.access_cols = ds.tbl_cols.to_vec();
+            point_get_plan.access_cols = ds.tbl_cols.clone();
         }
         // Add index condition to table plan now.
         if candidate.path.index_filters.len() + candidate.path.table_filters.len() > 0 {
@@ -4305,10 +4306,10 @@ fn convert_to_batch_point_get(
     let table_stats = ds.table_stats.as_ref().expect("initStats");
     let mut batch_point_get_plan = BatchPointGetPlan {
         db_name: ds.db_name.l.clone(),
-        access_conditions: candidate.path.access_conds.clone(),
+        access_conditions: CowVec::from(candidate.path.access_conds.clone()),
         tbl_info: Arc::clone(&ds.table_info),
         keep_order: !prop.is_sort_item_empty(),
-        columns: ds.columns.to_vec(),
+        columns: ds.columns.clone(),
         partition_names: ds.partition_names.clone(),
         ..Default::default()
     };
@@ -4328,7 +4329,7 @@ fn convert_to_batch_point_get(
                 .handles
                 .push(Handle::Int(IntHandle(ran.low_val[0].get_int64())));
         }
-        batch_point_get_plan.access_cols = ds.tbl_cols.to_vec();
+        batch_point_get_plan.access_cols = ds.tbl_cols.clone();
         let handle_col_id = ds
             .handle_cols
             .as_ref()
@@ -4353,8 +4354,8 @@ fn convert_to_batch_point_get(
         }
     } else {
         batch_point_get_plan.index_info = candidate.path.index.clone();
-        batch_point_get_plan.idx_cols = candidate.path.idx_cols.clone();
-        batch_point_get_plan.idx_col_lens = candidate.path.idx_col_lens.clone();
+        batch_point_get_plan.idx_cols = CowVec::from(candidate.path.idx_cols.clone());
+        batch_point_get_plan.idx_col_lens = CowVec::from(candidate.path.idx_col_lens.clone());
         for ran in &candidate.path.ranges {
             batch_point_get_plan.index_values.push(ran.low_val.clone());
         }
@@ -4363,9 +4364,9 @@ fn convert_to_batch_point_get(
             batch_point_get_plan.desc = prop.sort_items[0].desc;
         }
         if candidate.path.is_single_scan {
-            batch_point_get_plan.access_cols = candidate.path.idx_cols.clone();
+            batch_point_get_plan.access_cols = CowVec::from(candidate.path.idx_cols.clone());
         } else {
-            batch_point_get_plan.access_cols = ds.tbl_cols.to_vec();
+            batch_point_get_plan.access_cols = ds.tbl_cols.clone();
         }
         // Add index condition to table plan now.
         if candidate.path.index_filters.len() + candidate.path.table_filters.len() > 0 {
@@ -4499,7 +4500,7 @@ fn get_original_physical_table_scan(
         is_partition: ds.partition_def_idx.is_some(),
         physical_table_id: ds.physical_table_id,
         ranges: path.ranges.clone(),
-        access_condition: path.access_conds.clone(),
+        access_condition: CowVec::from(path.access_conds.clone()),
         store_type: path.store_type,
         handle_cols: ds.handle_cols.clone(),
         tbl_cols: ds.tbl_cols.clone(),

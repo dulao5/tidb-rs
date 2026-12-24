@@ -689,7 +689,7 @@ pub(crate) fn rewrite_index_look_up_plans(
     ilr.index_plans = flat_idx;
     ilr.index_plans_un_nature_orders = uno.unwrap_or_default();
     ilr.index_plan = Some(new_index);
-    ilr.table_plans = flatten_list_push_down_plan(&new_table);
+    ilr.table_plans = flatten_list_push_down_plan(&new_table).into();
     ilr.table_plan = Some(new_table);
     Ok(())
 }

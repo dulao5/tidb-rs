@@ -523,7 +523,7 @@ impl ExecStmt {
             phase_open_durations: [Duration::ZERO; 2],
             phase_next_durations: [Duration::ZERO; 2],
             phase_lock_durations: [Duration::ZERO; 2],
-            output_names: Vec::new(),
+            output_names: tidb_types::field_name::NameSlice::new(),
             ps_stmt: None,
             ti: Arc::new(TelemetryInfo::default()),
         }
