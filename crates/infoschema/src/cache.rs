@@ -516,6 +516,18 @@ impl InfoCache {
                 tokio::task::yield_now().await;
             }
         }
+        // S6b (`rs-native-opt`, part2-560-spec.md §10.3.2): run off-lock delta compaction on the
+        // background GC trigger path after old generations have been drained so `VmHWM` stays
+        // bounded to at most 2 generations and steady-state readers recover 0-lock BaseIndex fast
+        // paths without blocking foreground DDL or async Tokio worker threads (S5).
+        let data = Arc::clone(&self.data);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = handle
+                .spawn_blocking(move || data.try_compact_delta())
+                .await;
+        } else {
+            let _ = data.try_compact_delta();
+        }
         tidb_base::log_info!(
             "GC compact old schema version",
             "current version" => current_version,

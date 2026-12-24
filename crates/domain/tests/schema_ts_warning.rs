@@ -372,15 +372,40 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
         assert_eq!(r1.is.schema_meta_version(), 1);
         assert!(r1.is.table_item_by_id(110).is_some());
 
-        // Add v3 and v150 states and jump past the >128 / >60s threshold so `insert` triggers
-        // `gc_old_version` asynchronously on `ctrl_rt`.
-        let t1_v3 = table(110, "sbtest1");
-        let d3 = create_diff(3, 110);
-        store
-            .inner
-            .states
-            .write()
-            .push((30, Arc::new(state(3, &[&t1_v3], &[d1.clone(), d3.clone()]))));
+        // Add v2 (create table 111 in delta), v3 (alter table 111 in delta), and v150 (full load)
+        // to jump past the >128 / >60s threshold so `insert` triggers `gc_old_version` on `ctrl_rt`.
+        let t2_v2 = table(111, "sbtest2");
+        let d2 = create_diff(2, 111);
+        store.inner.states.write().push((
+            20,
+            Arc::new(state(2, &[&t1, &t2_v2], &[d1.clone(), d2.clone()])),
+        ));
+        store.set_diff_mvcc(
+            2,
+            MvccInfo {
+                has_lock: false,
+                writes: vec![MvccWrite {
+                    write_type: MvccWriteType::Put,
+                    start_ts: 19,
+                    commit_ts: 20,
+                    short_value: Vec::new(),
+                }],
+            },
+        );
+        let r2 = domain.reload_at(20).await.unwrap();
+        assert_eq!(r2.is.schema_meta_version(), 2);
+        assert!(r2.is.table_item_by_id(111).is_some());
+
+        let t2_v3 = table(111, "sbtest2");
+        let d3 = create_diff(3, 111);
+        store.inner.states.write().push((
+            30,
+            Arc::new(state(
+                3,
+                &[&t1, &t2_v3],
+                &[d1.clone(), d2.clone(), d3.clone()],
+            )),
+        ));
         store.set_diff_mvcc(
             3,
             MvccInfo {
@@ -395,14 +420,14 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
         );
         let r3 = domain.reload_at(30).await.unwrap();
         assert_eq!(r3.is.schema_meta_version(), 3);
+        assert!(r3.is.table_item_by_id(111).is_some());
 
-        let t1_v150 = table(110, "sbtest1");
-        let d150 = create_diff(150, 110);
-        store
-            .inner
-            .states
-            .write()
-            .push((150, Arc::new(state(150, &[&t1_v150], &[d1, d3, d150]))));
+        let t2_v150 = table(111, "sbtest2");
+        let d150 = create_diff(150, 111);
+        store.inner.states.write().push((
+            150,
+            Arc::new(state(150, &[&t1, &t2_v150], &[d1, d2, d3, d150])),
+        ));
         store.set_diff_mvcc(
             150,
             MvccInfo {
@@ -421,20 +446,21 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
         let r150 = domain.reload_at(150).await.unwrap();
         assert_eq!(r150.is.schema_meta_version(), 150);
 
-        // Wait up to 2s for ControlRuntime to run `gc_old_version` and compact v1 (< oldest=5).
+        // Wait up to 2s for ControlRuntime to run `gc_old_version(5)` and prune obsolete delta v2
+        // (< oldest=5) while keeping cut-boundary #195 anchor v3 intact.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while r1.is.table_item_by_id(110).is_some() && tokio::time::Instant::now() < deadline {
+        while r2.is.table_item_by_id(111).is_some() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            r1.is.table_item_by_id(110).is_none(),
-            "ControlRuntime gc_old_version must compact v1 once oldest=5"
+            r2.is.table_item_by_id(111).is_none(),
+            "ControlRuntime gc_old_version must prune obsolete delta v2 once oldest=5"
         );
         assert!(
-            r3.is.table_item_by_id(110).is_some(),
-            "cut-boundary item v3 must stay visible for readers at oldest=5"
+            r3.is.table_item_by_id(111).is_some(),
+            "cut-boundary delta anchor v3 must stay visible for readers at oldest=5"
         );
-        assert!(r150.is.table_item_by_id(110).is_some());
+        assert!(r150.is.table_item_by_id(111).is_some());
         assert!(
             store
                 .seen_calls
@@ -444,6 +470,9 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
             "expected GetOldestSchemaVersion call with mSchemaVersionKey and u64::MAX"
         );
 
+        // Wait for Wave 1's ControlRuntime task (including post-GC delta compaction check and
+        // `GcGuard::drop`) to finish before triggering Wave 2.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         // Second GC wave (verifies `GcGuard::drop` resets `gc_running` to `false`): advance
         // MVCC oldest schema version to 160 (above v150 so v150 becomes the cut-boundary item and
         // v3 is obsolete), backdate `last_check_time > 60s`, and reload v300 (> 150 + 128).
@@ -467,17 +496,18 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
                 ],
             },
         );
-        let t1_v300 = table(110, "sbtest1");
-        let d300 = create_diff(300, 110);
+        let t2_v300 = table(111, "sbtest2");
+        let d300 = create_diff(300, 111);
         store.inner.states.write().push((
             300,
             Arc::new(state(
                 300,
-                &[&t1_v300],
+                &[&t1, &t2_v300],
                 &[
                     create_diff(1, 110),
-                    create_diff(3, 110),
-                    create_diff(150, 110),
+                    create_diff(2, 111),
+                    create_diff(3, 111),
+                    create_diff(150, 111),
                     d300,
                 ],
             )),
@@ -500,15 +530,15 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
         let r300 = domain.reload_at(300).await.unwrap();
         assert_eq!(r300.is.schema_meta_version(), 300);
         let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while r3.is.table_item_by_id(110).is_some() && tokio::time::Instant::now() < deadline2 {
+        while r3.is.table_item_by_id(111).is_some() && tokio::time::Instant::now() < deadline2 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            r3.is.table_item_by_id(110).is_none(),
-            "second ControlRuntime gc_old_version wave must run and compact v3 once oldest=10"
+            r3.is.table_item_by_id(111).is_none(),
+            "second ControlRuntime gc_old_version wave must prune delta v3 once oldest=160"
         );
-        assert!(r150.is.table_item_by_id(110).is_some());
-        assert!(r300.is.table_item_by_id(110).is_some());
+        assert!(r150.is.table_item_by_id(111).is_some());
+        assert!(r300.is.table_item_by_id(111).is_some());
 
         domain.close().await;
         ctrl_rt.shutdown_background();
