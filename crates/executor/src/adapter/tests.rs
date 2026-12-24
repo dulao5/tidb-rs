@@ -620,16 +620,30 @@ async fn exec_returns_a_record_set_or_runs_without_delay() {
         assert!(stmt.exec(&mut s).await.unwrap().is_none());
     }
 
-    // A plan without an executor yet fails with its block.
-    {
-        let mut stmt = crate::testutil::TestExecStmt::new(
-            "select".to_owned(),
-            Some(test_plan(PhysicalKind::NominalSort)),
-            None,
-        )
-        .await;
+    // Plans without an executor case hit Go's `default` branch (`ErrUnknownPlan`) with Go `%T`.
+    for (kind, expected_type) in [
+        (PhysicalKind::NominalSort, "Unknown Plan *core.NominalSort"),
+        (
+            PhysicalKind::ScalarSubQuery,
+            "Unknown Plan *core.ScalarSubqueryEvalCtx",
+        ),
+        (
+            PhysicalKind::CTEDefinition,
+            "Unknown Plan *core.CTEDefinition",
+        ),
+    ] {
+        let mut stmt =
+            crate::testutil::TestExecStmt::new("select".to_owned(), Some(test_plan(kind)), None)
+                .await;
         let err = stmt.exec(&mut s).await.err().unwrap();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.0"));
+        assert!(
+            tidb_base::dbterror::exeerrors::ErrUnknownPlan.equal(&err),
+            "expected ErrUnknownPlan for {kind:?}, got: {err}"
+        );
+        assert!(
+            err.to_string().contains(expected_type),
+            "unexpected ErrUnknownPlan text for {kind:?}: {err}"
+        );
     }
 }
 
@@ -1052,6 +1066,13 @@ async fn mock_plan_and_test_plan_survive_slow_log_encoding() {
     s.vars.stmt_ctx_mut().set_binary_plan(String::new());
     assert!(!get_plan_tree(&mut s).is_empty());
     assert!(!get_binary_plan(&mut s).unwrap().is_empty());
+
+    // Exercise `ExecStmt::get_sql_plan_digest` and `select::{start,stop}` lifecycle hooks (D12.0).
+    let (sql_d, plan_d) = stmt.get_sql_plan_digest(&s);
+    assert!(!sql_d.is_empty());
+    assert!(!plan_d.is_empty());
+    crate::select::start();
+    crate::select::stop();
 }
 
 /// D02.1 M1 regression: `Stmt::Set` implements Go `ast.SensitiveStmtNode`, so all four

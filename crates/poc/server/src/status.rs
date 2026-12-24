@@ -1,4 +1,5 @@
 //! go-file: pkg/server/http_status.go
+//! go-file: pkg/server/server.go
 //!
 //! The status port (Go TiDB's `--status`, block `D03.2`):
 //!
@@ -758,6 +759,7 @@ pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Futur
 /// accepted HTTP/gRPC connection task onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
 // go: Server.startStatusHTTP L2 (runs status HTTP/gRPC server accept loop on ControlRuntime instead of Go goroutine)
 // go: Server.listenStatusHTTPServer L2 (receives pre-bound status TcpListener from poc-server startup and logs Go listening addr)
+// go: pkg/server/server.go Server.initHTTPListener L2 (status HTTP/gRPC listener bound by poc-server startup and served here; JWKS periodic reload lives in tidb_server::tls::init_jwks_reload)
 pub async fn serve_on(
     listener: TcpListener,
     info: StatusInfo,

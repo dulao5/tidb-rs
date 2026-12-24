@@ -48,6 +48,24 @@ use crate::exec::ExecCtx;
 use crate::glue::SessionContext;
 use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
 
+/// Starts the executor backend components (Go `executor.Start`, `pkg/executor/select.go:155`).
+///
+/// Delegates to `pd_helper_start`; Rust's `ApproximateTableCountCache` evicts expired entries
+/// lazily on lookup/insert, so no background eviction goroutine is started.
+// go: Start L2 (delegates to pd_helper_start; lazy TTL eviction on read needs no background goroutine)
+pub fn start() {
+    crate::infoschema_reader::pd_helper_start();
+}
+
+/// Stops the executor backend components (Go `executor.Stop`, `pkg/executor/select.go:160`).
+///
+/// Delegates to `pd_helper_stop`; Rust's `ApproximateTableCountCache` evicts expired entries
+/// lazily on lookup/insert, so no background eviction goroutine needs stopping.
+// go: Stop L2 (delegates to pd_helper_stop; lazy TTL eviction on read needs no background goroutine)
+pub fn stop() {
+    crate::infoschema_reader::pd_helper_stop();
+}
+
 // Panic messages of the global trackers' action (Go `const` block of select.go).
 /// globalPanicStorageExceed represents the panic message when out of storage quota.
 const globalPanicStorageExceed: &str = "Out Of Quota For Local Temporary Space!";
