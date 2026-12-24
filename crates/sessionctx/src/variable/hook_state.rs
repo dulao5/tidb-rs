@@ -131,6 +131,10 @@ pub static SetLowResolutionTSOUpdateInterval: Callback<
 // go-dep: github.com/pingcap/tidb/pkg/sessionctx/variable.ChangeSchemaCacheSize L1
 pub static ChangeSchemaCacheSize: Callback<dyn Fn(u64) -> Result<(), Error> + Send + Sync> =
     RwLock::new(None);
+/// Resizes the domain's schema-version `InfoCache` when `tidb_schema_version_cache_limit`
+/// changes (registered by `Domain::init_domain_sys_vars`; nil-checked).
+// glue: Domain InfoCache::re_size callback for tidb_schema_version_cache_limit
+pub static ResizeSchemaVersionCache: Callback<dyn Fn(usize) + Send + Sync> = RwLock::new(None);
 /// Go `ChangePDMetadataCircuitBreakerErrorRateThresholdRatio` (nil-checked).
 // go-dep: github.com/pingcap/tidb/pkg/sessionctx/variable.ChangePDMetadataCircuitBreakerErrorRateThresholdRatio L1
 pub static ChangePDMetadataCircuitBreakerErrorRateThresholdRatio: Callback<

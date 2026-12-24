@@ -43,8 +43,9 @@ impl SieveStatusHook for SieveStatusHookImpl {
         self.metrics.set_size(size);
     }
 
-    // go: sieveStatusHookImpl.onUpdateLimit L1
+    // go: sieveStatusHookImpl.onUpdateLimit L2 (A3: tidb_schema_cache_size=0 uses u64::MAX internally for unbounded cache, report 0 to match Go)
     fn on_update_limit(&self, limit: u64) {
-        self.metrics.set_limit(limit);
+        let metric_limit = if limit == u64::MAX { 0 } else { limit };
+        self.metrics.set_limit(metric_limit);
     }
 }

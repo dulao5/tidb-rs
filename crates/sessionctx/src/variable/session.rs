@@ -1048,7 +1048,7 @@ impl SessionVars {
 /// `tidb_enable_top_sql` is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal`
 /// hook for it: `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer`
 /// (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 38] = [
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 40] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1084,6 +1084,10 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 38] = [
     "performance_schema_session_connect_attrs_size",
     "tidb_enable_local_txn",
     "tidb_redact_log",
+    // Memory alarm config atomics (no alarm watchdog goroutine runs in tidb-rs yet; keeping
+    // the atomics synced ensures SHOW/SELECT and any future alarm hook see cluster values).
+    "tidb_memory_usage_alarm_ratio",
+    "tidb_memory_usage_alarm_keep_record_num",
     // Resource control strict mode (pure atomic, D15.2 S1).
     "tidb_resource_control_strict_mode",
     // Simplified metrics mode toggle (D14.1, Go sysvar.go:L2785).
@@ -1156,6 +1160,23 @@ pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
             super::tidb_vars::EnableResourceControl.swap(next, std::sync::atomic::Ordering::SeqCst);
         if prev != next
             && let Some(cb) = super::hook_state::SetGlobalResourceControl.read().clone()
+        {
+            cb(next);
+        }
+    }
+    // `tidb_stats_cache_mem_quota` (Go sysvar.go:L2015): sync the atomic directly and invoke
+    // `SetStatsCacheCapacity` only when registered (avoiding a nil-callback panic in unit tests
+    // or before Domain registers its hook, while preserving Go's `sg_tidb_stats_cache_mem_quota`
+    // hook parity for govec).
+    if let Some(sv) = get_sys_var("tidb_stats_cache_mem_quota") {
+        let raw = lookup(sv.name).unwrap_or_else(|| sv.value.clone());
+        let val = sv.validate_with_relaxed_validation(&mut scratch, &raw, ScopeGlobal);
+        let next =
+            super::varsutil::tidb_opt_int64(&val, super::tidb_defs::DefTiDBStatsCacheMemQuota);
+        let prev =
+            super::tidb_vars::StatsCacheMemQuota.swap(next, std::sync::atomic::Ordering::SeqCst);
+        if prev != next
+            && let Some(cb) = super::hook_state::SetStatsCacheCapacity.read().clone()
         {
             cb(next);
         }
