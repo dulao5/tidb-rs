@@ -129,11 +129,6 @@ impl ResultSet {
                     .map(convert_column_info)
                     .collect::<Vec<_>>()
                     .into();
-                let field_types: Arc<[FieldType]> = fields
-                    .iter()
-                    .map(|f| f.column_type.clone())
-                    .collect::<Vec<_>>()
-                    .into();
                 let built = Arc::new(CachedColumnMeta::new(
                     if depends_on_default_db {
                         current_db.to_owned()
@@ -142,7 +137,6 @@ impl ResultSet {
                     },
                     depends_on_default_db,
                     Arc::clone(&columns),
-                    field_types,
                 ));
                 let stored = slot
                     .inner
@@ -212,9 +206,6 @@ impl ResultSet {
 
     // go: tidbResultSet.FieldTypes L1
     pub fn field_types(&mut self, se: &Session) -> Result<Vec<FieldType>, Error> {
-        if let Some(meta) = &self.cached_meta {
-            return Ok(meta.field_types.to_vec());
-        }
         Ok(self
             .rs()?
             .fields_arc(se)?

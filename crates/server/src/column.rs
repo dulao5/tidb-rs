@@ -15,7 +15,6 @@ use tidb_base::gofmt::Arg;
 use tidb_base::mysql::*;
 use tidb_chunk::row::Row;
 use tidb_parser::gocharset::CharsetUTF8MB4;
-use tidb_parser::types::FieldType;
 use tidb_types::field_type::UnspecifiedLength;
 
 pub use crate::convert::convert_column_info;
@@ -386,9 +385,10 @@ pub fn dump_binary_row(
 }
 
 /// Maximum number of distinct `@@character_set_results` wire encodings cached per
-/// [`CachedColumnMeta`] (bounds memory while allowing concurrent multi-charset sessions without
-/// thrashing).
-const MAX_CACHED_WIRE_CHARSETS: usize = 4;
+/// [`CachedColumnMeta`] (bounds per-plan memory on wide tables while keeping primary + one
+/// alternate charset cached without thrashing; any additional rare charsets are serialized on
+/// the fly without evicting the cached entries).
+pub const MAX_CACHED_WIRE_CHARSETS: usize = 2;
 
 /// Pre-serialized MySQL column-count + `ColumnDefinition41` wire packets for a single
 /// `@@character_set_results` value (`rs-native-opt`, #658).
@@ -469,26 +469,18 @@ pub struct CachedColumnMeta {
     pub depends_on_default_db: bool,
     /// Shared immutable protocol column definitions (`ResultSet::columns` & row encoders).
     pub columns: Arc<[Info]>,
-    /// Shared parser `FieldType`s (`ResultSet::field_types`).
-    pub field_types: Arc<[FieldType]>,
     /// Wait-free per-`@@character_set_results` wire cache (capped at `MAX_CACHED_WIRE_CHARSETS`).
     wire_cache: ArcSwap<Vec<Arc<CachedColumnWire>>>,
 }
 
 impl CachedColumnMeta {
-    /// Constructs a new [`CachedColumnMeta`] from converted protocol column infos and field types.
+    /// Constructs a new [`CachedColumnMeta`] from converted protocol column infos.
     // glue: constructor for per-PlanCacheValue CachedColumnMeta (#658)
-    pub fn new(
-        default_db: String,
-        depends_on_default_db: bool,
-        columns: Arc<[Info]>,
-        field_types: Arc<[FieldType]>,
-    ) -> Self {
+    pub fn new(default_db: String, depends_on_default_db: bool, columns: Arc<[Info]>) -> Self {
         Self {
             default_db,
             depends_on_default_db,
             columns,
-            field_types,
             wire_cache: ArcSwap::from_pointee(Vec::new()),
         }
     }
@@ -500,8 +492,46 @@ impl CachedColumnMeta {
         !self.depends_on_default_db || self.default_db == current_db
     }
 
+    /// Returns the number of charset wire buffers currently cached.
+    // glue: wire cache slot-count introspection for tests (#658)
+    pub fn cached_wire_count(&self) -> usize {
+        self.wire_cache.load().len()
+    }
+
+    /// Returns the approximate heap bytes currently held by this [`CachedColumnMeta`] and all
+    /// populated [`CachedColumnWire`] entries (for plan-cache memory-accounting verification).
+    // glue: memory usage introspection for CachedColumnMeta (#658)
+    pub fn actual_memory_usage(&self) -> i64 {
+        let mut bytes = std::mem::size_of::<Self>() as i64 + 16 + self.default_db.capacity() as i64;
+        bytes += 16 + (self.columns.len() * std::mem::size_of::<Info>()) as i64;
+        for col in self.columns.iter() {
+            bytes += (col.schema.capacity()
+                + col.table.capacity()
+                + col.org_table.capacity()
+                + col.name.capacity()
+                + col.org_name.capacity()
+                + col.raw_name.as_ref().map_or(0, Vec::capacity)
+                + col.default_value.as_ref().map_or(0, String::capacity))
+                as i64;
+        }
+        let wires = self.wire_cache.load();
+        bytes += 16 + (wires.capacity() * std::mem::size_of::<Arc<CachedColumnWire>>()) as i64;
+        for w in wires.iter() {
+            bytes += std::mem::size_of::<CachedColumnWire>() as i64
+                + 16
+                + w.charset_name.capacity() as i64
+                + w.framed_bytes.len() as i64
+                + (w.packet_offsets.len() * std::mem::size_of::<u32>()) as i64;
+        }
+        bytes
+    }
+
     /// Looks up or builds the pre-serialized [`CachedColumnWire`] for `encoder`'s exact
     /// `@@character_set_results` charset.
+    ///
+    /// At most [`MAX_CACHED_WIRE_CHARSETS`] distinct charsets are retained in `wire_cache`; once
+    /// the cap is reached, additional charsets are serialized on the fly and returned without
+    /// evicting already-cached entries or exceeding the cap under concurrent inserts.
     // glue: lock-free per-charset lookup/insert for CachedColumnWire (#658)
     pub fn get_or_build_wire(
         &self,
@@ -514,19 +544,22 @@ impl CachedColumnMeta {
         if let Some(found) = guard.iter().find(|w| w.charset_name == chs_name) {
             return Some(Arc::clone(found));
         }
+        let at_cap = guard.len() >= MAX_CACHED_WIRE_CHARSETS;
+        drop(guard);
         let built = Arc::new(CachedColumnWire::build(&self.columns, encoder)?);
+        if at_cap {
+            return Some(built);
+        }
         let built_for_rcu = Arc::clone(&built);
         self.wire_cache.rcu(move |old| {
-            if old
-                .iter()
-                .any(|w| w.charset_name == built_for_rcu.charset_name)
+            if old.len() >= MAX_CACHED_WIRE_CHARSETS
+                || old
+                    .iter()
+                    .any(|w| w.charset_name == built_for_rcu.charset_name)
             {
                 return Arc::clone(old);
             }
             let mut next = (**old).clone();
-            if next.len() >= MAX_CACHED_WIRE_CHARSETS {
-                next.remove(0);
-            }
             next.push(Arc::clone(&built_for_rcu));
             Arc::new(next)
         });
