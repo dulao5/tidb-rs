@@ -204,8 +204,9 @@ impl InstancePlanCacheImpl {
     /// `ArcSwap` guard, avoiding both shard `RwLock` contention and `Arc<PlanCacheValue>` refcount
     /// traffic on concurrent single-key hits (`rs-native-opt`).
     ///
-    /// Preserves the exact 1ms-throttled `last_used` LRU update semantics of [`Self::get`].
-    // glue: lock-free zero-Arc-bump plan-cache lookup (rs-native-opt)
+    /// Preserves the exact 1ms-throttled `last_used` LRU update semantics of Go's
+    /// `instancePlanCache.Get`.
+    // go: instancePlanCache.Get L2 (borrows &PlanCacheValue under lock-free ArcSwap shard snapshot, rs-native-opt)
     pub fn with_cached_value<R>(
         &self,
         key: &PlanCacheKey,
@@ -218,8 +219,9 @@ impl InstancePlanCacheImpl {
         Some(f(&entry.value))
     }
 
-    /// Get gets the cached value according to key and paramTypes.
-    // go: instancePlanCache.Get L1
+    /// Get gets an owned `Arc<PlanCacheValue>` according to key and paramTypes (convenience
+    /// wrapper over the lock-free shard snapshot for tests and callers needing ownership).
+    // glue: owned Arc<PlanCacheValue> wrapper mirroring with_cached_value
     pub fn get(
         &self,
         key: &PlanCacheKey,

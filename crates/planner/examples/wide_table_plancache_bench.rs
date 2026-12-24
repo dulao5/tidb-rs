@@ -753,6 +753,105 @@ fn bench_cache_get_only(
     (total_qps, total_qps / threads as f64)
 }
 
+fn bench_cache_miss_put(
+    shared_is: &WideTableIS,
+    sample_val: &Arc<tidb_planner::core::plan_cache_utils::PlanCacheValue>,
+    keys_per_shard: usize,
+    threads: usize,
+    duration: Duration,
+) -> (f64, f64, usize) {
+    let shards = 64usize;
+    let total_keys = shards * keys_per_shard;
+    let mut vars = make_session_vars();
+    let expr_ctx = make_expr_ctx(&vars);
+    let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+    let sql0 = Shape::PointGet.sql_for(0);
+    let stmt_ast = parse(&sql0, &ParseOptions::default())
+        .expect("parse")
+        .stmts
+        .remove(0);
+    let (mut pc_stmt, _, _) =
+        tidb_planner::core::plan_cache_utils::generate_plan_cache_stmt_with_ast(
+            &mut ctx, true, &sql0, stmt_ast, 0, shared_is, None,
+        )
+        .unwrap();
+    let env = tidb_planner::core::plan_cache_utils::PlanCacheKeyEnv {
+        domain_is: None,
+        stats_handle: None,
+        domain_accessor: None,
+    };
+    let mut keys = Vec::with_capacity(total_keys);
+    for i in 0..total_keys {
+        let s = format!("SELECT * FROM WideT WHERE id = ? /* miss_k_{i} */");
+        pc_stmt.stmt_raw_bytes = Arc::from(s.as_bytes());
+        pc_stmt.stmt_text = s;
+        let _ =
+            tidb_planner::core::plan_cache_utils::new_plan_cache_key(ctx.vars, &mut pc_stmt, &env)
+                .unwrap();
+        keys.push(pc_stmt.cache_key.clone());
+    }
+    let keys = Arc::new(keys);
+    // Large limits so puts succeed during fill and measure full CoW shard-map clone cost.
+    let pc = Arc::new(
+        tidb_planner::core::plan_cache_instance::new_instance_plan_cache_with_shards(
+            512 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            shards,
+        ),
+    );
+    // Pre-populate half the keys so shards already carry realistic occupancy.
+    let prefill = total_keys / 2;
+    let g0 = pc.flush_generation();
+    for k in keys.iter().take(prefill) {
+        let _ = pc.put(k, Arc::clone(sample_val), &sample_val.param_types, g0);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(threads + 1));
+    let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(prefill));
+    let mut handles = Vec::with_capacity(threads);
+
+    for _ in 0..threads {
+        let pc = Arc::clone(&pc);
+        let keys = Arc::clone(&keys);
+        let sample_val = Arc::clone(sample_val);
+        let stop = Arc::clone(&stop);
+        let barrier = Arc::clone(&start_barrier);
+        let next_idx = Arc::clone(&next_idx);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let mut count: u64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= keys.len() {
+                    // Flush cache and restart miss-put cycle so every op is a genuine miss+put.
+                    pc.delete_all();
+                    next_idx.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                let k = &keys[idx];
+                let hit = pc.with_cached_value(k, &sample_val.param_types, |v| v.plan.id());
+                if hit.is_none() {
+                    let g = pc.flush_generation();
+                    let _ = pc.put(k, Arc::clone(&sample_val), &sample_val.param_types, g);
+                }
+                count += 1;
+            }
+            count
+        }));
+    }
+
+    start_barrier.wait();
+    let t0 = Instant::now();
+    std::thread::sleep(duration);
+    stop.store(true, Ordering::Relaxed);
+    let total: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let total_qps = total as f64 / elapsed;
+    (total_qps, total_qps / threads as f64, total_keys)
+}
+
 fn main() {
     let mut secs: u64 = 3;
     let mut threads_list: Vec<usize> = vec![1, 2, 4, 8];
@@ -866,6 +965,28 @@ fn main() {
         if mode == "cache-get" {
             return;
         }
+    }
+
+    if mode == "cache-miss-put" {
+        let tmp_pc = new_cache();
+        let _ = warm_cached_plan(Shape::PointGet, &shared_is, &tmp_pc);
+        let raw_pc = tmp_pc
+            .as_any()
+            .downcast_ref::<InstancePlanCacheImpl>()
+            .expect("InstancePlanCacheImpl");
+        let sample_val = Arc::clone(&raw_pc.values()[0]);
+        for keys_per_shard in [16usize, 64usize] {
+            println!(
+                "\n--- cache_miss_put (100% miss+put, 64 shards x {keys_per_shard} keys/shard = {} keys) ---",
+                64 * keys_per_shard
+            );
+            for &t in &threads_list {
+                let (qps, per, _) =
+                    bench_cache_miss_put(&shared_is, &sample_val, keys_per_shard, t, duration);
+                println!("    t={t}: {qps:11.1} ops/s ({per:10.1}/t)");
+            }
+        }
+        return;
     }
 
     for shape in Shape::ALL {

@@ -113,9 +113,9 @@ pub struct PhysicalSchemaProducer {
 }
 
 impl Clone for PhysicalSchemaProducer {
-    // glue: omit schema Arc clone when schema is already consolidated in base.sealed_node_meta (rs-native-opt)
+    // glue: omit schema Arc clone when sealed and schema is consolidated in base.sealed_node_meta (rs-native-opt)
     fn clone(&self) -> Self {
-        let schema = if self.base.sealed_schema().is_some() {
+        let schema = if self.base.is_sealed() && self.base.sealed_schema().is_some() {
             OnceLock::new()
         } else {
             self.schema.clone()
@@ -156,7 +156,7 @@ impl PhysicalSchemaProducer {
         &self,
         children: Vec<PhysicalPlanRef>,
     ) -> PhysicalSchemaProducer {
-        let schema = if self.base.sealed_schema().is_some() {
+        let schema = if self.base.is_sealed() && self.base.sealed_schema().is_some() {
             OnceLock::new()
         } else {
             match self.schema.get() {
@@ -227,6 +227,9 @@ impl PhysicalSchemaProducer {
     /// SetSchema implements the Plan.SetSchema interface. `None` is Go's nil.
     // go: physicalSchemaProducer.SetSchema L1
     pub fn set_schema(&mut self, schema: Option<Schema>) {
+        if schema.is_none() && self.base.sealed_schema().is_some() {
+            self.base.detach_sealed_node_meta();
+        }
         self.schema = match schema {
             Some(s) => OnceLock::from(Arc::new(s)),
             None => OnceLock::new(),

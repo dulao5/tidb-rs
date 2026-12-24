@@ -2224,11 +2224,8 @@ pub fn new_plan_cache_key(
     Ok((binding, true, String::new()))
 }
 
-/// parseParamTypes get parameters' types in PREPARE statement
-/// (`pkg/planner/core/plan_cache_utils.go:778`).
-///
-/// `out` is the caller's buffer (A3 spec §3.4).
-// go: parseParamTypes L1
+/// Convenience `Vec<FieldType>` wrapper over [`parse_param_types_into`].
+// glue: Vec<FieldType> wrapper over parse_param_types_into
 pub fn parse_param_types(
     vars: &SessionVars,
     eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
@@ -2239,9 +2236,10 @@ pub fn parse_param_types(
     parse_param_types_into(vars, eval_ctx, params, out);
 }
 
-/// Appends parsed parameter [`FieldType`]s into any `Extend<FieldType>` buffer (such as a stack
-/// `SmallVec<[FieldType; 8]>` on the plan-cache hit hot path, `rs-native-opt`).
-// glue: allocation-free parseParamTypes buffer helper (rs-native-opt)
+/// parseParamTypes gets parameters' types in PREPARE statement
+/// (`pkg/planner/core/plan_cache_utils.go:778`), appending into any `Extend<FieldType>` buffer
+/// (such as a stack `SmallVec<[FieldType; 8]>` on the plan-cache hit hot path, `rs-native-opt`).
+// go: parseParamTypes L2 (appends into caller-provided Extend<FieldType> buffer, rs-native-opt)
 pub fn parse_param_types_into(
     vars: &SessionVars,
     eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
