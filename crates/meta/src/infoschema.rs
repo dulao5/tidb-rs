@@ -95,6 +95,32 @@ impl InfoSchema {
         Ok(InfoSchema::new(version, dbs))
     }
 
+    /// Load only a single public database (matched case-insensitively by `db_name`) and its
+    /// tables at the snapshot's timestamp (#1611). Never scans tables of any other database,
+    /// avoiding multi-GiB full-catalog scans when startup only needs `mysql.tidb`.
+    pub async fn load_single_db(snapshot: &mut KvSnapshot, db_name: &str) -> Result<InfoSchema> {
+        let mut reader = MetaReader::new(snapshot);
+        Self::load_single_db_with(&mut reader, db_name).await
+    }
+
+    async fn load_single_db_with<R: SingleDbMetaReader>(
+        reader: &mut R,
+        db_name: &str,
+    ) -> Result<InfoSchema> {
+        let version = reader.schema_version_with_non_empty_diff().await?;
+        let target = lower(db_name);
+        let mut dbs = Vec::new();
+        for db in reader.list_databases().await? {
+            if db.state != SchemaState::Public || db.name.l != target {
+                continue;
+            }
+            let tables = reader.list_tables(db.id).await?;
+            dbs.push((db, tables));
+            break;
+        }
+        Ok(InfoSchema::new(version, dbs))
+    }
+
     /// The schema version this snapshot corresponds to.
     pub fn version(&self) -> i64 {
         self.version
@@ -129,6 +155,38 @@ impl InfoSchema {
             .get(&lower(db))
             .map(|s| s.tables.values().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+/// Narrow meta-reader seam for [`InfoSchema::load_single_db_with`] so unit tests can assert
+/// zero user-database `list_tables` calls without a live TiKV cluster.
+trait SingleDbMetaReader {
+    fn schema_version_with_non_empty_diff(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<i64>>;
+    fn list_databases(&mut self) -> impl std::future::Future<Output = Result<Vec<DbInfo>>>;
+    fn list_tables(
+        &mut self,
+        db_id: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<TableInfo>>>;
+}
+
+impl SingleDbMetaReader for MetaReader<'_> {
+    fn schema_version_with_non_empty_diff(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<i64>> {
+        MetaReader::schema_version_with_non_empty_diff(self)
+    }
+
+    fn list_databases(&mut self) -> impl std::future::Future<Output = Result<Vec<DbInfo>>> {
+        MetaReader::list_databases(self)
+    }
+
+    fn list_tables(
+        &mut self,
+        db_id: i64,
+    ) -> impl std::future::Future<Output = Result<Vec<TableInfo>>> {
+        MetaReader::list_tables(self, db_id)
     }
 }
 
@@ -501,5 +559,84 @@ mod tests {
         assert_eq!(is.tables("sbtest").len(), 1);
         assert!(is.tables("nope").is_empty());
         assert_eq!(is.schemas().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_single_db_only_reads_target_db_and_skips_user_tables() {
+        struct RecordingReader {
+            version: i64,
+            dbs: Vec<DbInfo>,
+            tables: HashMap<i64, Vec<TableInfo>>,
+            listed_db_ids: Vec<i64>,
+        }
+
+        impl SingleDbMetaReader for RecordingReader {
+            async fn schema_version_with_non_empty_diff(&mut self) -> Result<i64> {
+                Ok(self.version)
+            }
+            async fn list_databases(&mut self) -> Result<Vec<DbInfo>> {
+                Ok(self.dbs.clone())
+            }
+            async fn list_tables(&mut self, db_id: i64) -> Result<Vec<TableInfo>> {
+                self.listed_db_ids.push(db_id);
+                Ok(self.tables.get(&db_id).cloned().unwrap_or_default())
+            }
+        }
+
+        let mut dbs = vec![
+            db(1, "mysql", SchemaState::Public),
+            db(2, "dropping_mysql", SchemaState::DeleteOnly),
+        ];
+        let mut tables = HashMap::new();
+        tables.insert(
+            1,
+            vec![
+                table(10, "tidb", SchemaState::Public),
+                table(11, "global_variables", SchemaState::Public),
+            ],
+        );
+        // Simulate 100 user databases (e.g. a 700k-table catalog).
+        for i in 0..100i64 {
+            let db_id = 100 + i;
+            dbs.push(db(db_id, &format!("e2e_db_{i:04}"), SchemaState::Public));
+            tables.insert(
+                db_id,
+                vec![table(10_000 + i, &format!("t_{i}"), SchemaState::Public)],
+            );
+        }
+
+        // Case-insensitive load of "MYSQL" must call list_tables ONLY for db_id=1.
+        let mut reader = RecordingReader {
+            version: 42,
+            dbs: dbs.clone(),
+            tables: tables.clone(),
+            listed_db_ids: Vec::new(),
+        };
+        let is = InfoSchema::load_single_db_with(&mut reader, "MYSQL")
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.listed_db_ids,
+            vec![1],
+            "load_single_db must never call list_tables for any user database"
+        );
+        assert_eq!(is.version(), 42);
+        assert_eq!(is.schemas().count(), 1);
+        assert_eq!(is.table_by_name("mysql", "tidb").unwrap().id, 10);
+        assert!(is.schema_by_name("e2e_db_0000").is_none());
+        assert!(is.table_by_name("e2e_db_0000", "t_0").is_none());
+
+        // Non-public or absent database must perform ZERO list_tables calls.
+        let mut reader_missing = RecordingReader {
+            version: 42,
+            dbs,
+            tables,
+            listed_db_ids: Vec::new(),
+        };
+        let empty = InfoSchema::load_single_db_with(&mut reader_missing, "dropping_mysql")
+            .await
+            .unwrap();
+        assert!(reader_missing.listed_db_ids.is_empty());
+        assert_eq!(empty.schemas().count(), 0);
     }
 }

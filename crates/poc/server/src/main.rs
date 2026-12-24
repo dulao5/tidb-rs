@@ -912,8 +912,7 @@ fn main() {
             .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
         let kv_for_shutdown = kv.clone();
         let schema = SchemaCache::new(kv.clone());
-        let ctrl_schema = SchemaCache::new(ctrl_kv.clone());
-        let tidb_table = poc_session::TidbTable::read(&ctrl_kv, &ctrl_schema)
+        let tidb_table = poc_session::TidbTable::read(&ctrl_kv)
             .await
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?;
         let upgrade_guard = std::sync::Arc::new(tidb_domain::UpgradeGuard::new());
