@@ -142,8 +142,10 @@ pub(crate) fn new_spill_helper(
 }
 
 impl ParallelHashAggSpillHelper {
-    // go: parallelHashAggSpillHelper.close L2 (marks closed, detaches disk trackers preserving max, wakes waiters)
-    pub(crate) fn close(&self) {
+    /// Marks the spill helper closed, wakes any waiting tasks, and returns any spilled disk
+    /// containers so the caller can skip `spawn_blocking` when nothing was spilled (`#658`).
+    // go: parallelHashAggSpillHelper.close L2 (marks closed, wakes waiters, returns spilled disk containers for optional blocking close)
+    pub(crate) fn close_and_take_spilled_io(&self) -> Vec<Vec<Arc<DataInDiskByChunks>>> {
         let ios = {
             let mut lock = self.lock.lock();
             lock.closed = true;
@@ -152,13 +154,20 @@ impl ParallelHashAggSpillHelper {
                 (0..spilledPartitionNum).map(|_| Vec::new()).collect(),
             )
         };
+        self.spill_done.notify_waiters();
+        ios
+    }
+
+    /// Closes and detaches disk trackers for spilled containers taken by
+    /// [`Self::close_and_take_spilled_io`].
+    // glue: blocking disk close helper offloaded only when spilled_chunks_io is non-empty
+    pub(crate) fn close_spilled_io(ios: Vec<Vec<Arc<DataInDiskByChunks>>>) {
         for part in ios {
             for io in part {
                 io.close();
                 let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
             }
         }
-        self.spill_done.notify_waiters();
     }
 
     /// Returns whether this spill helper has been closed/dropped.
@@ -171,43 +180,29 @@ impl ParallelHashAggSpillHelper {
     /// marks spill files closed without acquiring `DataInDiskByChunks.inner.lock()`, then
     /// offloads physical `close`/`unlink` and child disk-tracker detaches onto `spawn_blocking`
     /// while holding `final_detach` so `NoSteal` threads never block and `FinalDetach` waits
-    /// until every disk container is closed.
+    /// until every disk container is closed. Skips `spawn_blocking` when nothing was spilled.
     // glue: N3 §3.5 non-blocking Drop teardown
     pub(crate) fn mark_closed(&self, final_detach: Option<Arc<FinalDetach>>) {
-        let ios = {
-            let mut lock = self.lock.lock();
-            lock.closed = true;
-            std::mem::replace(
-                &mut lock.spilled_chunks_io,
-                (0..spilledPartitionNum).map(|_| Vec::new()).collect(),
-            )
-        };
+        let ios = self.close_and_take_spilled_io();
+        let has_spilled = ios.iter().any(|part| !part.is_empty());
+        if !has_spilled {
+            return;
+        }
         for part in &ios {
             for io in part {
                 io.mark_closed();
             }
         }
-        self.spill_done.notify_waiters();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
                 let _detach = final_detach;
                 {
                     let ios = ios;
-                    for part in ios {
-                        for io in part {
-                            io.close();
-                            let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
-                        }
-                    }
+                    Self::close_spilled_io(ios);
                 }
             });
         } else {
-            for part in ios {
-                for io in part {
-                    io.close();
-                    let _ = Tracker::zero_and_detach_keeping_max(io.get_disk_tracker());
-                }
-            }
+            Self::close_spilled_io(ios);
         }
     }
 

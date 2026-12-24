@@ -1474,3 +1474,119 @@ async fn sp5a_followup_6b_equal_keys_preserve_all_rows_and_order() {
         assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 }
+
+/// Boundary acceptance test for `#658` #1 (`SortExec` <= 1 chunk inline fast path):
+/// verifies 0-chunk (empty), exact 1-chunk (inline fast path), crossing chunk boundary
+/// (1 chunk + 1 row across 2 chunks and 3 chunks -> seamless parallel promotion with zero
+/// dropped/duplicated rows), and spill trigger under a tight memory quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sort_inline_fast_path_boundaries_1_chunk_cross_chunk_and_spill() {
+    let (fts, schema) = two_col_schema();
+
+    // 1. 0 chunks (empty input) -> inline fast path, empty output, trackers zeroed.
+    {
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(Vec::new(), &schema, 4, 1 << 30, false, None).await;
+        exe.open(&ctx).await.unwrap();
+        assert!(!exe.is_unparallel);
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert!(got.is_empty());
+        assert!(exe.used_inline_fast_path_for_test());
+        assert!(!exe.is_spill_triggered_in_parallel_sort_for_test());
+        assert_eq!(exe.get_spilled_row_num_in_parallel_sort_for_test(), 0);
+        exe.close().await.unwrap();
+        assert_eq!(exe.parallel_state_for_test(), (0, 0, 1));
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // 2. Exact 1 chunk (32 rows == chunk size) -> inline fast path via Unparallel SortPartition.
+    {
+        let (chunks, expected) = gen_chunks_and_expected(&fts, 1, 32, 64);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].num_rows(), 32);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 4, 1 << 30, false, None).await;
+        exe.open(&ctx).await.unwrap();
+        assert!(!exe.is_unparallel);
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(got, expected);
+        assert!(
+            exe.used_inline_fast_path_for_test(),
+            "exact 1 chunk under 1 GiB quota must take inline fast path"
+        );
+        assert!(!exe.is_spill_triggered_in_parallel_sort_for_test());
+        assert_eq!(exe.get_spilled_row_num_in_parallel_sort_for_test(), 0);
+        exe.close().await.unwrap();
+        assert_eq!(exe.parallel_state_for_test(), (0, 0, 1));
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // 3. Crossing chunk boundary (1 chunk of 32 rows + 1-row 2nd chunk, and 3 full chunks)
+    //    -> promotes to parallel sort with prefetched chunks intact, zero lost/duplicated rows.
+    for (num_chunks, trim_last) in [(2usize, true), (3usize, false)] {
+        let (mut chunks, mut expected) = gen_chunks_and_expected(&fts, num_chunks, 32, 64);
+        if trim_last {
+            // Shrink 2nd chunk to exactly 1 row so total is 32 + 1 = 33 rows across 2 chunks.
+            let mut single = tidb_chunk::chunk::new(&fts, 1, 32);
+            single.append_row(chunks[1].get_row(0));
+            chunks[1] = single;
+            expected.clear();
+            for c in &chunks {
+                for i in 0..c.num_rows() {
+                    let r = c.get_row(i);
+                    let k = if r.is_null(0) {
+                        None
+                    } else {
+                        Some(r.get_int64(0))
+                    };
+                    expected.push((k, String::from_utf8(r.get_bytes(1).to_vec()).unwrap()));
+                }
+            }
+            expected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        }
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 4, 1 << 30, false, None).await;
+        exe.open(&ctx).await.unwrap();
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(
+            got, expected,
+            "cross-chunk promotion (num_chunks={num_chunks}, trim_last={trim_last}) must preserve exact sorted rows"
+        );
+        assert!(
+            !exe.used_inline_fast_path_for_test(),
+            "input > 1 chunk must promote to parallel sort"
+        );
+        assert!(!exe.is_spill_triggered_in_parallel_sort_for_test());
+        exe.close().await.unwrap();
+        assert_eq!(exe.parallel_state_for_test(), (0, 0, 1));
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // 4. Triggering spill under tight quota -> promotes to parallel spill, writes to disk,
+    //    produces exact sorted output, and zeroes both trackers on close.
+    {
+        let (chunks, expected) = gen_chunks_and_expected(&fts, 32, 32, 128);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 4, 48 << 10, false, None).await;
+        exe.open(&ctx).await.unwrap();
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(got, expected);
+        assert!(!exe.used_inline_fast_path_for_test());
+        assert!(exe.is_spill_triggered_in_parallel_sort_for_test());
+        assert_eq!(
+            exe.get_spilled_row_num_in_parallel_sort_for_test(),
+            expected.len() as i64
+        );
+        assert!(stmt_disk.max_consumed() > 0);
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+}

@@ -30,6 +30,7 @@
 //! - `prepared` and `executed` are plain `bool` (accessed only by `&mut self`, spec §4.1).
 //! - Failpoints and test-only hook methods (spec §2.4, §6 item 14) are not ported.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
@@ -184,6 +185,11 @@ pub struct HashAggExec {
     pub is_child_return_empty: bool,
     /// Whether this executor runs single-threaded instead of in parallel.
     pub is_unparallel_exec: bool,
+    /// Set when a parallel-configured `HashAggExec` took the `<= 1 chunk` inline fast path
+    /// (reusing [`HashAggUnparallelCore`], `rs-native-opt`, #658) instead of spawning parallel
+    /// fetcher/partial/final tasks. Kept separate from `is_unparallel_exec` so external callers
+    /// observe unchanged mode and `emit` uses `final_agg_funcs`.
+    inline_fast_path: bool,
     parallel_exec_valid: bool,
     prepared: bool,
     executed: bool,
@@ -249,6 +255,7 @@ impl Drop for HashAggExec {
         // 3. Non-blocking spill file teardown (mark helper closed first so any active or queued
         //    spill exits promptly; try_lock + spawn_blocking offload keeps NoSteal workers unblocked
         //    and holds `self.final_detach` until every blocking close/detach finishes, `#1422`).
+        self.drop_unparallel_tracked_state();
         if let Some(data_in_disk) = self.data_in_disk.take() {
             data_in_disk.mark_closed();
             if Arc::strong_count(&data_in_disk) > 1
@@ -315,6 +322,7 @@ pub fn new_hash_agg_exec(
         child_result: None,
         is_child_return_empty: false,
         is_unparallel_exec: false,
+        inline_fast_path: false,
         parallel_exec_valid: false,
         prepared: false,
         executed: false,
@@ -443,6 +451,21 @@ impl Executor for HashAggExec {
             return self.base.base.close().await;
         }
 
+        if self.inline_fast_path {
+            self.drop_unparallel_tracked_state();
+            let _ = self.mem_tracker.replace_bytes_used(0);
+            if let Some(dt) = &self.disk_tracker {
+                let _ = Tracker::zero_and_detach_keeping_max(dt);
+            }
+            self.executed = false;
+            self.prepared = false;
+            self.inline_fast_path = false;
+            if let Some(fd) = self.final_detach.take() {
+                fd.leave_attached();
+            }
+            return self.base.base.close().await;
+        }
+
         if self.parallel_exec_valid {
             // `Close` may be called after `Open` without calling `Next`.
             if !self.prepared {
@@ -526,14 +549,38 @@ impl Executor for HashAggExec {
             if let Some(action) = self.parallel_agg_spill_action.take() {
                 action.set_finished();
             }
+            // Skip `tokio::task::spawn_blocking` completely when 0 bytes were spilled to disk
+            // (`rs-native-opt`, #658). When any disk files exist, close and detach all of them
+            // in a single offloaded blocking call so NoSteal Tokio workers never block on I/O.
+            let mut spilled_partial_disks = Vec::new();
             for handle in self.partial_spill_handles.drain(..) {
-                let _ =
-                    tokio::task::spawn_blocking(move || handle.close_remaining_spilled_chunks_io())
-                        .await;
+                let disks = handle.take_spilled_chunks_io();
+                if !disks.is_empty() {
+                    spilled_partial_disks.extend(disks);
+                }
             }
-            if let Some(helper) = self.spill_helper.take() {
+            let spilled_helper_ios = if let Some(helper) = self.spill_helper.take() {
                 helper.wait_for_in_spilling_finish().await;
-                let _ = tokio::task::spawn_blocking(move || helper.close()).await;
+                let ios = helper.close_and_take_spilled_io();
+                if ios.iter().any(|part| !part.is_empty()) {
+                    Some(ios)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !spilled_partial_disks.is_empty() || spilled_helper_ios.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for disk in spilled_partial_disks {
+                        disk.close();
+                        let _ = Tracker::zero_and_detach_keeping_max(disk.get_disk_tracker());
+                    }
+                    if let Some(ios) = spilled_helper_ios {
+                        ParallelHashAggSpillHelper::close_spilled_io(ios);
+                    }
+                })
+                .await;
             }
             if let Some(dt) = &self.disk_tracker {
                 let _ = Tracker::zero_and_detach_keeping_max(dt);
@@ -554,6 +601,16 @@ impl Executor for HashAggExec {
             if let Some(fd) = self.final_detach.take() {
                 fd.leave_attached();
             }
+        } else {
+            // `Open` followed by `Close` without `Next` (deferred parallel init).
+            if let Some(dt) = &self.disk_tracker {
+                let _ = Tracker::zero_and_detach_keeping_max(dt);
+            }
+            self.alloc.flush();
+            let _ = self.mem_tracker.replace_bytes_used(0);
+            if let Some(fd) = self.final_detach.take() {
+                fd.leave_attached();
+            }
         }
 
         self.base.base.close().await
@@ -567,13 +624,19 @@ impl Executor for HashAggExec {
     }
 
     /// Next implements the Executor Next interface.
-    // go: HashAggExec.Next L1
+    // go: HashAggExec.Next L2 (adaptive <=1-chunk inline fast path reusing HashAggUnparallelCore before promoting to parallel workers; rs-native-opt, #658)
     async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         req.reset();
         if self.is_unparallel_exec {
             return self.unparallel_exec(ctx, req).await;
         }
-        self.parallel_exec(ctx, req).await
+        if self.inline_fast_path {
+            return self.inline_fast_path_next(req);
+        }
+        if self.parallel_exec_valid {
+            return self.parallel_exec(ctx, req).await;
+        }
+        self.try_inline_or_promote_parallel(ctx, req).await
     }
 }
 
@@ -607,6 +670,11 @@ impl HashAggExec {
             ));
         }
         self.prepared = false;
+        self.executed = false;
+        self.inline_fast_path = false;
+        self.parallel_exec_valid = false;
+        self.is_child_drained = false;
+        self.is_child_return_empty = true;
         self.eval_state = ctx.eval_state.clone();
         self.runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
 
@@ -629,7 +697,27 @@ impl HashAggExec {
         if self.is_unparallel_exec {
             return self.init_for_unparallel_exec(ctx);
         }
-        self.init_for_parallel_exec(ctx)
+        // Under a tight session memory quota (<= 4 MiB) with parallel spill enabled, initialize
+        // parallel spill actions and helpers eagerly in `Open` so tight-quota spill paths observe
+        // identical registration timing. Normal queries (default 1 GiB quota or unlimited) defer
+        // parallel allocation and take the <= 1 chunk inline fast path in `Next`.
+        const TIGHT_QUOTA_EAGER_PARALLEL_BYTES: i64 = 4 * 1024 * 1024;
+        let tight_spill_quota = self.track_aggregate_memory_usage
+            && EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+            && self.enable_parallel_hashagg_spill
+            && self
+                .session_mem_tracker
+                .as_ref()
+                .cloned()
+                .or_else(|| ctx.session_mem_tracker())
+                .is_some_and(|st| {
+                    let limit = st.get_bytes_limit();
+                    limit > 0 && limit <= TIGHT_QUOTA_EAGER_PARALLEL_BYTES
+                });
+        if tight_spill_quota {
+            return self.init_for_parallel_exec(ctx);
+        }
+        self.init_for_deferred_parallel_exec(ctx)
     }
 
     /// Returns the `ColAlloc` tied to `self.mem_tracker`.
@@ -932,6 +1020,62 @@ impl HashAggExec {
         Ok(())
     }
 
+    /// Lightweight `Open` initialization for parallel-configured `HashAggExec`: validates
+    /// concurrency, retires any stale state from reopen-without-Close, sets up `disk_tracker`
+    /// and `FinalDetach` once, and defers channel/worker/spill-helper allocation until
+    /// `next()` sees >1 chunk or tight memory quota (`rs-native-opt`, #658).
+    // glue: deferred parallel setup for <=1-chunk inline fast path
+    fn init_for_deferred_parallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        if self.partial_concurrency == 0 || self.final_concurrency == 0 {
+            return Err(Error::plain("partialConcurrency or finalConcurrency is 0"));
+        }
+
+        // Retire any leftover parallel state if reopened without a prior Close.
+        self.tasks = ParallelTasks::default();
+        if let Some(old_action) = self.parallel_agg_spill_action.take() {
+            old_action.set_finished();
+        }
+        for handle in self.partial_spill_handles.drain(..) {
+            handle.mark_closed_remaining_spilled_chunks_io(None);
+        }
+        if let Some(old_helper) = self.spill_helper.take() {
+            old_helper.mark_closed(None);
+        }
+        if let Some(old_fd) = self.final_detach.take() {
+            old_fd.leave_attached();
+        }
+
+        let is_tracker_enabled =
+            self.track_aggregate_memory_usage && EnableTmpStorageOnOOM.load(Ordering::SeqCst);
+        if is_tracker_enabled && self.enable_parallel_hashagg_spill {
+            let disk_tracker = match &self.disk_tracker {
+                Some(dt) => {
+                    dt.reset()?;
+                    Arc::clone(dt)
+                }
+                None => {
+                    let dt = new_tracker(self.base.base.meta.id(), -1);
+                    self.disk_tracker = Some(Arc::clone(&dt));
+                    dt
+                }
+            };
+            if let Some(stmt_disk) = &ctx.stmt.disk_tracker {
+                disk_tracker.attach_to(stmt_disk)?;
+            }
+        }
+
+        self.init_runtime_stats();
+        let mut detach_trackers = vec![Arc::clone(&self.mem_tracker)];
+        if let Some(dt) = &self.disk_tracker {
+            detach_trackers.push(Arc::clone(dt));
+        }
+        let fd = FinalDetach::new(detach_trackers, Some(self.alloc.clone()));
+        #[cfg(test)]
+        let fd = fd.notifying(self.final_detach_gone_tx.take());
+        self.final_detach = Some(Arc::new(fd));
+        Ok(())
+    }
+
     // go: HashAggExec.initForParallelExec L2 (N2 session values; watch finishCh + mpsc; session tracker optional per spec §8.2 decision 6)
     fn init_for_parallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let partial_concurrency = self.partial_concurrency;
@@ -950,9 +1094,6 @@ impl HashAggExec {
         }
         if let Some(old_helper) = self.spill_helper.take() {
             old_helper.mark_closed(None);
-        }
-        if let Some(old_fd) = self.final_detach.take() {
-            old_fd.leave_attached();
         }
 
         self.is_child_return_empty = true;
@@ -1047,14 +1188,16 @@ impl HashAggExec {
             &partial_output_txs,
         )?;
         self.init_final_workers(ctx, final_concurrency, partial_output_rxs)?;
-        let mut detach_trackers = vec![Arc::clone(&self.mem_tracker)];
-        if let Some(dt) = &self.disk_tracker {
-            detach_trackers.push(Arc::clone(dt));
+        if self.final_detach.is_none() {
+            let mut detach_trackers = vec![Arc::clone(&self.mem_tracker)];
+            if let Some(dt) = &self.disk_tracker {
+                detach_trackers.push(Arc::clone(dt));
+            }
+            let fd = FinalDetach::new(detach_trackers, Some(self.alloc.clone()));
+            #[cfg(test)]
+            let fd = fd.notifying(self.final_detach_gone_tx.take());
+            self.final_detach = Some(Arc::new(fd));
         }
-        let fd = FinalDetach::new(detach_trackers, Some(self.alloc.clone()));
-        #[cfg(test)]
-        let fd = fd.notifying(self.final_detach_gone_tx.take());
-        self.final_detach = Some(Arc::new(fd));
         self.parallel_exec_valid = true;
         self.executed = false;
         Ok(())
@@ -1068,6 +1211,7 @@ impl HashAggExec {
     async fn fetch_child_data(
         ctx: ExecCtx,
         mut child: Box<dyn Executor>,
+        mut prefetched: VecDeque<Chunk>,
         mut input_rx: mpsc::Receiver<HashAggInput>,
         mut partial_input_txs: Vec<mpsc::Sender<Chunk>>,
         partial_spill_handles: Vec<PartialSpillHandle>,
@@ -1126,7 +1270,9 @@ impl HashAggExec {
                     return;
                 }
 
-                if let Err(err) = exec::next(&ctx, child.as_mut(), &mut chk).await {
+                if let Some(pre) = prefetched.pop_front() {
+                    chk = pre;
+                } else if let Err(err) = exec::next(&ctx, child.as_mut(), &mut chk).await {
                     spill_helper.set_error();
                     tokio::select! {
                         _ = wait_finish(&mut finish_rx) => {}
@@ -1361,7 +1507,7 @@ impl HashAggExec {
     }
 
     // go: HashAggExec.prepare4ParallelExec L2 (spawns tasks on ExecCtx.pool / current runtime; saves JoinHandles for Close/Drop [M-GO, M-WG])
-    fn prepare4_parallel_exec(&mut self, ctx: &ExecCtx) {
+    fn prepare4_parallel_exec(&mut self, ctx: &ExecCtx, prefetched: VecDeque<Chunk>) {
         let spawner = TaskSpawner {
             pool: ctx.pool.clone(),
         };
@@ -1407,6 +1553,7 @@ impl HashAggExec {
         let fetcher_fut = Self::fetch_child_data(
             ctx.clone(),
             child,
+            prefetched,
             input_rx,
             partial_input_txs,
             partial_spill_handles,
@@ -1497,13 +1644,224 @@ impl HashAggExec {
         ));
     }
 
+    /// Adaptive shell-level dispatch for parallel-configured `HashAggExec` (`rs-native-opt`,
+    /// #658; Rule 14: all aggregation state stays in [`HashAggUnparallelCore`]):
+    /// probes up to 2 chunks from `child` before allocating parallel channels/workers.
+    /// - 0 chunks: emits `default_val` (if any) with zero tasks/channels.
+    /// - 1 chunk (and comfortably within memory quota): aggregates inline via
+    ///   [`HashAggUnparallelCore`] (`partial_agg_funcs` for `update_chunk`, `final_agg_funcs`
+    ///   for `emit`, matching `HashAggFinalCore`'s single-input direct-move semantics).
+    /// - Two or more chunks or tight memory quota: initializes and starts the full parallel
+    ///   pipeline with the prefetched chunks fed into `fetch_child_data`.
+    // glue: <=1-chunk inline fast path shell dispatch (Rule 14)
+    async fn try_inline_or_promote_parallel(
+        &mut self,
+        ctx: &ExecCtx,
+        req: &mut Chunk,
+    ) -> Result<(), Error> {
+        ctx.checkpoint().await?;
+        let mut chk1 = exec::try_new_cache_chunk(self.base.base.meta.children(0).as_ref());
+        match tidb_base::panic_guard::catch_unwind_future(exec::next(
+            ctx,
+            self.base.base.meta.children(0).as_mut(),
+            &mut chk1,
+        ))
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err((payload, bt)) => {
+                let err = crate::sortexec::sort_util::get_recover_error(payload);
+                let stack = bt.unwrap_or_else(|| {
+                    tidb_base::errors::format_backtrace_string(
+                        &std::backtrace::Backtrace::force_capture(),
+                    )
+                });
+                tidb_base::log_warn!(
+                    "parallel hash aggregation panicked",
+                    "error" => &err,
+                    "stack" => &stack,
+                );
+                return Err(err);
+            }
+        }
+
+        if chk1.num_rows() == 0 {
+            self.inline_fast_path = true;
+            self.is_child_return_empty = true;
+            self.is_child_drained = true;
+            self.prepared = true;
+            self.executed = true;
+            if let Some(default_val) = &self.default_val {
+                req.append(default_val, 0, 1);
+            }
+            if let Some(stats) = self.stats.as_mut().and_then(Arc::get_mut) {
+                stats.partial_stats = vec![Arc::new(AggWorkerStat::default())];
+                stats.final_stats = vec![Arc::new(AggWorkerStat::default())];
+            }
+            return Ok(());
+        }
+
+        let is_spill_enabled = self.track_aggregate_memory_usage
+            && EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+            && self.enable_parallel_hashagg_spill;
+        let near_spill = if is_spill_enabled {
+            let session_tracker = self
+                .session_mem_tracker
+                .as_ref()
+                .cloned()
+                .or_else(|| ctx.session_mem_tracker());
+            match session_tracker {
+                Some(st) => {
+                    let limit = st.get_bytes_limit();
+                    if limit > 0 {
+                        let needed = chk1.memory_usage().saturating_mul(8).max(512 * 1024);
+                        st.bytes_consumed().saturating_add(needed) >= limit
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if near_spill {
+            self.init_for_parallel_exec(ctx)?;
+            self.prepared = true;
+            self.prepare4_parallel_exec(ctx, VecDeque::from([chk1]));
+            return self.parallel_exec(ctx, req).await;
+        }
+
+        ctx.checkpoint().await?;
+        let mut chk2 = exec::try_new_cache_chunk(self.base.base.meta.children(0).as_ref());
+        match tidb_base::panic_guard::catch_unwind_future(exec::next(
+            ctx,
+            self.base.base.meta.children(0).as_mut(),
+            &mut chk2,
+        ))
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err((payload, bt)) => {
+                let err = crate::sortexec::sort_util::get_recover_error(payload);
+                let stack = bt.unwrap_or_else(|| {
+                    tidb_base::errors::format_backtrace_string(
+                        &std::backtrace::Backtrace::force_capture(),
+                    )
+                });
+                tidb_base::log_warn!(
+                    "parallel hash aggregation panicked",
+                    "error" => &err,
+                    "stack" => &stack,
+                );
+                return Err(err);
+            }
+        }
+        if chk2.num_rows() > 0 {
+            self.init_for_parallel_exec(ctx)?;
+            self.prepared = true;
+            self.prepare4_parallel_exec(ctx, VecDeque::from([chk1, chk2]));
+            return self.parallel_exec(ctx, req).await;
+        }
+
+        // Exact 1 chunk: execute inline reusing HashAggUnparallelCore.
+        self.inline_fast_path = true;
+        self.is_child_return_empty = false;
+        self.is_child_drained = true;
+        self.in_spill_mode.store(0, Ordering::SeqCst);
+
+        let chk1_mem = chk1.memory_usage();
+        self.mem_tracker.consume(chk1_mem)?;
+        let alloc = self.col_alloc();
+        self.unparallel_core.reset(alloc, &self.kernel);
+
+        let partial_start = self.stats.is_some().then(Instant::now);
+        let mut sel = Vec::new();
+        let update_res = {
+            let agg_partial = AggCtx {
+                agg_funcs: &self.partial_agg_funcs,
+                alloc: &self.alloc,
+                mem_tracker: &self.mem_tracker,
+            };
+            self.unparallel_core.update_chunk(
+                ctx,
+                &chk1,
+                &self.group_by_items,
+                self.enable_vectorized_expression,
+                &mut self.rpn,
+                &self.in_spill_mode,
+                &agg_partial,
+                &*self.eval_ctx,
+                &self.eval_state,
+                &mut sel,
+            )
+        };
+        drop(chk1);
+        let _ = self.mem_tracker.consume(-chk1_mem);
+        update_res?;
+        self.checkpoint_mem()?;
+
+        if let Some(t0) = partial_start {
+            let elapsed = t0.elapsed().as_nanos() as i64;
+            if let Some(stats) = self.stats.as_mut().and_then(Arc::get_mut) {
+                let st = Arc::new(AggWorkerStat::default());
+                st.task_num.store(1, Ordering::Relaxed);
+                st.exec_time.store(elapsed, Ordering::Relaxed);
+                st.worker_time.store(elapsed, Ordering::Relaxed);
+                stats.partial_wall_time.store(elapsed, Ordering::SeqCst);
+                stats.partial_stats = vec![st];
+                stats.final_stats = vec![Arc::new(AggWorkerStat::default())];
+            }
+        }
+
+        self.prepared = true;
+        self.inline_fast_path_next(req)
+    }
+
+    /// Emits rows from [`HashAggUnparallelCore`] using `final_agg_funcs` for the `<= 1 chunk`
+    /// inline fast path of a parallel-configured `HashAggExec` (`rs-native-opt`, #658).
+    // glue: emit step of <=1-chunk inline fast path (Rule 14)
+    fn inline_fast_path_next(&mut self, req: &mut Chunk) -> Result<(), Error> {
+        if self.executed {
+            return Ok(());
+        }
+        let final_start = self.stats.is_some().then(Instant::now);
+        let agg_final = AggCtx {
+            agg_funcs: &self.final_agg_funcs,
+            alloc: &self.alloc,
+            mem_tracker: &self.mem_tracker,
+        };
+        let full = self
+            .unparallel_core
+            .emit(req, &agg_final, &*self.eval_ctx)?;
+        if !full {
+            self.executed = true;
+        }
+        if let Some(t0) = final_start {
+            let elapsed = t0.elapsed().as_nanos() as i64;
+            if let Some(stats) = self.stats.as_ref() {
+                stats.final_wall_time.fetch_add(elapsed, Ordering::SeqCst);
+                if let Some(st) = stats.final_stats.first() {
+                    if req.num_rows() > 0 {
+                        st.task_num.fetch_add(1, Ordering::Relaxed);
+                    }
+                    st.exec_time.fetch_add(elapsed, Ordering::Relaxed);
+                    st.worker_time.fetch_add(elapsed, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Executes hash aggregation in parallel using one fetcher, P partial workers, and F
     /// final workers.
     // go: HashAggExec.parallelExec L2 (async mpsc recv; no failpoint)
     async fn parallel_exec(&mut self, ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
         if !self.prepared {
             self.prepared = true;
-            self.prepare4_parallel_exec(ctx);
+            self.prepare4_parallel_exec(ctx, VecDeque::new());
         }
 
         if self.executed {
@@ -1825,6 +2183,20 @@ impl HashAggExec {
     #[cfg(test)]
     pub(crate) fn is_spill_triggered_for_test(&self) -> bool {
         self.spill_helper.as_ref().is_some_and(|h| !h.is_no_spill())
+    }
+
+    /// Tests: whether this parallel-configured `HashAggExec` took the `<= 1 chunk` inline fast
+    /// path instead of spawning parallel workers (`#658`).
+    #[cfg(test)]
+    pub(crate) fn used_inline_fast_path_for_test(&self) -> bool {
+        self.inline_fast_path
+    }
+
+    /// Tests: eagerly initializes parallel workers/spill handles after `open()` for white-box
+    /// tests that lock `partial_spill_handles` without calling `next()`.
+    #[cfg(test)]
+    pub(crate) fn init_for_parallel_exec_for_test(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.init_for_parallel_exec(ctx)
     }
 
     /// Tests: returns a receiver notified once this executor's next `FinalDetach` has run
