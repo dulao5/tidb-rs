@@ -176,7 +176,11 @@ impl TableCommon {
 
     // go: TableCommon.getCols L1
     fn get_cols(&self, mode: GetColsMode) -> Vec<ColumnRef> {
-        let mut columns = Vec::with_capacity(self.columns.len());
+        let mut columns = if mode == GetColsMode::Hidden {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.columns.len())
+        };
         for col in &self.columns {
             if col.state != StatePublic {
                 continue;
@@ -348,8 +352,9 @@ impl table::SequenceTable for TableCommon {
 pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
     let columns: Vec<ColumnRef> = tbl_info
         .columns
+        .as_deref()
+        .unwrap_or(&[])
         .iter()
-        .flatten()
         .map(|col_info| Arc::new(to_column(Arc::clone(col_info))))
         .collect();
 
@@ -499,6 +504,7 @@ pub(crate) fn init_table_indices_with_slice(
     indices: &[Arc<IndexInfo>],
 ) -> Result<(), Error> {
     let tbl_info = Arc::clone(&t.meta);
+    t.indices.reserve_exact(indices.len());
     for idx_info in indices {
         if idx_info.state == StateNone {
             return Err(ErrIndexStateCantNone

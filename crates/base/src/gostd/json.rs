@@ -1098,12 +1098,23 @@ impl Decoder {
         }
     }
 
+    #[inline]
+    fn copy_string_exact(src: &str, dst: &mut String) {
+        if dst.capacity() == 0 {
+            // `to_owned()` allocates exact `src.len()` capacity (0 for empty strings)
+            // instead of `clone_into`'s amortized 8-byte minimum buffer on short identifiers.
+            *dst = src.to_owned();
+        } else {
+            src.clone_into(dst);
+        }
+    }
+
     /// A destination of a named string type `ty` (the type in the error message).
     // go-std: encoding/json.decodeState.literalStore L2 (reflect.String destinations of a named type)
     pub fn string_typed(&mut self, v: &Raw, dst: &mut String, ty: &str) {
         match v {
             Raw::Null => {}
-            Raw::String(s, _) => s.clone_into(dst),
+            Raw::String(s, _) => Self::copy_string_exact(s, dst),
             other => self.save_type_error(other.kind(), ty),
         }
     }
@@ -1123,7 +1134,7 @@ impl Decoder {
     pub fn string(&mut self, v: &Raw, dst: &mut String) {
         match v {
             Raw::Null => {}
-            Raw::String(s, _) => s.clone_into(dst),
+            Raw::String(s, _) => Self::copy_string_exact(s, dst),
             other => self.save_type_error(other.kind(), "string"),
         }
     }
@@ -1150,7 +1161,10 @@ impl Decoder {
                 return;
             }
         };
-        let vec = dst.get_or_insert_with(Vec::new);
+        let vec = dst.get_or_insert_with(|| Vec::with_capacity(items.len()));
+        if items.len() > vec.len() {
+            vec.reserve_exact(items.len() - vec.len());
+        }
         for (i, item) in items.iter().enumerate() {
             if self.failed() {
                 return;

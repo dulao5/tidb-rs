@@ -400,13 +400,27 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
         str_heap(&c.o, c.o.capacity()) + str_heap(&c.l, c.l.capacity())
     }
     #[inline]
+    fn json_val_heap(v: &tidb_base::gostd::json::Value) -> usize {
+        use tidb_base::gostd::json::Value;
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) => 0,
+            Value::String(s) => str_heap(s, s.capacity()),
+            Value::Array(a) => {
+                a.capacity() * size_of::<Value>() + a.iter().map(json_val_heap).sum::<usize>()
+            }
+            Value::Object(m) => {
+                m.len() * (size_of::<String>() + size_of::<Value>() + 24)
+                    + m.iter()
+                        .map(|(k, v)| str_heap(k, k.capacity()) + json_val_heap(v))
+                        .sum::<usize>()
+            }
+        }
+    }
+    #[inline]
     fn any_val_heap(v: &tidb_model::AnyValue) -> usize {
         match v {
-            tidb_model::AnyValue::Value(tidb_base::gostd::json::Value::String(s)) => {
-                str_heap(s, s.capacity())
-            }
-            tidb_model::AnyValue::Value(_) => 16,
-            _ => 0,
+            tidb_model::AnyValue::Value(val) => json_val_heap(val),
+            tidb_model::AnyValue::GoString(b) => b.capacity(),
         }
     }
 
@@ -421,13 +435,13 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
     if let Some(cols) = &t.columns {
         n += cols.capacity() * size_of::<Arc<tidb_model::ColumnInfo>>();
         for c in cols {
+            // `FieldType.charset` and `FieldType.collate` are globally interned `&'static str`
+            // (zero per-table heap allocation; `crates/parser/src/types/field_type.rs`).
             n += size_of::<tidb_model::ColumnInfo>()
                 + ARC_OVERHEAD
                 + cistr_heap(&c.name)
                 + str_heap(&c.comment, c.comment.capacity())
                 + str_heap(&c.generated_expr_string, c.generated_expr_string.capacity())
-                + c.field_type.get_charset().len()
-                + c.field_type.get_collate().len()
                 + any_val_heap(&c.origin_default_value)
                 + any_val_heap(&c.default_value);
             if let Some(elems) = c.field_type.get_elems() {
