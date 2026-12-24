@@ -208,6 +208,14 @@ impl PhysicalPlan for PointGetPlan {
     fn schema(&self) -> &Schema {
         &self.schema
     }
+    /// Freezes both `sealed_ret_field_types` and `ChunkDecoderMeta` once after planning
+    /// completes (`rs-native-opt`).
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        self.base.seal_ret_field_types(&self.schema);
+        self.base
+            .seal_row_decoder_meta(|| build_chunk_decoder_meta(&self.schema, &self.tbl_info));
+    }
     /// The schema field (Go writes `p.schema`; `SetSchema` is not a method of the plan).
     // glue: accessor (Go writes PointGetPlan.schema)
     fn set_schema(&mut self, schema: Schema) {
@@ -379,6 +387,16 @@ impl PhysicalPlan for PointGetPlan {
 }
 
 impl PointGetPlan {
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.base.sealed_row_decoder_meta()
+    }
+
     /// Cost implements PhysicalPlan interface
     // go: PointGetPlan.Cost L1
     pub fn cost(&self) -> f64 {
@@ -715,6 +733,14 @@ impl PhysicalPlan for BatchPointGetPlan {
     fn schema(&self) -> &Schema {
         &self.schema
     }
+    /// Freezes both `sealed_ret_field_types` and `ChunkDecoderMeta` once after planning
+    /// completes (`rs-native-opt`).
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        self.base.seal_ret_field_types(&self.schema);
+        self.base
+            .seal_row_decoder_meta(|| build_chunk_decoder_meta(&self.schema, &self.tbl_info));
+    }
     /// `baseSchemaProducer.SetSchema`.
     // glue: dispatch (Go baseSchemaProducer.SetSchema, promoted)
     fn set_schema(&mut self, schema: Schema) {
@@ -888,7 +914,60 @@ impl PhysicalPlan for BatchPointGetPlan {
     }
 }
 
+/// Builds the immutable column/handle template used by
+/// [`tidb_tablecodec::rowcodec::decoder::ChunkDecoder`] for `PointGetPlan` / `BatchPointGetPlan`
+/// (`rs-native-opt`).
+///
+/// Mirrors `tidb_executor::builder::new_row_decoder`'s column and PK/handle extraction logic
+/// so finalized plans can share one `Arc<ChunkDecoderMeta>` across concurrent executor builds
+/// without cloning `Arc<FieldType>` per column.
+// glue: shared immutable ChunkDecoderMeta template for PointGetPlan / BatchPointGetPlan (rs-native-opt)
+pub fn build_chunk_decoder_meta(
+    schema: &Schema,
+    tbl: &TableInfo,
+) -> tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta {
+    use tidb_infoschema::tables::try_get_common_pk_column_ids;
+    use tidb_model::ExtraHandleID;
+    use tidb_tablecodec::rowcodec::decoder::{ChunkDecoderMeta, ColInfo};
+
+    let mut pk_cols: Vec<i64> = Vec::new();
+    let mut req_cols: Vec<ColInfo> = Vec::with_capacity(schema.columns.len());
+    for col in &schema.columns {
+        let is_pk = (tbl.pk_is_handle && has_pri_key_flag(col.ret_type.get_flag()))
+            || col.id == ExtraHandleID as i64;
+        if is_pk {
+            pk_cols.push(col.id);
+        }
+        req_cols.push(ColInfo {
+            id: col.id,
+            virtual_gen_col: col.virtual_expr.is_some(),
+            ft: Arc::clone(&col.ret_type),
+            ..ColInfo::default()
+        });
+    }
+    if pk_cols.is_empty() {
+        pk_cols = try_get_common_pk_column_ids(tbl).unwrap_or_default();
+        if pk_cols.is_empty() {
+            pk_cols = vec![-1];
+        }
+    }
+    ChunkDecoderMeta {
+        columns: req_cols.into_boxed_slice(),
+        handle_col_ids: pk_cols.into_boxed_slice(),
+    }
+}
+
 impl BatchPointGetPlan {
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.base.sealed_row_decoder_meta()
+    }
+
     /// Cost implements PhysicalPlan interface
     // go: BatchPointGetPlan.Cost L1
     pub fn cost(&self) -> f64 {

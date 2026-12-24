@@ -99,6 +99,21 @@ pub struct BasePhysicalPlan {
     // interior: (a) written once in seal() before publication, read lock-free afterwards
     sealed_cost: OnceLock<PlanCostCache>,
 
+    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated once when the finalized
+    /// physical plan is sealed after optimization (`seal_exec_meta_tree` / `seal_plan`). Cloned
+    /// in O(1) across `plan_cache_rebuild` path copies (which never mutate any operator's schema)
+    /// so `ExecutorBuilder` (`new_executor_meta`) clones 1 `Arc` instead of N `Arc<FieldType>`s
+    /// (`rs-native-opt`).
+    // interior: (a) written once after planning completes, immutable afterwards
+    sealed_ret_field_types: OnceLock<Arc<[Arc<tidb_parser::types::FieldType>]>>,
+
+    /// Frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] populated once on
+    /// `PointGetPlan` / `BatchPointGetPlan` when finalized so `PointGetExecutor::init` and
+    /// `BatchPointGetExec::new` share column/handle metadata without per-column `Arc<FieldType>`
+    /// cloning (`rs-native-opt`).
+    // interior: (a) written once after planning completes, immutable afterwards
+    sealed_row_decoder_meta: OnceLock<Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>>,
+
     /// Set when the plan goes into the instance plan cache (A3 spec §3.6): from then on the
     /// node is shared by sessions, and a cost computed on it is returned without being
     /// written into the memo (Go writes it into a clone it then drops). A copy made by
@@ -140,12 +155,22 @@ impl Clone for BasePhysicalPlan {
             Some(c) => c.clone(),
             None => self.cost.lock().clone(),
         };
+        let sealed_ret_field_types = match self.sealed_ret_field_types.get() {
+            Some(fts) => OnceLock::from(Arc::clone(fts)),
+            None => OnceLock::new(),
+        };
+        let sealed_row_decoder_meta = match self.sealed_row_decoder_meta.get() {
+            Some(meta) => OnceLock::from(Arc::clone(meta)),
+            None => OnceLock::new(),
+        };
         BasePhysicalPlan {
             plan: self.plan.clone(),
             children_req_props: self.children_req_props.clone(),
             children: self.children.clone(),
             cost: Mutex::new(cost),
             sealed_cost: OnceLock::new(),
+            sealed_ret_field_types,
+            sealed_row_decoder_meta,
             sealed: std::sync::atomic::AtomicBool::new(false),
             probe_parents: self.probe_parents.clone(),
             tiflash_fine_grained_shuffle_stream_count: self
@@ -174,6 +199,48 @@ impl BasePhysicalPlan {
         let _ = self.sealed_cost.get_or_init(|| self.cost.lock().clone());
         self.sealed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Freezes this node's output `RetFieldTypes` once after planning is complete
+    /// (`rs-native-opt`).
+    // glue: immutable post-planning RetFieldTypes snapshot (rs-native-opt)
+    pub fn seal_ret_field_types(&self, schema: &Schema) {
+        let _ = self.sealed_ret_field_types.get_or_init(|| {
+            schema
+                .columns
+                .iter()
+                .map(|c| Arc::clone(&c.ret_type))
+                .collect()
+        });
+    }
+
+    /// Returns the frozen output `RetFieldTypes` if this plan has been finalized (`rs-native-opt`).
+    // glue: lock-free post-planning RetFieldTypes accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_ret_field_types(&self) -> Option<&Arc<[Arc<tidb_parser::types::FieldType>]>> {
+        self.sealed_ret_field_types.get()
+    }
+
+    /// Freezes [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] once after planning is
+    /// complete (`rs-native-opt`).
+    // glue: immutable post-planning ChunkDecoderMeta snapshot (rs-native-opt)
+    pub fn seal_row_decoder_meta(
+        &self,
+        build: impl FnOnce() -> tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta,
+    ) {
+        let _ = self
+            .sealed_row_decoder_meta
+            .get_or_init(|| Arc::new(build()));
+    }
+
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.sealed_row_decoder_meta.get()
     }
 
     /// Reads the cost memo lock-free when sealed, or via `self.cost.lock()` otherwise.

@@ -777,19 +777,21 @@ impl TableReaderExecutor {
 /// same name has the same body (the first column with the ID).
 // go: buildVirtualColumnIndex L1
 pub fn build_virtual_column_index(schema: &Schema, columns: &[Arc<ColumnInfo>]) -> Vec<usize> {
-    let mut virtual_column_index: Vec<usize> = Vec::with_capacity(columns.len());
+    let mut virtual_column_index: Vec<usize> = Vec::new();
     for (i, col) in schema.columns.iter().enumerate() {
         if col.virtual_expr.is_some() {
             virtual_column_index.push(i);
         }
     }
-    let offset = |i: usize| {
-        find_column_info_by_id(columns, schema.columns[i].id)
-            .expect("a virtual column of the plan's columns")
-            .offset
-    };
-    // slices.SortFunc: not stable; the offsets of distinct columns differ.
-    virtual_column_index.sort_by_key(|&i| offset(i));
+    if virtual_column_index.len() > 1 {
+        let offset = |i: usize| {
+            find_column_info_by_id(columns, schema.columns[i].id)
+                .expect("a virtual column of the plan's columns")
+                .offset
+        };
+        // slices.SortFunc: not stable; the offsets of distinct columns differ.
+        virtual_column_index.sort_by_key(|&i| offset(i));
+    }
     virtual_column_index
 }
 
@@ -797,8 +799,12 @@ impl TableReaderExecutor {
     /// buildVirtualColumnInfo saves virtual column indices and sorts them in definition order.
     // go: TableReaderExecutor.buildVirtualColumnInfo L1
     pub fn build_virtual_column_info(&mut self) {
-        let schema = self.base.meta.schema();
-        let (idx, types) = build_virtual_column_info(&schema, &self.columns);
+        let Some(schema) = self.base.meta.get_schema() else {
+            self.virtual_column_index.clear();
+            self.virtual_column_ret_field_types.clear();
+            return;
+        };
+        let (idx, types) = build_virtual_column_info(schema, &self.columns);
         self.virtual_column_index = idx;
         self.virtual_column_ret_field_types = types;
     }
@@ -977,14 +983,27 @@ impl TableResultHandler {
 /// builds the executor and its result columns from this schema.
 // go-part: executorBuilder.buildTableReader (the empty-schema fix of upstream #50358, read instead of written: A3 spec §2.3 row 9b)
 pub fn table_reader_schema(v: &tidb_planner::core::physical_plans::PhysicalTableReader) -> &Schema {
+    table_reader_schema_and_ret_types(v).0
+}
+
+/// Returns both the output [`Schema`] and any frozen [`crate::internal::exec::executor::RetFieldTypes`]
+/// for a [`PhysicalTableReader`], preserving the `#50358` empty-reader-schema fallback to
+/// `v.get_table_plan()` (`rs-native-opt`).
+// glue: table_reader_schema + sealed RetFieldTypes helper (rs-native-opt)
+pub fn table_reader_schema_and_ret_types(
+    v: &tidb_planner::core::physical_plans::PhysicalTableReader,
+) -> (
+    &Schema,
+    Option<crate::internal::exec::executor::RetFieldTypes>,
+) {
     use tidb_planner::PhysicalPlan;
     if v.schema().columns.is_empty()
         && let Some(tp) = v.get_table_plan()
         && !tp.schema().columns.is_empty()
     {
-        return tp.schema();
+        return (tp.schema(), tp.sealed_ret_field_types().cloned());
     }
-    v.schema()
+    (v.schema(), v.sealed_ret_field_types().cloned())
 }
 
 #[cfg(test)]
@@ -996,7 +1015,7 @@ mod tests {
     use tidb_planner::core::plan_cache_heap_size::{plan_structure_hash, seal_plan};
     use tidb_planner::{PhysicalPlan, PhysicalPlanRef};
 
-    use super::table_reader_schema;
+    use super::{table_reader_schema, table_reader_schema_and_ret_types};
 
     /// A3 spec §2.3 row 9b: a cached table reader whose schema is empty (Go's `#50358` case)
     /// gives the executor its table plan's schema, and the cached plan is unchanged
@@ -1012,6 +1031,7 @@ mod tests {
         let scan: PhysicalPlanRef = Arc::new(scan);
         let mut reader = PhysicalTableReader::default();
         reader.set_schema(new_schema(Vec::new()));
+        reader.table_plan = Some(Arc::clone(&scan));
         reader.set_children(vec![Arc::clone(&scan)]);
         let reader: PhysicalPlanRef = Arc::new(reader);
         seal_plan(reader.as_ref());
@@ -1022,6 +1042,14 @@ mod tests {
             .downcast_ref::<PhysicalTableReader>()
             .unwrap();
         assert_eq!(table_reader_schema(r).columns.len(), 1);
+        let (schema, ret_types) = table_reader_schema_and_ret_types(r);
+        assert_eq!(schema.columns.len(), 1);
+        let ret_types = ret_types.expect("table plan sealed ret_field_types");
+        assert_eq!(ret_types.len(), 1);
+        assert!(Arc::ptr_eq(
+            &ret_types,
+            scan.sealed_ret_field_types().unwrap()
+        ));
         assert!(r.schema().columns.is_empty());
         assert_eq!(plan_structure_hash(reader.as_ref()), before);
     }

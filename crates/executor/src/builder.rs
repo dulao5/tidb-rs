@@ -40,7 +40,7 @@ use tidb_infoschema::table::column::get_col_origin_default_value;
 use tidb_infoschema::table::{
     ErrNoPartitionForGivenValue, PartitionedTable, PhysicalTable, TableRef,
 };
-use tidb_infoschema::tables::{find_primary_index, try_get_common_pk_column_ids};
+use tidb_infoschema::tables::find_primary_index;
 use tidb_kv::copr::StoreLabel;
 use tidb_kv::key::{Handle, IntHandle, KeyRange};
 use tidb_kv::kv::{CoprRequestAdjuster, Request, Snapshot};
@@ -49,8 +49,7 @@ use tidb_kv::option::{
 };
 use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_model::{
-    ColumnInfo, ExtraHandleID, IndexColumn, TableCacheStatusDisable, TableInfo, TempTableLocal,
-    TempTableNone,
+    ColumnInfo, IndexColumn, TableCacheStatusDisable, TableInfo, TempTableLocal, TempTableNone,
 };
 use tidb_planner::PhysicalKind;
 use tidb_planner::base::PhysicalPlan;
@@ -69,7 +68,9 @@ use tidb_store::distsql::{
     index_ranges_to_kv_ranges_with_interrupt_signal, table_handle_ranges_to_kv_ranges,
     table_handles_to_kv_ranges,
 };
-use tidb_tablecodec::rowcodec::decoder::{ChunkDecoder, ColInfo, DefDatumFn, new_chunk_decoder};
+use tidb_tablecodec::rowcodec::decoder::{
+    ChunkDecoder, ChunkDecoderMeta, DefDatumFn, new_chunk_decoder_with_meta,
+};
 use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
 use tikv_client::proto::metapb;
@@ -87,7 +88,8 @@ use crate::internal::builder::builder_utils::{
     construct_dag_req, construct_dag_req_for_un_nature_order_plans,
 };
 use crate::internal::exec::executor::{
-    self as exec, Executor, new_base_executor, new_base_executor_v2,
+    self as exec, Executor, RetFieldTypes, new_base_executor, new_base_executor_v2,
+    new_base_executor_v2_with_ret_types, new_base_executor_with_ret_types,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
 use crate::join::hash_join_v1::{HashJoinV1Exec, new_hash_join_v1_exec};
@@ -110,7 +112,7 @@ use crate::select::{LimitExec, SelectionExec, TableDualExec, new_selection_execu
 use crate::simple::SimpleExec;
 use crate::table_reader::{
     KvRangeBuilder, SelectResultHook, TableReaderExecutor, TableResultHandler,
-    new_table_reader_executor_context, table_reader_schema,
+    new_table_reader_executor_context, table_reader_schema_and_ret_types,
 };
 use tidb_base::terror;
 use tidb_memory::tracker::Tracker;
@@ -2304,7 +2306,7 @@ impl ExecutorBuilder {
                     desc: false,
                 }];
                 let sort_exec =
-                    new_sort_exec_of(sctx, v.schema(), v.id(), Some(trace_exec), &by_items);
+                    new_sort_exec_of(sctx, v.schema(), None, v.id(), Some(trace_exec), &by_items);
                 return Some(Box::new(sort_exec));
             }
             return Some(trace_exec);
@@ -2559,10 +2561,11 @@ impl ExecutorBuilder {
         }
         let vars = sctx.get_session_vars();
         let n = v.count.min(vars.max_chunk_size as u64) as isize;
-        let mut base = new_base_executor(
+        let mut base = new_base_executor_with_ret_types(
             vars,
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             child_exec.into_iter().collect(),
         );
@@ -2606,10 +2609,11 @@ impl ExecutorBuilder {
         }
         let e = SelectionExec {
             ctx: new_selection_executor_context(&*sctx),
-            base: new_base_executor_v2(
+            base: new_base_executor_v2_with_ret_types(
                 sctx.get_session_vars(),
                 &sctx.sql_killer(),
                 Some(v.schema().clone()),
+                v.sealed_ret_field_types().cloned(),
                 v.id() as isize,
                 child_exec.into_iter().collect(),
             ),
@@ -2648,10 +2652,11 @@ impl ExecutorBuilder {
         let vars = sctx.get_session_vars();
         let mut e = crate::expand::ExpandExec::new(
             new_projection_executor_context(&*sctx),
-            new_base_executor_v2(
+            new_base_executor_v2_with_ret_types(
                 vars,
                 &sctx.sql_killer(),
                 Some(v.schema().clone()),
+                v.sealed_ret_field_types().cloned(),
                 v.id() as isize,
                 child_exec.into_iter().collect(),
             ),
@@ -2687,10 +2692,11 @@ impl ExecutorBuilder {
         let vars = sctx.get_session_vars();
         let mut e = ProjectionExec::new(
             new_projection_executor_context(&*sctx),
-            new_base_executor_v2(
+            new_base_executor_v2_with_ret_types(
                 vars,
                 &sctx.sql_killer(),
                 Some(v.schema().clone()),
+                v.sealed_ret_field_types().cloned(),
                 v.id() as isize,
                 child_exec.into_iter().collect(),
             ),
@@ -2727,10 +2733,11 @@ impl ExecutorBuilder {
             )));
             return None;
         }
-        let mut base = new_base_executor_v2(
+        let mut base = new_base_executor_v2_with_ret_types(
             sctx.get_session_vars(),
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             Vec::new(),
         );
@@ -2804,7 +2811,14 @@ impl ExecutorBuilder {
         if self.err.is_some() {
             return None;
         }
-        let sort_exec = new_sort_exec_of(sctx, v.schema(), v.id(), child_exec, &v.by_items);
+        let sort_exec = new_sort_exec_of(
+            sctx,
+            v.schema(),
+            v.sealed_ret_field_types().cloned(),
+            v.id(),
+            child_exec,
+            &v.by_items,
+        );
         Some(Box::new(sort_exec))
     }
 
@@ -3038,7 +3052,14 @@ impl ExecutorBuilder {
         if self.err.is_some() {
             return None;
         }
-        let sort_exec = new_sort_exec_of(sctx, v.schema(), v.id(), child_exec, &v.by_items);
+        let sort_exec = new_sort_exec_of(
+            sctx,
+            v.schema(),
+            v.sealed_ret_field_types().cloned(),
+            v.id(),
+            child_exec,
+            &v.by_items,
+        );
         let mut t = new_top_n_exec(
             sort_exec,
             PhysicalLimit {
@@ -3384,6 +3405,7 @@ fn is_final_agg(agg_funcs: &[AggFuncDesc]) -> bool {
 fn new_sort_exec_of(
     sctx: &dyn SessionContext,
     schema: &Schema,
+    ret_field_types: Option<RetFieldTypes>,
     id: i32,
     child_exec: Option<Box<dyn Executor>>,
     by_items: &[ByItems],
@@ -3392,10 +3414,11 @@ fn new_sort_exec_of(
     let vars = sctx.get_session_vars();
     let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
     new_sort_exec(
-        new_base_executor(
+        new_base_executor_with_ret_types(
             vars,
             &killer,
             Some(schema.clone()),
+            ret_field_types,
             id as isize,
             vec![child_exec],
         ),
@@ -4098,12 +4121,14 @@ pub async fn build_no_range_table_reader(
     sctx: &mut dyn SessionContext,
     v: &PhysicalTableReader,
 ) -> Result<TableReaderExecutor, Error> {
-    let table_plans: Vec<Plan> = if v.store_type == TiFlash {
-        v.get_table_plan().into_iter().cloned().collect()
+    let dag_req = if v.store_type == TiFlash {
+        match v.get_table_plan() {
+            Some(tp) => construct_dag_req(sctx, std::slice::from_ref(tp), v.store_type)?,
+            None => construct_dag_req(sctx, &[], v.store_type)?,
+        }
     } else {
-        v.table_plans.clone()
+        construct_dag_req(sctx, &v.table_plans, v.store_type)?
     };
-    let dag_req = construct_dag_req(sctx, &table_plans, v.store_type)?;
     let ts = v.get_table_scan()?;
     b.valid_can_read_temporary_or_cache_table(sctx, &ts.table)?;
 
@@ -4124,14 +4149,15 @@ pub async fn build_no_range_table_reader(
     check_no_static_partition(is_partition)?;
 
     let start_ts = b.get_snapshot_ts(sctx).await?;
-    let schema = table_reader_schema(v);
+    let (schema, ret_field_types) = table_reader_schema_and_ret_types(v);
     let vars = sctx.get_session_vars();
     let paging = vars.enable_paging;
     let net_data_size = v.get_net_data_size(vars);
-    let base = new_base_executor_v2(
+    let base = new_base_executor_v2_with_ret_types(
         vars,
         &sctx.sql_killer(),
         Some(schema.clone()),
+        ret_field_types,
         v.id() as isize,
         Vec::new(),
     );
@@ -4574,10 +4600,11 @@ pub async fn build_no_range_index_reader(
     let paging = vars.enable_paging;
     let net_data_size = v.get_net_data_size(vars);
     let ire_ctx = new_index_reader_executor_context(sctx)?;
-    let base = new_base_executor_v2(
+    let base = new_base_executor_v2_with_ret_types(
         sctx.get_session_vars(),
         &sctx.sql_killer(),
         Some(v.schema().clone()),
+        v.sealed_ret_field_types().cloned(),
         v.id() as isize,
         Vec::new(),
     );
@@ -4613,7 +4640,7 @@ pub async fn build_no_range_index_reader(
         kv_ranges: Vec::new(),
         result: None,
         columns: is.columns.clone(),
-        output_columns: v.output_columns.to_vec(),
+        output_columns: v.output_columns.clone(),
         partition_id_map: HashSet::new(),
         paging,
         keep_order: is.keep_order,
@@ -4621,8 +4648,8 @@ pub async fn build_no_range_index_reader(
         by_items: is.by_items.clone(),
         cor_col_in_filter,
         cor_col_in_access,
-        idx_cols: is.idx_cols.to_vec(),
-        col_lens: is.idx_col_lens.to_vec(),
+        idx_cols: is.idx_cols.clone(),
+        col_lens: is.idx_col_lens.clone(),
         plans: v.index_plans.clone(),
         mem_tracker: None,
         select_result_hook: SelectResultHook::default(),
@@ -5239,10 +5266,11 @@ pub async fn build_no_range_index_merge_reader(
         .store(true, Ordering::SeqCst);
 
     let im_ctx = new_index_merge_executor_context(sctx)?;
-    let base = new_base_executor_v2(
+    let base = new_base_executor_v2_with_ret_types(
         sctx.get_session_vars(),
         &sctx.sql_killer(),
         Some(v.schema().clone()),
+        v.sealed_ret_field_types().cloned(),
         v.id() as isize,
         Vec::new(),
     );
@@ -5605,10 +5633,11 @@ pub async fn build_no_range_index_look_up_reader(
         .store(true, Ordering::SeqCst);
 
     let ilu_ctx = new_index_look_up_executor_context(sctx)?;
-    let base = new_base_executor_v2(
+    let base = new_base_executor_v2_with_ret_types(
         sctx.get_session_vars(),
         &sctx.sql_killer(),
         Some(v.schema().clone()),
+        v.sealed_ret_field_types().cloned(),
         v.id() as isize,
         Vec::new(),
     );
@@ -5682,8 +5711,8 @@ pub async fn build_no_range_index_look_up_reader(
         idx_plans: v.index_plans.clone(),
         idx_plan_un_nature_orders: v.index_plans_un_nature_orders.clone(),
         tbl_plans: v.table_plans.to_vec(),
-        idx_cols: is.idx_cols.to_vec(),
-        col_lens: is.idx_col_lens.to_vec(),
+        idx_cols: is.idx_cols.clone(),
+        col_lens: is.idx_col_lens.clone(),
         pushed_limit: v.pushed_limit,
         stats: None,
         select_result_hook: SelectResultHook::default(),
@@ -5792,6 +5821,20 @@ pub fn new_row_decoder(
     schema: &Schema,
     tbl: &Arc<TableInfo>,
 ) -> ChunkDecoder {
+    new_row_decoder_with_meta(expr_ctx, loc, schema, tbl, None)
+}
+
+/// Like [`new_row_decoder`], reusing a pre-built immutable [`ChunkDecoderMeta`] from a finalized
+/// `PointGetPlan` / `BatchPointGetPlan` when provided (`rs-native-opt`), eliminating per-column
+/// `Arc<FieldType>` cloning and per-call `req_col_ids: Vec<i64>` allocation.
+// glue: zero-clone ChunkDecoderMeta path for new_row_decoder (rs-native-opt)
+pub fn new_row_decoder_with_meta(
+    expr_ctx: &ExprContextRef,
+    loc: Arc<tidb_base::gostd::time::Location>,
+    schema: &Schema,
+    tbl: &Arc<TableInfo>,
+    sealed_meta: Option<Arc<ChunkDecoderMeta>>,
+) -> ChunkDecoder {
     let get_col_info_by_id = |tbl: &TableInfo, col_id: i64| -> Option<Arc<ColumnInfo>> {
         for col in tbl.columns.iter().flatten() {
             if col.id == col_id {
@@ -5800,53 +5843,32 @@ pub fn new_row_decoder(
         }
         None
     };
-    let mut pk_cols: Vec<i64> = Vec::new();
-    let mut req_cols: Vec<ColInfo> = Vec::with_capacity(schema.columns.len());
-    for col in &schema.columns {
-        let is_pk = (tbl.pk_is_handle
-            && tidb_base::mysql::has_pri_key_flag(col.ret_type.get_flag()))
-            || col.id == ExtraHandleID as i64;
-        if is_pk {
-            pk_cols.push(col.id);
-        }
-        let mut is_generated_col = false;
-        if col.virtual_expr.is_some() {
-            is_generated_col = true;
-        }
-        req_cols.push(ColInfo {
-            id: col.id,
-            virtual_gen_col: is_generated_col,
-            ft: Arc::clone(&col.ret_type),
-            ..ColInfo::default()
-        });
-    }
-    if pk_cols.is_empty() {
-        pk_cols = try_get_common_pk_column_ids(tbl).unwrap_or_default();
-        if pk_cols.is_empty() {
-            pk_cols = vec![-1];
-        }
-    }
-    // The closure owns what it reads (it lives as long as the decoder): the column IDs of
-    // reqCols, the table and the expression context.
-    let req_col_ids: Vec<i64> = req_cols.iter().map(|c| c.id).collect();
+    let meta = match sealed_meta {
+        Some(meta) if meta.columns.len() == schema.columns.len() => meta,
+        _ => Arc::new(tidb_planner::core::point_get_plan::build_chunk_decoder_meta(schema, tbl)),
+    };
+    // The closure captures the shared immutable `ChunkDecoderMeta` (no `Vec<i64>` allocation),
+    // the table, and the expression context.
+    let def_meta = Arc::clone(&meta);
     let tbl = Arc::clone(tbl);
     let expr_ctx = Arc::clone(expr_ctx);
     let def_val: DefDatumFn = Box::new(move |i: usize, chk: &mut Chunk| -> Result<(), Error> {
-        if req_col_ids[i] < 0 {
+        let col_id = def_meta.columns[i].id;
+        if col_id < 0 {
             // model.ExtraHandleID, ExtraPhysTblID... etc
             // Don't set the default value for that column.
             chk.append_null(i);
             return Ok(());
         }
 
-        let ci = get_col_info_by_id(&tbl, req_col_ids[i]);
+        let ci = get_col_info_by_id(&tbl, col_id);
         // Go dereferences the nil column info of an ID the table does not have (a panic).
         let ci = ci.expect("NewRowDecoder: column info of a schema column");
         let d = get_col_origin_default_value(&*expr_ctx, &ci)?;
         chk.append_datum(i, &d);
         Ok(())
     });
-    new_chunk_decoder(req_cols, pk_cols, Some(def_val), Some(loc))
+    new_chunk_decoder_with_meta(meta, Some(def_val), Some(loc))
 }
 
 /// The function `newReplicaReadAdjuster` returns: the store labels to match (client-go's
@@ -6152,10 +6174,11 @@ impl ExecutorBuilder {
             build_types,
             outer_filter,
         };
-        let base = new_base_executor(
+        let base = new_base_executor_with_ret_types(
             vars,
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             vec![left_exec, right_exec],
         );
@@ -6474,10 +6497,11 @@ impl ExecutorBuilder {
             .map(|f| (**f).clone())
             .collect();
         let vars = sctx.get_session_vars();
-        let base = new_base_executor(
+        let base = new_base_executor_with_ret_types(
             vars,
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             vec![left_exec, right_exec],
         );
