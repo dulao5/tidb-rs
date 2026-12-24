@@ -116,6 +116,16 @@ impl<V> SieveEntryRef<V> {
     pub(crate) fn strong_count(&self) -> usize {
         Arc::strong_count(&self.0)
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_visited(&self) -> bool {
+        self.0.visited.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_visited_for_test(&self) {
+        self.0.visited.store(false, Ordering::Relaxed);
+    }
 }
 
 impl<V: SieveSize> EntryMeta<V> {

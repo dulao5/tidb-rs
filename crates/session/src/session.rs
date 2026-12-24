@@ -434,7 +434,7 @@ pub(crate) struct StmtPinnedTables {
 
 impl StmtPinnedTables {
     // glue: lookup pinned tables for a txn or stale-read InfoSchema version
-    fn for_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
+    pub(crate) fn for_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
         if let Some((pv, p)) = &self.primary
             && *pv == ver
         {
@@ -705,6 +705,83 @@ pub fn load_stmt_tables(
     load_stmt_tables_into(sctx, stmt, Vec::new())
 }
 
+/// Deferred `ParseOptions` builder for SQL view expansion inside [`load_tables`] (`rs-native-opt`):
+/// avoids running `get_collation_by_name` / `normalize_collation_name` on the common non-view path
+/// while producing the exact same `ParseOptions` as `SessionVars::parse_options(false)` when a
+/// view is actually encountered.
+// glue: lazy ParseOptions for view expansion in load_tables (rs-native-opt)
+struct LazyViewParseOpts {
+    window_functions: bool,
+    sql_mode: i64,
+    conn_cs: String,
+    conn_coll: String,
+    built: Option<tidb_parser::ParseOptions>,
+}
+
+impl LazyViewParseOpts {
+    // glue: capture lightweight session charset/sql_mode snapshot without collation normalization
+    fn capture(vars: &SessionVars) -> Self {
+        let (conn_cs, conn_coll) = vars.get_charset_info_ref();
+        Self {
+            window_functions: vars.enable_window_function,
+            sql_mode: vars.sql_mode,
+            conn_cs: conn_cs.to_owned(),
+            conn_coll: conn_coll.to_owned(),
+            built: None,
+        }
+    }
+
+    // glue: construct ParseOptions lazily on first SQL view expansion
+    fn get_or_init(&mut self) -> &tidb_parser::ParseOptions {
+        self.built.get_or_insert_with(|| {
+            tidb_parser::ParseOptions {
+                window_functions: self.window_functions,
+                sql_mode: tidb_base::mysql::SQLMode(self.sql_mode),
+                ..tidb_parser::ParseOptions::default()
+            }
+            .with_charsets(
+                tidb_parser::gocharset::CharsetUTF8MB4,
+                &self.conn_cs,
+                &self.conn_coll,
+            )
+        })
+    }
+}
+
+/// Synchronous single-table non-view resident pinning fast path for [`load_stmt_tables_into`]
+/// (`rs-native-opt`): hits `InfoSchemaV2::table_by_name_resident_with_db_lower` (preserving
+/// `keep_alive()`, `VersionHotCache`, and SIEVE `mark_visited()` / hit counters) and pins the
+/// table without `schema_by_id`, `ParseOptions`, `active_roles` clone, or async state capture.
+///
+/// Returns `Some(Ok(()))` when pinned (or nonexistent), `Some(Err(_))` on incompatible metadata,
+/// and `None` when the target is a SQL view or evicted from SIEVE (caller falls back to async
+/// [`load_tables`]).
+// glue: synchronous resident single-table pinning fast path (rs-native-opt)
+fn try_pin_single_resident_non_view(
+    sctx: &SessCtx,
+    is: &InfoSchemaRef,
+    schema_ci: &tidb_parser::model::CIStr,
+    table_ci: &tidb_parser::model::CIStr,
+) -> Option<Result<(), Error>> {
+    match is.table_by_name_resident_with_db_lower(schema_ci, table_ci) {
+        Ok(Some((db_l, tbl))) if tbl.meta().view.is_none() => {
+            let ver = is.schema_meta_version();
+            let mut batch = tidb_infoschema::PinnedTables::default();
+            batch.insert_shared_lower(db_l, tbl);
+            let created = sctx.stmt_pinned.lock().insert_txn_batch(ver, batch);
+            if let (Some(obs), Some(arc)) = (sctx.pinned_observer.as_ref(), created) {
+                obs(&arc);
+            }
+            Some(Ok(()))
+        }
+        Ok(Some(_)) | Ok(None) => None,
+        Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
+            Some(Err(err))
+        }
+        Err(_) => Some(Ok(())),
+    }
+}
+
 /// Loads and returns a standalone [`tidb_infoschema::PinnedTables`] for `stmt` against the
 /// session's current `InfoSchemaV2` without mutating `sctx.stmt_pinned` (used by
 /// `poc-session::router::prepare_cacheability`).
@@ -715,7 +792,7 @@ pub fn load_stmt_tables_pinned(
 ) -> impl std::future::Future<Output = Result<(InfoSchemaRef, tidb_infoschema::PinnedTables), Error>>
 + Send
 + use<> {
-    let (names, default_db, parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt);
+    let (names, default_db, mut parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt, None);
     let is = sctx.get_info_schema();
     let pm = sctx.privilege_manager.clone();
     let active_roles = sctx.vars.active_roles.clone();
@@ -724,7 +801,7 @@ pub fn load_stmt_tables_pinned(
             Arc::clone(&is),
             &names,
             &default_db,
-            &parse_opts,
+            &mut parse_opts,
             pm.as_deref(),
             &active_roles,
             is_show,
@@ -738,13 +815,9 @@ pub fn load_stmt_tables_pinned(
 fn collect_stmt_table_targets(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
-) -> (
-    Vec<(String, String)>,
-    String,
-    tidb_parser::ParseOptions,
-    bool,
-) {
-    let parse_opts = sctx.vars.parse_options(false);
+    precomputed_raw: Option<Vec<(String, String)>>,
+) -> (Vec<(String, String)>, String, LazyViewParseOpts, bool) {
+    let mut parse_opts = LazyViewParseOpts::capture(&sctx.vars);
     let is_show_stmt = |s: &ast::Stmt| match s {
         ast::Stmt::Show(_) => true,
         ast::Stmt::Explain(e) => matches!(e.stmt, ast::Stmt::Show(_)),
@@ -759,13 +832,26 @@ fn collect_stmt_table_targets(
                 } else {
                     sctx.vars.current_db.clone()
                 };
-                (
-                    tidb_planner::core::plan_cache_utils::statement_table_names(
-                        &guard.prepared_ast.stmt,
-                    ),
-                    db,
-                    is_show_stmt(&guard.prepared_ast.stmt),
-                )
+                if let Some(preloaded) = &guard.preload_tables {
+                    let raw = preloaded
+                        .iter()
+                        .map(|(s, t)| {
+                            (
+                                s.as_ref().map_or_else(String::new, |c| c.o.clone()),
+                                t.o.clone(),
+                            )
+                        })
+                        .collect();
+                    (raw, db, guard.is_show_stmt)
+                } else {
+                    (
+                        tidb_planner::core::plan_cache_utils::statement_table_names(
+                            &guard.prepared_ast.stmt,
+                        ),
+                        db,
+                        is_show_stmt(&guard.prepared_ast.stmt),
+                    )
+                }
             } else {
                 (Vec::new(), sctx.vars.current_db.clone(), false)
             }
@@ -783,7 +869,7 @@ fn collect_stmt_table_targets(
                 Some(prep.sql_text.as_bytes().to_vec())
             };
             if let Some(bytes) = sql_bytes
-                && let Ok(out) = tidb_parser::parse_bytes(&bytes, &parse_opts)
+                && let Ok(out) = tidb_parser::parse_bytes(&bytes, parse_opts.get_or_init())
                 && out.stmts.len() == 1
             {
                 let inner = &out.stmts[0];
@@ -797,7 +883,9 @@ fn collect_stmt_table_targets(
             }
         }
         _ => (
-            tidb_planner::core::plan_cache_utils::statement_table_names(stmt),
+            precomputed_raw.unwrap_or_else(|| {
+                tidb_planner::core::plan_cache_utils::statement_table_names(stmt)
+            }),
             sctx.vars.current_db.clone(),
             is_show_stmt(stmt),
         ),
@@ -816,6 +904,27 @@ fn collect_stmt_table_targets(
     (names, default_db, parse_opts, is_show)
 }
 
+/// Async slow-path payload for [`load_stmt_tables_into`], boxed so the common synchronous
+/// single-table resident fast path keeps a minimal future footprint (`rs-native-opt`).
+struct AsyncLoadTablesWork {
+    names: Vec<(String, String)>,
+    default_db: String,
+    parse_opts: LazyViewParseOpts,
+    is_show: bool,
+    stale_targets: bool,
+    targets: Vec<InfoSchemaRef>,
+    inline_targets: [Option<(InfoSchemaRef, bool)>; 2],
+    pm: Option<Arc<dyn tidb_privilege::PrivilegeManager>>,
+    active_roles: Vec<tidb_parser::auth::RoleIdentity>,
+    stmt_pinned: Arc<parking_lot::Mutex<StmtPinnedTables>>,
+    observer: Option<PinnedTablesObserver>,
+}
+
+enum LoadTablesWork {
+    Ready(Result<(), Error>),
+    Async(Box<AsyncLoadTablesWork>),
+}
+
 /// [`load_stmt_tables`] into `targets` instead of the session's (and the live domain's)
 /// InfoSchema when `targets` is not empty: the InfoSchemas at a stale read ts (D05.4 stale
 /// read spec §2.7).
@@ -825,7 +934,6 @@ pub fn load_stmt_tables_into(
     stmt: &ast::Stmt,
     targets: Vec<InfoSchemaRef>,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
-    let (names, default_db, parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt);
     let stale_targets = !targets.is_empty();
     let is = sctx.get_info_schema();
     // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
@@ -841,59 +949,147 @@ pub fn load_stmt_tables_into(
             .and_then(|d| d.info_schema())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
-    let inline_targets: [Option<(InfoSchemaRef, bool)>; 2] = if stale_targets {
-        [None, None]
+
+    // Synchronous fast path for non-stale, same-version single-table (or zero-table) statements:
+    // resolves resident non-view tables via `VersionHotCache` / SIEVE directly without
+    // `ParseOptions`, `schema_by_id`, or `active_roles` / `privilege_manager` clones.
+    let mut precomputed_raw: Option<Vec<(String, String)>> = None;
+    let sync_result: Option<Result<(), Error>> = if !stale_targets && live_domain_is.is_none() {
+        match stmt {
+            ast::Stmt::Execute(exec_stmt) => {
+                if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &sctx.vars) {
+                    let preload_opt = prep_stmt.lock().preload_tables.clone();
+                    match preload_opt {
+                        Some(tables) if tables.is_empty() => Some(Ok(())),
+                        Some(tables) if tables.len() == 1 => {
+                            let (schema_opt, table_ci) = &tables[0];
+                            match schema_opt {
+                                Some(schema_ci) => {
+                                    try_pin_single_resident_non_view(sctx, &is, schema_ci, table_ci)
+                                }
+                                None if sctx.vars.current_db.is_empty() => Some(Ok(())),
+                                None => {
+                                    let schema_ci =
+                                        tidb_parser::model::CIStr::new(&sctx.vars.current_db);
+                                    try_pin_single_resident_non_view(
+                                        sctx, &is, &schema_ci, table_ci,
+                                    )
+                                }
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    Some(Ok(()))
+                }
+            }
+            ast::Stmt::Prepare(_) => None,
+            _ => {
+                let raw = tidb_planner::core::plan_cache_utils::statement_table_names(stmt);
+                if raw.is_empty() {
+                    Some(Ok(()))
+                } else if let [(raw_schema, raw_table)] = raw.as_slice() {
+                    let schema = if raw_schema.is_empty() {
+                        sctx.vars.current_db.as_str()
+                    } else {
+                        raw_schema.as_str()
+                    };
+                    if schema.is_empty() {
+                        Some(Ok(()))
+                    } else {
+                        let schema_ci = tidb_parser::model::CIStr::new(schema);
+                        let table_ci = tidb_parser::model::CIStr::new(raw_table);
+                        let res =
+                            try_pin_single_resident_non_view(sctx, &is, &schema_ci, &table_ci);
+                        if res.is_none() {
+                            precomputed_raw = Some(raw);
+                        }
+                        res
+                    }
+                } else {
+                    precomputed_raw = Some(raw);
+                    None
+                }
+            }
+        }
     } else {
-        [Some((is, false)), live_domain_is.map(|live| (live, true))]
+        None
     };
-    let pm = sctx.privilege_manager.clone();
-    let active_roles = sctx.vars.active_roles.clone();
-    let stmt_pinned = Arc::clone(&sctx.stmt_pinned);
-    let observer = sctx.pinned_observer.clone();
+
+    let work = match sync_result {
+        Some(res) => LoadTablesWork::Ready(res),
+        None => {
+            let (names, default_db, parse_opts, is_show) =
+                collect_stmt_table_targets(sctx, stmt, precomputed_raw);
+            let inline_targets: [Option<(InfoSchemaRef, bool)>; 2] = if stale_targets {
+                [None, None]
+            } else {
+                [Some((is, false)), live_domain_is.map(|live| (live, true))]
+            };
+            LoadTablesWork::Async(Box::new(AsyncLoadTablesWork {
+                names,
+                default_db,
+                parse_opts,
+                is_show,
+                stale_targets,
+                targets,
+                inline_targets,
+                pm: sctx.privilege_manager.clone(),
+                active_roles: sctx.vars.active_roles.clone(),
+                stmt_pinned: Arc::clone(&sctx.stmt_pinned),
+                observer: sctx.pinned_observer.clone(),
+            }))
+        }
+    };
+
     async move {
-        if stale_targets {
-            for is in targets {
+        let mut work = match work {
+            LoadTablesWork::Ready(res) => return res,
+            LoadTablesWork::Async(w) => w,
+        };
+        if work.stale_targets {
+            for is in work.targets {
                 let ver = is.schema_meta_version();
                 let batch = load_tables(
                     is,
-                    &names,
-                    &default_db,
-                    &parse_opts,
-                    pm.as_deref(),
-                    &active_roles,
-                    is_show,
+                    &work.names,
+                    &work.default_db,
+                    &mut work.parse_opts,
+                    work.pm.as_deref(),
+                    &work.active_roles,
+                    work.is_show,
                 )
                 .await?;
                 if !batch.is_empty() {
-                    let created = stmt_pinned.lock().insert_txn_batch(ver, batch);
-                    if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
+                    let created = work.stmt_pinned.lock().insert_txn_batch(ver, batch);
+                    if let (Some(obs), Some(arc)) = (work.observer.as_ref(), created) {
                         obs(&arc);
                     }
                 }
             }
         } else {
-            for (is, is_domain) in inline_targets.into_iter().flatten() {
+            for (is, is_domain) in work.inline_targets.into_iter().flatten() {
                 let ver = is.schema_meta_version();
                 let batch = load_tables(
                     is,
-                    &names,
-                    &default_db,
-                    &parse_opts,
-                    pm.as_deref(),
-                    &active_roles,
-                    is_show,
+                    &work.names,
+                    &work.default_db,
+                    &mut work.parse_opts,
+                    work.pm.as_deref(),
+                    &work.active_roles,
+                    work.is_show,
                 )
                 .await?;
                 if !batch.is_empty() {
                     let created = {
-                        let mut guard = stmt_pinned.lock();
+                        let mut guard = work.stmt_pinned.lock();
                         if is_domain {
                             guard.insert_domain_batch(ver, batch)
                         } else {
                             guard.insert_txn_batch(ver, batch)
                         }
                     };
-                    if let (Some(obs), Some(arc)) = (observer.as_ref(), created) {
+                    if let (Some(obs), Some(arc)) = (work.observer.as_ref(), created) {
                         obs(&arc);
                     }
                 }
@@ -908,7 +1104,7 @@ async fn load_tables(
     is: InfoSchemaRef,
     names: &[(String, String)],
     default_db: &str,
-    parse_opts: &tidb_parser::ParseOptions,
+    parse_opts: &mut LazyViewParseOpts,
     pm: Option<&dyn tidb_privilege::PrivilegeManager>,
     active_roles: &[tidb_parser::auth::RoleIdentity],
     is_show: bool,
@@ -917,27 +1113,49 @@ async fn load_tables(
     if names.is_empty() {
         return Ok(pinned);
     }
-    // Single-table non-view fast path: avoids `VecDeque`, `HashSet`, and schema/table `String`
-    // allocations on the common OLTP point-select hot path.
+    // Single-table non-view fast path: avoids `VecDeque`, `HashSet`, `schema_by_id`, and
+    // schema/table `String` allocations on the common OLTP hot path.
     if let [(schema, table)] = names {
-        match is
-            .table_by_name(
-                tidb_infoschema::infoschema_v2::Ctx::background(),
-                &tidb_parser::model::CIStr::new(schema),
-                &tidb_parser::model::CIStr::new(table),
-            )
-            .await
-        {
-            Ok(tbl) if tbl.meta().view.is_none() => {
-                if let Some(db) = is.schema_by_id(tbl.meta().dbid) {
-                    pinned.insert_with_db(db, tbl);
-                } else {
-                    pinned.insert_owned(schema.to_lowercase(), tbl);
-                }
+        let schema_ci = tidb_parser::model::CIStr::new(schema);
+        let table_ci = tidb_parser::model::CIStr::new(table);
+        match is.table_by_name_resident_with_db_lower(&schema_ci, &table_ci) {
+            Ok(Some((db_l, tbl))) if tbl.meta().view.is_none() => {
+                pinned.insert_shared_lower(db_l, tbl);
                 return Ok(pinned);
             }
-            Ok(_) => {
+            Ok(Some(_)) => {
                 // View: fall through to the recursive BFS below.
+            }
+            Ok(None) => {
+                // Evicted from SIEVE: load asynchronously from TiKV and refill cache.
+                match is
+                    .table_by_name(
+                        tidb_infoschema::infoschema_v2::Ctx::background(),
+                        &schema_ci,
+                        &table_ci,
+                    )
+                    .await
+                {
+                    Ok(tbl) if tbl.meta().view.is_none() => {
+                        if let Some(db) = is.schema_by_id(tbl.meta().dbid) {
+                            pinned.insert_with_db(db, tbl);
+                        } else {
+                            pinned.insert_owned(schema_ci.l, tbl);
+                        }
+                        return Ok(pinned);
+                    }
+                    Ok(_) => {
+                        // View: fall through to the recursive BFS below.
+                    }
+                    Err(err)
+                        if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        return Ok(pinned);
+                    }
+                }
             }
             Err(err) if tidb_base::incompatible_metadata::is_incompatible_metadata(&err) => {
                 return Err(err);
@@ -994,7 +1212,7 @@ async fn load_tables(
                             continue;
                         }
                     }
-                    if let Ok(out) = tidb_parser::parse(&select_stmt, parse_opts)
+                    if let Ok(out) = tidb_parser::parse(&select_stmt, parse_opts.get_or_init())
                         && let [view_stmt] = out.stmts.as_slice()
                     {
                         for (inner_schema, inner_table) in

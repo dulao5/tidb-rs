@@ -15886,3 +15886,428 @@ fn d021_set_stmt_redacts_cloud_storage_uri_on_error_and_restores_ordinary_set() 
     .unwrap();
     assert_eq!(prev_plain, expected_plain);
 }
+
+/// PR-a (`#658`): verifies `load_stmt_tables_into` fast path, precomputed `PlanCacheStmt`
+/// targets, and every invalidation / fallback boundary:
+/// 1. Prepared `EXECUTE` without `stmt_db` resolves against live `USE db1` / `USE db2`.
+/// 2. DDL schema version bump updates pinned `TableRef` on repeated `EXECUTE`.
+/// 3. `CachedTableImpl` pins cleanly and releases its `Arc` immediately on `stmt_pinned.clear()`.
+/// 4. SQL View falls through the single-table fast path to recursive BFS, lazily builds
+///    `ParseOptions` honoring live `sql_mode`, preloads inner tables when authorized, and
+///    respects R29/R30 privilege denial without preloading inner tables.
+/// 5. Local temporary table shadows the base table on repeated `EXECUTE` and disappears after drop.
+#[test]
+fn pr_a_load_stmt_tables_invalidation_matrix() {
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_model::{
+        ColumnInfo, DBInfo, StatePublic, TableCacheStatusEnable, TableInfo, TempTableLocal,
+        ViewInfo,
+    };
+    use tidb_parser::ast;
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
+    use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup as _, SessionExtendedLookup};
+    use tidb_privilege::PrivilegeManager;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let make_col = |id: i64, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: 0,
+            state: StatePublic,
+            field_type: tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLong),
+            ..Default::default()
+        })
+    };
+    let make_tbl_info = |dbid: i64, id: i64, name: &str, rev: u64| {
+        Arc::new(TableInfo {
+            id,
+            dbid,
+            name: CIStr::new(name),
+            revision: rev,
+            state: StatePublic,
+            columns: Some(vec![make_col(1, "a")]),
+            ..Default::default()
+        })
+    };
+
+    let data = tidb_infoschema::new_data();
+    let db1 = DBInfo {
+        id: 1,
+        name: CIStr::new("db1"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let db2 = DBInfo {
+        id: 2,
+        name: CIStr::new("db2"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    rt.block_on(b.init_with_db_infos(vec![db1.clone(), db2.clone()], vec![], vec![], 1))
+        .unwrap();
+
+    let add_tbl = |db: &DBInfo, info: Arc<TableInfo>, ver: i64| {
+        let tbl = table_from_meta(
+            tidb_infoschema::autoid::new_allocators_from_tbl_info(None, db.id, &info),
+            Arc::clone(&info),
+        )
+        .unwrap();
+        data.add(
+            TableItem {
+                db_name: db.name.clone(),
+                db_id: db.id,
+                table_name: info.name.clone(),
+                table_id: info.id,
+                schema_version: ver,
+                tomb: false,
+            },
+            tbl,
+        );
+    };
+
+    add_tbl(&db1, make_tbl_info(1, 101, "t", 1), 1);
+    add_tbl(&db2, make_tbl_info(2, 201, "t", 1), 1);
+    add_tbl(&db1, make_tbl_info(1, 102, "inner_t", 1), 1);
+
+    // Cached table (`ALTER TABLE ... CACHE`).
+    let cached_info = Arc::new(TableInfo {
+        id: 103,
+        dbid: 1,
+        name: CIStr::new("cached_t"),
+        state: StatePublic,
+        table_cache_status_type: TableCacheStatusEnable,
+        columns: Some(vec![make_col(1, "a")]),
+        ..Default::default()
+    });
+    add_tbl(&db1, cached_info, 1);
+
+    // SQL View referencing `inner_t` using double-quoted identifier (requires ANSI_QUOTES
+    // in lazy `ParseOptions` to parse cleanly when `sql_mode = 'ANSI_QUOTES'`).
+    let view_info = Arc::new(TableInfo {
+        id: 104,
+        dbid: 1,
+        name: CIStr::new("v_ansi"),
+        state: StatePublic,
+        columns: Some(vec![make_col(1, "a")]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            security: SecurityDefiner,
+            select_stmt: "SELECT \"a\" FROM \"db1\".\"inner_t\"".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    add_tbl(&db1, view_info, 1);
+
+    let is_v1 = Arc::new(rt.block_on(b.build(1)));
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    s.set_domain_info_schema(Arc::clone(&is_v1));
+
+    // Helper: register a prepared statement with precomputed `preload_tables` as PREPARE does.
+    let register_prep = |s: &mut Session, id: u32, sql: &str, stmt_db: &str| {
+        let parsed = parse(sql);
+        let (preload_tables, is_show_stmt) =
+            tidb_planner::core::plan_cache_utils::extract_preload_tables(&parsed, stmt_db);
+        let ps = tidb_planner::core::plan_cache_utils::PlanCacheStmt {
+            prepared_ast: tidb_planner::core::plan_cache_utils::Prepared {
+                stmt: Box::new(parsed),
+                stmt_type: "Select".to_owned(),
+            },
+            stmt_db: stmt_db.to_owned(),
+            preload_tables: Some(preload_tables),
+            is_show_stmt,
+            ..Default::default()
+        };
+        s.vars_mut()
+            .add_prepared_stmt(id, Arc::new(parking_lot::Mutex::new(ps)))
+            .unwrap();
+    };
+    let exec_stmt = |s: &Session, id: u32| {
+        ast::Stmt::Execute(Box::new(ast::ExecuteStmt {
+            prep_stmt: Some(s.vars().get_prepared_stmt_by_id(id).unwrap()),
+            prep_stmt_id: id,
+            ..Default::default()
+        }))
+    };
+
+    // 1. Prepared without default DB (`stmt_db = ""`): USE db1 vs USE db2 resolves live DB.
+    register_prep(&mut s, 1, "SELECT a FROM t", "");
+    s.vars_mut().current_db = "db1".to_owned();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 1),
+    ))
+    .unwrap();
+    {
+        let pinned = s
+            .sctx()
+            .stmt_pinned
+            .lock()
+            .for_version(1)
+            .expect("db1.t pinned");
+        assert_eq!(pinned.get_by_name("db1", "t").unwrap().meta().id, 101);
+    }
+    s.sctx().stmt_pinned.lock().clear();
+
+    s.vars_mut().current_db = "db2".to_owned();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 1),
+    ))
+    .unwrap();
+    {
+        let pinned = s
+            .sctx()
+            .stmt_pinned
+            .lock()
+            .for_version(1)
+            .expect("db2.t pinned");
+        assert_eq!(pinned.get_by_name("db2", "t").unwrap().meta().id, 201);
+    }
+    s.sctx().stmt_pinned.lock().clear();
+
+    // 2. DDL schema version bump: repeated EXECUTE sees rev=2 on is_v2.
+    let mut b2 = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    rt.block_on(b2.init_with_db_infos(vec![db1.clone(), db2.clone()], vec![], vec![], 2))
+        .unwrap();
+    add_tbl(&db1, make_tbl_info(1, 101, "t", 2), 2);
+    add_tbl(&db2, make_tbl_info(2, 201, "t", 1), 2);
+    add_tbl(&db1, make_tbl_info(1, 102, "inner_t", 1), 2);
+    let cached_info_v2 = Arc::new(TableInfo {
+        id: 103,
+        dbid: 1,
+        name: CIStr::new("cached_t"),
+        state: StatePublic,
+        table_cache_status_type: TableCacheStatusEnable,
+        columns: Some(vec![make_col(1, "a")]),
+        ..Default::default()
+    });
+    add_tbl(&db1, cached_info_v2, 2);
+    let view_info_v2 = Arc::new(TableInfo {
+        id: 104,
+        dbid: 1,
+        name: CIStr::new("v_ansi"),
+        state: StatePublic,
+        columns: Some(vec![make_col(1, "a")]),
+        view: Some(Box::new(ViewInfo {
+            algorithm: AlgorithmUndefined,
+            security: SecurityDefiner,
+            select_stmt: "SELECT \"a\" FROM \"db1\".\"inner_t\"".to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    add_tbl(&db1, view_info_v2, 2);
+    let is_v2 = Arc::new(rt.block_on(b2.build(2)));
+    s.set_domain_info_schema(Arc::clone(&is_v2));
+    s.vars_mut().current_db = "db1".to_owned();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 1),
+    ))
+    .unwrap();
+    {
+        let pinned = s
+            .sctx()
+            .stmt_pinned
+            .lock()
+            .for_version(2)
+            .expect("db1.t v2 pinned");
+        assert_eq!(pinned.get_by_name("db1", "t").unwrap().meta().revision, 2);
+    }
+    s.sctx().stmt_pinned.lock().clear();
+
+    // 3. CachedTableImpl pins cleanly and releases its Arc ref immediately on clear().
+    register_prep(&mut s, 2, "SELECT a FROM cached_t", "db1");
+    let baseline_ref = is_v2
+        .table_by_name_resident(&CIStr::new("db1"), &CIStr::new("cached_t"))
+        .unwrap()
+        .unwrap();
+    let count_before = Arc::strong_count(&baseline_ref);
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 2),
+    ))
+    .unwrap();
+    assert_eq!(
+        Arc::strong_count(&baseline_ref),
+        count_before + 1,
+        "stmt_pinned holds exactly 1 ref during compile frame"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+    assert_eq!(
+        Arc::strong_count(&baseline_ref),
+        count_before,
+        "CachedTableImpl Arc ref must drop immediately when stmt_pinned clears"
+    );
+    drop(baseline_ref);
+
+    // 4. SQL View falls through to recursive BFS, honors live ANSI_QUOTES in lazy ParseOptions,
+    //    and respects R29/R30 privilege denial.
+    struct MockPm {
+        allow_view: bool,
+    }
+    impl PrivilegeManager for MockPm {
+        fn request_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _db: &str,
+            table: &str,
+            _column: &str,
+            _priv_: tidb_base::mysql::PrivilegeType,
+        ) -> bool {
+            if table == "v_ansi" {
+                self.allow_view
+            } else {
+                true
+            }
+        }
+        fn request_verification_with_user(
+            &self,
+            _db: &str,
+            _table: &str,
+            _column: &str,
+            _priv_: tidb_base::mysql::PrivilegeType,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            self.allow_view
+        }
+        fn request_dynamic_verification(
+            &self,
+            _active_roles: &[RoleIdentity],
+            _priv_name: &str,
+            _grantable: bool,
+        ) -> bool {
+            true
+        }
+        fn request_dynamic_verification_with_user(
+            &self,
+            _priv_name: &str,
+            _grantable: bool,
+            _user: Option<&UserIdentity>,
+        ) -> bool {
+            true
+        }
+        fn db_is_visible(&self, _active_roles: &[RoleIdentity], _db: &str) -> bool {
+            true
+        }
+    }
+
+    register_prep(&mut s, 3, "SELECT a FROM v_ansi", "db1");
+    s.vars_mut().sql_mode = tidb_base::mysql::ModeANSIQuotes.0;
+    s.set_privilege_manager(Some(Arc::new(MockPm { allow_view: true })));
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 3),
+    ))
+    .unwrap();
+    {
+        let pinned = s
+            .sctx()
+            .stmt_pinned
+            .lock()
+            .for_version(2)
+            .expect("view + inner_t pinned");
+        assert!(pinned.get_by_name("db1", "v_ansi").is_some());
+        assert!(
+            pinned.get_by_name("db1", "inner_t").is_some(),
+            "lazy ParseOptions must honor ANSI_QUOTES and preload inner_t"
+        );
+    }
+    s.sctx().stmt_pinned.lock().clear();
+
+    // Denied view privilege: inner_t must NOT be preloaded (R29/R30 1142 preservation).
+    s.set_privilege_manager(Some(Arc::new(MockPm { allow_view: false })));
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 3),
+    ))
+    .unwrap();
+    {
+        let pinned = s
+            .sctx()
+            .stmt_pinned
+            .lock()
+            .for_version(2)
+            .expect("view pinned");
+        assert!(pinned.get_by_name("db1", "v_ansi").is_some());
+        assert!(
+            pinned.get_by_name("db1", "inner_t").is_none(),
+            "R29/R30: denied view must not preload inner_t"
+        );
+    }
+    s.sctx().stmt_pinned.lock().clear();
+    s.set_privilege_manager(None);
+
+    // 5. Local temporary table shadowing base table `db1.t` on repeated EXECUTE:
+    //    `SessionExtendedLookup` resolves temp table over `stmt_pinned`, and after temp table
+    //    removal, resolves the base table cleanly.
+    let mut temp_info = (*make_tbl_info(1, 999, "t", 7)).clone();
+    temp_info.temp_table_type = TempTableLocal;
+    let temp_info = Arc::new(temp_info);
+    let temp_tbl = table_from_meta(
+        tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, &temp_info),
+        Arc::clone(&temp_info),
+    )
+    .unwrap();
+    let mut temp_map = tidb_infoschema::new_session_tables();
+    temp_map.add_table(Arc::new(db1.clone()), temp_tbl).unwrap();
+    let local_temps: tidb_infoschema::SharedSessionTables =
+        Arc::new(parking_lot::RwLock::new(Some(temp_map)));
+    let empty_mdl: tidb_infoschema::SharedSessionTables = Arc::new(parking_lot::RwLock::new(None));
+
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 1),
+    ))
+    .unwrap();
+    let pinned_with_temp = s.sctx().stmt_pinned.lock().for_version(2);
+    let lookup_with_temp = SessionExtendedLookup::new(
+        Arc::clone(&is_v2) as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+        Arc::clone(&local_temps),
+        Arc::clone(&empty_mdl),
+    )
+    .with_pinned(pinned_with_temp);
+    assert_eq!(
+        lookup_with_temp
+            .table_by_name(&CIStr::new("db1"), &CIStr::new("t"))
+            .unwrap()
+            .id,
+        999,
+        "local temp table must shadow base table pinned by fast path"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+
+    // Remove temporary table: next EXECUTE resolves base table (id=101, rev=2).
+    *local_temps.write() = None;
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &exec_stmt(&s, 1),
+    ))
+    .unwrap();
+    let pinned_without_temp = s.sctx().stmt_pinned.lock().for_version(2);
+    let lookup_without_temp = SessionExtendedLookup::new(
+        Arc::clone(&is_v2) as Arc<dyn tidb_planner::core::plan_cache_utils::InfoSchemaLookup>,
+        Arc::clone(&local_temps),
+        Arc::clone(&empty_mdl),
+    )
+    .with_pinned(pinned_without_temp);
+    let resolved = lookup_without_temp
+        .table_by_name(&CIStr::new("db1"), &CIStr::new("t"))
+        .unwrap();
+    assert_eq!((resolved.id, resolved.revision), (101, 2));
+    s.sctx().stmt_pinned.lock().clear();
+}

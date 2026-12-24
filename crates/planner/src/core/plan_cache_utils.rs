@@ -1004,6 +1004,10 @@ pub struct PointGetExecutorCache {
     pub executor: Option<Box<dyn Any + Send>>,
 }
 
+/// Precomputed `(schema_or_none_for_live_current_db, table)` preload targets for
+/// `load_stmt_tables_into` (`rs-native-opt`).
+pub type PreloadTableTargets = Arc<[(Option<CIStr>, CIStr)]>;
+
 /// PlanCacheStmt store prepared ast from PrepareExec and other related fields
 ///
 /// Not ported (with the reason): `tables` (the table statistics of the plan cache key, A3).
@@ -1090,6 +1094,14 @@ pub struct PlanCacheStmt {
     /// The instance plan cache key of the last EXECUTE, reused as the buffer of the next
     /// one (the plan-cache exception A3 spec §3.4: the lookup does not allocate).
     pub cache_key: PlanCacheKey,
+
+    /// Precomputed `(schema_or_none_for_live_current_db, table)` targets extracted once at
+    /// `PREPARE` time for `load_stmt_tables_into` (`rs-native-opt`). `None` means uninitialized
+    /// (e.g. `PlanCacheStmt::default()` in unit tests); `Some(slice)` caches the immutable AST
+    /// table targets, with `None` schema when unqualified and `stmt_db` was empty at prepare time.
+    pub preload_tables: Option<PreloadTableTargets>,
+    /// Precomputed `SHOW` / `EXPLAIN SHOW` flag for view `ShowViewPriv` preloading (`rs-native-opt`).
+    pub is_show_stmt: bool,
 }
 
 impl Default for PlanCacheStmt {
@@ -1135,8 +1147,36 @@ impl Default for PlanCacheStmt {
             db_name: Vec::new(),
             tbls: Vec::new(),
             cache_key: PlanCacheKey::default(),
+            preload_tables: None,
+            is_show_stmt: false,
         }
     }
+}
+
+/// Extracts immutable `(schema, table)` preload targets and `is_show_stmt` once at `PREPARE` time
+/// for `load_stmt_tables_into` (`rs-native-opt`).
+///
+/// Unqualified table references resolve against `stmt_db` when non-empty, or store `None` so
+/// execution resolves them against the session's live `current_db`.
+// glue: precomputed preload table targets for PlanCacheStmt (rs-native-opt)
+pub fn extract_preload_tables(stmt: &Stmt, stmt_db: &str) -> (PreloadTableTargets, bool) {
+    let is_show = matches!(stmt, Stmt::Show(_))
+        || matches!(stmt, Stmt::Explain(e) if matches!(e.stmt, Stmt::Show(_)));
+    let raw = statement_table_names(stmt);
+    if raw.is_empty() {
+        return (Arc::from([]), is_show);
+    }
+    let stmt_db_ci = (!stmt_db.is_empty()).then(|| CIStr::new(stmt_db));
+    let mut out = Vec::with_capacity(raw.len());
+    for (schema, table) in raw {
+        let schema_ci = if !schema.is_empty() {
+            Some(CIStr::new(&schema))
+        } else {
+            stmt_db_ci.clone()
+        };
+        out.push((schema_ci, CIStr::new(&table)));
+    }
+    (Arc::from(out), is_show)
 }
 
 /// A prepared statement shared by the session's statement map (`SessionVars.PreparedStmts`)
@@ -1392,6 +1432,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         let (normalized_sql, digest) = tidb_parser::normalize_digest(param_sql_text);
         let (parse_charset_client, parse_charset_connection, parse_collation_connection) =
             parse_opts.canonical_charsets();
+        let (preload_tables, is_show_stmt) = extract_preload_tables(&param_stmt, &vars.current_db);
         let prepared_obj = PlanCacheStmt {
             prepared_ast: Prepared {
                 stmt_type: dml_label.to_owned(),
@@ -1426,6 +1467,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             limit_params: Vec::new(),
             has_subquery: false,
             cache_key: PlanCacheKey::default(),
+            preload_tables: Some(preload_tables),
+            is_show_stmt,
         };
         return Ok((prepared_obj, None, parsed_param_markers));
     }
@@ -1718,6 +1761,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
 
     let (parse_charset_client, parse_charset_connection, parse_collation_connection) =
         parse_opts.canonical_charsets();
+    let (preload_tables, is_show_stmt) = extract_preload_tables(&prepared.stmt, &vars.current_db);
     let mut prepared_obj = PlanCacheStmt {
         prepared_ast: prepared,
         resolve_ctx,
@@ -1749,6 +1793,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         limit_params: Vec::new(),
         has_subquery: false,
         cache_key: PlanCacheKey::default(),
+        preload_tables: Some(preload_tables),
+        is_show_stmt,
     };
 
     plan_cache_stmt_process(&mut prepared_obj);
