@@ -659,7 +659,7 @@ async fn stream_agg_required_rows() {
             Some(test_case.expected_rows_ds.clone()),
             div_generator(test_case.factor),
         );
-        let child_cols = ds.base.meta.schema().columns.clone();
+        let child_cols = ds.base.meta.schema().columns.to_vec();
         let schema = new_schema(child_cols.clone());
         let group_by = vec![Expr::Column(Column::clone(&child_cols[1])).into_ref()];
         let agg_func = new_agg_func_desc(
@@ -1102,8 +1102,8 @@ fn build_merge_join_exec(
         base_join: BasePhysicalJoin {
             join_type,
             default_values: vec![new_int_datum(1), new_int_datum(1)],
-            left_join_keys: outer_cols.clone(),
-            right_join_keys: inner_cols.clone(),
+            left_join_keys: outer_cols.to_vec(),
+            right_join_keys: inner_cols.to_vec(),
             ..Default::default()
         },
         ..Default::default()
@@ -1123,7 +1123,7 @@ fn build_merge_join_exec(
         mock_plan(outer_src.schema()),
         mock_plan(inner_src.schema()),
     ]);
-    let cols = [outer_cols, inner_cols].concat();
+    let cols = [outer_cols.as_slice(), inner_cols.as_slice()].concat();
     j.set_schema(new_schema(cols));
 
     let expr = |c: &Arc<Column>| Expr::Column(Column::clone(c)).into_ref();

@@ -1222,7 +1222,7 @@ impl<'ast> PlanBuilder<'ast> {
             Some(schema_of(&ctx.arena, right_plan)),
         )
         .expect("both schemas are set");
-        let mut output_names: NameSlice = Vec::with_capacity(left_len + right_len);
+        let mut output_names: NameSlice = NameSlice::with_capacity(left_len + right_len);
         output_names.extend(names_of(&ctx.arena, left_plan).iter().cloned());
         output_names.extend(names_of(&ctx.arena, right_plan).iter().cloned());
 
@@ -1280,7 +1280,8 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         // Merge sub-plan's FullNames into this join plan, similar to the FullSchema logic above.
-        let mut full_names: NameSlice = Vec::with_capacity(l_full_names.len() + r_full_names.len());
+        let mut full_names: NameSlice =
+            NameSlice::with_capacity(l_full_names.len() + r_full_names.len());
         for l_name in l_full_names {
             full_names.push(Arc::new(FieldName::clone(l_name)));
         }
@@ -1435,7 +1436,7 @@ impl<'ast> PlanBuilder<'ast> {
         // schema-qualified references like ORDER BY test.t2.a continue to resolve.
         let left_len = schema_of(&ctx.arena, left_plan).len();
         let right_len = schema_of(&ctx.arena, right_plan).len();
-        let mut output_names: NameSlice = vec![EmptyName.clone(); left_len + right_len];
+        let mut output_names: NameSlice = vec![EmptyName.clone(); left_len + right_len].into();
         for (i, name) in names_of(&ctx.arena, left_plan).iter().enumerate() {
             output_names[i] = Arc::new(FieldName::clone(name));
         }
@@ -1476,7 +1477,8 @@ impl<'ast> PlanBuilder<'ast> {
         // Note: FullSchema nullability adjustment is not needed for InnerJoin.
         // When LEFT/RIGHT JOIN support is added, ResetNotNullFlag must be called here.
 
-        let mut full_names: NameSlice = Vec::with_capacity(l_full_names.len() + r_full_names.len());
+        let mut full_names: NameSlice =
+            NameSlice::with_capacity(l_full_names.len() + r_full_names.len());
         for l_name in l_full_names {
             full_names.push(Arc::new(FieldName::clone(l_name)));
         }
@@ -1739,8 +1741,8 @@ impl<'ast> PlanBuilder<'ast> {
         p: &mut LogicalJoin,
         join_tp: ast::JoinType,
         mut filter: Option<Vec<(String, bool)>>,
-        lsc_columns: &mut Vec<Arc<Column>>,
-        rsc_columns: &mut Vec<Arc<Column>>,
+        lsc_columns: &mut [Arc<Column>],
+        rsc_columns: &mut [Arc<Column>],
         mut l_names: NameSlice,
         mut r_names: NameSlice,
     ) -> Result<(), Error> {
@@ -1830,7 +1832,7 @@ impl<'ast> PlanBuilder<'ast> {
             Vec::with_capacity(l_columns.len() + r_columns.len() - common_len);
         schema_cols.extend(l_columns.iter().cloned());
         schema_cols.extend(r_columns[common_len..].iter().cloned());
-        let mut names: NameSlice = Vec::with_capacity(schema_cols.len());
+        let mut names: NameSlice = NameSlice::with_capacity(schema_cols.len());
         names.extend(l_names.iter().cloned());
         names.extend(r_names[common_len..].iter().cloned());
 
@@ -2434,7 +2436,7 @@ impl<'ast> PlanBuilder<'ast> {
         );
         let mut schema = new_schema(Vec::with_capacity(fields.len()));
         let mut old_len = 0;
-        let mut new_names: NameSlice = Vec::with_capacity(fields.len());
+        let mut new_names: NameSlice = NameSlice::with_capacity(fields.len());
         let use_wide_index = fields.len() >= 16 && names_of(&ctx.arena, p).len() >= 16;
         let mut name_index = use_wide_index.then(|| {
             crate::core::expression_rewriter::FieldNameIndex::build(names_of(&ctx.arena, p))
@@ -2872,7 +2874,7 @@ impl<'ast> PlanBuilder<'ast> {
                 .downcast_mut::<crate::logicalop::LogicalUnionAll>(u_id)
                 .expect("a LogicalUnionAll");
             u.sp.set_schema(Some(new_schema(union_cols)));
-            u.sp.set_output_names(names);
+            u.sp.set_output_names(names.into());
         }
         ctx.arena.get_mut(u_id).set_children(new_children);
         Ok(())
@@ -3010,7 +3012,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
             let mut proj = LogicalProjection::init(exprs, ctx, self.get_select_offset());
             proj.set_children(vec![set_opr_plan]);
-            proj.sp.set_output_names(src_names);
+            proj.sp.set_output_names(src_names.into());
             proj.sp.set_schema(Some(new_schema(new_cols)));
             return Ok(ctx.arena.alloc(Box::new(proj)));
         }
@@ -3036,7 +3038,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.join_type = join_type;
         join_plan.set_children(vec![left_plan, right_plan]);
         join_plan.sp.set_schema(Some(left_schema.clone_schema()));
-        join_plan.sp.set_output_names(left_names);
+        join_plan.sp.set_output_names(left_names.into());
 
         for (j, right_col) in right_cols.iter().enumerate() {
             let left_col = &left_schema.columns[j];
@@ -3641,7 +3643,8 @@ impl<'ast> PlanBuilder<'ast> {
             proj.exprs
                 .push(PExpr::Column(Column::clone(col)).into_ref());
         }
-        let mut distinct_gby_col_names: NameSlice = Vec::with_capacity(distinct_gby_exprs.len());
+        let mut distinct_gby_col_names: NameSlice =
+            NameSlice::with_capacity(distinct_gby_exprs.len());
         let mut distinct_gby_cols: Vec<Arc<Column>> = Vec::with_capacity(distinct_gby_exprs.len());
         for expr in &distinct_gby_exprs {
             // distinct group expr has been resolved in resolveGby.
@@ -3927,7 +3930,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         let p_schema_len = schema_of(&ctx.arena, p).len();
         let mut schema4_agg = new_schema(Vec::with_capacity(agg_func_list.len() + p_schema_len));
-        let mut names: NameSlice = Vec::with_capacity(agg_func_list.len() + p_schema_len);
+        let mut names: NameSlice = NameSlice::with_capacity(agg_func_list.len() + p_schema_len);
         // aggIdxMap maps the old index to new index after applying common aggregation functions elimination.
         let mut agg_index_map: HashMap<usize, usize> = HashMap::new();
 
@@ -4040,7 +4043,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
             }
         }
-        let p_cols: Vec<Arc<Column>> = schema_of(&ctx.arena, p).columns.clone();
+        let p_cols: Vec<Arc<Column>> = schema_of(&ctx.arena, p).columns.to_vec();
         let p_names: NameSlice = names_of(&ctx.arena, p).clone();
         for (i, col) in p_cols.iter().enumerate() {
             let new_func = new_agg_func_desc(
@@ -7765,7 +7768,7 @@ impl<'ast> PlanBuilder<'ast> {
         let mut proj =
             LogicalProjection::init(Vec::with_capacity(proj_len), ctx, self.get_select_offset());
         let mut proj_schema = new_schema(Vec::with_capacity(proj_len));
-        let mut proj_names = Vec::with_capacity(proj_len);
+        let mut proj_names = NameSlice::with_capacity(proj_len);
         for col in &p_schema_cols {
             proj.exprs
                 .push(PExpr::Column(Column::clone(col)).into_ref());
@@ -9246,7 +9249,7 @@ impl<'ast> PlanBuilder<'ast> {
                 Arc::make_mut(col).unique_id = ctx.vars.alloc_plan_column_id();
             }
             proj.sp
-                .set_output_names(names_of(&ctx.arena, p)[..old_len].to_vec());
+                .set_output_names(names_of(&ctx.arena, p)[..old_len].into());
             proj.sp.set_schema(Some(schema));
             return Ok(ctx.arena.alloc(Box::new(proj)));
         }
@@ -9458,7 +9461,7 @@ impl<'ast> PlanBuilder<'ast> {
             .map(Arc::clone)
             .collect();
         let mut schema = new_schema(Vec::with_capacity(table_columns.len()));
-        let mut names: NameSlice = Vec::with_capacity(table_columns.len());
+        let mut names: NameSlice = NameSlice::with_capacity(table_columns.len());
         let mut handle_cols: Option<HandleCols> = None;
         for col in &table_columns {
             names.push(Arc::new(FieldName {
@@ -9895,7 +9898,7 @@ impl<'ast> PlanBuilder<'ast> {
         ds.is_for_update_read = self.is_for_update_read;
         let mut handle_cols: Option<HandleCols> = None;
         let mut schema = new_schema(Vec::with_capacity(columns.len()));
-        let mut names: NameSlice = Vec::with_capacity(columns.len());
+        let mut names: NameSlice = NameSlice::with_capacity(columns.len());
         let mut tbl_cols_vec: Vec<Arc<Column>> = Vec::with_capacity(columns.len() + 1);
         ds.tbl_cols_by_id.reserve(columns.len() + 1);
         for (i, col) in columns.iter().enumerate() {
@@ -10016,10 +10019,16 @@ impl<'ast> PlanBuilder<'ast> {
             let schema_cols = &ds.sp.schema_opt().expect("ds schema set above").columns;
             let (cols, lens) = index_info2_full_cols(&ds.columns, schema_cols, primary_idx);
             if cols.iter().any(Option::is_none) {
-                // glue: blocked-by:D09.1 (a clustered primary key over a column that is not public)
-                return Err(blocked(
-                    "D09.1",
-                    "a clustered primary key over a column that is not public",
+                // Go keeps the nil entry that `indexInfo2ColsImpl` (pkg/planner/util/column.go)
+                // puts for a primary key column missing from the public columns. In Go v8.5.8 no
+                // DDL leaves a column of a clustered primary key in a non-public state:
+                // `onModifyColumn` cancels a reorg of a primary key column
+                // (pkg/ddl/modify_column.go:345-347, also checkModifyTypes at 1966-1968) and
+                // `isColumnCanDropWithIndex` rejects dropping it (pkg/ddl/column.go:1186-1196).
+                // A SELECT cannot reach this: an internal invariant error (D09.1 spec section 7).
+                return Err(ErrInternal.gen_with_stack(
+                    "a column of the clustered primary key is not public",
+                    vec![],
                 ));
             }
             ds.common_handle_cols = cols.into_iter().flatten().collect();
@@ -10100,7 +10109,7 @@ impl<'ast> PlanBuilder<'ast> {
         let inner_schema = schema_of(&ctx.arena, inner_plan);
         let outer_len = outer_schema.len();
         let inner_len = inner_schema.len();
-        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len);
+        let mut output_names: NameSlice = NameSlice::with_capacity(outer_len + inner_len);
         output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
         output_names.resize_with(outer_len + inner_len, || EmptyName.clone());
         let mut ap_schema =
@@ -10857,7 +10866,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.attach_on_conds(ctx, &on_condition)?;
         let outer_len = outer_schema.len();
         let inner_len = schema_of(&ctx.arena, inner_plan).len();
-        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len + 1);
+        let mut output_names: NameSlice = NameSlice::with_capacity(outer_len + inner_len + 1);
         output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
         if as_scalar {
             let mut new_schema = outer_schema.clone();
@@ -11234,8 +11243,8 @@ impl<'ast> PlanBuilder<'ast> {
         let column_info = table_info.cols();
         let src_schema = schema_of(&ctx.arena, select_logical_plan);
         let src_names = names_of(&ctx.arena, select_logical_plan);
-        let mut cols: Vec<Arc<Column>> = src_schema.columns.clone();
-        let mut output_names_of_underlying_select: NameSlice = src_names.to_vec();
+        let mut cols: Vec<Arc<Column>> = src_schema.columns.to_vec();
+        let mut output_names_of_underlying_select: NameSlice = src_names.clone();
         let view_cols = table_info.view.as_deref().and_then(|v| v.cols.as_deref());
         // In the old version of VIEW implementation, TableInfo.View.Cols is used to
         // store the origin columns' names of the underlying SelectStmt used when
@@ -11266,7 +11275,7 @@ impl<'ast> PlanBuilder<'ast> {
         let col_count = table_info.columns.as_ref().map_or(0, Vec::len);
         let mut proj_schema = new_schema(Vec::with_capacity(col_count));
         let mut proj_exprs: Vec<ExprRef> = Vec::with_capacity(col_count);
-        let mut proj_names: NameSlice = Vec::with_capacity(col_count);
+        let mut proj_names: NameSlice = NameSlice::with_capacity(col_count);
         for (i, name) in output_names_of_underlying_select.iter().enumerate() {
             let orig_col_name = match view_cols {
                 Some(vc) => vc.get(i).cloned().unwrap_or_else(|| name.col_name.clone()),
@@ -12747,7 +12756,7 @@ mod tests {
             // Check after ColumnPruner + ProjectionEliminator.
             use crate::base::LogicalOptRule;
             let opt = crate::util::optimizetrace::default_logical_optimize_option();
-            let used = ctx.arena.get(root).schema(&ctx.arena).columns.clone();
+            let used = ctx.arena.get(root).schema(&ctx.arena).columns.to_vec();
             let pruned = crate::base::prune_columns(&mut ctx, root, used, &opt).unwrap();
             let (elim, _) = crate::core::rule_eliminate_projection::ProjectionEliminator
                 .optimize(&mut ctx, pruned, &opt)

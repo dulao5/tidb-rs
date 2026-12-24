@@ -31,13 +31,13 @@ const META_PREFIX: &[u8] = b"m";
 
 /// Formats `ast.Ident` as `<schema>.<name>` or `<name>` when `schema` is empty
 /// (`pkg/parser/ast/misc.go:3843-3848`).
-// glue: ast.Ident.String formatting helper
+// glue: delegates to tidb_parser::ast::Ident::string
 fn format_ident(schema: &CIStr, name: &CIStr) -> String {
-    if schema.o.is_empty() {
-        name.o.clone()
-    } else {
-        format!("{}.{}", schema.o, name.o)
+    tidb_parser::ast::Ident {
+        schema: schema.clone(),
+        name: name.clone(),
     }
+    .string()
 }
 
 /// Returns the encoded start/end key bytes for a system range placement bundle

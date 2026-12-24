@@ -26,9 +26,11 @@ use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::types::FieldType;
 use tidb_types::context::Context as TypeContext;
 
-use super::hash_join_v2_core::HashTableContext;
+use super::hash_join_v2_core::{
+    HashTableContext, finalize_current_seg_in, get_current_row_segment_in,
+};
 use super::join_row_table::{
-    FAKE_ADDR_PLACE_HOLDER, MAX_ROW_TABLE_SEGMENT_BYTE_SIZE, MAX_ROW_TABLE_SEGMENT_SIZE,
+    FAKE_ADDR_PLACE_HOLDER, MAX_ROW_TABLE_SEGMENT_BYTE_SIZE, MAX_ROW_TABLE_SEGMENT_SIZE, RowTable,
     RowTableSegment, SIZE_OF_LENGTH_FIELD, SIZE_OF_NEXT_PTR,
 };
 use super::join_table_meta::JoinTableMeta;
@@ -149,6 +151,43 @@ impl RowTableBuilder {
         worker_alloc: &TrackedAlloc,
         killer: &SqlKiller,
     ) -> Result<(), Error> {
+        self.process_one_chunk_in(
+            chk,
+            type_ctx,
+            eval_ctx,
+            eval_state,
+            rpn,
+            enable_vectorized_expression,
+            build_filter,
+            meta,
+            partition_mask_offset,
+            partition_number,
+            &mut ht_ctx.row_tables[worker_id],
+            worker_alloc,
+            killer,
+        )
+    }
+
+    /// Worker-local variant of [`Self::process_one_chunk`] writing directly into `worker_tables`
+    /// so `N` build workers run concurrently with zero cross-worker lock contention (§4.5.2).
+    // glue: concurrent Phase-1 worker entry point delegating to append_to_row_table_in
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_one_chunk_in(
+        &mut self,
+        chk: &mut Chunk,
+        type_ctx: &TypeContext,
+        eval_ctx: &dyn EvalContext,
+        eval_state: &EvalState,
+        rpn: &mut RpnState,
+        enable_vectorized_expression: bool,
+        build_filter: &[ExprRef],
+        meta: &JoinTableMeta,
+        partition_mask_offset: u32,
+        partition_number: usize,
+        worker_tables: &mut [Option<RowTable>],
+        worker_alloc: &TrackedAlloc,
+        killer: &SqlKiller,
+    ) -> Result<(), Error> {
         self.reset_buffer(chk);
         let hint = ((self.used_rows.len() as f64) / (partition_number as f64) * 1.2) as usize;
         self.first_seg_row_size_hint = hint.max(1);
@@ -189,7 +228,9 @@ impl RowTableBuilder {
         self.init_hash_value_and_part_index_for_one_chunk(partition_mask_offset, partition_number);
 
         // 2. Encode rows into partitioned row-table segments
-        self.append_to_row_table(chk, meta, ht_ctx, worker_id, worker_alloc, killer)
+        self.append_to_row_table_in(chk, meta, worker_tables, worker_alloc, killer)?;
+        worker_alloc.flush();
+        worker_alloc.tracker().checkpoint()
     }
 
     /// Resets per-chunk scratch buffers to match `chk`'s logical and physical row counts.
@@ -246,12 +287,24 @@ impl RowTableBuilder {
         ht_ctx: &mut HashTableContext,
         need_used_flag: bool,
     ) {
-        let part_num = ht_ctx.partition_number();
-        for part_id in 0..part_num {
+        let _ = self
+            .append_remaining_row_locations_in(&mut ht_ctx.row_tables[worker_id], need_used_flag);
+    }
+
+    /// Worker-local variant of [`Self::append_remaining_row_locations`] propagating A1 checkpoint
+    /// errors (e.g. 8175 OOM quota) back to the build worker.
+    // glue: concurrent Phase-1 worker finalizer with A1 checkpoint error propagation
+    pub fn append_remaining_row_locations_in(
+        &mut self,
+        worker_tables: &mut [Option<RowTable>],
+        need_used_flag: bool,
+    ) -> Result<(), Error> {
+        for part_id in 0..worker_tables.len() {
             if self.row_number_in_current_row_table_seg[part_id] > 0 {
-                ht_ctx.finalize_current_seg(worker_id, part_id, self, need_used_flag);
+                finalize_current_seg_in(worker_tables, part_id, self, need_used_flag)?;
             }
         }
+        Ok(())
     }
 
     /// Appends serialized key length and/or non-inlined serialized key bytes into `seg.raw_data`.
@@ -300,6 +353,24 @@ impl RowTableBuilder {
         worker_alloc: &TrackedAlloc,
         killer: &SqlKiller,
     ) -> Result<(), Error> {
+        self.append_to_row_table_in(
+            chk,
+            row_table_meta,
+            &mut ht_ctx.row_tables[worker_id],
+            worker_alloc,
+            killer,
+        )
+    }
+
+    // glue: worker-local append loop backing both append_to_row_table and concurrent workers
+    fn append_to_row_table_in(
+        &mut self,
+        chk: &Chunk,
+        row_table_meta: &JoinTableMeta,
+        worker_tables: &mut [Option<RowTable>],
+        worker_alloc: &TrackedAlloc,
+        killer: &SqlKiller,
+    ) -> Result<(), Error> {
         let total_rows = self.used_rows.len();
         let raw_stride = row_table_meta.row_stride();
         let need_used_flag = row_table_meta.need_used_flag;
@@ -325,8 +396,8 @@ impl RowTableBuilder {
             let first_hint = self.first_seg_row_size_hint;
 
             let need_seal = {
-                let seg = ht_ctx.get_current_row_segment(
-                    worker_id,
+                let seg = get_current_row_segment_in(
+                    worker_tables,
                     part_idx,
                     true,
                     first_hint,
@@ -337,11 +408,11 @@ impl RowTableBuilder {
                     || seg.raw_data.len() >= MAX_ROW_TABLE_SEGMENT_BYTE_SIZE
             };
             if need_seal {
-                ht_ctx.finalize_current_seg(worker_id, part_idx, self, need_used_flag);
+                finalize_current_seg_in(worker_tables, part_idx, self, need_used_flag)?;
             }
 
-            let seg = ht_ctx.get_current_row_segment(
-                worker_id,
+            let seg = get_current_row_segment_in(
+                worker_tables,
                 part_idx,
                 true,
                 first_hint,

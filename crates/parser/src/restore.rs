@@ -738,12 +738,12 @@ impl Expr {
                 }
                 out.push_str(") AGAINST (");
                 m.against.restore_ctx(out, raw)?;
-                if m.modifier & MODE_MASK == BOOLEAN_MODE {
+                if is_boolean_mode(m.modifier) {
                     out.push_str(" IN BOOLEAN MODE");
-                    if m.modifier & WITH_QUERY_EXPANSION != 0 {
+                    if with_query_expansion(m.modifier) {
                         return Err("BOOLEAN MODE doesn't support QUERY EXPANSION".into());
                     }
-                } else if m.modifier & WITH_QUERY_EXPANSION != 0 {
+                } else if with_query_expansion(m.modifier) {
                     out.push_str(" WITH QUERY EXPANSION");
                 }
                 out.push(')');
@@ -975,7 +975,6 @@ impl Stmt {
     // go: CommitStmt.Restore L2 (inlined into the statement dispatch)
     // go: RollbackStmt.Restore L2 (inlined into the statement dispatch)
     // go: UseStmt.Restore L2 (inlined into the statement dispatch)
-    // go: SetStmt.Restore L2 (inlined into the statement dispatch)
     pub fn restore(&self, out: &mut String) -> R {
         match self {
             Stmt::Select(s) => s.restore(out),
@@ -1000,16 +999,7 @@ impl Stmt {
                 name(out, &u.db_name);
                 Ok(())
             }
-            Stmt::Set(s) => {
-                out.push_str("SET ");
-                for (i, v) in s.variables.iter().enumerate() {
-                    if i != 0 {
-                        out.push_str(", ");
-                    }
-                    v.restore(out)?;
-                }
-                Ok(())
-            }
+            Stmt::Set(s) => s.restore(out),
             Stmt::SetSessionStates(s) => s.restore(out),
             Stmt::SetResourceGroup(s) => s.restore(out),
             Stmt::DropQueryWatch(s) => s.restore(out),
@@ -1310,8 +1300,32 @@ impl SetResourceGroupStmt {
     }
 }
 
+impl SetStmt {
+    // go: pkg/parser/ast/misc.go SetStmt.Restore L1
+    pub fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET ");
+        for (i, v) in self.variables.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            v.restore(out)?;
+        }
+        Ok(())
+    }
+
+    /// `ast.SetStmt.SecureText` (`pkg/parser/ast/misc.go:1142-1147`): restores the `SET`
+    /// statement with sensitive values (e.g. `tidb_cloud_storage_uri`) redacted via
+    /// [`crate::ast_misc::redact_url`].
+    // go: pkg/parser/ast/misc.go SetStmt.SecureText L1
+    pub fn secure_text(&self) -> String {
+        let mut out = String::new();
+        let _ = self.restore(&mut out);
+        out
+    }
+}
+
 impl DropQueryWatchStmt {
-    // glue: D15.2 Option 1B restore for QUERY WATCH REMOVE <id>
+    // go: pkg/parser/ast/misc.go DropQueryWatchStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
         use std::fmt::Write;
         let _ = write!(out, "QUERY WATCH REMOVE {}", self.int_value);
@@ -4311,5 +4325,71 @@ mod raw_restore_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn d021_set_secure_text_and_match_against_restore() {
+        // 1. SetStmt.SecureText redacts tidb_cloud_storage_uri secrets while preserving non-secret vars.
+        let out = parse(
+            "SET GLOBAL tidb_cloud_storage_uri = 's3://bucket/path?access-key=AKIA&secret-access-key=SECRET&region=us-east-1'",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let ast::Stmt::Set(set_stmt) = &out.stmts[0] else {
+            panic!("expected set");
+        };
+        let sec = set_stmt.secure_text();
+        assert!(
+            sec.contains("s3://bucket/path?") && sec.contains("region=us-east-1"),
+            "unexpected secure_text: {sec}"
+        );
+        assert!(
+            !sec.contains("AKIA") && !sec.contains("SECRET"),
+            "secrets leaked in secure_text: {sec}"
+        );
+
+        let out_plain = parse(
+            "SET @x = 42, @@SESSION.sql_mode = ''",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let ast::Stmt::Set(set_plain) = &out_plain.stmts[0] else {
+            panic!("expected set");
+        };
+        assert_eq!(
+            set_plain.secure_text(),
+            "SET @`x`=42, @@SESSION.`sql_mode`=_UTF8MB4''"
+        );
+
+        // 3. DropQueryWatchStmt.Restore round-trip.
+        let out_qw = parse("QUERY WATCH REMOVE 42", &ParseOptions::default()).unwrap();
+        let mut got_qw = String::new();
+        out_qw.stmts[0].restore(&mut got_qw).unwrap();
+        assert_eq!(got_qw, "QUERY WATCH REMOVE 42");
+
+        // 4. MatchAgainst Restore with fulltext_modifier helpers.
+        for (sql, expected) in [
+            (
+                "SELECT MATCH(a, b) AGAINST('foo' IN BOOLEAN MODE) FROM t",
+                "SELECT MATCH (`a`,`b`) AGAINST (_UTF8MB4'foo' IN BOOLEAN MODE) FROM `t`",
+            ),
+            (
+                "SELECT MATCH(a) AGAINST('bar' WITH QUERY EXPANSION) FROM t",
+                "SELECT MATCH (`a`) AGAINST (_UTF8MB4'bar' WITH QUERY EXPANSION) FROM `t`",
+            ),
+            (
+                "SELECT MATCH(a) AGAINST('baz' IN NATURAL LANGUAGE MODE) FROM t",
+                "SELECT MATCH (`a`) AGAINST (_UTF8MB4'baz') FROM `t`",
+            ),
+        ] {
+            let out = parse(sql, &ParseOptions::default()).unwrap();
+            let mut got = String::new();
+            out.stmts[0].restore(&mut got).unwrap();
+            assert_eq!(got, expected, "sql={sql}");
+            let reparsed = parse(&got, &ParseOptions::default()).unwrap();
+            let mut got2 = String::new();
+            reparsed.stmts[0].restore(&mut got2).unwrap();
+            assert_eq!(got2, expected);
+        }
     }
 }

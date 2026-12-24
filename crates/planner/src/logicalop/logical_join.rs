@@ -273,7 +273,7 @@ impl LogicalJoin {
             right_properties: Vec::new(),
             default_values: Vec::new(),
             full_schema: None,
-            full_names: Vec::new(),
+            full_names: NameSlice::new(),
             prefer_correlate: false,
             equal_cond_out_cnt: 0.0,
             from_decorrelated_apply: false,
