@@ -1,26 +1,16 @@
 #!/usr/bin/env python3
-"""Real tidb-server SQL E2E benchmark driver for #560 (700k tables + concurrent full reload & DDL).
+"""Real tidb-server SQL E2E benchmark driver for #560 (700k tables + cold eviction + reload/DDL).
 
-Subcommands:
-  setup-data   Create template tables (`e2e_tpl`), populated SQL query tables (`e2e_work`),
-               and scratch DDL database (`e2e_ddl`) via the Go DDL helper TiDB node.
-  verify       Sanity-check target tidb-server: schema cache size, seeded DB/table visibility,
-               EXPLAIN plans, exact point-select / range-scan row counts, and startup full-load time.
-  run          Run an untimed warmup, then execute steady_point, steady_range, concurrent_ddl,
-               and concurrent_reload_ddl regimes using isolated OS processes per reader (zero Python
-               GIL contention), recording exact per-query latencies (p50/p95/p99/p99.9/max stall),
-               /proc/<pid>/status RSS/VmHWM, server-log full-load & diff-load counts/durations,
-               and /metrics deltas to JSONL.
+Orchestrates the compiled Go `database/sql` load client (`load-client`) and persistent Go
+metadata reload daemon (`reload-daemon`) pinned to non-target cores, while sampling target
+`/proc/<pid>/status` RSS/VmHWM, `/proc/<pid>/cgroup` + `memory.max`, per-process `/proc/<pid>/stat`
+CPU time, `/metrics` InfoSchema v2 cache counters & server-side query-duration histograms, and
+server-log full-load / diff-load events.
 """
 
 import argparse
-import array
-import gc
 import json
-import math
-import multiprocessing as mp
 import os
-import random
 import re
 import statistics
 import subprocess
@@ -35,7 +25,13 @@ import pymysql
 RE_FULL_LOAD = re.compile(r"full load InfoSchema success")
 RE_DIFF_LOAD = re.compile(r"diff load InfoSchema success")
 RE_ELAPSED = re.compile(r'elapsed time["=:\s]+([0-9.]+)(ns|us|µs|ms|s)')
+RE_NEEDED_VER = re.compile(r'neededSchemaVersion["=:\s]+([0-9]+)')
 RE_METRIC_LINE = re.compile(r'^([a-zA-Z0-9_:]+)(?:\{([^}]*)\})?\s+([+-]?[0-9.eE+-]+)')
+RE_LE_LABEL = re.compile(r'le="([^"]+)"')
+RE_SQL_TYPE_LABEL = re.compile(r'sql_type="([^"]+)"')
+RE_TYPE_LABEL = re.compile(r'type="([^"]+)"')
+
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 
 def connect(host, port, user="root", db=None, timeout=60):
@@ -50,6 +46,42 @@ def connect(host, port, user="root", db=None, timeout=60):
         read_timeout=timeout,
         write_timeout=timeout,
     )
+
+
+def count_cpu_list(cpu_spec):
+    if not cpu_spec:
+        return os.cpu_count() or 1
+    total = 0
+    for part in cpu_spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            total += int(hi) - int(lo) + 1
+        else:
+            total += 1
+    return max(1, total)
+
+
+def read_cgroup_info(pid):
+    if not pid:
+        return None, None
+    try:
+        with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8") as f:
+            first = f.readline().strip()
+        parts = first.split(":", 2)
+        cg_rel = parts[2] if len(parts) == 3 else first
+    except OSError:
+        return None, None
+    mem_max = None
+    cg_path = f"/sys/fs/cgroup{cg_rel}/memory.max"
+    try:
+        with open(cg_path, "r", encoding="utf-8") as f:
+            mem_max = f.read().strip()
+    except OSError:
+        mem_max = "unknown"
+    return cg_rel, mem_max
 
 
 def parse_proc_status_mb(pid):
@@ -69,6 +101,25 @@ def parse_proc_status_mb(pid):
     return rss_mb, hwm_mb
 
 
+def read_proc_cpu_s(pid):
+    """Returns process user+sys CPU seconds from `/proc/<pid>/stat` (fields 14 + 15)."""
+    if not pid or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # After '(comm) ', field 3 is index 0; utime is field 14 (idx 11), stime is field 15 (idx 12).
+        utime = int(fields[11])
+        stime = int(fields[12])
+        return (utime + stime) / float(CLK_TCK)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def scrape_metrics(status_port):
     if not status_port:
         return {}
@@ -78,7 +129,11 @@ def scrape_metrics(status_port):
             text = resp.read().decode("utf-8", errors="replace")
     except Exception:
         return {}
-    out = {}
+    out = {
+        "qdur_buckets": {},  # le_float -> summed count across non-internal sql_types
+        "qdur_count": 0.0,
+        "qdur_sum": 0.0,
+    }
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
@@ -90,6 +145,7 @@ def scrape_metrics(status_port):
             val = float(val_s)
         except ValueError:
             continue
+
         if name == "tidb_domain_load_schema_duration_seconds_count":
             if 'type="load-all"' in labels:
                 out["load_all_count"] = val
@@ -100,11 +156,74 @@ def scrape_metrics(status_port):
                 out["load_all_sum"] = val
             elif 'type="load-diff"' in labels:
                 out["load_diff_sum"] = val
+        elif name in ("tidb_domain_infoschema_v2_cache", "tidb_domain_infocache_counters"):
+            tm = RE_TYPE_LABEL.search(labels)
+            if tm:
+                tval = tm.group(1)
+                if tval in ("hit", "miss", "evict"):
+                    key = f"is_cache_{tval}"
+                    out[key] = out.get(key, 0.0) + val
+        elif name == "tidb_domain_infoschema_v2_cache_size":
+            out["is_cache_size_bytes"] = val
+        elif name == "tidb_domain_infoschema_v2_cache_limit":
+            out["is_cache_limit_bytes"] = val
+        elif name == "tidb_server_handle_query_duration_seconds_bucket":
+            st = RE_SQL_TYPE_LABEL.search(labels)
+            if st and st.group(1) == "internal":
+                continue
+            lm = RE_LE_LABEL.search(labels)
+            if lm:
+                le_s = lm.group(1)
+                le_key = float("inf") if le_s == "+Inf" else float(le_s)
+                out["qdur_buckets"][le_key] = out["qdur_buckets"].get(le_key, 0.0) + val
+        elif name == "tidb_server_handle_query_duration_seconds_count":
+            st = RE_SQL_TYPE_LABEL.search(labels)
+            if st and st.group(1) == "internal":
+                continue
+            out["qdur_count"] += val
+        elif name == "tidb_server_handle_query_duration_seconds_sum":
+            st = RE_SQL_TYPE_LABEL.search(labels)
+            if st and st.group(1) == "internal":
+                continue
+            out["qdur_sum"] += val
         elif name == "go_gc_duration_seconds_count":
             out["go_gc_count"] = val
         elif name == "go_gc_duration_seconds_sum":
             out["go_gc_sum"] = val
     return out
+
+
+def summarize_server_qdur_delta(before, after):
+    b_b = before.get("qdur_buckets") or {}
+    a_b = after.get("qdur_buckets") or {}
+    if not a_b:
+        return None
+    total_cnt = after.get("qdur_count", 0.0) - before.get("qdur_count", 0.0)
+    total_sum = after.get("qdur_sum", 0.0) - before.get("qdur_sum", 0.0)
+    if total_cnt <= 0:
+        return {"count": 0, "avg_ms": None, "p99_ub_ms": None, "max_bucket_ub_ms": None}
+
+    finite_les = sorted(k for k in a_b.keys() if k != float("inf"))
+    p99_target = 0.99 * total_cnt
+    p99_ub_ms = None
+    max_bucket_ub_ms = None
+    prev_cum = 0.0
+    for le in finite_les:
+        cum = max(0.0, a_b.get(le, 0.0) - b_b.get(le, 0.0))
+        if cum > prev_cum:
+            max_bucket_ub_ms = round(le * 1000.0, 4)
+        if p99_ub_ms is None and cum >= p99_target:
+            p99_ub_ms = round(le * 1000.0, 4)
+        prev_cum = cum
+    inf_cum = max(0.0, a_b.get(float("inf"), total_cnt) - b_b.get(float("inf"), 0.0))
+    if inf_cum > prev_cum:
+        max_bucket_ub_ms = None  # overflowed finite buckets (+Inf)
+    return {
+        "count": int(round(total_cnt)),
+        "avg_ms": round((total_sum / total_cnt) * 1000.0, 4),
+        "p99_ub_ms": p99_ub_ms,
+        "max_bucket_ub_ms": max_bucket_ub_ms,
+    }
 
 
 def parse_duration_ms(val_str, unit):
@@ -122,10 +241,17 @@ def parse_duration_ms(val_str, unit):
 
 def scan_server_log(log_path, start_offset):
     if not log_path or not os.path.exists(log_path):
-        return {"full_loads": 0, "diff_loads": 0, "full_load_ms": [], "end_offset": start_offset}
+        return {
+            "full_loads": 0,
+            "diff_loads": 0,
+            "full_load_ms": [],
+            "max_needed_ver": 0,
+            "end_offset": start_offset,
+        }
     full_loads = 0
     diff_loads = 0
     full_load_ms = []
+    max_needed_ver = 0
     with open(log_path, "rb") as f:
         f.seek(start_offset)
         raw = f.read()
@@ -136,36 +262,24 @@ def scan_server_log(log_path, start_offset):
             m = RE_ELAPSED.search(line)
             if m:
                 full_load_ms.append(round(parse_duration_ms(m.group(1), m.group(2)), 2))
+            vm = RE_NEEDED_VER.search(line)
+            if vm:
+                max_needed_ver = max(max_needed_ver, int(vm.group(1)))
         elif RE_DIFF_LOAD.search(line):
             diff_loads += 1
     return {
         "full_loads": full_loads,
         "diff_loads": diff_loads,
         "full_load_ms": full_load_ms,
+        "max_needed_ver": max_needed_ver,
         "end_offset": end_offset,
     }
 
 
-def pct(sorted_vals, q):
-    if not sorted_vals:
-        return None
-    n = len(sorted_vals)
-    idx = min(n - 1, max(0, int(math.ceil(q * n)) - 1))
-    return round(sorted_vals[idx], 4)
-
-
-def summarize_latencies(lat_ms):
-    if not lat_ms:
-        return {"count": 0, "p50_ms": None, "p95_ms": None, "p99_ms": None, "p999_ms": None, "max_ms": None}
-    s = sorted(lat_ms)
-    return {
-        "count": len(s),
-        "p50_ms": pct(s, 0.50),
-        "p95_ms": pct(s, 0.95),
-        "p99_ms": pct(s, 0.99),
-        "p999_ms": pct(s, 0.999),
-        "max_ms": round(s[-1], 4),
-    }
+def taskset_prefix(cpus):
+    if cpus:
+        return ["taskset", "-c", cpus]
+    return []
 
 
 def cmd_setup_data(args):
@@ -258,12 +372,38 @@ def cmd_setup_data(args):
     )
 
 
+def parse_byte_size_str(val) -> int:
+    s = str(val).strip()
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)$", s, re.IGNORECASE)
+    if not m:
+        raise ValueError(f"cannot parse byte size: {val!r}")
+    num = float(m.group(1))
+    unit = m.group(2).upper()
+    mults = {
+        "B": 1,
+        "KB": 1024,
+        "KIB": 1024,
+        "MB": 1024**2,
+        "MIB": 1024**2,
+        "GB": 1024**3,
+        "GIB": 1024**3,
+        "TB": 1024**4,
+        "TIB": 1024**4,
+    }
+    return int(num * mults[unit])
+
+
 def cmd_verify(args):
     conn = connect(args.host, args.port)
     cur = conn.cursor()
 
     cur.execute("SELECT @@global.tidb_schema_cache_size")
-    cache_size = int(cur.fetchone()[0])
+    raw_cache_size = cur.fetchone()[0]
+    cache_size = parse_byte_size_str(raw_cache_size)
 
     cur.execute("SHOW DATABASES LIKE 'e2e_db_%'")
     seeded_dbs = len(cur.fetchall())
@@ -303,6 +443,7 @@ def cmd_verify(args):
         raise RuntimeError("expected 0 rows in empty seeded table e2e_db_000.Tbl_000000")
 
     rss_mb, hwm_mb = parse_proc_status_mb(args.pid)
+    cg_rel, cg_mem_max = read_cgroup_info(args.pid)
     log_info = scan_server_log(args.log_file, 0)
     startup_full_load_ms = log_info["full_load_ms"][0] if log_info["full_load_ms"] else None
     cur.close()
@@ -316,6 +457,12 @@ def cmd_verify(args):
         "seeded_dbs_seen": seeded_dbs,
         "sample_db_tables_seen": sample_db_tables,
         "schema_cache_size": cache_size,
+        "target_cpus": args.target_cpus,
+        "target_cores": count_cpu_list(args.target_cpus),
+        "other_cpus": args.other_cpus,
+        "other_cores": count_cpu_list(args.other_cpus),
+        "cgroup": cg_rel,
+        "cgroup_memory_max": cg_mem_max,
         "point_plan": point_plan,
         "range_plan": range_plan,
         "startup_full_load_ms": startup_full_load_ms,
@@ -328,135 +475,59 @@ def cmd_verify(args):
             f.write(json.dumps(rec) + "\n")
 
 
-def _reader_process(
-    wid,
-    regime,
-    host,
-    port,
-    hot_tables,
-    rows_per_table,
-    range_width,
-    ready_barrier,
-    stop_evt,
-    point_path,
-    range_path,
-    meta_path,
-):
-    """Isolated reader OS process so Python GIL/GC never skews client-side p99/max-stall."""
-    rng = random.Random(100000 + wid * 997 + (sum(ord(c) for c in regime) % 10000))
-    conn = connect(host, port, db="e2e_work")
-    cur = conn.cursor()
-    for t_idx in range(hot_tables):
-        cur.execute(f"SELECT id, k, c, pad FROM e2e_work.t_{t_idx} WHERE id = 1")
-        cur.fetchall()
-
-    p_arr = array.array("d")
-    r_arr = array.array("d")
-    err_cnt = 0
-    first_err = None
-    max_range_lo = max(1, rows_per_table - range_width)
-
-    gc.collect()
-    gc.disable()
-    ready_barrier.wait()
-
-    try:
-        while not stop_evt.is_set():
-            t_idx = rng.randrange(hot_tables)
-            if regime == "steady_point":
-                is_point = True
-            elif regime == "steady_range":
-                is_point = False
-            else:
-                is_point = (rng.randrange(2) == 0)
-
-            t0 = time.perf_counter_ns()
-            try:
-                if is_point:
-                    rid = rng.randint(1, rows_per_table)
-                    cur.execute(f"SELECT id, k, c, pad FROM e2e_work.t_{t_idx} WHERE id = {rid}")
-                    rows = cur.fetchall()
-                    if len(rows) != 1:
-                        raise RuntimeError(f"point returned {len(rows)} rows")
-                    p_arr.append((time.perf_counter_ns() - t0) / 1e6)
-                else:
-                    lo = rng.randint(1, max_range_lo)
-                    hi = lo + range_width - 1
-                    cur.execute(
-                        f"SELECT id, k, c, pad FROM e2e_work.t_{t_idx} "
-                        f"WHERE id BETWEEN {lo} AND {hi} ORDER BY id"
-                    )
-                    rows = cur.fetchall()
-                    if len(rows) != range_width:
-                        raise RuntimeError(f"range returned {len(rows)} rows")
-                    r_arr.append((time.perf_counter_ns() - t0) / 1e6)
-            except Exception as e:
-                err_cnt += 1
-                if first_err is None:
-                    first_err = str(e)
-                try:
-                    conn.ping(reconnect=True)
-                    cur = conn.cursor()
-                except Exception:
-                    pass
-    finally:
-        gc.enable()
-        try:
-            cur.close()
-            conn.close()
-        except Exception:
-            pass
-
-    with open(point_path, "wb") as f:
-        p_arr.tofile(f)
-    with open(range_path, "wb") as f:
-        r_arr.tofile(f)
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump({"errors": err_cnt, "first_err": first_err}, f)
-
-
-def run_warmup(args):
-    if args.warmup_s <= 0:
-        return
-    ctx = mp.get_context("fork")
-    stop_evt = ctx.Event()
-    ready_barrier = ctx.Barrier(args.readers + 1)
-    with tempfile.TemporaryDirectory(prefix="e2e-warm-") as tmpdir:
-        procs = []
-        for wid in range(args.readers):
-            p = ctx.Process(
-                target=_reader_process,
-                args=(
-                    wid,
-                    "warmup",
-                    args.host,
-                    args.port,
-                    args.hot_tables,
-                    args.rows_per_table,
-                    args.range_width,
-                    ready_barrier,
-                    stop_evt,
-                    os.path.join(tmpdir, f"p_{wid}.bin"),
-                    os.path.join(tmpdir, f"r_{wid}.bin"),
-                    os.path.join(tmpdir, f"m_{wid}.json"),
-                ),
-            )
-            p.start()
-            procs.append(p)
-        ready_barrier.wait()
-        time.sleep(args.warmup_s)
-        stop_evt.set()
-        for p in procs:
-            p.join(timeout=30)
-
-
-def run_regime(args, regime):
-    ctx = mp.get_context("fork")
-    stop_evt = ctx.Event()
+def run_single_regime(args, regime):
     bg_stop = threading.Event()
-    ready_barrier = ctx.Barrier(args.readers + 1)
-
+    stats_lock = threading.Lock()
     ddl_stats = {"ops": 0, "errors": 0, "last_err": None}
+    reload_stats = {
+        "triggers": 0,
+        "completed": 0,
+        "timeouts": 0,
+        "errors": 0,
+        "last_err": None,
+        "trigger_ms": [],
+        "trigger_rel_s": [],
+        "apply_wait_ms": [],
+    }
+
+    # Start persistent reload-daemon on non-target CPUs BEFORE the timed window.
+    daemon_proc = None
+    daemon_pid = 0
+    if regime == "concurrent_reload_ddl":
+        denv = os.environ.copy()
+        denv["IS_E2E_CMD"] = "reload-daemon"
+        denv["IS_E2E_PD"] = args.pd
+        cmd = taskset_prefix(args.other_cpus) + [
+            args.meta_helper,
+            "-test.run",
+            "^TestInfoSchema700kE2EMetaHelper$",
+            "-test.timeout",
+            "60m",
+        ]
+        daemon_proc = subprocess.Popen(
+            cmd,
+            env=denv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        # Wait for ready banner
+        while True:
+            line = daemon_proc.stdout.readline()
+            if not line:
+                err_out = daemon_proc.stderr.read() if daemon_proc.stderr else ""
+                raise RuntimeError(f"reload-daemon exited early: {err_out[-400:]}")
+            if line.startswith("E2E_DAEMON_JSON "):
+                info = json.loads(line[len("E2E_DAEMON_JSON ") :])
+                if info.get("ready"):
+                    daemon_pid = int(info.get("pid") or daemon_proc.pid)
+                    break
+
+    log_offset_start = (
+        os.path.getsize(args.log_file) if (args.log_file and os.path.exists(args.log_file)) else 0
+    )
 
     def ddl_worker():
         conn = connect(args.host, args.ddl_port, db="e2e_ddl")
@@ -471,20 +542,24 @@ def run_regime(args, regime):
                 cur.execute(
                     f"CREATE TABLE `{tname}` (id BIGINT PRIMARY KEY, v INT, pad VARCHAR(32))"
                 )
-                ddl_stats["ops"] += 1
+                with stats_lock:
+                    ddl_stats["ops"] += 1
                 if bg_stop.wait(interval_s):
                     break
                 cur.execute(f"ALTER TABLE `{tname}` ADD COLUMN extra BIGINT DEFAULT 0")
-                ddl_stats["ops"] += 1
+                with stats_lock:
+                    ddl_stats["ops"] += 1
                 if bg_stop.wait(interval_s):
                     break
                 cur.execute(f"DROP TABLE `{tname}`")
-                ddl_stats["ops"] += 1
+                with stats_lock:
+                    ddl_stats["ops"] += 1
                 if bg_stop.wait(interval_s):
                     break
             except Exception as e:
-                ddl_stats["errors"] += 1
-                ddl_stats["last_err"] = str(e)
+                with stats_lock:
+                    ddl_stats["errors"] += 1
+                    ddl_stats["last_err"] = str(e)
                 try:
                     conn.ping(reconnect=True)
                     cur = conn.cursor()
@@ -497,34 +572,71 @@ def run_regime(args, regime):
         except Exception:
             pass
 
-    reload_stats = {"triggers": 0, "errors": 0, "last_err": None, "trigger_ms": []}
+    load_t0_ns_holder = [None]
 
     def reload_worker():
         first_delay = min(1.0, args.reload_interval_s * 0.25)
         if bg_stop.wait(first_delay):
             return
+        cur_log_off = log_offset_start
         while not bg_stop.is_set():
-            env = os.environ.copy()
-            env["IS_E2E_CMD"] = "trigger-reload"
-            env["IS_E2E_PD"] = args.pd
-            t0 = time.perf_counter()
+            # Record exact trigger wall timestamp relative to load-client t0.
+            now_ns = time.time_ns()
+            t0_ns = load_t0_ns_holder[0]
+            rel_s = round((now_ns - t0_ns) / 1e9, 3) if t0_ns else None
+            t_trig = time.perf_counter()
             try:
-                proc = subprocess.run(
-                    [args.meta_helper, "-test.run", "^TestInfoSchema700kE2EMetaHelper$", "-test.v"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-                if proc.returncode != 0:
-                    reload_stats["errors"] += 1
-                    reload_stats["last_err"] = (proc.stderr or proc.stdout)[-300:]
+                daemon_proc.stdin.write("TRIGGER\n")
+                daemon_proc.stdin.flush()
+                resp = None
+                while True:
+                    line = daemon_proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("reload-daemon EOF")
+                    if line.startswith("E2E_DAEMON_JSON "):
+                        resp = json.loads(line[len("E2E_DAEMON_JSON ") :])
+                        break
+                if not resp or not resp.get("ok"):
+                    with stats_lock:
+                        reload_stats["errors"] += 1
+                        reload_stats["last_err"] = (resp or {}).get("error", "unknown")
                 else:
-                    reload_stats["triggers"] += 1
-                    reload_stats["trigger_ms"].append(round((time.perf_counter() - t0) * 1000.0, 2))
+                    trig_ver = int(resp["schema_ver"])
+                    trig_ms = round((time.perf_counter() - t_trig) * 1000.0, 2)
+                    with stats_lock:
+                        reload_stats["triggers"] += 1
+                        reload_stats["trigger_ms"].append(trig_ms)
+                        if rel_s is not None:
+                            reload_stats["trigger_rel_s"].append(rel_s)
+
+                    # Wait for the target tidb-server to apply neededSchemaVersion >= trig_ver
+                    # before starting the interval countdown for the next trigger, so both engines
+                    # execute the same number of full reloads instead of coalescing diffs.
+                    t_wait = time.perf_counter()
+                    applied = False
+                    deadline = t_wait + max(30.0, args.reload_interval_s * 4.0)
+                    while time.perf_counter() < deadline:
+                        scan = scan_server_log(args.log_file, cur_log_off)
+                        if scan["full_loads"] > 0 and scan["max_needed_ver"] >= trig_ver:
+                            cur_log_off = scan["end_offset"]
+                            applied = True
+                            break
+                        if bg_stop.is_set():
+                            # Keep waiting briefly (up to 15s) even after stop so in-flight reload settles cleanly
+                            if time.perf_counter() - t_wait > 15.0:
+                                break
+                        time.sleep(0.05)
+                    wait_ms = round((time.perf_counter() - t_wait) * 1000.0, 2)
+                    with stats_lock:
+                        if applied:
+                            reload_stats["completed"] += 1
+                            reload_stats["apply_wait_ms"].append(wait_ms)
+                        else:
+                            reload_stats["timeouts"] += 1
             except Exception as e:
-                reload_stats["errors"] += 1
-                reload_stats["last_err"] = str(e)
+                with stats_lock:
+                    reload_stats["errors"] += 1
+                    reload_stats["last_err"] = str(e)
             if bg_stop.wait(args.reload_interval_s):
                 break
 
@@ -540,107 +652,205 @@ def run_regime(args, regime):
                 hwm_samples.append(h)
             bg_stop.wait(0.25)
 
-    with tempfile.TemporaryDirectory(prefix=f"e2e-{regime}-") as tmpdir:
-        procs = []
-        p_paths = []
-        r_paths = []
-        m_paths = []
-        for wid in range(args.readers):
-            pp = os.path.join(tmpdir, f"p_{wid}.bin")
-            rp = os.path.join(tmpdir, f"r_{wid}.bin")
-            mp_file = os.path.join(tmpdir, f"m_{wid}.json")
-            p_paths.append(pp)
-            r_paths.append(rp)
-            m_paths.append(mp_file)
-            p = ctx.Process(
-                target=_reader_process,
-                args=(
-                    wid,
-                    regime,
-                    args.host,
-                    args.port,
-                    args.hot_tables,
-                    args.rows_per_table,
-                    args.range_width,
-                    ready_barrier,
-                    stop_evt,
-                    pp,
-                    rp,
-                    mp_file,
-                ),
+    tracked_pids = {
+        "target": args.pid,
+        "tikv": args.tikv_pid,
+        "pd": args.pd_pid,
+        "ddl_helper": args.ddl_pid,
+        "reload_daemon": daemon_pid,
+    }
+
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"e2e-{regime}-") as tmpdir:
+            res_file = os.path.join(tmpdir, "load_result.json")
+            ready_file = os.path.join(tmpdir, "ready.txt")
+            go_file = os.path.join(tmpdir, "go.txt")
+            sig_file = os.path.join(tmpdir, "start_ns.txt")
+
+            lenv = os.environ.copy()
+            lenv["IS_E2E_CMD"] = "load-client"
+            lenv["IS_E2E_HOST"] = args.host
+            lenv["IS_E2E_PORT"] = str(args.port)
+            lenv["IS_E2E_REGIME"] = regime
+            lenv["IS_E2E_READERS"] = str(args.readers)
+            lenv["IS_E2E_DURATION_S"] = str(args.duration_s)
+            lenv["IS_E2E_WARMUP_S"] = str(args.warmup_s)
+            lenv["IS_E2E_TABLES"] = str(args.tables)
+            lenv["IS_E2E_DBS"] = str(args.dbs)
+            lenv["IS_E2E_HOT_TABLES"] = str(args.hot_tables)
+            lenv["IS_E2E_ROWS_PER_TABLE"] = str(args.rows_per_table)
+            lenv["IS_E2E_RANGE_WIDTH"] = str(args.range_width)
+            lenv["IS_E2E_COLD_WARMUP_TABLES"] = str(args.cold_warmup_tables)
+            lenv["IS_E2E_ZIPF_S"] = str(args.zipf_s)
+            lenv["IS_E2E_RESULT_FILE"] = res_file
+            lenv["IS_E2E_READY_SIGNAL_FILE"] = ready_file
+            lenv["IS_E2E_GO_SIGNAL_FILE"] = go_file
+            lenv["IS_E2E_START_SIGNAL_FILE"] = sig_file
+
+            load_cmd = taskset_prefix(args.other_cpus) + [
+                args.meta_helper,
+                "-test.run",
+                "^TestInfoSchema700kE2EMetaHelper$",
+                "-test.timeout",
+                "60m",
+            ]
+            load_proc = subprocess.Popen(
+                load_cmd,
+                env=lenv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
             )
-            p.start()
-            procs.append(p)
 
-        ready_barrier.wait()
+            # Wait until Go load-client finishes warmup and pauses at the pre-measurement barrier.
+            sig_deadline = time.time() + max(60.0, args.warmup_s + 120.0)
+            while not os.path.exists(ready_file):
+                if load_proc.poll() is not None:
+                    so, se = load_proc.communicate()
+                    raise RuntimeError(
+                        f"load-client failed before measurement barrier (rc={load_proc.returncode}): {(se or so)[-600:]}"
+                    )
+                if time.time() > sig_deadline:
+                    load_proc.kill()
+                    raise RuntimeError("timed out waiting for load-client ready barrier")
+                time.sleep(0.01)
 
-        log_offset_start = (
-            os.path.getsize(args.log_file) if (args.log_file and os.path.exists(args.log_file)) else 0
-        )
-        metrics_before = scrape_metrics(args.status_port)
-        rss_start, _ = parse_proc_status_mb(args.pid)
-        t_start = time.perf_counter()
+            # Snapshot metrics, log offset, RSS, and per-process CPU strictly BEFORE first measured query.
+            log_offset_start = (
+                os.path.getsize(args.log_file)
+                if (args.log_file and os.path.exists(args.log_file))
+                else 0
+            )
+            metrics_before = scrape_metrics(args.status_port)
+            rss_start, _ = parse_proc_status_mb(args.pid)
+            cpu_before = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
 
-        bg_threads = [threading.Thread(target=mem_sampler, daemon=True)]
-        if regime in ("concurrent_ddl", "concurrent_reload_ddl"):
-            bg_threads.append(threading.Thread(target=ddl_worker, daemon=True))
-        if regime == "concurrent_reload_ddl":
-            bg_threads.append(threading.Thread(target=reload_worker, daemon=True))
-        for th in bg_threads:
-            th.start()
+            # Release load-client into measurement phase and wait for its exact t0 timestamp.
+            with open(go_file, "w", encoding="utf-8") as f:
+                f.write("go\n")
+            while not os.path.exists(sig_file):
+                if load_proc.poll() is not None:
+                    so, se = load_proc.communicate()
+                    raise RuntimeError(
+                        f"load-client exited right after go barrier (rc={load_proc.returncode}): {(se or so)[-600:]}"
+                    )
+                if time.time() > sig_deadline:
+                    load_proc.kill()
+                    raise RuntimeError("timed out waiting for load-client start signal")
+                time.sleep(0.005)
 
-        time.sleep(args.duration_s)
-        stop_evt.set()
-        bg_stop.set()
+            with open(sig_file, "r", encoding="utf-8") as f:
+                load_t0_ns_holder[0] = int(f.read().strip())
 
-        for p in procs:
-            p.join(timeout=30)
-        t_elapsed = time.perf_counter() - t_start
-        for th in bg_threads:
-            th.join(timeout=30)
+            bg_threads = [threading.Thread(target=mem_sampler, daemon=True)]
+            if regime in ("concurrent_ddl", "concurrent_reload_ddl"):
+                bg_threads.append(threading.Thread(target=ddl_worker, daemon=True))
+            if regime == "concurrent_reload_ddl":
+                bg_threads.append(threading.Thread(target=reload_worker, daemon=True))
+            for th in bg_threads:
+                th.start()
 
-        rss_end, hwm_end = parse_proc_status_mb(args.pid)
-        if rss_end is not None:
-            rss_samples.append(rss_end)
-        if hwm_end is not None:
-            hwm_samples.append(hwm_end)
+            so, se = load_proc.communicate()
+            bg_stop.set()
+            for th in bg_threads:
+                th.join(timeout=30)
 
-        time.sleep(0.2)
-        log_delta = scan_server_log(args.log_file, log_offset_start)
-        metrics_after = scrape_metrics(args.status_port)
+            if load_proc.returncode != 0 or not os.path.exists(res_file):
+                raise RuntimeError(
+                    f"load-client failed (rc={load_proc.returncode}): {(se or so)[-600:]}"
+                )
 
-        all_point = array.array("d")
-        all_range = array.array("d")
-        total_errors = 0
-        sample_error = None
-        for pp, rp, mp_file in zip(p_paths, r_paths, m_paths):
-            if os.path.exists(pp):
-                with open(pp, "rb") as f:
-                    raw = f.read()
-                tmp = array.array("d")
-                tmp.frombytes(raw)
-                all_point.extend(tmp)
-            if os.path.exists(rp):
-                with open(rp, "rb") as f:
-                    raw = f.read()
-                tmp = array.array("d")
-                tmp.frombytes(raw)
-                all_range.extend(tmp)
-            if os.path.exists(mp_file):
-                with open(mp_file, "r", encoding="utf-8") as f:
-                    meta = json.load(f)
-                total_errors += meta["errors"]
-                if sample_error is None and meta["first_err"]:
-                    sample_error = meta["first_err"]
+            cpu_after = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
+            rss_end, hwm_end = parse_proc_status_mb(args.pid)
+            if rss_end is not None:
+                rss_samples.append(rss_end)
+            if hwm_end is not None:
+                hwm_samples.append(hwm_end)
 
-    all_comb = array.array("d", all_point)
-    all_comb.extend(all_range)
-    total_queries = len(all_comb)
+            # Give an in-flight full reload log line a moment to flush if still completing.
+            time.sleep(0.3)
+            log_delta = scan_server_log(args.log_file, log_offset_start)
+            metrics_after = scrape_metrics(args.status_port)
+
+            with open(res_file, "r", encoding="utf-8") as f:
+                load_res = json.load(f)
+    finally:
+        if daemon_proc is not None:
+            try:
+                daemon_proc.stdin.write("QUIT\n")
+                daemon_proc.stdin.flush()
+                daemon_proc.wait(timeout=5)
+            except Exception:
+                daemon_proc.kill()
 
     def mdelta(k):
         if k in metrics_before and k in metrics_after:
             return round(metrics_after[k] - metrics_before[k], 6)
         return None
+
+    t_elapsed = float(load_res.get("duration_s") or args.duration_s)
+    target_cores = count_cpu_list(args.target_cpus)
+    other_cores = count_cpu_list(args.other_cpus)
+
+    proc_cpu = {}
+    for k in ("target", "tikv", "pd", "ddl_helper", "reload_daemon"):
+        b, a = cpu_before.get(k), cpu_after.get(k)
+        if b is not None and a is not None and t_elapsed > 0:
+            ds = max(0.0, a - b)
+            cores = target_cores if k == "target" else other_cores
+            proc_cpu[k] = {
+                "cpu_s": round(ds, 3),
+                "pct_of_assigned_cores": round(100.0 * ds / (t_elapsed * cores), 1),
+            }
+        else:
+            proc_cpu[k] = None
+    client_cpu_s = float(load_res.get("client_cpu_s") or 0.0)
+    proc_cpu["load_client"] = {
+        "cpu_s": round(client_cpu_s, 3),
+        "pct_of_assigned_cores": round(100.0 * client_cpu_s / (t_elapsed * other_cores), 1)
+        if t_elapsed > 0
+        else 0.0,
+    }
+
+    # Build 100ms throughput windows [-1.0s .. +3.0s] around each reload trigger.
+    timeline = load_res.get("timeline_100ms") or []
+    reload_windows = []
+    if regime == "concurrent_reload_ddl":
+        for rel_s in reload_stats["trigger_rel_s"]:
+            center = int(round(rel_s * 10.0))
+            lo = max(0, center - 10)
+            hi = min(len(timeline), center + 31)
+            reload_windows.append(
+                {
+                    "trigger_s": rel_s,
+                    "start_s": round(lo / 10.0, 1),
+                    "counts_100ms": timeline[lo:hi],
+                }
+            )
+
+    cache_size_start_mb = (
+        round(metrics_before["is_cache_size_bytes"] / (1024 * 1024), 2)
+        if "is_cache_size_bytes" in metrics_before
+        else None
+    )
+    cache_size_end_mb = (
+        round(metrics_after["is_cache_size_bytes"] / (1024 * 1024), 2)
+        if "is_cache_size_bytes" in metrics_after
+        else None
+    )
+    cache_limit_mb = (
+        round(metrics_after["is_cache_limit_bytes"] / (1024 * 1024), 2)
+        if "is_cache_limit_bytes" in metrics_after
+        else None
+    )
+    # Approximate working set size of N seeded tables (~4.8 KiB/table observed in Go v8.5.8 SIEVE cache).
+    est_working_set_mb = round((args.tables * 4.8) / 1024.0, 2)
+
+    reload_parity_ok = None
+    if regime == "concurrent_reload_ddl":
+        reload_parity_ok = reload_stats["triggers"] == log_delta["full_loads"]
+
+    cg_rel, cg_mem_max = read_cgroup_info(args.pid)
 
     rec = {
         "kind": "regime",
@@ -650,19 +860,41 @@ def run_regime(args, regime):
         "tables": args.tables,
         "dbs": args.dbs,
         "cache_mb": args.cache_mb,
+        "est_working_set_mb": est_working_set_mb,
         "readers": args.readers,
+        "target_cpus": args.target_cpus,
+        "target_cores": target_cores,
+        "other_cpus": args.other_cpus,
+        "other_cores": other_cores,
+        "cgroup": cg_rel,
+        "cgroup_memory_max": cg_mem_max,
+        "restarted_before_regime": bool(args.restarted_before_regime),
+        "cold_warmup_tables": args.cold_warmup_tables,
+        "coordinated_omission_corrected": False,
         "duration_s": round(t_elapsed, 3),
-        "total_queries": total_queries,
-        "total_qps": round(total_queries / t_elapsed, 2) if t_elapsed > 0 else 0.0,
-        "total_errors": total_errors,
-        "sample_error": sample_error,
-        "point": summarize_latencies(all_point),
-        "range": summarize_latencies(all_range),
-        "combined": summarize_latencies(all_comb),
+        "total_queries": load_res["total_queries"],
+        "total_qps": load_res["total_qps"],
+        "total_errors": load_res["total_errors"],
+        "sample_error": load_res["sample_error"] or None,
+        "global_max_stall_ms": load_res["global_max_stall_ms"],
+        "global_max_stall_at_s": load_res["global_max_stall_at_s"],
+        "do1": load_res["do1"],
+        "cold": load_res["cold"],
+        "point": load_res["point"],
+        "range": load_res["range"],
+        "combined": load_res["combined"],
+        "server_qdur": summarize_server_qdur_delta(metrics_before, metrics_after),
         "rss_start_mb": round(rss_start, 2) if rss_start is not None else None,
         "rss_median_mb": round(statistics.median(rss_samples), 2) if rss_samples else None,
         "rss_peak_mb": round(max(rss_samples), 2) if rss_samples else None,
         "vmhwm_mb": round(max(hwm_samples), 2) if hwm_samples else None,
+        "cache_hits": mdelta("is_cache_hit"),
+        "cache_misses": mdelta("is_cache_miss"),
+        "cache_evicts": mdelta("is_cache_evict"),
+        "cache_size_start_mb": cache_size_start_mb,
+        "cache_size_end_mb": cache_size_end_mb,
+        "cache_limit_mb": cache_limit_mb,
+        "proc_cpu": proc_cpu,
         "log_full_loads": log_delta["full_loads"],
         "log_diff_loads": log_delta["diff_loads"],
         "log_full_load_ms": log_delta["full_load_ms"],
@@ -672,6 +904,8 @@ def run_regime(args, regime):
         "go_gc_sum_s": mdelta("go_gc_sum"),
         "ddl": ddl_stats if regime in ("concurrent_ddl", "concurrent_reload_ddl") else None,
         "reload": reload_stats if regime == "concurrent_reload_ddl" else None,
+        "reload_parity_ok": reload_parity_ok,
+        "reload_windows_100ms": reload_windows if regime == "concurrent_reload_ddl" else None,
     }
     print(json.dumps(rec), flush=True)
     if args.out:
@@ -680,11 +914,47 @@ def run_regime(args, regime):
     return rec
 
 
+def cmd_run_regime(args):
+    run_single_regime(args, args.regime)
+
+
 def cmd_run(args):
-    run_warmup(args)
     regimes = [r.strip() for r in args.regimes.split(",") if r.strip()]
     for regime in regimes:
-        run_regime(args, regime)
+        run_single_regime(args, regime)
+
+
+def add_run_common_args(p):
+    p.add_argument("--engine", required=True)
+    p.add_argument("--round", type=int, default=1)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--status-port", type=int, default=0)
+    p.add_argument("--ddl-port", type=int, required=True)
+    p.add_argument("--pd", required=True)
+    p.add_argument("--meta-helper", required=True)
+    p.add_argument("--pid", type=int, default=0)
+    p.add_argument("--tikv-pid", type=int, default=0)
+    p.add_argument("--pd-pid", type=int, default=0)
+    p.add_argument("--ddl-pid", type=int, default=0)
+    p.add_argument("--target-cpus", default="")
+    p.add_argument("--other-cpus", default="")
+    p.add_argument("--log-file", default="")
+    p.add_argument("--tables", type=int, required=True)
+    p.add_argument("--dbs", type=int, required=True)
+    p.add_argument("--cache-mb", type=int, default=512)
+    p.add_argument("--hot-tables", type=int, default=16)
+    p.add_argument("--rows-per-table", type=int, default=2000)
+    p.add_argument("--range-width", type=int, default=50)
+    p.add_argument("--readers", type=int, default=8)
+    p.add_argument("--warmup-s", type=float, default=3.0)
+    p.add_argument("--duration-s", type=int, default=60)
+    p.add_argument("--ddl-interval-ms", type=int, default=500)
+    p.add_argument("--reload-interval-s", type=float, default=15.0)
+    p.add_argument("--cold-warmup-tables", type=int, default=0)
+    p.add_argument("--zipf-s", type=float, default=1.05)
+    p.add_argument("--restarted-before-regime", action="store_true")
+    p.add_argument("--out", default="")
 
 
 def main():
@@ -704,6 +974,8 @@ def main():
     p_ver.add_argument("--host", default="127.0.0.1")
     p_ver.add_argument("--port", type=int, required=True)
     p_ver.add_argument("--pid", type=int, default=0)
+    p_ver.add_argument("--target-cpus", default="")
+    p_ver.add_argument("--other-cpus", default="")
     p_ver.add_argument("--log-file", default="")
     p_ver.add_argument("--tables", type=int, required=True)
     p_ver.add_argument("--dbs", type=int, required=True)
@@ -711,32 +983,15 @@ def main():
     p_ver.add_argument("--out", default="")
 
     p_run = sub.add_parser("run")
-    p_run.add_argument("--engine", required=True)
-    p_run.add_argument("--round", type=int, default=1)
-    p_run.add_argument("--host", default="127.0.0.1")
-    p_run.add_argument("--port", type=int, required=True)
-    p_run.add_argument("--status-port", type=int, default=0)
-    p_run.add_argument("--ddl-port", type=int, required=True)
-    p_run.add_argument("--pd", required=True)
-    p_run.add_argument("--meta-helper", required=True)
-    p_run.add_argument("--pid", type=int, default=0)
-    p_run.add_argument("--log-file", default="")
-    p_run.add_argument("--tables", type=int, required=True)
-    p_run.add_argument("--dbs", type=int, required=True)
-    p_run.add_argument("--cache-mb", type=int, default=512)
-    p_run.add_argument("--hot-tables", type=int, default=16)
-    p_run.add_argument("--rows-per-table", type=int, default=2000)
-    p_run.add_argument("--range-width", type=int, default=50)
-    p_run.add_argument("--readers", type=int, default=8)
-    p_run.add_argument("--warmup-s", type=float, default=5.0)
-    p_run.add_argument("--duration-s", type=int, default=60)
-    p_run.add_argument("--ddl-interval-ms", type=int, default=500)
-    p_run.add_argument("--reload-interval-s", type=float, default=15.0)
+    add_run_common_args(p_run)
     p_run.add_argument(
         "--regimes",
-        default="steady_point,steady_range,concurrent_ddl,concurrent_reload_ddl",
+        default="baseline_do1,cold_uniform,cold_zipf,steady_point,steady_range,concurrent_ddl,concurrent_reload_ddl",
     )
-    p_run.add_argument("--out", default="")
+
+    p_one = sub.add_parser("run-regime")
+    add_run_common_args(p_one)
+    p_one.add_argument("--regime", required=True)
 
     args = p.parse_args()
     if args.cmd == "setup-data":
@@ -745,6 +1000,8 @@ def main():
         cmd_verify(args)
     elif args.cmd == "run":
         cmd_run(args)
+    elif args.cmd == "run-regime":
+        cmd_run_regime(args)
 
 
 if __name__ == "__main__":

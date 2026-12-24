@@ -8,7 +8,7 @@ Reproducible side-by-side benchmark comparing Go TiDB `v8.5.8` and `tidb-rs` Inf
 - **Go counterpart**: `tools/bench/infoschema-700k/go/infoschema_700k_bench_test.go`, compiled into `pkg/infoschema` of the pinned Go TiDB `v8.5.8` reference tree via `go test -c -overlay` (never modifies the reference tree), reporting `/proc/self/status` `VmRSS`/`VmHWM`, `runtime.MemStats` (`HeapAlloc`, `HeapInuse`, `HeapSys`, `NumGC`, `PauseTotalNs`, `PauseP99Ns`, `PauseMaxNs`), and `syscall.Getrusage` CPU ms.
 - **Identical zero-RAM-overhead synthetic store**: Both engines read from an in-memory template-backed `kv.Storage` / `kv.Snapshot` (100 DBs, 10 columns + 2 indexes per table, 10% mixed-case `o != l` names, 1% must-load partitioned tables) so measured RSS / heap reflects pure InfoSchema + meta decode overhead rather than synthetic KV map storage.
 
-## Quick Start
+## Quick Start (In-Process Microbenchmark)
 
 ```bash
 # Fast 1,000-table smoke test (both Rust and Go v8.5.8):
@@ -29,15 +29,31 @@ TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/run.sh \
 
 ## Real `tidb-server` SQL E2E Harness (`e2e_run.sh`)
 
-End-to-end SQL benchmark comparing unmodified Go TiDB `v8.5.8` and `tidb-rs` (`--new-stack=strict --schema-sync=true`) against a shared real 1-PD + 1-TiKV cluster loaded with 700k metadata tables plus populated SQL query tables, measuring point-select and range-scan QPS / p50 / p95 / p99 / p99.9 / max stall under:
+End-to-end SQL benchmark comparing unmodified Go TiDB `v8.5.8` and `tidb-rs` (`--new-stack=strict --schema-sync=true`) against a shared real 1-PD + 1-TiKV cluster loaded with `N` (default 700k) metadata tables plus populated hot SQL tables.
 
-1. `steady_point` — point select (`WHERE id = ?`)
-2. `steady_range` — primary-key range scan (`WHERE id BETWEEN ? AND ? ORDER BY id`)
-3. `concurrent_ddl` — 50/50 point + range concurrent with real SQL DDLs (`CREATE` / `ALTER` / `DROP TABLE`) via a separate Go DDL helper node
-4. `concurrent_reload_ddl` — 50/50 point + range concurrent with periodic full InfoSchema reloads (`SchemaDiff{RegenerateSchemaMap: true}` + monotonic etcd CAS on `/tidb/ddl/global_schema_version`) and real SQL DDLs
+### Design & Controls
+
+- **Native Go load client & persistent reload daemon**: SQL load generation (`load-client`) and full-reload triggering (`reload-daemon`) are compiled into a single Go binary (`go/e2e_meta_helper_test.go`) using `database/sql` + `go-sql-driver/mysql`, avoiding Python/pymysql client CPU overhead and per-reload process spawns.
+- **CPU pinning & per-process CPU accounting**: The target `tidb-server` is pinned to a dedicated core set (`--target-cpus`, auto-split from `nproc`) via `taskset -c`, while PD, TiKV, the Go DDL helper, the persistent `reload-daemon`, and the Go `load-client` share the disjoint `--other-cpus` set. User+sys CPU time from `/proc/<pid>/stat` (and `syscall.Getrusage` for `load-client`) is reported per process for every regime, together with `/proc/<pid>/cgroup` and `memory.max`.
+- **Clean state between regimes**: By default (`--restart-between-regimes`), the target `tidb-server` is restarted before each regime so RSS and SIEVE cache contents do not carry over across regimes (override with `--no-restart-between-regimes`).
+- **Synchronized full-reload parity**: In `concurrent_reload_ddl`, `reload_worker` triggers a `SchemaDiff{RegenerateSchemaMap: true}` + monotonic etcd CAS through the persistent `reload-daemon` and waits for the target server's log to apply `neededSchemaVersion >= triggered_ver` before scheduling the next trigger, preventing slower reloads from coalescing multiple diffs. The summary flags any mismatch between `triggers` and `log_full_loads`.
+- **Closed-loop & cold-start disclosure**: `load-client` runs fixed-concurrency closed-loop workers (`coordinated_omission_corrected = false`). Per-request percentiles are not corrected for coordinated omission; to expose full-cluster freezes, every regime records per-request start/end timestamps and reports the **global max no-completion stall window** across all workers plus a **100 ms throughput timeline** (`[-1s..+3s]`) around each reload trigger, alongside `/metrics` server-side `tidb_server_handle_query_duration_seconds` histogram deltas. Cold regimes (`cold_uniform`, `cold_zipf`) start from cold by default (`--cold-warmup-tables 0`, configurable).
+
+### Regimes
+
+1. `baseline_do1` — trivial `DO 1` through the same Go client (client + protocol floor per engine).
+2. `cold_uniform` — point selects (`SELECT id FROM e2e_db_XXX.tbl_YYYYYY WHERE id = 1`, asserting 0 rows) spread uniformly across all `N` seeded tables; when the seeded working set (`~N * 4.8 KiB` in Go v8.5.8) exceeds `tidb_schema_cache_size` (minimum `64 MiB` in TiDB), drives real SIEVE misses, TiKV meta loads, and evictions (reported from `/metrics` `tidb_domain_infoschema_v2_cache`, with automatic mismatch flagging if the engine's actual `cache_limit` diverges from `--cache-mb`).
+3. `cold_zipf` — Zipf (`s=1.05`) hot/cold mix across all `N` seeded tables.
+4. `steady_point` — hot-table point select (`WHERE id = ?`, asserting 1 row).
+5. `steady_range` — hot-table primary-key range scan (`WHERE id BETWEEN ? AND ? ORDER BY id`, asserting `range_width` rows).
+6. `concurrent_ddl` — 50/50 hot point + range concurrent with real SQL DDLs (`CREATE` / `ALTER` / `DROP TABLE`) via a separate Go DDL helper node.
+7. `concurrent_reload_ddl` — 50/50 hot point + range concurrent with synchronized full InfoSchema reloads and real SQL DDLs.
+
+### Commands
 
 ```bash
-# Fast 1,000-table smoke test (Go v8.5.8 + tidb-rs):
+# Fast 16,000-table smoke test (cache_mb=64 = TiDB's minimum tidb_schema_cache_size;
+# 16k tables ~77 MiB working set exceeds 64 MiB and proves real SIEVE misses + evictions):
 TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh --smoke -o /tmp/is-e2e-smoke
 
 # Full 700k-table ABBA acceptance run on a quiet dedicated host:
@@ -49,5 +65,5 @@ TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh \
 
 ## Measurement Environment Policy (§4.4)
 
-- Development VMs (such as `diana-on-leon-vm`) are suitable for functional verification, RSS / allocator memory comparisons, and microbenchmark trend checks.
-- Final `#560` p99 / max-stall acceptance comparisons must be run on a quiet dedicated bare-metal or cloud instance (never on a multi-VM host).
+- Development VMs (such as `diana-on-leon-vm`) are suitable for functional verification, RSS / allocator memory comparisons, and smoke tests.
+- Final `#560` p99 / max-stall acceptance comparisons must be run on a quiet dedicated bare-metal or cloud instance (never on a multi-VM host), and outside any restricted memory cgroup (`memory.max = max` or `>= 32 GiB`).
