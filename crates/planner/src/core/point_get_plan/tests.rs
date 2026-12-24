@@ -469,7 +469,7 @@ fn avg_row_size_of_the_point_gets() {
     let mut b = batch_of(tbl);
     b.base.plan.set_stats(stats);
     assert_eq!(b.get_avg_row_size(&vars), 0.0);
-    b.access_cols = b.schema.columns[..1].to_vec();
+    b.access_cols = b.schema.columns[..1].into();
     assert_eq!(b.get_avg_row_size(&vars), 9.0 + 19.0 - 8.0);
     b.index_info = Some(Arc::new(idx));
     assert_eq!(b.get_avg_row_size(&vars), 9.0 + 19.0 + 1.0);

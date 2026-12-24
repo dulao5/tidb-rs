@@ -22,7 +22,7 @@ impl LogicalOptRule for ColumnPruner {
         opt: &LogicalOptimizeOp,
     ) -> Result<(PlanId, bool), Error> {
         let plan_changed = false;
-        let cols = ctx.arena.get(lp).schema(&ctx.arena).columns.clone();
+        let cols = ctx.arena.get(lp).schema(&ctx.arena).columns.to_vec();
         let lp = base::prune_columns(ctx, lp, cols, opt)?;
         // intest.AssertFunc: test builds only.
         debug_assert!(

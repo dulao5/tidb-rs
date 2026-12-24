@@ -57,8 +57,10 @@ impl std::hash::Hasher for PassThroughHasher {
 struct Entry {
     value: Arc<PlanCacheValue>,
     /// Monotonic nanoseconds of the last use (Go's `lastUsed`, a `time.Time`).
+    /// Cache-line padded to avoid false sharing with `value`'s pointer on concurrent hits
+    /// (`rs-native-opt`).
     // interior: (b) shared state of the cache entry, written by every hit (throttled, decision 7)
-    last_used: AtomicU64,
+    last_used: CachePadded<AtomicU64>,
 }
 
 /// The plans of one key, newest first (Go's list after the head node).
@@ -197,7 +199,7 @@ impl InstancePlanCacheImpl {
         for node in plans {
             if check_types_compatibility4_pc(&node.value.param_types, param_types) {
                 // v.Plan is read-only, no need to lock
-                if !self.in_evict.load(Ordering::SeqCst) {
+                if !self.in_evict.load(Ordering::Relaxed) {
                     let now = self.now();
                     if now > node.last_used.load(Ordering::Relaxed) + LAST_USED_GRANULARITY_NANOS {
                         node.last_used.store(now, Ordering::Relaxed); // atomically update the lastUsed field
@@ -246,7 +248,7 @@ impl InstancePlanCacheImpl {
             0,
             Entry {
                 value,
-                last_used: AtomicU64::new(self.now()),
+                last_used: CachePadded::new(AtomicU64::new(self.now())),
             },
         );
         self.tot_cost.fetch_add(v_mem, Ordering::SeqCst);

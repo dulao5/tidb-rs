@@ -362,8 +362,8 @@ fn schema_memory_usage_matches_go() {
     assert_eq!(new_schema(Vec::new()).memory_usage(), 72);
     let mut s = new_schema(vec![Arc::clone(&c1), Arc::clone(&c2)]);
     assert_eq!(s.memory_usage(), 701);
-    s.keys = vec![vec![Arc::clone(&c1)]];
-    s.unique_keys = vec![vec![c1, c2]];
+    s.set_keys(vec![vec![Arc::clone(&c1)]]);
+    s.set_unique_keys(vec![vec![c1, c2]]);
     assert_eq!(s.memory_usage(), 1689);
 }
 

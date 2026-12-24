@@ -84,7 +84,7 @@ impl LogicalPlan for LogicalUnionAll {
             }
         }
         if !has_been_used {
-            parent_used_cols = self.schema(&ctx.arena).columns.clone();
+            parent_used_cols = self.schema(&ctx.arena).columns.to_vec();
             used.fill(true);
         }
         for i in 0..self.base.children.len() {

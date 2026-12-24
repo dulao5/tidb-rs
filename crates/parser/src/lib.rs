@@ -30,6 +30,8 @@ mod actions_rt;
 pub mod ast;
 /// Faithful ports of `pkg/parser/ast` pieces used by meta/model (block D02.3).
 pub mod ast_ddl;
+// D02.1 structural `// go-exception:` ledger for Go visitor/marker/flag/deep-equal methods.
+mod ast_go_exceptions;
 // ast/misc.go (RedactURL).
 pub mod ast_misc;
 /// `pkg/parser/auth`: user and role identities (block D02.3).

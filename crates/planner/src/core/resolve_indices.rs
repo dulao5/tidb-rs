@@ -199,7 +199,7 @@ impl PhysicalHashJoin {
             cols_need_resolving -= 1;
         }
         // To avoid that two plan shares the same column slice.
-        let shallow_col_slice = self.schema().columns.clone();
+        let shallow_col_slice = self.schema().columns.to_vec();
         self.set_schema(new_schema(shallow_col_slice));
         let mut found_cnt = 0;
 
@@ -289,7 +289,7 @@ impl PhysicalMergeJoin {
             cols_need_resolving -= 1;
         }
         // To avoid that two plan shares the same column slice.
-        let shallow_col_slice = self.schema().columns.clone();
+        let shallow_col_slice = self.schema().columns.to_vec();
         self.set_schema(new_schema(shallow_col_slice));
         let mut found_cnt = 0;
         // The two column sets are all ordered. And the colsNeedResolving is the subset of the mergedSchema.
@@ -388,7 +388,7 @@ impl PhysicalIndexJoin {
             cols_need_resolving -= 1;
         }
         // To avoid that two plan shares the same column slice.
-        let shallow_col_slice = self.schema().columns.clone();
+        let shallow_col_slice = self.schema().columns.to_vec();
         self.set_schema(new_schema(shallow_col_slice));
         let mut found_cnt = 0;
         // The two column sets are all ordered. And the colsNeedResolving is the subset of the mergedSchema.
@@ -567,7 +567,7 @@ impl crate::core::physical_plans::PhysicalIndexLookUpReader {
         self.table_plans.clear();
         let table_plan = self.table_plan.as_mut().expect("tablePlan");
         let res = make_mut_plan(table_plan).resolve_indices(ctx);
-        self.table_plans = flatten_list_push_down_plan(table_plan);
+        self.table_plans = flatten_list_push_down_plan(table_plan).into();
         let table_schema = table_plan.schema().clone();
         copy_resolved_indices(&mut self.sp.schema_mut().columns, &table_schema);
         res?;
@@ -801,7 +801,7 @@ impl PhysicalLimit {
             self.partition_by[i].col = Arc::new(new_col);
         }
         // To avoid that two plan shares the same column slice.
-        let shallow_col_slice: Vec<Arc<Column>> = self.sp.schema().columns.clone();
+        let shallow_col_slice: Vec<Arc<Column>> = self.sp.schema().columns.to_vec();
         self.sp.set_schema(Some(new_schema(shallow_col_slice)));
         let mut found_cnt = 0;
         // The two column sets are all ordered. And the colsNeedResolving is the subset of the mergedSchema.

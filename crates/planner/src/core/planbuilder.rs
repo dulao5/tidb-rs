@@ -662,7 +662,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         proj.sp
-            .set_output_names(vec![EmptyName.clone(); v.exprs.len()]);
+            .set_output_names(vec![EmptyName.clone(); v.exprs.len()].into());
         let mut schema = new_schema(Vec::with_capacity(v.exprs.len()));
 
         // Since DO statement only contains an expression list and may contain aggFunc, detect
@@ -1546,7 +1546,7 @@ impl<'ast> PlanBuilder<'ast> {
 
 /// `ast.HasWindowFlag`: whether a window function is in `e`, outside subqueries (the parser
 /// sets `FlagHasWindowFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasWindowFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasWindowFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub fn has_window_flag(e: &Expr) -> bool {
     match e {
         Expr::Window(_) => true,
@@ -1729,9 +1729,9 @@ fn check_auto_force_index_look_up_push_down(
 /// `getPossibleAccessPaths` builds the table's access paths and applies both table-level
 /// (`USE / FORCE / IGNORE INDEX`) and comment-style (`/*+ USE_INDEX(...) */`,
 /// `NO_INDEX_LOOKUP_PUSHDOWN`, `INDEX_LOOKUP_PUSHDOWN`, `HYPO_INDEX`) hints.
-/// Boundary stub (D09.1 spec §5): session-level hypothetical TiFlash replicas
-/// (EXPLAIN only) remain `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (session-level hypothetical TiFlash replicas are a D10.2 stub; paths picked by hints are indexes into publicPaths)
+/// Under `EXPLAIN`, a session-level hypothetical TiFlash replica of the table (`HypoTiFlashReplicas`,
+/// set through `SET SESSION_STATES`) adds the same TiFlash path as a real available replica.
+// go: getPossibleAccessPaths L2 (paths picked by hints are indexes into publicPaths)
 #[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
@@ -1771,9 +1771,15 @@ pub fn get_possible_access_paths(
     }
 
     // consider hypo TiFlash replicas
-    if vars.stmt_ctx().in_explain_stmt && vars.hypo_tiflash_replicas.is_some() {
-        // glue: blocked-by:D10.2 (hypothetical TiFlash replicas of EXPLAIN)
-        return Err(blocked("D10.2", "hypothetical TiFlash replicas (EXPLAIN)"));
+    if vars.stmt_ctx().in_explain_stmt
+        && let Some(hypo_replicas) = &vars.hypo_tiflash_replicas
+    {
+        let original_table_name = &tbl_info.name.l;
+        if let Some(tables) = hypo_replicas.get(&db_name.l)
+            && tables.contains(original_table_name)
+        {
+            public_paths.push(gen_tiflash_path(tbl_info));
+        }
     }
 
     let optimizer_use_invisible_indexes = vars.optimizer_use_invisible_indexes;
@@ -2189,7 +2195,7 @@ fn is_sys_db(db_lower_name: &str) -> bool {
 
 /// `ast.HasAggFlag`: whether an aggregate function is in `e`, outside subqueries (the parser
 /// sets `FlagHasAggregateFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasAggFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasAggFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub(crate) fn has_agg_flag(e: &Expr) -> bool {
     match e {
         Expr::Aggregate(_) => true,
@@ -2302,6 +2308,7 @@ pub fn collect_str_or_user_var_list_from_vars(
     Ok(result)
 }
 
+// glue: collect_str_or_user_var_list_from_vars over the planning context's session variables
 fn collect_str_or_user_var_list(
     ctx: &PlanCtx<'_>,
     list: &[tidb_parser::ast::StringOrUserVar],
@@ -2409,7 +2416,7 @@ struct ColumnsWithNames {
 fn new_columns_with_names(_cap: usize) -> ColumnsWithNames {
     ColumnsWithNames {
         cols: Vec::with_capacity(2),
-        names: Vec::with_capacity(2),
+        names: NameSlice::with_capacity(2),
     }
 }
 
@@ -3159,7 +3166,7 @@ pub fn convert2_output_schemas_and_names(
             ..Default::default()
         }));
     }
-    (tidb_expression::new_schema(cols), output_names)
+    (tidb_expression::new_schema(cols), output_names.into())
 }
 
 /// buildShowSchema builds column info for ShowStmt including column name and type.
@@ -3909,7 +3916,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpFlushBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3920,7 +3927,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpCaptureBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3941,7 +3948,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpEvolveBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3953,7 +3960,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpReloadBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -4013,7 +4020,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: vec![SQLBindOpDetail {
@@ -4159,7 +4166,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: op_details,
@@ -4210,7 +4217,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDrop,
                 is_global: v.global_scope,
                 details: vec![detail],
@@ -4230,7 +4237,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDropByDigest,
                 is_global: v.global_scope,
                 details,
@@ -4298,7 +4305,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op,
             is_global: true,
             details: vec![detail],
@@ -4820,6 +4827,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
 
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables
 /// (registered with the access paths): their callers are outside the first slice.
+// glue: the error of the planbuilder helper stubs above (tidb_base::blocked)
 pub fn planbuilder_helper_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
 }

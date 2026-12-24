@@ -204,7 +204,7 @@ fn build_output_names(sql: &[u8], opts: &ParseOptions) -> Vec<Arc<FieldName>> {
     let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
     ctx.has_dirty_content = Some(Arc::new(|_| false));
     let p = builder.build(&mut ctx, &stmt).expect("build");
-    ctx.arena.get(p).output_names(&ctx.arena).clone()
+    ctx.arena.get(p).output_names(&ctx.arena).to_vec()
 }
 
 #[test]

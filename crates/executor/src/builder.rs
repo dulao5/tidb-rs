@@ -4626,7 +4626,7 @@ pub async fn build_no_range_index_reader(
         kv_ranges: Vec::new(),
         result: None,
         columns: is.columns.clone(),
-        output_columns: v.output_columns.clone(),
+        output_columns: v.output_columns.to_vec(),
         partition_id_map: HashSet::new(),
         paging,
         keep_order: is.keep_order,
@@ -4634,8 +4634,8 @@ pub async fn build_no_range_index_reader(
         by_items: is.by_items.clone(),
         cor_col_in_filter,
         cor_col_in_access,
-        idx_cols: is.idx_cols.clone(),
-        col_lens: is.idx_col_lens.clone(),
+        idx_cols: is.idx_cols.to_vec(),
+        col_lens: is.idx_col_lens.to_vec(),
         plans: v.index_plans.clone(),
         mem_tracker: None,
         select_result_hook: SelectResultHook::default(),
@@ -5694,9 +5694,9 @@ pub async fn build_no_range_index_look_up_reader(
         cor_col_in_access,
         idx_plans: v.index_plans.clone(),
         idx_plan_un_nature_orders: v.index_plans_un_nature_orders.clone(),
-        tbl_plans: v.table_plans.clone(),
-        idx_cols: is.idx_cols.clone(),
-        col_lens: is.idx_col_lens.clone(),
+        tbl_plans: v.table_plans.to_vec(),
+        idx_cols: is.idx_cols.to_vec(),
+        col_lens: is.idx_col_lens.to_vec(),
         pushed_limit: v.pushed_limit,
         stats: None,
         select_result_hook: SelectResultHook::default(),
@@ -10025,7 +10025,7 @@ mod tests {
         let plan_part_info = Some(Arc::new(PhysPlanPartInfo {
             partition_names: vec![CIStr::new("p0"), CIStr::new("p2")],
             columns: all_cols.into(),
-            column_names: all_names.into(),
+            column_names: all_names,
             ..Default::default()
         }));
         let stats = Some(Arc::new(tidb_planner::property::StatsInfo {
@@ -10202,7 +10202,7 @@ mod tests {
                 index_plan: Some(Arc::clone(&idx_scan_ref)),
                 table_plan: Some(Arc::clone(&tbl_scan_ref)),
                 index_plans: vec![idx_scan_ref],
-                table_plans: vec![tbl_scan_ref],
+                table_plans: vec![tbl_scan_ref].into(),
                 extra_handle_col: Some(col_expr(1, 0)),
                 plan_part_info,
                 ..Default::default()

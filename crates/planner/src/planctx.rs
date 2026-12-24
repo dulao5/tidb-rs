@@ -1,3 +1,5 @@
+//! go-file: pkg/planner/plannersession/context.go
+//!
 //! `PlanCtx` of N1 §6.3 / N2 §3.3: what Go reaches through `p.SCtx()` while planning.
 //!
 //! glue: N1/N2 (Go: `base.PlanContext`, carried by every plan node).
@@ -153,8 +155,9 @@ pub struct SessionPlanCtx {
 }
 
 impl SessionPlanCtx {
-    /// The planning context of one statement over the session's variables.
-    // glue: N2 (sctx.GetPlanCtx())
+    /// The planning context of one statement over the session's variables
+    /// (`pkg/planner/plannersession/context.go:38` `NewPlanCtxExtended`).
+    // go: NewPlanCtxExtended L2 (constructs statement PlanCtx over SessionVars and ExprContext)
     pub fn plan_ctx<'s>(&self, vars: &'s mut SessionVars) -> PlanCtx<'s> {
         let mut ctx = PlanCtx::new(vars, Arc::clone(&self.expr_ctx));
         ctx.refresh_expr_ctx = self.refresh_expr_ctx.as_ref().map(Arc::clone);
@@ -232,8 +235,9 @@ impl<'s> PlanCtx<'s> {
     // glue: N2 (util.GetPushDownCtx over the PlanCtx; the fields are the BuildPBContext's)
     pub fn push_down_ctx(&self) -> Result<PushDownContext<'static>, Error> {
         let Some(client) = &self.client else {
+            // Unwired stand-in store (tests / no TiKV client); D09.13 itself is closed (#1539).
             return Err(blocked(
-                "D09.13",
+                "X",
                 "the store client of the planning context (GetPushDownCtx)",
             ));
         };
@@ -251,9 +255,19 @@ impl<'s> PlanCtx<'s> {
     /// L2: Go's `PlanCtxExtended` builds the wrapper once in `NewPlanCtxExtended` and asserts
     /// the wrapped context stays `sctx.GetExprCtx()`; here it wraps the statement's
     /// `expr_ctx` on each call (the wrapper holds no state, so the contexts are equal).
-    // go: PlanCtxExtended.GetNullRejectCheckExprCtx L2
+    // go: PlanCtxExtended.GetNullRejectCheckExprCtx L2 (wraps expr_ctx on each call; stateless wrapper)
     pub fn get_null_reject_check_expr_ctx(&self) -> BuildContextRef {
         Arc::new(with_null_reject_check(Arc::clone(&self.expr_ctx)))
+    }
+
+    /// `p.SCtx().AdviseTxnWarmup()`: advises the session transaction to warm up
+    /// (`pkg/planner/plannersession/context.go:55` `PlanCtxExtended.AdviseTxnWarmup`).
+    // go: PlanCtxExtended.AdviseTxnWarmup L2 (dispatches through optional txn-warmup callback)
+    pub fn advise_txn_warmup(&self) -> Result<(), Error> {
+        if let Some(warmup) = &self.advise_txn_warmup {
+            warmup()?;
+        }
+        Ok(())
     }
 
     /// `p.SCtx().GetExprCtx().GetEvalCtx()`.
