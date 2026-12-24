@@ -7018,24 +7018,25 @@ mod tests {
             "evicted table Arc must be released eagerly once hot slots observe eviction"
         );
 
-        // Deterministic pre-publish race test (catches Mutant C 100% deterministically with zero
-        // timing dependence): inject a same-version `data.remove` + `data.add` INSIDE the exact
-        // lookup->publish window of both `with_table_by_name_resident` and
-        // `with_table_by_id_resident_checked`. The racing fill MUST NOT publish the stale entry
+        // Deterministic pre-publish race test (catches Mutant C on BOTH `by_name` and `by_id`
+        // independently with zero timing dependence): seed `(old_tid, schema_version = 4)` (rev 10)
+        // while the reader pins `race_snap` at `schema_version = 5`. Inside the lookup->publish
+        // hook, `data.add` inserts an ALTER at `schema_version = 5` (rev 20) under cache key
+        // `(old_tid, 5)`. Because the old SIEVE entry `(old_tid, 4)` is NOT evicted
+        // (`entry.is_evicted() == false`), ONLY `epoch_before` guards against publishing rev 10
         // under the post-mutation epoch.
         for by_id_mode in [false, true] {
             let race_data = new_data();
             race_data.add_db_arc(1, make_test_db(1, "test"));
             let r_name = CIStr::new("det_race_t");
             let old_tid = 9100i64;
-            let new_tid = 9101i64;
             race_data.add(
                 TableItem {
                     db_name: db.clone(),
                     db_id: 1,
                     table_name: r_name.clone(),
                     table_id: old_tid,
-                    schema_version: 5,
+                    schema_version: 4,
                     tomb: false,
                 },
                 make_versioned_table(1, old_tid, "det_race_t", 10),
@@ -7046,64 +7047,29 @@ mod tests {
             let fired_c = Arc::clone(&fired);
             let data_c = Arc::clone(&race_data);
             let db_c = db.clone();
+            let name_c = r_name.clone();
             {
                 let _hook = ScopedHotSlotPrePublishHook::install(move || {
                     if fired_c.swap(true, Ordering::AcqRel) {
                         return;
                     }
-                    if by_id_mode {
-                        // Same-version tombstone of `old_tid` right between lookup and slot publish.
-                        // Keep the old SIEVE entry alive (`data.remove` removes from SIEVE, so
-                        // also verify an index-only mutation via `add` of a renamed same-id entry
-                        // where old SIEVE entry wasn't evicted or via `remove` + `add` at same ver).
-                        data_c.add(
-                            TableItem {
-                                db_name: db_c.clone(),
-                                db_id: 1,
-                                table_name: CIStr::new("det_race_t_v2"),
-                                table_id: old_tid,
-                                schema_version: 5,
-                                tomb: false,
-                            },
-                            make_versioned_table(1, old_tid, "det_race_t_v2", 20),
-                        );
-                        // Also test a pure index-epoch bump: tombstone old_tid in `by_id` without
-                        // relying on `entry.is_evicted()` (simulate a concurrent schema rename/drop
-                        // at `ver = 5` replacing `(old_tid, 5)` with `(new_tid, 5)`).
-                        let tomb = Arc::new(CompactTableItem {
-                            db: data_c.intern_db(1, &db_c),
+                    // ALTER at snapshot's own version (v5): cache key `(old_tid, 5)` leaves
+                    // `(old_tid, 4)` unevicted in SIEVE, so only `epoch_before` catches this race.
+                    data_c.add(
+                        TableItem {
+                            db_name: db_c.clone(),
+                            db_id: 1,
+                            table_name: name_c.clone(),
                             table_id: old_tid,
                             schema_version: 5,
-                            table_name_l: Arc::from("det_race_t_v2"),
-                            table_name_o: None,
-                            tomb: true,
-                        });
-                        data_c.insert_compact_item(tomb);
-                    } else {
-                        // Same-version drop+recreate of `r_name` under a brand-new `new_tid`
-                        // WITHOUT evicting `old_tid`'s SIEVE entry: ONLY `epoch_before` guards
-                        // against publishing `old_tid` under the post-mutation epoch!
-                        let replacement = Arc::new(CompactTableItem {
-                            db: data_c.intern_db(1, &db_c),
-                            table_id: new_tid,
-                            schema_version: 5,
-                            table_name_l: Arc::from("det_race_t"),
-                            table_name_o: None,
                             tomb: false,
-                        });
-                        data_c.insert_compact_item(replacement);
-                        data_c.table_cache.set(
-                            TableCacheKey {
-                                table_id: new_tid,
-                                schema_version: 5,
-                            },
-                            make_versioned_table(1, new_tid, "det_race_t", 20),
-                        );
-                    }
+                        },
+                        make_versioned_table(1, old_tid, "det_race_t", 20),
+                    );
                 });
 
-                // First lookup observes the pre-mutation entry; hook mutates the index BEFORE
-                // the hot-slot publish runs.
+                // First lookup observes pre-ALTER v4 entry (rev 10); hook adds v5 entry (rev 20)
+                // BEFORE hot-slot publish runs.
                 if by_id_mode {
                     let first = race_snap
                         .table_by_id_resident_checked(old_tid)
@@ -7115,7 +7081,7 @@ mod tests {
                         .table_by_name_resident(&db, &r_name)
                         .unwrap()
                         .unwrap();
-                    assert_eq!(first.meta().id, old_tid);
+                    assert_eq!(first.meta().revision, 10);
                 }
             }
             assert!(
@@ -7123,15 +7089,17 @@ mod tests {
                 "pre-publish hook must have fired"
             );
 
-            // Second lookup (now that the mutation is complete): MUST NOT hit a stale hot slot!
+            // Second lookup (now that v5 ALTER is committed): MUST observe rev 20, never stale rev 10!
             if by_id_mode {
                 let second = race_snap
                     .table_by_id_resident_checked(old_tid)
                     .unwrap()
-                    .map(|t| (t.meta().id, t.meta().revision));
-                assert!(
-                    second.is_none(),
-                    "by_id hot slot must reject pre-publish stale entry (got {second:?})"
+                    .unwrap();
+                assert_eq!(
+                    second.meta().revision,
+                    20,
+                    "by_id hot slot must reject pre-publish stale entry (got rev={})",
+                    second.meta().revision
                 );
             } else {
                 let second = race_snap
@@ -7139,12 +7107,11 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(
-                    second.meta().id,
-                    new_tid,
-                    "by_name hot slot must reject pre-publish stale entry (got stale tid={})",
-                    second.meta().id
+                    second.meta().revision,
+                    20,
+                    "by_name hot slot must reject pre-publish stale entry (got rev={})",
+                    second.meta().revision
                 );
-                assert_eq!(second.meta().revision, 20);
             }
         }
     }
