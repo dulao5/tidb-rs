@@ -1126,7 +1126,7 @@ pub fn rewrite_ast_expr_with_full_plan_ctx(
     let mut fake_plan = LogicalTableDual::init(ctx, 0);
     if let Some(s) = schema {
         fake_plan.sp.set_schema(Some(s.clone()));
-        fake_plan.sp.set_output_names(names.to_vec());
+        fake_plan.sp.set_output_names(names.into());
     }
     let fake_id = ctx.arena.alloc(Box::new(fake_plan));
     b.cur_clause = ClauseCode::ExpressionClause;
@@ -1165,7 +1165,7 @@ pub fn rewrite_expr_node_in_plan<'a, 'b, 's, 'ast>(
             for _ in keep..schema_len {
                 names.push(empty_name());
             }
-            pctx.arena.set_output_names(pid, names);
+            pctx.arena.set_output_names(pid, names.into());
         }
         if !pc.col_names_for_lazily_privilege_check.is_empty()
             && pc.builder.check_col_priv != CheckSelectColumnPrivOption::NoCheckOption
@@ -3374,7 +3374,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let b = &mut *pc.builder;
 
         b.outer_schemas.push(outer_schema);
-        b.outer_names.push(outer_names);
+        b.outer_names.push(outer_names.into());
         b.outer_block_expand.push(b.current_block_expand);
         // set it to nil, otherwise, inner qb will use outer expand meta to rewrite expressions.
         b.current_block_expand = None;
@@ -3637,7 +3637,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 plan4_agg.prefer_agg_to_cop = hint_info.prefer_agg_to_cop;
             }
             plan4_agg.set_children(vec![np]);
-            plan4_agg.sp.set_output_names(vec![empty_name()]);
+            plan4_agg.sp.set_output_names(vec![empty_name()].into());
             plan4_agg
                 .sp
                 .set_schema(Some(new_schema(vec![Arc::clone(&col_arc)])));
@@ -3835,7 +3835,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         );
         let join_cols: Vec<Arc<Column>> =
             pctx.arena.get(apply_id).schema(&pctx.arena).columns[..outer_schema_len].to_vec();
-        let mut names: NameSlice = Vec::with_capacity(outer_schema_len + 1);
+        let mut names: NameSlice = NameSlice::with_capacity(outer_schema_len + 1);
         names.extend_from_slice(
             &pctx.arena.get(apply_id).output_names(&pctx.arena)[..outer_schema_len],
         );
@@ -3906,7 +3906,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             plan4_agg.set_children(vec![np]);
             plan4_agg
                 .sp
-                .set_output_names(vec![empty_name(), empty_name()]);
+                .set_output_names(vec![empty_name(), empty_name()].into());
             plan4_agg.sp.set_schema(Some(new_schema(vec![
                 Arc::clone(&max_arc),
                 Arc::clone(&count_arc),
@@ -3984,7 +3984,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             plan4_agg.set_children(vec![np]);
             plan4_agg
                 .sp
-                .set_output_names(vec![empty_name(), empty_name()]);
+                .set_output_names(vec![empty_name(), empty_name()].into());
             plan4_agg.sp.set_schema(Some(new_schema(vec![
                 Arc::clone(&max_arc),
                 Arc::clone(&count_arc),
@@ -4152,7 +4152,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let np_cols: Vec<Arc<Column>> = {
             let pc = self.plan_ctx.as_ref().expect("plan ctx");
             let arena = pc.arena().expect("arena");
-            arena.get(np).schema(arena).columns.clone()
+            arena.get(np).schema(arena).columns.to_vec()
         };
         let l_len = get_row_len(&lexpr);
         if l_len != np_cols.len() {
@@ -4256,7 +4256,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     Some(pctx.arena.get(agg).schema(&pctx.arena)),
                 )
                 .expect("both schemas set");
-                let mut output_names: NameSlice = Vec::with_capacity(merged_schema.len());
+                let mut output_names: NameSlice = NameSlice::with_capacity(merged_schema.len());
                 output_names.extend_from_slice(pctx.arena.get(cur_plan).output_names(&pctx.arena));
                 output_names.extend_from_slice(pctx.arena.get(agg).output_names(&pctx.arena));
                 join.sp.set_schema(Some(merged_schema));

@@ -1900,7 +1900,7 @@ impl Explain {
             names.push(name);
         }
         self.set_schema(new_schema(cols));
-        self.output_names = names;
+        self.output_names = names.into();
         Ok(())
     }
 

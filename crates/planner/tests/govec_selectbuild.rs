@@ -1556,7 +1556,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                             .collect()
                     })
                     .unwrap_or_default();
-                ctx.arena.schema_mut(child).keys = keys;
+                ctx.arena.schema_mut(child).set_keys(keys);
             }
             let (keys, max_one_row) = with_detached(&mut ctx, join_id, |node, ctx| {
                 let join = node.as_any_mut().downcast_mut::<LogicalJoin>().unwrap();

@@ -1620,7 +1620,8 @@ mod tests {
                     slot: tidb_expression::CorrSlot(0),
                 })
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.table_plan = Some(Arc::clone(&scan_ref));
             plan.table_plans = vec![scan_ref];
@@ -1863,7 +1864,7 @@ mod tests {
         });
         assert!(b.cor_col_in_dist_plan(&[sel]));
         let proj: Plan = Arc::new(PhysicalProjection {
-            exprs: vec![Arc::clone(&cor_expr)],
+            exprs: vec![Arc::clone(&cor_expr)].into(),
             ..Default::default()
         });
         assert!(b.cor_col_in_dist_plan(&[proj]));

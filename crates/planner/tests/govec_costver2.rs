@@ -405,7 +405,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
         let mut pg = PointGetPlan {
             tbl_info: Arc::new(tbl),
             schema: new_schema(cols.clone()),
-            access_cols: cols,
+            access_cols: cols.into(),
             ..Default::default()
         };
         pg.base.plan = new_base_plan(&ctx, "Point_Get", 0);
@@ -490,7 +490,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                 "proj" => {
                     let n = exprs.len();
                     let mut p = PhysicalProjection {
-                        exprs,
+                        exprs: exprs.into(),
                         ..Default::default()
                     }
                     .init(ctx, st, 0, Vec::new());
@@ -1493,8 +1493,8 @@ fn costing_shared_children_copies_no_node() {
     let mut is = PhysicalIndexScan {
         table: Arc::clone(&tbl_info),
         index: Arc::clone(&idx_info),
-        idx_cols: vec![Arc::clone(&col)],
-        idx_col_lens: vec![UnspecifiedLength],
+        idx_cols: vec![Arc::clone(&col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
         tbl_col_hists: Some(Arc::new(HistColl::default())),
         ranges: full_int_range(false),
         ..Default::default()

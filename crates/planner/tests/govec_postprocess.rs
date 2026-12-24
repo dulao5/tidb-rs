@@ -537,7 +537,7 @@ fn dump(
             let x = any.downcast_ref::<PhysicalIndexReader>().unwrap();
             let idx = x.index_plans.last().expect("indexPlan");
             o.insert("idx".into(), dump(ctx, bctx, &**idx, false)?);
-            o.insert("out".into(), cols(&new_schema(x.output_columns.clone())));
+            o.insert("out".into(), cols(&new_schema(x.output_columns.to_vec())));
             let pbs = x
                 .index_plans
                 .iter()
@@ -1001,7 +1001,7 @@ fn run_missing(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                 let x = any.downcast_mut::<PhysicalLimit>().unwrap();
                 let mut cs = x.schema().columns.clone();
                 cs.push(Arc::new(missing_col()));
-                x.sp.set_schema(Some(new_schema(cs)));
+                x.sp.set_schema(Some(new_schema(cs.into_vec())));
             }
             PhysicalKind::HashAgg => any
                 .downcast_mut::<PhysicalHashAgg>()

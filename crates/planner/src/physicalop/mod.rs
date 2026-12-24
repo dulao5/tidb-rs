@@ -436,7 +436,7 @@ mod tests {
         let simple: PhysicalPlanRef = Arc::new(Simple {
             base: BasePhysicalPlan::default(),
             schema: crate::Schema::default(),
-            output_names: vec![],
+            output_names: tidb_types::field_name::NameSlice::new(),
             stmt: SimpleStmt::SetSessionStates(String::new()),
             stale_txn_start_ts: 0,
             is_from_remote: false,

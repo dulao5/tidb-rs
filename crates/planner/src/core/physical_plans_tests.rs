@@ -554,7 +554,7 @@ fn selection_projection_sort_attach() {
 
     // Projection of columns: pushed into the cop task.
     let mut proj = PhysicalProjection {
-        exprs: vec![col_expr(&col(1))],
+        exprs: vec![col_expr(&col(1))].into(),
         ..Default::default()
     }
     .init(&ctx, stats(8.0), 0, Vec::new());
@@ -1299,7 +1299,7 @@ fn physical_index_reader_memory_usage_and_resolve_indices() {
         ..Default::default()
     }
     .init(&ctx, 0);
-    r_scan.output_columns = vec![Arc::new(out_virt_col)];
+    r_scan.output_columns = vec![Arc::new(out_virt_col)].into();
     let mut s_col = (*c1).clone();
     s_col.index = 7;
     r_scan
@@ -1315,7 +1315,7 @@ fn physical_index_reader_memory_usage_and_resolve_indices() {
 
     // ResolveIndices: when index_plan is Projection, reader schema copies resolved Index.
     let mut proj = PhysicalProjection {
-        exprs: vec![col_expr(&c2)],
+        exprs: vec![col_expr(&c2)].into(),
         ..Default::default()
     }
     .init(&ctx, stats(1.0), 0, Vec::new());
@@ -2038,12 +2038,13 @@ fn physical_agg_init_clone_memory_and_boundaries() {
     // 4c. clone_aggregation (plan_clone_utils.go): preserves initialized OutputNames even when
     // single child has distinct OutputNames, and resets BaseLogicalPlan.max_one_row to false.
     let mut child_dual = crate::logicalop::LogicalTableDual::init(&ctx, 0);
-    child_dual
-        .sp
-        .set_output_names(vec![Arc::new(tidb_types::field_name::FieldName {
+    child_dual.sp.set_output_names(
+        vec![Arc::new(tidb_types::field_name::FieldName {
             col_name: tidb_parser::model::CIStr::new("child_col"),
             ..Default::default()
-        })]);
+        })]
+        .into(),
+    );
     let child_dual_id = ctx.arena.alloc(Box::new(child_dual));
 
     let mut orig_la = crate::logicalop::LogicalAggregation::init(
@@ -2054,16 +2055,19 @@ fn physical_agg_init_clone_memory_and_boundaries() {
     );
     orig_la.base.children = vec![child_dual_id];
     orig_la.base.max_one_row = true;
-    orig_la.sp.set_output_names(vec![
-        Arc::new(tidb_types::field_name::FieldName {
-            col_name: tidb_parser::model::CIStr::new("agg_sum"),
-            ..Default::default()
-        }),
-        Arc::new(tidb_types::field_name::FieldName {
-            col_name: tidb_parser::model::CIStr::new("agg_cnt"),
-            ..Default::default()
-        }),
-    ]);
+    orig_la.sp.set_output_names(
+        vec![
+            Arc::new(tidb_types::field_name::FieldName {
+                col_name: tidb_parser::model::CIStr::new("agg_sum"),
+                ..Default::default()
+            }),
+            Arc::new(tidb_types::field_name::FieldName {
+                col_name: tidb_parser::model::CIStr::new("agg_cnt"),
+                ..Default::default()
+            }),
+        ]
+        .into(),
+    );
     let orig_la_id = ctx.arena.alloc(Box::new(orig_la));
     let orig_plan_id = ctx.arena.get(orig_la_id).id();
     let cloned_la_id =
@@ -2184,7 +2188,7 @@ fn aggregation_plan_cache_rebuild_copy_on_path_and_zero_copy() {
     // Build FinalAgg -> TableReader -> PartialAgg -> TableScan.
     let mut ts = PhysicalTableScan {
         table: Arc::new(tbl),
-        access_condition: vec![ge, le],
+        access_condition: vec![ge, le].into(),
         ranges: vec![Range {
             low_val: vec![new_int_datum(1)],
             high_val: vec![new_int_datum(10)],
@@ -2263,8 +2267,13 @@ fn aggregation_plan_cache_rebuild_copy_on_path_and_zero_copy() {
     let root: PhysicalPlanRef = Arc::new(final_agg);
 
     // 1. Seal & heap size succeed for aggregation plan.
-    let pcv = new_plan_cache_value(&root, &Vec::new(), &[], &Default::default())
-        .expect("aggregation plan is instance_cacheable");
+    let pcv = new_plan_cache_value(
+        &root,
+        &tidb_types::field_name::NameSlice::new(),
+        &[],
+        &Default::default(),
+    )
+    .expect("aggregation plan is instance_cacheable");
     assert!(pcv.memory_usage() > 0);
     assert_eq!(pcv.memory_usage(), plan_cache_value_heap_size(&pcv));
     let hash_before = plan_structure_hash(&*pcv.plan);
@@ -2346,7 +2355,7 @@ fn resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value()
             })]),
             ..Default::default()
         }),
-        access_condition: vec![cond],
+        access_condition: vec![cond].into(),
         store_type: kv::TiKV,
         ..Default::default()
     };
@@ -2472,9 +2481,9 @@ fn physical_index_merge_reader_im1a_unit_parity() {
     let mut is1 = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: Arc::clone(&idx1),
-        access_condition: vec![is1_cond],
-        idx_cols: vec![Arc::clone(&c2)],
-        idx_col_lens: vec![UnspecifiedLength],
+        access_condition: vec![is1_cond].into(),
+        idx_cols: vec![Arc::clone(&c2)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
         ranges: vec![point_range.clone()],
         by_items: vec![by_item_orig.clone()],
         data_source_schema: Some(new_schema(vec![Arc::clone(&c1), Arc::clone(&c2)])),
@@ -2504,7 +2513,7 @@ fn physical_index_merge_reader_im1a_unit_parity() {
         table: Arc::clone(&tbl),
         store_type: kv::TiKV,
         ranges: vec![point_range.clone()],
-        access_condition: vec![access_cond],
+        access_condition: vec![access_cond].into(),
         ..Default::default()
     }
     .init(&ctx, 0);
@@ -2739,8 +2748,13 @@ fn physical_index_merge_reader_im1a_unit_parity() {
         im.partial_plans[0].base_physical().is_sealed()
             && im.table_plan.as_ref().unwrap().base_physical().is_sealed()
     );
-    let pcv = new_plan_cache_value(&im_ref, &Vec::new(), &[], &Default::default())
-        .expect("IndexMergeReader plan is instance_cacheable");
+    let pcv = new_plan_cache_value(
+        &im_ref,
+        &tidb_types::field_name::NameSlice::new(),
+        &[],
+        &Default::default(),
+    )
+    .expect("IndexMergeReader plan is instance_cacheable");
     assert!(plan_cache_value_heap_size(&pcv) > 0);
     let h_inter = plan_structure_hash(im_ref.as_ref());
     let mut im_union = im.clone();

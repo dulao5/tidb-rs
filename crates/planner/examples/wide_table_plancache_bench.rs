@@ -8,7 +8,7 @@
 //! Three 147-column wide-table shapes target the H1-H3 hotspots:
 //! - `point_get`    (H2): `SELECT WideT.* FROM WideT WHERE itemId = <k>`
 //! - `index_lookup` (H1): `SELECT WideT.* FROM WideT WHERE groupId = <k> ORDER BY itemId`
-//! - `proj_range`   (H1+H3): `SELECT itemId + 1, WideT.* FROM WideT WHERE itemId >= <k> AND itemId < <k+10> LIMIT 10`
+//! - `proj_range`   (H1+H3): `SELECT itemId + 1, WideT.* FROM WideT WHERE itemId >= <k> AND itemId < <k+10>`
 //!
 //! Usage:
 //!   cargo run --release -p tidb-planner --example wide_table_plancache_bench -- \
@@ -129,6 +129,15 @@ impl Client for MockClient {
 #[derive(Clone)]
 struct WideTableIS {
     tbl: Arc<TableInfo>,
+    table_ref: tidb_infoschema::table::TableRef,
+}
+
+impl WideTableIS {
+    fn new(tbl: Arc<TableInfo>) -> Self {
+        let table_ref = tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl))
+            .expect("mock_table_from_meta");
+        Self { tbl, table_ref }
+    }
 }
 
 impl InfoSchemaLookup for WideTableIS {
@@ -141,8 +150,24 @@ impl InfoSchemaLookup for WideTableIS {
             schema.o, table.o
         )))
     }
+    fn full_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        if schema.l == "test" && table.l == "widet" {
+            return Ok(Some(Arc::clone(&self.table_ref)));
+        }
+        Err(tidb_base::errors::new(format!(
+            "table {}.{} not found",
+            schema.o, table.o
+        )))
+    }
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
         Ok((id == self.tbl.id).then(|| Arc::clone(&self.tbl)))
+    }
+    fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
+        Ok((id == self.tbl.id).then(|| Arc::clone(&self.table_ref)))
     }
     fn schema_name_by_id(&self, _id: i64) -> Option<CIStr> {
         Some(CIStr::new("test"))
@@ -489,9 +514,7 @@ fn bench_e2e(
         let (is, pc) = match shared {
             Some((s_is, s_pc)) => (Arc::clone(s_is), Arc::clone(s_pc)),
             None => {
-                let p_is = Arc::new(WideTableIS {
-                    tbl: make_wide_table(),
-                });
+                let p_is = Arc::new(WideTableIS::new(make_wide_table()));
                 let p_pc = new_cache();
                 let _ = warm_cached_plan(shape, &p_is, &p_pc);
                 (p_is, p_pc)
@@ -550,9 +573,7 @@ fn bench_rebuild_only(
         let cached = match shared_cached {
             Some(c) => Arc::clone(c),
             None => {
-                let p_is = WideTableIS {
-                    tbl: make_wide_table(),
-                };
+                let p_is = WideTableIS::new(make_wide_table());
                 let p_pc = new_cache();
                 warm_cached_plan(shape, &p_is, &p_pc)
             }
@@ -660,9 +681,7 @@ fn main() {
     }
 
     let duration = Duration::from_secs(secs);
-    let shared_is = Arc::new(WideTableIS {
-        tbl: make_wide_table(),
-    });
+    let shared_is = Arc::new(WideTableIS::new(make_wide_table()));
     let shared_pc = new_cache();
 
     println!(

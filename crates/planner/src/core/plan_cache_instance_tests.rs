@@ -671,9 +671,9 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut is = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: Arc::clone(&idx),
-        idx_cols: vec![Arc::clone(&k_col)],
-        idx_col_lens: vec![UnspecifiedLength],
-        access_condition: vec![ge, le],
+        idx_cols: vec![Arc::clone(&k_col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
+        access_condition: vec![ge, le].into(),
         columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         range_info: "[1,10]".to_owned(),
@@ -683,7 +683,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     is.set_schema(new_schema(vec![Arc::clone(&k_col)]));
     let mut ir = PhysicalIndexReader {
         index_plan: Some(Arc::new(is)),
-        output_columns: vec![Arc::clone(&k_col)],
+        output_columns: vec![Arc::clone(&k_col)].into(),
         ..Default::default()
     }
     .init(&ctx, 0);
@@ -770,9 +770,9 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut is_grp = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: Arc::clone(&idx),
-        idx_cols: vec![Arc::clone(&k_col)],
-        idx_col_lens: vec![UnspecifiedLength],
-        access_condition: vec![Arc::clone(&or_cond)],
+        idx_cols: vec![Arc::clone(&k_col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
+        access_condition: vec![Arc::clone(&or_cond)].into(),
         columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         group_by_col_idxs: vec![0],
@@ -826,7 +826,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut ts_grp = PhysicalTableScan {
         table: Arc::clone(&tbl),
         columns: tbl.columns.clone().unwrap().into(),
-        access_condition: vec![pk_or],
+        access_condition: vec![pk_or].into(),
         ranges: vec![r1],
         group_by_col_idxs: vec![0],
         ..Default::default()
@@ -991,9 +991,9 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
         let mut is = PhysicalIndexScan {
             table: Arc::clone(&tbl),
             index: Arc::clone(&idx),
-            idx_cols: vec![Arc::clone(&k_col)],
-            idx_col_lens: vec![UnspecifiedLength],
-            access_condition: vec![Arc::clone(&ge), Arc::clone(&le)],
+            idx_cols: vec![Arc::clone(&k_col)].into(),
+            idx_col_lens: vec![UnspecifiedLength].into(),
+            access_condition: vec![Arc::clone(&ge), Arc::clone(&le)].into(),
             columns: tbl.columns.clone().unwrap().into(),
             ranges: vec![r1.clone()],
             data_source_schema: Some(new_schema(vec![Arc::clone(&k_col), Arc::clone(&id_col)])),
@@ -1121,4 +1121,128 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
             ));
         }
     }
+}
+
+/// Regression test for H1-H3 + `BasePhysicalPlan::sealed_cost`:
+/// 1. Cloning / reading a sealed `BasePhysicalPlan`'s cost memo is lock-free (does not acquire
+///    `self.cost` mutex, verified deterministically by holding `self.cost.lock()` on the same
+///    thread while cloning and calling `with_cost`).
+/// 2. Path-copying sealed `PointGetPlan`, `PhysicalProjection`, and `PhysicalIndexLookUpReader`
+///    preserves per-element `Arc::strong_count` across `Schema.columns`, `NameSlice`, `ColInfos`,
+///    `PointGetPlan.{cols_field_type,access_cols}`, and `PhysicalProjection.exprs`.
+#[test]
+fn wide_table_sealed_plan_clone_is_cow_and_lock_free() {
+    use tidb_base::mysql::TypeLonglong;
+    use tidb_expression::{Column, Expr, ExprRef, new_schema};
+    use tidb_model::{ColInfos, TableInfo};
+    use tidb_types::CowVec;
+    use tidb_types::field_name::{FieldName, NameSlice};
+    use tidb_types::field_type::new_field_type;
+
+    use crate::core::physical_plans::PhysicalProjection;
+    use crate::core::point_get_plan::PointGetPlan;
+
+    // 1. Sealed BasePhysicalPlan::clone() and with_cost() must never touch `self.cost` mutex.
+    let base = crate::physicalop::BasePhysicalPlan::default();
+    {
+        let mut c = base.cost.lock();
+        c.plan_cost_init = true;
+        c.plan_cost = 42.5;
+    }
+    base.seal();
+    let _held_lock = base.cost.lock();
+    let cloned_base = base.clone();
+    assert!(base.with_cost(|c| c.plan_cost_init && c.plan_cost == 42.5));
+    assert!(cloned_base.with_cost(|c| c.plan_cost_init && c.plan_cost == 42.5));
+    assert!(!cloned_base.is_sealed());
+    drop(_held_lock);
+
+    // 2. Wide-table PointGetPlan (H1 + H2) and PhysicalProjection (H1 + H3) keep element Arc
+    //    refcounts completely unchanged across structural clones.
+    const W: usize = 64;
+    let col_infos: Vec<Arc<tidb_model::ColumnInfo>> = (0..W)
+        .map(|i| {
+            Arc::new(tidb_model::ColumnInfo {
+                id: (i + 1) as i64,
+                name: tidb_parser::model::CIStr::new(&format!("c{i}")),
+                offset: i as isize,
+                field_type: new_field_type(TypeLonglong),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })
+        })
+        .collect();
+    let tbl = Arc::new(TableInfo {
+        id: 77,
+        name: tidb_parser::model::CIStr::new("wide_cow"),
+        columns: Some(col_infos),
+        pk_is_handle: true,
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    });
+    let schema_cols: Vec<Arc<Column>> = (0..W)
+        .map(|i| {
+            Arc::new(Column {
+                id: (i + 1) as i64,
+                unique_id: (i + 1) as i64,
+                index: i as isize,
+                ret_type: Arc::new(new_field_type(TypeLonglong)),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let output_names: NameSlice = (0..W)
+        .map(|i| {
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new(&format!("c{i}")),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let field_types: CowVec<Arc<tidb_parser::types::FieldType>> = (0..W)
+        .map(|_| Arc::new(new_field_type(TypeLonglong)))
+        .collect();
+    let exprs: CowVec<ExprRef> = schema_cols
+        .iter()
+        .map(|c| Arc::new(Expr::Column((**c).clone())))
+        .collect();
+
+    let pg = PointGetPlan {
+        schema: new_schema(schema_cols.clone()),
+        tbl_info: Arc::clone(&tbl),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        output_names: output_names.clone(),
+        cols_field_type: field_types.clone(),
+        access_cols: CowVec::from(schema_cols.clone()),
+        unfold_from_wild_card: CowVec::from(vec![true; W]),
+        ..Default::default()
+    };
+    pg.base.seal();
+
+    let mut proj = PhysicalProjection {
+        exprs: exprs.clone(),
+        ..Default::default()
+    };
+    proj.sp.set_schema(Some(new_schema(schema_cols)));
+    proj.sp.base.seal();
+
+    let col_info_sc = Arc::strong_count(&tbl.columns.as_ref().unwrap()[0]);
+    let schema_col_sc = Arc::strong_count(&pg.schema.columns[0]);
+    let name_sc = Arc::strong_count(&pg.output_names[0]);
+    let ft_sc = Arc::strong_count(&pg.cols_field_type[0]);
+    let expr_sc = Arc::strong_count(&proj.exprs[0]);
+
+    let pg_copy = pg.clone();
+    let proj_copy = proj.clone();
+    assert_eq!(
+        Arc::strong_count(&tbl.columns.as_ref().unwrap()[0]),
+        col_info_sc
+    );
+    assert_eq!(Arc::strong_count(&pg.schema.columns[0]), schema_col_sc);
+    assert_eq!(Arc::strong_count(&pg.output_names[0]), name_sc);
+    assert_eq!(Arc::strong_count(&pg.cols_field_type[0]), ft_sc);
+    assert_eq!(Arc::strong_count(&proj.exprs[0]), expr_sc);
+    assert!(pg.schema.columns.ptr_eq(&pg_copy.schema.columns));
+    assert!(pg.output_names.ptr_eq(&pg_copy.output_names));
+    assert!(proj.exprs.ptr_eq(&proj_copy.exprs));
 }

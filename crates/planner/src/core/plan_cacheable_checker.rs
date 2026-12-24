@@ -1004,6 +1004,16 @@ pub fn check_table_cacheable(
     node: &TableName,
     is_non_prep: bool,
 ) -> Result<(bool, String), Error> {
+    let (ok, reason, _) = check_table_cacheable_with_info(sctx, schema, node, is_non_prep)?;
+    Ok((ok, reason))
+}
+
+fn check_table_cacheable_with_info(
+    sctx: &SessionVars,
+    schema: &dyn InfoSchemaLookup,
+    node: &TableName,
+    is_non_prep: bool,
+) -> Result<(bool, String, Option<Arc<TableInfo>>), Error> {
     let mut table_schema = ModelCIStr::new(&node.schema.o);
     if table_schema.l.is_empty() {
         table_schema = ModelCIStr::new(&sctx.current_db);
@@ -1035,6 +1045,7 @@ pub fn check_table_cacheable(
                     node.name.o,
                     String::from_utf8_lossy(&err.error())
                 ),
+                None,
             ));
         }
     };
@@ -1044,6 +1055,7 @@ pub fn check_table_cacheable(
             return Ok((
                 false,
                 "query accesses partitioned tables is un-cacheable if tidb_partition_pruning_mode = 'static'".to_owned(),
+                None,
             ));
         }
         if fixcontrol::get_bool_with_default(
@@ -1054,16 +1066,23 @@ pub fn check_table_cacheable(
             return Ok((
                 false,
                 "Fix33031 fix-control set and partitioned table".to_owned(),
+                None,
             ));
         }
     }
 
     if !enable_plan_cache_for_generated_cols(Some(sctx)) {
-        for col in tb.cols().into_iter().flatten() {
+        for col in tb
+            .columns
+            .iter()
+            .flatten()
+            .filter(|c| c.state == tidb_model::StatePublic)
+        {
             if col.is_generated() {
                 return Ok((
                     false,
                     "query accesses generated columns is un-cacheable".to_owned(),
+                    None,
                 ));
             }
         }
@@ -1072,6 +1091,7 @@ pub fn check_table_cacheable(
         return Ok((
             false,
             "query accesses temporary tables is un-cacheable".to_owned(),
+            None,
         ));
     }
 
@@ -1082,11 +1102,16 @@ pub fn check_table_cacheable(
             return Ok((
                 false,
                 "queries that access views are not supported".to_owned(),
+                None,
             ));
         }
         match schema.full_table_by_name(&table_schema, &name) {
             Ok(Some(t)) if !t.type_().is_normal_table() => {
-                return Ok((false, "queries that access in-memory tables".to_owned()));
+                return Ok((
+                    false,
+                    "queries that access in-memory tables".to_owned(),
+                    None,
+                ));
             }
             Ok(_) => {}
             Err(err)
@@ -1100,7 +1125,7 @@ pub fn check_table_cacheable(
         }
     }
 
-    Ok((true, String::new()))
+    Ok((true, String::new(), Some(tb)))
 }
 
 /// CacheableWithCtx checks whether the input ast(query) is cacheable.
@@ -1160,6 +1185,7 @@ pub fn non_prepared_plan_cacheable_with_ctx(
         reason: String::new(),
         schema: is,
         table_nodes: Vec::new(),
+        checked_tables: Vec::new(),
         const_cnt: 0,
         filter_cnt: 0,
         max_number_param: 0,
@@ -1305,6 +1331,10 @@ struct NonPreparedPlanCacheableChecker<'a, 'n> {
     reason: String,
     schema: Option<&'a dyn InfoSchemaLookup>,
     table_nodes: Vec<&'n TableName>,
+    /// Per-check cache of `TableInfo` already fetched by `walk_table_name`, avoiding redundant
+    /// `InfoSchemaLookup::table_by_name` (`Arc<TableInfo>` clones) in `get_col_type`
+    /// (`rs-native-opt`).
+    checked_tables: Vec<(*const TableName, Arc<TableInfo>)>,
     const_cnt: usize,
     filter_cnt: usize,
     max_number_param: usize,
@@ -1325,6 +1355,7 @@ impl<'a, 'n> NonPreparedPlanCacheableChecker<'a, 'n> {
         self.schema = schema;
         self.reason.clear();
         self.table_nodes = table_nodes;
+        self.checked_tables.clear();
         self.const_cnt = 0;
         self.filter_cnt = 0;
         self.max_number_param = max_number_param;
@@ -1528,10 +1559,13 @@ impl<'a, 'n> NonPreparedPlanCacheableChecker<'a, 'n> {
             return;
         }
         if let Some(schema) = self.schema {
-            match check_table_cacheable(self.sctx, schema, tn, true) {
-                Ok((ok, reason)) => {
+            match check_table_cacheable_with_info(self.sctx, schema, tn, true) {
+                Ok((ok, reason, tb)) => {
                     self.cacheable = ok;
                     self.reason = reason;
+                    if let Some(tb) = tb {
+                        self.checked_tables.push((std::ptr::from_ref(tn), tb));
+                    }
                 }
                 Err(e) => {
                     self.err = Some(e);
@@ -1557,8 +1591,23 @@ impl<'a, 'n> NonPreparedPlanCacheableChecker<'a, 'n> {
         };
         let mut col_found = false;
         let mut unsupported_col_type = false;
-        for table_node in &self.table_nodes {
-            match get_col_type(self.sctx, schema, table_node, col) {
+        for &table_node in &self.table_nodes {
+            let res = if let Some((_, tb)) = self
+                .checked_tables
+                .iter()
+                .find(|(ptr, _)| *ptr == std::ptr::from_ref(table_node))
+            {
+                let col_l = col.name.l();
+                Ok(tb
+                    .columns
+                    .iter()
+                    .flatten()
+                    .find(|c| c.state == tidb_model::StatePublic && c.name.l == col_l)
+                    .map(|c| c.field_type.get_type()))
+            } else {
+                get_col_type(self.sctx, schema, table_node, col)
+            };
+            match res {
                 Ok(Some(col_type)) => {
                     col_found = true;
                     if matches!(
@@ -1709,7 +1758,12 @@ fn get_col_type(
         }
     };
     let col_l = col.name.l();
-    for c in tb.cols().into_iter().flatten() {
+    for c in tb
+        .columns
+        .iter()
+        .flatten()
+        .filter(|c| c.state == tidb_model::StatePublic)
+    {
         if c.name.l == col_l {
             return Ok(Some(c.field_type.get_type()));
         }

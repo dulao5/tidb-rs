@@ -83,9 +83,9 @@ fn make_table_reader_plan(with_pk: bool) -> PhysicalPlanRef {
         Vec::new()
     };
     tr.sp.set_schema(Some(Schema {
-        columns: vec![id_col, val_col],
-        keys,
-        unique_keys: Vec::new(),
+        columns: vec![id_col, val_col].into(),
+        keys: keys.into(),
+        unique_keys: Default::default(),
     }));
     Arc::new(tr)
 }
@@ -687,7 +687,8 @@ fn streaming_row_order_monitor_catches_violation_beyond_sample_cap() {
     proj.exprs = vec![
         Arc::new(Expr::Column(make_col(2, 1, mysql::TypeLonglong))),
         Arc::new(Expr::Column(make_col(1, 0, mysql::TypeLonglong))),
-    ];
+    ]
+    .into();
     let proj_ref: PhysicalPlanRef = Arc::new(proj);
     let keys = extract_streaming_sort_keys(proj_ref.as_dyn()).expect("sort keys projected");
     assert_eq!(keys.len(), 1);
@@ -1901,7 +1902,8 @@ fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37() {
     proj_partial.exprs = vec![
         Arc::new(Expr::Column(make_col(2, 1, mysql::TypeLonglong))),
         Arc::new(Expr::Column(make_col(1, 0, mysql::TypeLonglong))),
-    ];
+    ]
+    .into();
     let proj_partial_ref: PhysicalPlanRef = Arc::new(proj_partial);
     assert!(
         extract_streaming_sort_keys(proj_partial_ref.as_dyn()).is_none(),

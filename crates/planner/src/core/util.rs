@@ -101,9 +101,13 @@ const SIZE_OF_POINTER: i64 = 8;
 const SIZE_OF_SLICE: i64 = 24;
 
 /// physicalSchemaProducer stores the schema for the physical plans who can produce schema directly.
+///
+/// The lazily initialized schema is wrapped in `Arc<Schema>` (`rs-native-opt`) so cloning a
+/// physical operator on plan-cache path-copying bumps a single `Arc` instead of cloning each
+/// `Schema` field separately; [`Self::schema_mut`] copies on write via `Arc::make_mut`.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalSchemaProducer {
-    schema: OnceLock<Schema>,
+    schema: OnceLock<Arc<Schema>>,
     /// The embedded `physicalop.BasePhysicalPlan`.
     pub base: BasePhysicalPlan,
 }
@@ -123,7 +127,7 @@ impl PhysicalSchemaProducer {
         let schema = self.schema().clone_schema();
         let base = self.base.clone_for_plan_cache_with_self()?;
         Some(PhysicalSchemaProducer {
-            schema: OnceLock::from(schema),
+            schema: OnceLock::from(Arc::new(schema)),
             base,
         })
     }
@@ -133,22 +137,24 @@ impl PhysicalSchemaProducer {
         let base = self.base.clone_with_self()?;
         Ok(PhysicalSchemaProducer {
             base,
-            schema: OnceLock::from(self.schema().clone_schema()),
+            schema: OnceLock::from(Arc::new(self.schema().clone_schema())),
         })
     }
 
     /// Schema implements the Plan.Schema interface.
     // go: physicalSchemaProducer.Schema L1
     pub fn schema(&self) -> &Schema {
-        self.schema.get_or_init(|| {
-            if self.base.children().len() == 1 {
-                // default implementation for plans has only one child: proprgate child schema.
-                // multi-children plans are likely to have particular implementation.
-                self.base.children()[0].schema().clone_schema()
-            } else {
-                new_schema(Vec::new())
-            }
-        })
+        self.schema
+            .get_or_init(|| {
+                if self.base.children().len() == 1 {
+                    // default implementation for plans has only one child: proprgate child schema.
+                    // multi-children plans are likely to have particular implementation.
+                    Arc::new(self.base.children()[0].schema().clone_schema())
+                } else {
+                    Arc::new(new_schema(Vec::new()))
+                }
+            })
+            .as_ref()
     }
 
     /// Go's writes through `p.schema` (`p.schema.Columns[i] = ...`, `column.Index = i`):
@@ -156,14 +162,14 @@ impl PhysicalSchemaProducer {
     // glue: M-SELF (the mutable side of the lazily initialized schema)
     pub fn schema_mut(&mut self) -> &mut Schema {
         self.schema();
-        self.schema.get_mut().expect("initialized by schema()")
+        Arc::make_mut(self.schema.get_mut().expect("initialized by schema()"))
     }
 
     /// SetSchema implements the Plan.SetSchema interface. `None` is Go's nil.
     // go: physicalSchemaProducer.SetSchema L1
     pub fn set_schema(&mut self, schema: Option<Schema>) {
         self.schema = match schema {
-            Some(s) => OnceLock::from(s),
+            Some(s) => OnceLock::from(Arc::new(s)),
             None => OnceLock::new(),
         };
     }

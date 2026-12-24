@@ -1144,7 +1144,7 @@ mod tests {
             ..Column::default()
         });
         let orig = Schema {
-            columns: vec![Arc::clone(&c), Arc::clone(&c)],
+            columns: vec![Arc::clone(&c), Arc::clone(&c)].into(),
             ..Schema::default()
         };
         let mut s = orig.clone_schema();

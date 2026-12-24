@@ -221,7 +221,7 @@ impl CorrelateSolver {
         ap.join.right_prefer_join_type = right_prefer_join_type;
         ap.set_children(vec![left_child, inner_plan]);
         ap.join.sp.set_schema(Some(join_schema));
-        ap.join.sp.set_output_names(join_names);
+        ap.join.sp.set_output_names(join_names.into());
         let ap_id = ctx.arena.alloc(Box::new(ap));
 
         Ok((ap_id, true))

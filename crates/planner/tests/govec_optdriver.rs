@@ -753,7 +753,7 @@ fn build_plan(ctx: &PlanCtx<'_>, s: &Value) -> PhysicalPlanRef {
         "proj" => {
             let es = exprs("exprs");
             let mut proj = PhysicalProjection {
-                exprs: es.clone(),
+                exprs: es.clone().into(),
                 ..Default::default()
             }
             .init(ctx, stats(rows), 0, prop());

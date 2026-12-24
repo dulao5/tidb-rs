@@ -173,7 +173,7 @@ fn plan(tbl: &Arc<TableInfo>, handles: &[i64]) -> BatchPointGetPlan {
         schema,
         tbl_info: Arc::clone(tbl),
         handles: handles.iter().map(|&h| Handle::Int(IntHandle(h))).collect(),
-        columns: cols.to_vec(),
+        columns: cols.to_vec().into(),
         ..BatchPointGetPlan::default()
     };
     p.set_id(9);
@@ -691,7 +691,7 @@ mod cached_table_point_get_tests {
             schema,
             tbl_info: Arc::clone(tbl),
             handle: Some(Handle::Int(IntHandle(handle))),
-            columns: cols.to_vec(),
+            columns: cols.to_vec().into(),
             ..PointGetPlan::default()
         };
         p.set_id(8);

@@ -721,7 +721,7 @@ async fn builder_builds_the_basic_executors() {
 
     let (child, _) = mock_plan(4);
     let mut proj = PhysicalProjection {
-        exprs: column_exprs(child.schema()),
+        exprs: column_exprs(child.schema()).into(),
         ..PhysicalProjection::default()
     };
     proj.set_schema(child.schema().clone());
@@ -780,7 +780,7 @@ async fn builder_projection_concurrency() {
     let projection = |row_count: f64| -> Plan {
         let (child, _) = mock_plan(1);
         let mut proj = PhysicalProjection {
-            exprs: column_exprs(child.schema()),
+            exprs: column_exprs(child.schema()).into(),
             ..PhysicalProjection::default()
         };
         proj.set_schema(child.schema().clone());
