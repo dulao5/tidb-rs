@@ -2333,6 +2333,10 @@ pub struct PlanCacheValue {
     // glue: cached plan privilege snapshot for schema-change-safe R30 re-verification
     pub visit_infos: Option<Arc<[crate::core::planbuilder::VisitInfo]>>,
     pub definer_visit_infos: Option<Arc<[crate::core::planbuilder::DefinerViewVisitInfo]>>,
+    /// Per-`PlanCacheValue` opaque server column-metadata & pre-serialized wire-packet cache
+    /// slot (`rs-native-opt`, #658). Dropped automatically when this cached plan is evicted.
+    // glue: opaque per-PlanCacheValue server column-metadata cache slot (#658)
+    pub server_col_cache: Arc<tidb_sessionctx::stmtctx::PlanCacheColSlot>,
     /// read-only: the bytes the entry holds.
     mem_bytes: i64,
 }
@@ -2407,6 +2411,7 @@ pub fn new_plan_cache_value(
         plan_digest: None,
         visit_infos: None,
         definer_visit_infos: None,
+        server_col_cache: Arc::new(tidb_sessionctx::stmtctx::PlanCacheColSlot::new(names)),
         mem_bytes: 0,
     };
     v.mem_bytes = crate::core::plan_cache_heap_size::plan_cache_value_heap_size(&v);
@@ -2441,6 +2446,7 @@ impl PlanCacheValue {
             plan_digest: None,
             visit_infos: None,
             definer_visit_infos: None,
+            server_col_cache: Arc::new(tidb_sessionctx::stmtctx::PlanCacheColSlot::new(&[])),
             mem_bytes: mem,
         }
     }
