@@ -1,3 +1,5 @@
+//! go-file: pkg/planner/funcdep/fd_graph.go
+//!
 //! Port of Go TiDB v8.5.8 `pkg/planner/funcdep/fd_graph.go` (functional dependency graph).
 
 use std::collections::{BTreeMap, HashMap};

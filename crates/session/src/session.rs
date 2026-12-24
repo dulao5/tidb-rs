@@ -2131,6 +2131,13 @@ impl SessCtx {
         ctx
     }
 
+    /// Returns the readonly user variable set recorded by the preprocessor
+    /// (`pkg/planner/plannersession/context.go:65` `PlanCtxExtended.GetReadonlyUserVarMap`).
+    // go: pkg/planner/plannersession/context.go PlanCtxExtended.GetReadonlyUserVarMap L1
+    pub fn get_readonly_user_var_map(&self) -> std::collections::HashSet<String> {
+        self.readonly_user_vars.clone().unwrap_or_default()
+    }
+
     // go: session.isInternal L1
     pub fn is_internal(&self) -> bool {
         self.vars.in_restricted_sql

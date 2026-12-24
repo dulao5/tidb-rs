@@ -1553,6 +1553,117 @@ fn invalid_global_binding_plan_failure_stays_in_memory_without_queueing_delete()
     );
 }
 
+/// D09.13 (`handleInvalidBinding`, Go `pkg/planner/optimize.go:839-851`): when planning with a
+/// matched **session** SQL binding fails with a non-boundary error, `handle_invalid_binding`
+/// drops the invalid session binding from `SessionBindingHandle`, emits the `"no plan generated
+/// from bindings"` warning, and falls back to planning without the binding.
+#[test]
+fn d0913_invalid_session_binding_drops_from_session_handle_and_warns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_planner::session_binding::{SessionBindingSpec, new_session_binding_handle};
+
+    struct FailOnceIS {
+        inner: MockIS,
+        failed_once: Arc<AtomicBool>,
+    }
+    impl InfoSchemaLookup for FailOnceIS {
+        fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+            if !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(Error::plain("simulated binding planning failure"));
+            }
+            self.inner.table_by_name(schema, table)
+        }
+        fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+            self.inner.table_by_id(id)
+        }
+        fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+            self.inner.schema_name_by_id(id)
+        }
+        fn schema_meta_version(&self) -> i64 {
+            self.inner.schema_meta_version()
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(Self {
+                inner: MockIS {
+                    tables: self.inner.tables.clone(),
+                },
+                failed_once: Arc::clone(&self.failed_once),
+            })
+        }
+    }
+
+    let session_handle = Arc::new(new_session_binding_handle());
+    let orig = "SELECT * FROM `test`.`t1` WHERE `a` = 1";
+    let bind = "SELECT /*+ USE_INDEX(t1, idx_a) */ * FROM `test`.`t1` WHERE `a` = 1";
+    let orig_stmt = parse(orig, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let (norm, digest) = normalize_stmt_for_binding(&orig_stmt, "test", false).unwrap();
+    session_handle
+        .create_session_binding(
+            vec![SessionBindingSpec {
+                original_sql: norm,
+                bind_sql: bind.to_owned(),
+                default_db: "test".to_owned(),
+                status: "enabled".to_owned(),
+                charset: "utf8mb4".to_owned(),
+                collation: "utf8mb4_bin".to_owned(),
+                source: "manual".to_owned(),
+                sql_digest: digest,
+                plan_digest: String::new(),
+            }],
+            &utc(),
+        )
+        .expect("create_session_binding succeeds");
+    assert_eq!(session_handle.get_all_session_bindings().len(), 1);
+
+    let dom = MockBindingsDomain::from_specs(&[]);
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let is = FailOnceIS {
+        inner: MockIS::new(),
+        failed_once: Arc::clone(&failed_once),
+    };
+    let mut vars = make_vars("test");
+    vars.state.session_binding_handle = Some(Arc::clone(&session_handle)
+        as Arc<dyn tidb_sessionctx::session_binding::SessionBindingStore>);
+
+    let mut stmt = parse("SELECT * FROM t1 WHERE a = 9", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    {
+        let mut ctx = make_plan_ctx(&mut vars, Arc::clone(&dom) as Arc<dyn DomainAccessor>);
+        let mut node = new_node_w(&mut stmt);
+        optimize_stmt(&mut ctx, &mut node, &is, None)
+            .expect("fallback after session binding failure must succeed");
+    }
+
+    assert!(
+        failed_once.load(Ordering::SeqCst),
+        "session binding optimize pass must have hit the injected failure"
+    );
+    assert!(!vars.found_in_binding);
+    assert!(
+        session_handle.get_all_session_bindings().is_empty(),
+        "invalid session binding must be dropped by handleInvalidBinding"
+    );
+    let warns: Vec<String> = vars
+        .stmt_ctx()
+        .get_warnings()
+        .into_iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.contains("no plan generated from bindings")),
+        "expected 'no plan generated from bindings' warning, got {warns:?}"
+    );
+}
+
 #[test]
 fn d132_s5_erase_last_semicolon_and_check_bind_grammar() {
     use tidb_model::TempTableLocal;
