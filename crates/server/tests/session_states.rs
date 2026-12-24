@@ -1409,6 +1409,17 @@ async fn d132_s2_stmt_summary_records_explain_matching_go() {
 
 #[tokio::test]
 async fn encode_session_states_binary_prepared_stmts_and_rejections() {
+    let _cert_guard = GLOBAL_CERT_TEST_LOCK.lock().await;
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["d031-encode-ss".to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let cert_file = TempCert::new("d031-encode-ss.crt", &cert.pem());
+    let key_file = TempCert::new("d031-encode-ss.key", &kp.serialize_pem());
+    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), key_file.path_str());
+    GLOBAL_SESSION_TOKEN_CERT.reload_from_disk().unwrap();
+
     let mut ctx = make_binding_review_ctx().await;
 
     // 1. Prepare one named text statement and one binary statement with recorded `param_types`.
