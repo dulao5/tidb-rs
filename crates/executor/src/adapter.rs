@@ -523,7 +523,7 @@ impl ExecStmt {
             phase_open_durations: [Duration::ZERO; 2],
             phase_next_durations: [Duration::ZERO; 2],
             phase_lock_durations: [Duration::ZERO; 2],
-            output_names: Vec::new(),
+            output_names: tidb_types::field_name::NameSlice::new(),
             ps_stmt: None,
             ti: Arc::new(TelemetryInfo::default()),
         }
@@ -724,14 +724,15 @@ impl ExecStmt {
     /// RebuildPlan rebuilds current execute statement plan.
     /// It returns the current information schema version that 'a' is using.
     ///
-    /// Needs the preprocessor and `planner.Optimize` (VS1-10).
-    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:D09.0)
+    /// Unique Go caller is `Session.retry` (`pkg/session/session.go:1097`, optimistic write-conflict
+    /// transaction retry), which is unreachable on a read-only node (out of scope `X`).
+    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:X)
     pub fn rebuild_plan(&mut self) -> Result<i64, Error> {
-        // glue: stub, blocked-by:D09.0 (preprocess and optimize, VS1-10)
-        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:D09.0
+        // glue: stub, blocked-by:X (Session.retry optimistic write-conflict retry only, pkg/session/session.go:1097)
+        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:X
         Err(blocked(
-            "D09.0",
-            "rebuilding the plan of a retried statement",
+            "X",
+            "rebuilding the plan of a retried write transaction (Session.retry)",
         ))
     }
 
@@ -952,11 +953,27 @@ impl ExecStmt {
         }
     }
 
-    /// The text shown in the process list. `SecureText` of sensitive statements (user and
-    /// password statements, IMPORT INTO) does not apply: none reaches the new stack (VS1
-    /// router: SELECT only).
-    // go: ExecStmt.getSQLForProcessInfo L2 (no sensitive statement reaches the new stack)
+    /// `ast.SensitiveStmtNode.SecureText()` for sensitive statement variants that can reach the
+    /// new stack (`Stmt::Set`, matching Go's `SetStmt.SecureText`, `pkg/parser/ast/misc.go:1142`).
+    /// Other Go `SensitiveStmtNode` types (`CREATE/ALTER USER`, `SET PASSWORD`, `GRANT`,
+    /// `IMPORT INTO`, `BACKUP/RESTORE`) are write/ACL/BRIE statements rejected before the new
+    /// stack.
+    // glue: ast.SensitiveStmtNode.SecureText dispatch for ExecStmt
+    fn sensitive_secure_text(&self) -> Option<String> {
+        match self.stmt_node.as_deref() {
+            Some(ast::Stmt::Set(set_stmt)) => Some(set_stmt.secure_text()),
+            _ => None,
+        }
+    }
+
+    /// The text shown in the process list. Uses `SecureText` for sensitive statements
+    /// (`Stmt::Set`, redacting `tidb_cloud_storage_uri` and returning restored SQL for `SET`,
+    /// matching Go `ExecStmt.getSQLForProcessInfo`).
+    // go: ExecStmt.getSQLForProcessInfo L2 (SimpleStmt holds no SensitiveStmtNode; SetStmt uses SecureText)
     fn get_sql_for_process_info(&self) -> String {
+        if let Some(secure) = self.sensitive_secure_text() {
+            return secure;
+        }
         self.origin_text().to_owned()
     }
 
@@ -1340,6 +1357,23 @@ impl ExecStmt {
         ));
     }
 
+    /// Returns raw SQL and plan digest bytes for Top SQL observation (Go `ExecStmt.getSQLPlanDigest`).
+    // go: ExecStmt.getSQLPlanDigest L1
+    pub(crate) fn get_sql_plan_digest(&self, sctx: &dyn SessionContext) -> (Vec<u8>, Vec<u8>) {
+        let sc = sctx.get_session_vars().stmt_ctx();
+        let (_, sql_digest) = sc.sql_digest();
+        let sql_bytes = if sql_digest.string().is_empty() {
+            Vec::new()
+        } else {
+            sql_digest.bytes().to_vec()
+        };
+        let (_, plan_digest) = sc.get_plan_digest();
+        let plan_bytes = plan_digest
+            .filter(|d| !d.string().is_empty())
+            .map_or_else(Vec::new, |d| d.bytes().to_vec());
+        (sql_bytes, plan_bytes)
+    }
+
     /// Observes statement completion for Top SQL (Go `observeStmtFinishedForTopSQL`).
     // go: ExecStmt.observeStmtFinishedForTopSQL L2 (honors N9 D3 per-statement sampling snapshot)
     fn observe_stmt_finished_for_top_sql(&self, sctx: &dyn SessionContext) {
@@ -1349,23 +1383,13 @@ impl ExecStmt {
         let Some(stats) = sctx.get_stmt_stats() else {
             return;
         };
+        let (sql_bytes, plan_bytes) = self.get_sql_plan_digest(sctx);
         let vars = sctx.get_session_vars();
-        let sc = vars.stmt_ctx();
-        let (_, sql_digest) = sc.sql_digest();
-        let sql_bytes = if sql_digest.string().is_empty() {
-            &[][..]
-        } else {
-            sql_digest.bytes()
-        };
-        let (_, plan_digest) = sc.get_plan_digest();
-        let plan_bytes = plan_digest
-            .filter(|d| !d.string().is_empty())
-            .map_or(&[][..], |d| d.bytes());
         let exec_duration_ns = vars.get_total_cost_duration();
         let out_bytes = vars.out_packet_bytes.load(Ordering::Relaxed);
         stats.on_execution_finished_ns_weighted(
-            sql_bytes,
-            plan_bytes,
+            &sql_bytes,
+            &plan_bytes,
             exec_duration_ns,
             out_bytes,
             self.topsql_sample_weight,
@@ -1544,8 +1568,9 @@ impl ExecStmt {
             } else {
                 sess_vars.stmt_ctx().sql_digest().0.to_owned()
             }
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            secure
         } else {
-            // SensitiveStmtNode: none reaches the new stack (VS1 router: SELECT only).
             let mut sql = sess_vars.stmt_ctx().original_sql.clone();
             sql.push_str(&String::from_utf8_lossy(
                 &sess_vars.state.plan_cache_params.lock().string(),
@@ -1557,7 +1582,7 @@ impl ExecStmt {
     /// getLazyText is equivalent to `a.GetTextToLog(false)`. Note that the s.Params is a
     /// shallow copy of `sessVars.PlanCacheParams`, so you can only use the lazy text within the
     /// current stmt context.
-    // go: ExecStmt.getLazyStmtText L2 (no SensitiveStmtNode reaches the new stack)
+    // go: ExecStmt.getLazyStmtText L1
     fn get_lazy_stmt_text(
         &self,
         sctx: &dyn SessionContext,
@@ -1568,8 +1593,9 @@ impl ExecStmt {
         if rmode == tidb_base::errors::RedactLogEnable {
             let (sql, _) = sess_vars.stmt_ctx().sql_digest();
             s.set_text(sql.as_bytes());
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            s.set_text(secure.as_bytes());
         } else {
-            // SensitiveStmtNode: none reaches the new stack.
             s.redact = rmode;
             s.sql = sess_vars.stmt_ctx().original_sql.as_bytes().to_vec();
             s.params = sess_vars.state.plan_cache_params.lock().clone();
@@ -1896,7 +1922,7 @@ impl ExecStmt {
     }
 
     /// updatePrevStmt is equivalent to `sessVars.PrevStmt = FormatSQL(a.GetTextToLog(false))`
-    // go: ExecStmt.updatePrevStmt L2 (no SensitiveStmtNode reaches the new stack)
+    // go: ExecStmt.updatePrevStmt L1
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
         use tidb_sessionctx::variable::lazy_text::LazyStmtText;
         let sess_vars = sctx.get_session_vars_mut();
@@ -1912,9 +1938,9 @@ impl ExecStmt {
         if rmode == tidb_base::errors::RedactLogEnable {
             let (sql, _) = stmt_ctx.sql_digest();
             prev_stmt.set_text(sql.as_bytes());
+        } else if let Some(secure) = self.sensitive_secure_text() {
+            prev_stmt.set_text(secure.as_bytes());
         } else {
-            // ast.SensitiveStmtNode (SecureText): none reaches the new stack (the router
-            // sends SELECT, BEGIN, COMMIT and ROLLBACK only).
             prev_stmt.update(
                 &rmode,
                 stmt_ctx.original_sql.as_bytes(),

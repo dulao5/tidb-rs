@@ -333,7 +333,7 @@ fn miss_path_checks_the_new_plan() {
         &mut |v, _, _| {
             calls += 1;
             assert!(v.stmt_ctx().in_prepared_plan_building);
-            Ok((dual(), Vec::new()))
+            Ok((dual(), tidb_types::field_name::NameSlice::new()))
         },
     )
     .unwrap();
@@ -361,7 +361,7 @@ fn miss_path_checks_the_new_plan() {
         None,
         &mut s,
         &[],
-        &mut |_, _, _| Ok((dual(), Vec::new())),
+        &mut |_, _, _| Ok((dual(), tidb_types::field_name::NameSlice::new())),
     )
     .unwrap();
     assert!(!v.stmt_ctx().plan_cache_tracker.use_cache());
@@ -501,7 +501,9 @@ fn metadata_lock_skips_as_go() {
         }),
         ("version 0", |_, _| 0),
         ("tidb_snapshot", |v, _| {
-            v.state.snapshot_infoschema = true;
+            v.state.snapshot_infoschema = Some(
+                tidb_sessionctx::variable::session_state::TxnInfoSchema(std::sync::Arc::new(())),
+            );
             5
         }),
         ("stale read", |v, _| {
@@ -1545,10 +1547,15 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
         (res, warnings(&v))
     };
 
-    // 1. BeginStmt.as_of.ts_expr is walked (1 param), advancing past D02.2 to D05.4.
+    // 1. BeginStmt.as_of.ts_expr is walked (1 param); without session async prefetch it fails closed.
     let (res, _) = run("START TRANSACTION READ ONLY AS OF TIMESTAMP ?");
-    let err = res.err().expect("AS OF TIMESTAMP ? hits D05.4");
-    assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+    let err = res
+        .err()
+        .expect("unprefetched AS OF TIMESTAMP ? fails closed");
+    assert!(
+        blocked_by(&err).is_none() && err.to_string().contains("not prefetched"),
+        "{err}"
+    );
 
     // 2. KillStmt.Accept does NOT visit Expr -> succeeds with 0 params (matches Go v8.5.8).
     let (res, _) = run("KILL ABS(?)");
@@ -2380,4 +2387,103 @@ fn stale_read_wrap_preserves_preloaded_pinned_tables() {
         .table_by_name(&CIStr::new("test"), &CIStr::new("t"))
         .expect("stale-read overlay must serve pinned table even when evicted from SIEVE");
     assert_eq!(found.id, 42);
+}
+
+#[test]
+fn skip_mdl_fast_path_refreshes_reloaded_table_info_and_keeps_same_arc() {
+    use tidb_infoschema::infoschema_v2::{TableItem, new_info_schema_v2};
+    use tidb_infoschema::new_data;
+    use tidb_model::{DBInfo, TableInfo};
+    use tidb_parser::model::CIStr;
+
+    let data = new_data();
+    let db = Arc::new(DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    });
+    let tbl_v1 = Arc::new(TableInfo {
+        id: 77,
+        dbid: 1,
+        name: CIStr::new("t_fast"),
+        state: tidb_model::StatePublic,
+        revision: 3,
+        ..Default::default()
+    });
+    let tbl_ref_v1 = tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl_v1)).unwrap();
+    data.add_db_arc(0, Arc::clone(&db));
+    data.add(
+        TableItem {
+            db_name: db.name.clone(),
+            db_id: 1,
+            table_name: tbl_v1.name.clone(),
+            table_id: 77,
+            schema_version: 0,
+            tomb: false,
+        },
+        tbl_ref_v1,
+    );
+    let is_v1 = new_info_schema_v2(None, None, Arc::clone(&data));
+
+    let mut v = vars();
+    v.state.txn_ctx.enable_mdl = false; // triggers skip_mdl fast path
+    let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(vec![]);
+    let mut stmt = PlanCacheStmt {
+        db_name: vec![CIStr::new("test")],
+        tbls: vec![Arc::clone(&tbl_v1)],
+        ..Default::default()
+    };
+
+    // 1. Same Arc<TableInfo> in InfoSchema -> fast path matches and keeps exact same Arc pointer.
+    plan_cache_preprocess(
+        &mut v,
+        eval_ctx.as_ref(),
+        false,
+        &is_v1,
+        None,
+        None,
+        None,
+        &mut stmt,
+        &[],
+        None,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&stmt.tbls[0], &tbl_v1));
+    assert_eq!(stmt.relate_version.get(&77), Some(&3));
+
+    // 2. Replace SIEVE entry with a brand-new Arc<TableInfo> carrying the same (id=77, revision=3)
+    //    (simulating SIEVE eviction + TiKV reload). Fast path must refresh stmt.tbls[0] to the new Arc.
+    let tbl_reloaded = Arc::new((*tbl_v1).clone());
+    assert!(!Arc::ptr_eq(&tbl_v1, &tbl_reloaded));
+    let tbl_ref_reloaded =
+        tidb_infoschema::table::mock_table_from_meta(Arc::clone(&tbl_reloaded)).unwrap();
+    data.add(
+        TableItem {
+            db_name: db.name.clone(),
+            db_id: 1,
+            table_name: tbl_reloaded.name.clone(),
+            table_id: 77,
+            schema_version: 0,
+            tomb: false,
+        },
+        tbl_ref_reloaded,
+    );
+    plan_cache_preprocess(
+        &mut v,
+        eval_ctx.as_ref(),
+        false,
+        &is_v1,
+        None,
+        None,
+        None,
+        &mut stmt,
+        &[],
+        None,
+    )
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(&stmt.tbls[0], &tbl_reloaded),
+        "skip_mdl fast path must refresh stmt.tbls[i] when InfoSchema holds a reloaded Arc<TableInfo>"
+    );
 }

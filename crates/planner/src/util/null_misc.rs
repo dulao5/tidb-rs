@@ -192,7 +192,7 @@ fn prove_null_rejected(
         Expr::ScalarFunction(_) => {
             return prove_null_rejected_scalar_func(ctx, inner_schema, expr, allow_nullified_fold);
         }
-        Expr::CorrelatedColumn(_) => {}
+        Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {}
     }
     Ok(NullRejectProof::default())
 }
@@ -376,7 +376,7 @@ fn try_fold_nullified_constant(
         Expr::ScalarFunction(_) => {
             return try_fold_nullified_scalar_func(ctx, inner_schema, expr);
         }
-        Expr::CorrelatedColumn(_) => {}
+        Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {}
     }
     Ok(None)
 }
@@ -1144,7 +1144,7 @@ mod tests {
             ..Column::default()
         });
         let orig = Schema {
-            columns: vec![Arc::clone(&c), Arc::clone(&c)],
+            columns: vec![Arc::clone(&c), Arc::clone(&c)].into(),
             ..Schema::default()
         };
         let mut s = orig.clone_schema();

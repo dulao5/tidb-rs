@@ -1,6 +1,6 @@
 # D09.1 SELECT 构建（spec，第 1 部分：VS1-21）
 
-状态：第 1 部分评审中（2026-11-21）。块：SELECT 构建（D09.1），加上聚合、窗口构建（D09.4）中 ORDER BY / HAVING 必经的 `resolveHavingAndOrderBy`。crate `tidb-planner`。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D09.1、D09.4 两行）、§5（VS1-21）；[表达式改写 spec](../D09.2-rewriter/spec.md)；[逻辑算子 spec](../D09.14-logical-operators/spec.md)；[N1 计划表示](../exceptions/N1-plan-representation/spec.md)。
+状态：第 1 部分已完成；块已收尾（issue #1556，§7a）。块：SELECT 构建（D09.1），加上聚合、窗口构建（D09.4）中 ORDER BY / HAVING 必经的 `resolveHavingAndOrderBy`。crate `tidb-planner`。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D09.1、D09.4 两行）、§5（VS1-21）；[表达式改写 spec](../D09.2-rewriter/spec.md)；[逻辑算子 spec](../D09.14-logical-operators/spec.md)；[N1 计划表示](../exceptions/N1-plan-representation/spec.md)。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/planner/core/`，行号以参照树为准。
 
@@ -99,12 +99,12 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 | `buildProjection` / `buildProjectionField` | `tidb_enable_new_only_full_group_by_check`（函数依赖） | D09.14 |
 | `buildDataSource` | 内存表（`information_schema` 等） | D10.11 |
 | `buildDataSource` | 分区表（D06.4 第 1 部分只标记分区表，读它的 record prefix 会触发 `debug_assert`，#217 评审） | D09.12 |
-| `buildDataSource` | 视图、虚拟生成列、聚簇主键含非公开列 | D09.1（第 2 部分） |
+| `buildDataSource` | 视图、虚拟生成列 | D09.1（第 2 部分） |
 | `buildDataSource` | 事务写过的表、本地临时表、缓存表（LogicalUnionScan） | D09.14 |
 | `buildDataSource` | `TABLESAMPLE` | D02.2 |
 | `buildDataSource` | 构建器没有 InfoSchema | D05.4 |
 | `getPossibleAccessPaths` | `HYPO_INDEX` hint | D13.3 |
-| `getPossibleAccessPaths` | EXPLAIN 的假设索引 / 假设 TiFlash 副本；加锁读或 READ COMMITTED 下读域中最新的索引状态（`GetLatestIndexInfo`） | D10.2 |
+| `getPossibleAccessPaths` | ~~EXPLAIN 的假设索引 / 假设 TiFlash 副本；加锁读或 READ COMMITTED 下读域中最新的索引状态（`GetLatestIndexInfo`）~~：均已移植（假设 TiFlash 副本见 [D10.2 spec](../D10.2-find-best-task/spec.md) §15.1，issue #1556） | — |
 | `checkAutoForceIndexLookUpPushDown` | `tidb_index_lookup_pushdown_policy` 为 `force` / `affinity-force` | D10.2 |
 | `tableHasDirtyContent` | 规划上下文没有会话的未提交写入检查 | D09.13 |
 | `itemTransformer.Enter` | ~~`ORDER BY ?`~~：已移植（2026-12-18，[D02.2 spec](../D02.2-parser-ast/spec.md) §3） | — |
@@ -113,7 +113,7 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 
 两处比 Go 停得更早，路由器会回退到原型：
 
-- READ COMMITTED 下（以及加锁读），连接号大于 0 的会话里，`getPossibleAccessPaths` 要从域中读最新的索引状态（`GetLatestIndexInfo`），这是桩，所以 READ COMMITTED 下对任何有二级索引的表的 SELECT 都会回退。
+- ~~READ COMMITTED 下（以及加锁读），连接号大于 0 的会话里，`getPossibleAccessPaths` 要从域中读最新的索引状态（`GetLatestIndexInfo`），这是桩，所以 READ COMMITTED 下对任何有二级索引的表的 SELECT 都会回退。~~ 已移植（`crate::util::domainmisc::get_latest_index_info`）。
 - 不在 EXPLAIN 中的 `HYPO_INDEX` hint：Go 只给一个 warning 然后继续，Rust 停在 `blocked-by:D13.3`（hint 的语句级状态还没有移植）。
 
 用户变量赋值（`@a := ...`）在 `preprocessUserVarTypes` 中交给改写器，停在改写器的桩（D08.9）；系统变量停在改写器第 2 部分（D09.2）。
@@ -134,11 +134,18 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 3. **`setPreferredStoreType`**：没有表 hint 时，Go 的两次查找都找不到，什么也不做；Rust 照此写成空操作（L2）。
 4. **向量索引**：`getPossibleAccessPaths` 对向量索引读 `tblInfo.TiFlashReplica.Available`，副本信息为空时 Go 会空指针退出；Rust 当作不可用（跳过）。向量索引要求表有 TiFlash 副本，正常情况下走不到。
 5. **`buildProjectionFieldNameFromColumns`**：Go 判断的是一个刚声明的零值变量（`tblName.L == ""` 总为真），表名总取 `name.TblName`；照抄。
+7. **聚簇主键含非公开列**（`buildDataSource`，logical_plan_builder.go:5410）：Go 用 `IndexInfo2FullCols` 求 `CommonHandleCols`，SELECT 只看公开列（`tbl.Cols()`，:5265），找不到的主键列由 `indexInfo2ColsImpl`（`pkg/planner/util/column.go:67-76`）放入 nil，Go 不报错，之后使用 `CommonHandleCols` 的地方会解引用 nil。Go v8.5.8 中聚簇主键的列不会进入非公开状态：需要重组的列修改在主键列上被拒绝（`pkg/ddl/modify_column.go:345-347` 的 `onModifyColumn`，以及 `:1966-1968` 的 `checkModifyTypes`），删除主键覆盖的列被拒绝（`pkg/ddl/column.go:1186-1196` 的 `isColumnCanDropWithIndex`），聚簇主键也不能在建表之后添加。只读 SELECT 走不到这个分支；即使元数据中出现这种情况，Go 也会先在生成列检查（:5237-5248，`tbl.Cols()[indexCol.Offset]` 取到 nil 列后调用 `IsGenerated`）解引用 nil，Rust 照 Go 在同一处停下（`expect`），只有主键索引本身也不是公开状态的元数据才会走到这里。Rust 在这里报内部不变量错误（`ErrInternal` 1815，"a column of the clustered primary key is not public"），不再是 `blocked-by:D09.1` 桩（维护者 2026-12-24 在 issue #1556 决定，照 D05.4 SR1 把不可达的桩改成内部错误的先例）。测试：`crates/planner/tests/clustered_pk_column_state.rs`。
 6. **cluster 诊断与死锁内存表的权限检查提前到内存表的桩之前**（#810）。Go 在执行时由 retriever 检查（`pkg/executor/memtable_reader.go` 的 `fetchClusterConfig`:186、`clusterServerInfoRetriever.retrieve`:325-334、`clusterLogRetriever.initialize`:409-411，`pkg/executor/infoschema_reader.go` 的 `memtableRetriever.retrieve`:112-114、`deadlocksTableRetriever.retrieve`:3337-3339）：`CLUSTER_CONFIG`、`CLUSTER_HARDWARE` 要 CONFIG，`CLUSTER_INFO`、`CLUSTER_LOAD`、`CLUSTER_SYSTEMINFO`、`CLUSTER_LOG`、`DEADLOCKS` 要 PROCESS，缺少时报 1227（`CLUSTER_DEADLOCKS` 为 `ClusterTable`，Go 经 TiDB coprocessor 返回包装后的 1105，仍停在 `D10.11` 桩）。Rust 的内存表读取是桩（`buildDataSource` 的 D10.11），所以在 `buildDataSource` 返回桩之前做同样的检查（`mem_table_retriever_privilege`）：没有权限报 Go 的 1227，有权限才停在桩（1235）。Go 什么也不读的几种情况 Rust 仍报 1227：谓词矛盾使提取器跳过请求（`SkipRequest`，`CLUSTER_CONFIG` 和 `CLUSTER_LOG` 在检查权限之前判断）、计划不打开读取器（如 `LIMIT 0`）、`EXPLAIN`。这些读取移植后（D10.11 / D12.13）检查回到 retriever，差异消失。
 
 可能的上游问题（照 Go 移植）：
 
 - **#1058（`upstream-pitfall`、`go-bug-kept`）**：递归 CTE 的递归部分给自身起的别名会改掉 CTE 自己的列名（`logical_plan_builder.go:526-533` 与 `:4905-4907`，见 §3 第 4 条）。`WITH RECURSIVE reach AS (... JOIN reach r ...) SELECT n FROM reach` 的结果列表名是 `r`，`SELECT reach.n FROM reach` 报 1054，`SELECT r.n FROM reach` 可以执行（已在 Go v8.5.8 上确认）。Rust 照此移植，`crates/planner/tests/cte_recursive.rs` 固定了这一行为。
+
+## 7a. 收尾（issue #1556）
+
+- `updatableTableListResolver.Enter` / `Leave`（logical_plan_builder.go:7598、7606）改归 `D09.15`（DML 计划构建）：唯一的使用处是 `buildUpdate`（logical_plan_builder.go:6189 起，6260 处建立 resolver），只有 UPDATE 走到。
+- `addAliasName`、`getTableOffset`、`collectTableName` 仍是 `blocked-by:D09.15` 的桩（CREATE VIEW、UPDATE / DELETE），归他块，不影响本块收尾。
+- `buildDataSource` 中"聚簇主键含非公开列"的分支：只读 SELECT 走不到，改为内部不变量错误，见 §7 第 7 条。本块不再有自己的桩，收尾（converge 43/46，另 3 个是 `D09.15` 的桩）。
 
 ## 8. 第 2 部分（未做）
 

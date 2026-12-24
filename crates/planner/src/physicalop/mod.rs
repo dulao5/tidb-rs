@@ -112,7 +112,8 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
         | PhysicalKind::SQLBindPlan
-        | PhysicalKind::MemTable => false,
+        | PhysicalKind::MemTable
+        | PhysicalKind::ScalarSubQuery => false,
         PhysicalKind::Show => plan
             .as_any()
             .downcast_ref::<crate::core::physical_plans::PhysicalShow>()
@@ -221,6 +222,10 @@ macro_rules! physical_plan_boilerplate {
         // glue: dispatch (Go physicalSchemaProducer.Schema, generated per operator)
         fn schema(&self) -> &$crate::Schema {
             self.sp.schema()
+        }
+        // glue: consolidated plan-cache node sealer for PhysicalSchemaProducer (rs-native-opt)
+        fn seal_node(&self) {
+            self.sp.seal();
         }
     };
     ($kind:ident, sp) => {
@@ -436,7 +441,7 @@ mod tests {
         let simple: PhysicalPlanRef = Arc::new(Simple {
             base: BasePhysicalPlan::default(),
             schema: crate::Schema::default(),
-            output_names: vec![],
+            output_names: tidb_types::field_name::NameSlice::new(),
             stmt: SimpleStmt::SetSessionStates(String::new()),
             stale_txn_start_ts: 0,
             is_from_remote: false,

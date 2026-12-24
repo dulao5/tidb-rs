@@ -1,5 +1,6 @@
 //! go-file: pkg/executor/infoschema_reader.go
 //! go-file: pkg/planner/core/memtable_infoschema_extractor.go
+//! go-file: pkg/executor/internal/pdhelper/pd.go
 //!
 //! Execution-time `INFORMATION_SCHEMA` retrievers (`MemTableRetriever`, `HugeMemTableRetriever`)
 //! and asynchronous schema/table enumeration (`D12.13`, `specs/D12.13-infoschema-reader/spec.md`
@@ -3148,10 +3149,26 @@ impl ApproximateTableCountCache {
     }
 }
 
+// go: pkg/executor/internal/pdhelper/pd.go defaultPDHelper L2 (30s TTL / 1MiB-entry cache with lazy expiry on lookup/insert instead of jellydator/ttlcache background goroutine)
+fn default_pd_helper() -> ApproximateTableCountCache {
+    ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
+}
+
 static APPROX_TABLE_COUNT_CACHE: std::sync::LazyLock<ApproximateTableCountCache> =
-    std::sync::LazyLock::new(|| {
-        ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
-    });
+    std::sync::LazyLock::new(default_pd_helper);
+
+/// Starts the approximate table count helper (Go `PDHelper.Start`).
+///
+/// No-op in Rust: `ApproximateTableCountCache` evicts expired entries lazily on lookup and on
+/// capacity insertion, so no background eviction goroutine is needed.
+// go: pkg/executor/internal/pdhelper/pd.go PDHelper.Start L2 (no-op: ApproximateTableCountCache uses lazy TTL expiry on lookup/insert instead of a background eviction goroutine)
+pub(crate) fn pd_helper_start() {}
+
+/// Stops the approximate table count helper (Go `PDHelper.Stop`).
+///
+/// No-op in Rust: `ApproximateTableCountCache` uses lazy TTL expiry with no background goroutine.
+// go: pkg/executor/internal/pdhelper/pd.go PDHelper.Stop L2 (no-op: ApproximateTableCountCache uses lazy TTL expiry on lookup/insert instead of a background eviction goroutine)
+pub(crate) fn pd_helper_stop() {}
 
 /// Fetches all PD region-label rules for `INFORMATION_SCHEMA.ATTRIBUTES`
 /// (`pkg/domain/infosync/label_manager.go` `PDLabelManager.GetAllLabelRules`).
@@ -3233,7 +3250,7 @@ async fn get_approximate_table_count_with_cache(
 /// Approximates table row count from PD region stats (when `region_count > 2`) or by scanning
 /// record keys across `physical_ids` on a fresh TSO snapshot for small tables (`<= 2` regions),
 /// matching Go `pdhelper.getApproximateTableCountFromStorage` (`pd.go:87-128`) without internal SQL.
-// glue: Go pdhelper.getApproximateTableCountFromStorage fallback for ANALYZE_STATUS
+// go: pkg/executor/internal/pdhelper/pd.go getApproximateTableCountFromStorage L2 (uses PD region-stats + direct KV snapshot record scan for <=2 regions instead of internal COUNT(*), N2; failpoint not ported)
 async fn compute_approximate_table_count_from_storage(
     store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
     tid: i64,
@@ -3678,6 +3695,18 @@ pub(crate) fn adjust_columns(
     rows
 }
 
+/// `extractStrCIStr` (`pkg/planner/core/memtable_infoschema_extractor.go:826-828`).
+// go: pkg/planner/core/memtable_infoschema_extractor.go extractStrCIStr L1
+fn extract_str_ci_str(str: &CIStr) -> &str {
+    str.o.as_str()
+}
+
+/// `extractStrTableInfo` (`pkg/planner/core/memtable_infoschema_extractor.go:830-832`).
+// go: pkg/planner/core/memtable_infoschema_extractor.go extractStrTableInfo L1
+fn extract_str_table_info(tbl_info: &Arc<TableInfo>) -> &str {
+    tbl_info.name.o.as_str()
+}
+
 /// Lists all schemas matching extracted predicates (`memtable_infoschema_extractor.go:117-127`).
 // go: InfoSchemaBaseExtractor.ListSchemas L1
 pub(crate) fn list_schemas(base: &InfoSchemaBaseExtractor, is: &InfoSchemaRef) -> Vec<CIStr> {
@@ -3685,7 +3714,7 @@ pub(crate) fn list_schemas(base: &InfoSchemaBaseExtractor, is: &InfoSchemaRef) -
     if unspecified {
         let mut ret = is.all_schema_names();
         ret.sort_by(|a, b| a.l.cmp(&b.l));
-        return base.filter_by_regexp(base.extractable_columns.schema, ret, |s| s.o.as_str());
+        return base.filter_by_regexp(base.extractable_columns.schema, ret, extract_str_ci_str);
     }
     extracted
 }
@@ -3709,7 +3738,7 @@ fn list_predicate_schemas(
         }
     }
     (
-        base.filter_by_regexp(schema_col, ret, |s| s.o.as_str()),
+        base.filter_by_regexp(schema_col, ret, extract_str_ci_str),
         false,
     )
 }
@@ -3732,7 +3761,7 @@ pub(crate) async fn list_schemas_and_tables(
         if !table_ids.is_empty() {
             let table_map = find_tables_by_id(is, &table_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
-            let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
+            let table_slice = base.filter_by_regexp(ec.table, table_slice, extract_str_table_info);
             return Ok(find_schemas_for_tables(base, is, table_slice));
         }
     }
@@ -3741,12 +3770,12 @@ pub(crate) async fn list_schemas_and_tables(
         if !part_ids.is_empty() {
             let table_map = find_tables_by_part_id(is, &part_ids, &table_names).await?;
             let table_slice: Vec<Arc<TableInfo>> = table_map.into_values().collect();
-            let table_slice = base.filter_by_regexp(ec.table, table_slice, |t| t.name.o.as_str());
+            let table_slice = base.filter_by_regexp(ec.table, table_slice, extract_str_table_info);
             return Ok(find_schemas_for_tables(base, is, table_slice));
         }
     }
     if !table_names.is_empty() {
-        let table_names = base.filter_by_regexp(ec.table, table_names, |s| s.o.as_str());
+        let table_names = base.filter_by_regexp(ec.table, table_names, extract_str_ci_str);
         let schemas = list_schemas(base, is);
         return find_table_and_schema_by_name(is, &schemas, &table_names).await;
     }
@@ -3843,7 +3872,7 @@ async fn list_tables_for_each_schema(
         let Some(tables) = is.schema_table_infos(Ctx::background(), s).await? else {
             continue;
         };
-        let tables = base.filter_by_regexp(table_col, tables, |t| t.name.o.as_str());
+        let tables = base.filter_by_regexp(table_col, tables, extract_str_table_info);
         for t in tables {
             schema_slice.push(s.clone());
             table_slice.push(t);
@@ -3904,7 +3933,7 @@ async fn list_tables_for_columns(
     if !table_names.is_empty() {
         let table_names = ex
             .base
-            .filter_by_regexp(ec.table, table_names, |s| s.o.as_str());
+            .filter_by_regexp(ec.table, table_names, extract_str_ci_str);
         let (_, tbl_infos) = find_table_and_schema_by_name(is, &schemas, &table_names).await?;
         return Ok(tbl_infos);
     }
@@ -6633,7 +6662,9 @@ mod tests {
         assert_eq!(rows[0][3].get_string(), b"c_bad_ts");
         assert_eq!(rows[0][5].get_string(), b"not-a-timestamp");
 
-        // Selecting t_pf_expr propagates blocked-by:D09.2 before open().
+        // Selecting t_pf_expr evaluates the `now()` expression default via D09.2
+        // `eval_simple_ast` (no longer blocked).
+        tidb_planner::register_expression_hooks();
         let mut ex_expr = InfoSchemaColumnsExtractor::new();
         ex_expr.base.col_predicates.insert(
             "table_schema".to_owned(),
@@ -6643,7 +6674,7 @@ mod tests {
             "table_name".to_owned(),
             ["t_pf_expr".to_owned()].into_iter().collect(),
         );
-        let err = HugeMemTableRetriever::build(
+        let mut r_expr = HugeMemTableRetriever::build(
             meta,
             cols,
             Some(Box::new(ex_expr)),
@@ -6656,9 +6687,14 @@ mod tests {
             ParseOptions::default(),
         )
         .await
-        .err()
-        .expect("expected blocked-by:D09.2");
-        assert_eq!(blocked_by(&err), Some("D09.2"));
+        .expect("t_pf_expr should build cleanly with D09.2 eval_simple_ast");
+        let rows_expr = r_expr.retrieve(&exec_ctx).unwrap();
+        assert_eq!(rows_expr.len(), 1);
+        assert_eq!(rows_expr[0][3].get_string(), b"c_expr_ts");
+        assert!(
+            !rows_expr[0][5].is_null(),
+            "expected evaluated timestamp default for c_expr_ts"
+        );
     }
 
     #[tokio::test]

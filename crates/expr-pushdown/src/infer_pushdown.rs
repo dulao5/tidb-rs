@@ -186,6 +186,7 @@ fn can_expr_push_down(
         Expr::Constant(_) => pc.con_or_cor_col_to_pb_expr(expr).is_some(),
         Expr::Column(x) => pc.column_to_pb_expr(x, true).is_some(),
         Expr::ScalarFunction(x) => can_scalar_func_push_down(ctx, x, store_type),
+        Expr::ScalarSubQuery(_) => false,
     }
 }
 

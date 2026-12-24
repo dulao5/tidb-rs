@@ -1,7 +1,6 @@
 //! go-file: pkg/planner/core/operator/logicalop/logical_cte.go
 //!
-//! `LogicalCTE` and `CTEClass` (block D09.5, non-recursive CTEs first; recursive CTE
-//! branches remain `blocked-by:D09.5`).
+//! `LogicalCTE` and `CTEClass` (block D09.5: non-recursive and recursive CTEs).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -235,7 +234,7 @@ impl LogicalPlan for LogicalCTE {
     }
 
     /// `DeriveStats` implements `base.LogicalPlan.<11th>` interface.
-    // go: LogicalCTE.DeriveStats L2 (recursive CTE part is blocked-by:D09.5)
+    // go: LogicalCTE.DeriveStats L1 [M-PLAN, M-CTX]
     fn derive_stats(
         &mut self,
         ctx: &mut PlanCtx<'_>,

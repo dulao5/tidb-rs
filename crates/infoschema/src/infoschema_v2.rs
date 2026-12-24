@@ -25,10 +25,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::{Mutex, RwLock};
@@ -61,7 +62,7 @@ use crate::infoschema::{
 };
 use crate::meta::{self, ErrDBNotExists, Mutator};
 use crate::metadef;
-use crate::sieve::{Sieve, new_sieve};
+use crate::sieve::{Sieve, SieveEntryRef, new_sieve};
 use crate::table::TableRef;
 
 /// tableItem is the btree item sorted by name or by id.
@@ -312,11 +313,186 @@ struct VersionAndTimestamp {
 /// One multi-version index (Go `atomic.Pointer[btree.BTreeG[T]]`, A3 §5.1).
 type Index<K, V> = RwLock<BTreeMap<K, V>>;
 
+/// Fixed direct-mapped hot-slot capacities per [`InfoSchemaV2`] snapshot (`rs-native-opt`,
+/// aligned with `#560` / `#1571`). `InfoCache` bounds live snapshots (default 16), so total
+/// hot-cache metadata across the node stays `< 20 KB` regardless of whether the cluster has 10
+/// tables or 700,000 tables (`0 B/table`).
+const HOT_TABLE_NAME_SLOTS: usize = 64;
+const HOT_TABLE_ID_SLOTS: usize = 64;
+const HOT_SCHEMA_NAME_SLOTS: usize = 16;
+
+#[cfg(test)]
+std::thread_local! {
+    static HOT_SLOT_PRE_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn invoke_hot_slot_pre_publish_hook() {
+    HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+        let hook = cell.borrow_mut().take();
+        if let Some(mut f) = hook {
+            f();
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(f);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+struct ScopedHotSlotPrePublishHook;
+
+#[cfg(test)]
+impl ScopedHotSlotPrePublishHook {
+    fn install(f: impl FnMut() + 'static) -> Self {
+        HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedHotSlotPrePublishHook {
+    fn drop(&mut self) {
+        HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[inline]
+fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn hot_table_name_slot_idx(db_l: &str, tbl_l: &str) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_step(h, db_l.as_bytes());
+    h = fnv1a_step(h, &[0xff]);
+    h = fnv1a_step(h, tbl_l.as_bytes());
+    ((h ^ (h >> 32)) as usize) & (HOT_TABLE_NAME_SLOTS - 1)
+}
+
+#[inline]
+fn hot_table_id_slot_idx(table_id: i64) -> usize {
+    let mut z = (table_id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) as usize) & (HOT_TABLE_ID_SLOTS - 1)
+}
+
+#[inline]
+fn hot_schema_name_slot_idx(db_l: &str) -> usize {
+    let h = fnv1a_step(0xcbf2_9ce4_8422_2325u64, db_l.as_bytes());
+    ((h ^ (h >> 32)) as usize) & (HOT_SCHEMA_NAME_SLOTS - 1)
+}
+
+struct HotTableNameSlot {
+    bound_ver: i64,
+    data_epoch: u64,
+    db_l: Arc<str>,
+    tbl_l: Arc<str>,
+    entry: SieveEntryRef<TableRef>,
+}
+
+struct HotTableIdSlot {
+    bound_ver: i64,
+    data_epoch: u64,
+    table_id: i64,
+    entry: SieveEntryRef<TableRef>,
+}
+
+struct HotSchemaSlot {
+    bound_ver: i64,
+    data_epoch: u64,
+    db_l: Arc<str>,
+    db_info: Arc<DBInfo>,
+}
+
+/// Per-[`InfoSchemaV2`] wait-free direct-mapped hot lookup cache (`rs-native-opt`, no Go
+/// counterpart, aligned with `#560` / `#1571`).
+///
+/// # Soundness Invariant
+/// A hot-slot hit on `is: &InfoSchemaV2` returns `slot.entry.value()` (or `slot.db_info`) if
+/// and only if ALL four guards hold simultaneously:
+/// - **(a) Authority bypass guard**: the target is not a special/memory schema
+///   (`!is_special_db` / `!is_mem_schema_id`) and `!data.has_incompatible.load(Acquire)` so
+///   virtual tables and Layer-3 `1105` incompatible markers always take the authoritative path.
+/// - **(b) Snapshot version guard**: `slot.bound_ver == is.schema_meta_version()`, binding the
+///   slot strictly to this immutable snapshot version (never leaking across `AS OF TIMESTAMP` /
+///   `tidb_snapshot` or newer DDL versions).
+/// - **(c) Data mutation epoch guard**: `slot.data_epoch == data.mutation_epoch.load(Acquire)`.
+///   Every mutation to `Data`'s indexes (`by_name`, `by_id`, `schema_map`, `schema_id2_name`,
+///   `gc_old_version`, `reset_before_full_load*`, `replace_shared_db_info`, incompatible
+///   markers) unconditionally increments `data.mutation_epoch` (`Release`) while holding the
+///   index write lock. Populators capture `epoch_before = data.mutation_epoch.load(Acquire)`
+///   *before* acquiring any read lock and MUST store `epoch_before` (never a re-read epoch at
+///   store time) into the slot; thus even a mutation landing in the window between the post-read
+///   `mutation_epoch == epoch_before` check and `slot.store(...)` causes all subsequent readers
+///   to see `slot.data_epoch != current_epoch` and reject the slot automatically.
+/// - **(d) Per-entry SIEVE residency guard**: `!slot.entry.is_evicted()`. `Sieve` sets
+///   `evicted = true` (`Release`) before removing, purging, or overwriting an entry, so cold
+///   evictions in a 700k-table cache never disturb unrelated hot slots while evicted entries
+///   can never be served as resident.
+///
+/// Under (a)–(d), the authoritative index lookup at `is.schema_meta_version()` is unchanged
+/// since population and maps to the exact same resident SIEVE entry, so the hot-slot result is
+/// guaranteed identical to the authoritative path (and every table hit marks `entry.visited`
+/// and invokes `table_cache.record_hit()`).
+// glue: version-bound wait-free hot lookup slots for InfoSchemaV2 (rs-native-opt)
+struct VersionHotCache {
+    by_name: [ArcSwapOption<HotTableNameSlot>; HOT_TABLE_NAME_SLOTS],
+    by_id: [ArcSwapOption<HotTableIdSlot>; HOT_TABLE_ID_SLOTS],
+    by_schema: [ArcSwapOption<HotSchemaSlot>; HOT_SCHEMA_NAME_SLOTS],
+}
+
+impl VersionHotCache {
+    fn new() -> Self {
+        Self {
+            by_name: std::array::from_fn(|_| ArcSwapOption::empty()),
+            by_id: std::array::from_fn(|_| ArcSwapOption::empty()),
+            by_schema: std::array::from_fn(|_| ArcSwapOption::empty()),
+        }
+    }
+
+    fn clear(&self) {
+        for slot in &self.by_name {
+            if slot.load().is_some() {
+                slot.store(None);
+            }
+        }
+        for slot in &self.by_id {
+            if slot.load().is_some() {
+                slot.store(None);
+            }
+        }
+        for slot in &self.by_schema {
+            if slot.load().is_some() {
+                slot.store(None);
+            }
+        }
+    }
+}
+
 /// btreeSet updates the btree: insert, or replace the item with the same key.
 // go: btreeSet L2 (A3: one map under a lock, updated in place, not a copy-on-write B-tree behind an atomic pointer)
 fn btree_set<K: Ord, V>(ptr: &Index<K, V>, key: K, item: V) {
     // log-skip: pkg/infoschema/infoschema_v2.go:101 A3 RwLock<BTreeMap> cannot have CAS write conflicts
     ptr.write().insert(key, item);
+}
+
+// glue: btree_set that bumps Data::mutation_epoch while holding the write lock (rs-native-opt)
+fn btree_set_with_epoch<K: Ord, V>(ptr: &Index<K, V>, key: K, item: V, mutation_epoch: &AtomicU64) {
+    let mut m = ptr.write();
+    m.insert(key, item);
+    mutation_epoch.fetch_add(1, Ordering::Release);
 }
 
 type NameIndex = RwLock<BTreeMap<Arc<str>, BTreeMap<Arc<str>, VersionChain>>>;
@@ -367,6 +543,9 @@ pub struct Data {
     /// pid2tid is used by FindTableInfoByPartitionID, it stores {partitionID,
     /// schemaVersion} => table ID. Need full data in memory!
     pid2tid: Index<IdKey, PartitionItem>,
+    /// Monotonic mutation counter & clean-GC watermark for `pid2tid` (#560 S6a).
+    pid2tid_write_gen: AtomicU64,
+    pid2tid_gc_clean_ver: AtomicI64,
 
     /// tableInfoResident stores {dbName, tableID, schemaVersion} => model.TableInfo
     /// It is part of the model.TableInfo data kept in memory to accelerate the list tables
@@ -375,6 +554,9 @@ pub struct Data {
     /// attributes including: TTLInfo, TiFlashReplica
     /// PlacementPolicyRef, Partition might be added later, and also TableLock etc
     table_info_resident: Index<ResidentKey, TableInfoItem>,
+    /// Monotonic mutation counter & clean-GC watermark for `table_info_resident` (#560 S6a).
+    resident_write_gen: AtomicU64,
+    resident_gc_clean_ver: AtomicI64,
 
     /// the minimum ts of the recent used infoschema (read and reset by `InfoCache`)
     pub recent_min_ts: AtomicU64,
@@ -392,6 +574,16 @@ pub struct Data {
     /// Only live `Domain.info_cache.data` should publish `tidbrs_unknown_metadata{kind="table"}`;
     /// throwaway snapshot `Data` instances keep this `false`.
     publish_incompatible_table_gauge: AtomicBool,
+    /// Global index mutation epoch incremented (`Release`) while holding the write lock on every
+    /// mutation to `by_name`, `by_id`, `schema_map`, `schema_id2_name`, `gc_old_version`,
+    /// `reset_before_full_load*`, `replace_shared_db_info`, or incompatible markers
+    /// (`rs-native-opt`, Rule A).
+    mutation_epoch: AtomicU64,
+    /// Weak registry of live [`VersionHotCache`] instances (bounded by `InfoCache` capacity,
+    /// ~16 entries) so `evict_table`, `set_cache_capacity`, `gc_old_version`, and
+    /// `reset_before_full_load*` can drop evicted `EntryMeta` references promptly
+    /// (`rs-native-opt`).
+    hot_caches: Mutex<Vec<Weak<VersionHotCache>>>,
 }
 
 /// Error returned by [`InfoSchemaV2::table_by_id_resident_checked`].
@@ -551,14 +743,60 @@ pub fn new_data() -> Arc<Data> {
         version_timestamps: RwLock::new(Vec::new()),
         specials: RwLock::new(BTreeMap::new()),
         pid2tid: RwLock::new(BTreeMap::new()),
+        pid2tid_write_gen: AtomicU64::new(0),
+        pid2tid_gc_clean_ver: AtomicI64::new(i64::MIN),
         table_info_resident: RwLock::new(BTreeMap::new()),
+        resident_write_gen: AtomicU64::new(0),
+        resident_gc_clean_ver: AtomicI64::new(i64::MIN),
         recent_min_ts: AtomicU64::new(0),
         incompatible_by_id: RwLock::new(HashMap::new()),
         incompatible_by_name: RwLock::new(HashMap::new()),
         has_incompatible: AtomicBool::new(false),
         gc_mu: parking_lot::Mutex::new(()),
         publish_incompatible_table_gauge: AtomicBool::new(false),
+        mutation_epoch: AtomicU64::new(0),
+        hot_caches: Mutex::new(Vec::new()),
     })
+}
+
+impl Data {
+    // glue: register a VersionHotCache for prompt slot clearing on explicit eviction/reset (rs-native-opt)
+    fn register_hot_cache(&self, hot: &Arc<VersionHotCache>) {
+        let mut caches = self.hot_caches.lock();
+        caches.retain(|w| w.strong_count() > 0);
+        caches.push(Arc::downgrade(hot));
+    }
+
+    // glue: eagerly clear all live VersionHotCache slots so evicted SIEVE entries drop immediately (rs-native-opt)
+    fn clear_all_hot_caches(&self) {
+        let live: Vec<Arc<VersionHotCache>> = {
+            let mut caches = self.hot_caches.lock();
+            let mut out = Vec::with_capacity(caches.len());
+            caches.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    out.push(arc);
+                    true
+                }
+                None => false,
+            });
+            out
+        };
+        for hot in live {
+            hot.clear();
+        }
+    }
+
+    // glue: current Data mutation epoch (Acquire) for VersionHotCache validation (rs-native-opt)
+    #[inline]
+    fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::Acquire)
+    }
+
+    // glue: bump Data mutation epoch (Release) while holding an index write lock (rs-native-opt)
+    #[inline]
+    fn bump_mutation_epoch(&self) {
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl Data {
@@ -611,6 +849,7 @@ impl Data {
         }
         by_name.insert((db_l, tbl_l), tid);
         self.has_incompatible.store(true, Ordering::Release);
+        self.bump_mutation_epoch();
         self.publish_table_gauge_count(by_id.len());
         err
     }
@@ -631,6 +870,7 @@ impl Data {
         }
         self.has_incompatible
             .store(!by_id.is_empty(), Ordering::Release);
+        self.bump_mutation_epoch();
         self.publish_table_gauge_count(by_id.len());
     }
 
@@ -656,6 +896,7 @@ impl Data {
         }
         self.has_incompatible
             .store(!by_id.is_empty(), Ordering::Release);
+        self.bump_mutation_epoch();
         self.publish_table_gauge_count(by_id.len());
     }
 
@@ -688,6 +929,7 @@ impl Data {
         }
         self.has_incompatible
             .store(!by_id.is_empty(), Ordering::Release);
+        self.bump_mutation_epoch();
         self.publish_table_gauge_count(by_id.len());
     }
 
@@ -771,6 +1013,49 @@ impl Data {
     pub fn set_cache_capacity(&self, capacity: u64) {
         self.table_cache
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
+        self.clear_all_hot_caches();
+    }
+
+    /// Number of table entries currently resident in the SIEVE table cache (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.Len)
+    #[doc(hidden)]
+    pub fn cache_len(&self) -> usize {
+        self.table_cache.len()
+    }
+
+    /// Accounted byte size of entries currently resident in the SIEVE table cache (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.Size)
+    #[doc(hidden)]
+    pub fn cache_size(&self) -> u64 {
+        self.table_cache.size()
+    }
+
+    /// Total multi-version entries currently stored across `Data::by_name` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.byName.Load().Len)
+    #[doc(hidden)]
+    pub fn by_name_entry_count(&self) -> usize {
+        self.by_name_entries.load(Ordering::Relaxed)
+    }
+
+    /// Total multi-version entries currently stored in `Data::table_info_resident` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableInfoResident.Load().Len)
+    #[doc(hidden)]
+    pub fn table_info_resident_entry_count(&self) -> usize {
+        self.table_info_resident.read().len()
+    }
+
+    /// Total multi-version entries currently stored in `Data::pid2tid` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.pid2tid.Load().Len)
+    #[doc(hidden)]
+    pub fn pid2tid_entry_count(&self) -> usize {
+        self.pid2tid.read().len()
+    }
+
+    /// Replaces the SIEVE table cache status hook (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.SetStatusHook)
+    #[doc(hidden)]
+    pub fn set_cache_status_hook(&self, hook: Box<dyn crate::sieve::SieveStatusHook>) {
+        self.table_cache.set_status_hook(hook);
     }
 
     // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
@@ -844,6 +1129,7 @@ impl Data {
                     by_id.insert(compact.table_id, VersionChain::One(Arc::clone(&compact)));
                 }
             }
+            self.bump_mutation_epoch();
         }
         let mut by_name = self.by_name.write();
         let added = if let Some(inner) = by_name.get_mut(compact.db.name_l.as_ref()) {
@@ -865,6 +1151,26 @@ impl Data {
         if added {
             self.by_name_entries.fetch_add(1, Ordering::Relaxed);
         }
+        self.bump_mutation_epoch();
+    }
+
+    // glue: insert into `table_info_resident` and invalidate its GC clean-version watermark under write lock
+    fn insert_table_info_resident(&self, item: TableInfoItem) {
+        let key = table_info_item_key(&item);
+        let mut bt = self.table_info_resident.write();
+        bt.insert(key, item);
+        self.resident_write_gen.fetch_add(1, Ordering::Release);
+        self.resident_gc_clean_ver
+            .store(i64::MIN, Ordering::Release);
+    }
+
+    // glue: insert into `pid2tid` and invalidate its GC clean-version watermark under write lock
+    fn insert_pid2tid(&self, item: PartitionItem) {
+        let key = partition_item_key(&item);
+        let mut bt = self.pid2tid.write();
+        bt.insert(key, item);
+        self.pid2tid_write_gen.fetch_add(1, Ordering::Release);
+        self.pid2tid_gc_clean_ver.store(i64::MIN, Ordering::Release);
     }
 
     // go: Data.add L1
@@ -890,7 +1196,7 @@ impl Data {
                     table_id: tbl.meta().id,
                     tomb: false,
                 };
-                btree_set(&self.pid2tid, partition_item_key(&p), p);
+                self.insert_pid2tid(p);
             }
         }
         if infoschemacontext::has_special_attributes(ti) {
@@ -901,7 +1207,7 @@ impl Data {
                 table_info: Some(Arc::clone(ti)),
                 tomb: false,
             };
-            btree_set(&self.table_info_resident, table_info_item_key(&r), r);
+            self.insert_table_info_resident(r);
         }
     }
 
@@ -929,6 +1235,7 @@ impl Data {
                     }
                 }
             }
+            self.bump_mutation_epoch();
         }
         {
             let mut by_name = self.by_name.write();
@@ -956,6 +1263,7 @@ impl Data {
             if added > 0 {
                 self.by_name_entries.fetch_add(added, Ordering::Relaxed);
             }
+            self.bump_mutation_epoch();
         }
     }
 
@@ -1053,13 +1361,23 @@ impl Data {
             name: db_info.name.clone(),
             tomb: false,
         };
-        btree_set(&self.schema_id2_name, schema_id_name_key(&n), n);
+        btree_set_with_epoch(
+            &self.schema_id2_name,
+            schema_id_name_key(&n),
+            n,
+            &self.mutation_epoch,
+        );
         let s = SchemaItem {
             schema_version,
             db_info,
             tomb: false,
         };
-        btree_set(&self.schema_map, schema_item_key(&s), s);
+        btree_set_with_epoch(
+            &self.schema_map,
+            schema_item_key(&s),
+            s,
+            &self.mutation_epoch,
+        );
     }
 
     // go: Data.remove L1
@@ -1077,7 +1395,7 @@ impl Data {
             table_info: None,
             tomb: true,
         };
-        btree_set(&self.table_info_resident, table_info_item_key(&r), r);
+        self.insert_table_info_resident(r);
         self.table_cache.remove(&TableCacheKey {
             table_id,
             schema_version,
@@ -1097,8 +1415,18 @@ impl Data {
             db_info,
             tomb: true,
         };
-        btree_set(&self.schema_map, schema_item_key(&item), item);
-        btree_set(&self.schema_id2_name, schema_id_name_key(&n), n);
+        btree_set_with_epoch(
+            &self.schema_map,
+            schema_item_key(&item),
+            item,
+            &self.mutation_epoch,
+        );
+        btree_set_with_epoch(
+            &self.schema_id2_name,
+            schema_id_name_key(&n),
+            n,
+            &self.mutation_epoch,
+        );
     }
 
     /// Go mutates the `*model.DBInfo` that `SchemaByID` returned, which every schema item
@@ -1114,6 +1442,7 @@ impl Data {
                 item.db_info = Arc::clone(new);
             }
         }
+        self.bump_mutation_epoch();
     }
 }
 
@@ -1447,7 +1776,274 @@ fn gc_collect_referred_foreign_key_item(
     dels
 }
 
+/// Candidate entry collected during chunked read-lock GC of `pid2tid` (#560 S6a).
+/// `Superseded` entries are always emitted before any `OrphanTomb` anchor of the same
+/// `partition_id` group so batch deletes never temporarily expose an older live entry.
+enum PidGcCandidate {
+    Superseded(IdKey),
+    OrphanTomb(IdKey),
+}
+
+/// Chunked read-lock collector for `Data::table_info_resident` (#560 S6a, `rs-native-opt`:
+/// Go `GCOldVersion` at `pkg/infoschema/infoschema_v2.go:489-510` never prunes
+/// `tableInfoResident`).
+///
+/// Pruning rule per `(db_name_l, table_id)`:
+/// - Keep all entries with `schema_version > cut_ver`.
+/// - Retain the newest entry with `schema_version <= cut_ver` as the `#195` anchor — **even if
+///   it is a `tomb`** — and collect only strictly older entries (`Superseded`).
+///   Keeping the tomb anchor is required to preserve Go's `ListTablesWithSpecialAttribute`
+///   (`pkg/infoschema/infoschema_v2.go:1800-1811`) cross-group `lastTableID` dedup behavior
+///   when a cross-DB rename leaves two adjacent `(db_l, tid)` groups; every full reload still
+///   collapses to at most 1 entry per historical `(db_l, tid)` with zero per-reload growth.
+///
+/// Returns `(candidates, hit_limit)` where `hit_limit == false` means the full tree was scanned.
+// glue: #560 S6a chunked GC collector for table_info_resident (rs-native-opt; Go GCOldVersion does not prune it)
+fn gc_collect_table_info_resident(
+    bt_lock: &Index<ResidentKey, TableInfoItem>,
+    cut_ver: i64,
+    max_items: usize,
+) -> (Vec<ResidentKey>, bool) {
+    let mut dels: Vec<ResidentKey> = Vec::new();
+    let mut cursor: Option<ResidentKey> = None;
+    let mut prev_group: Option<(String, i64)> = None;
+    let mut anchored = false;
+    let mut hit_limit = false;
+
+    loop {
+        let mut scanned = 0usize;
+        let mut chunk_paused = false;
+        {
+            let bt = bt_lock.read();
+            let upper = match &cursor {
+                None => Bound::Unbounded,
+                Some(last) => Bound::Excluded(last.clone()),
+            };
+            for (k, item) in bt.range((Bound::Unbounded, upper)).rev() {
+                scanned += 1;
+                let same = prev_group
+                    .as_ref()
+                    .is_some_and(|(d, tid)| *d == k.0 && *tid == k.1);
+                if !same {
+                    prev_group = Some((k.0.clone(), k.1));
+                    anchored = false;
+                }
+                if anchored {
+                    dels.push(k.clone());
+                    if dels.len() >= max_items {
+                        hit_limit = true;
+                        break;
+                    }
+                } else if item.schema_version <= cut_ver {
+                    anchored = true;
+                }
+                if scanned >= GC_CHUNK_SCAN {
+                    cursor = Some(k.clone());
+                    chunk_paused = true;
+                    break;
+                }
+            }
+        }
+        if hit_limit || !chunk_paused {
+            break;
+        }
+    }
+    (dels, hit_limit)
+}
+
+/// Chunked read-lock collector for `Data::pid2tid` (#560 S6a, `rs-native-opt`: Go `GCOldVersion`
+/// at `pkg/infoschema/infoschema_v2.go:489-510` never prunes `pid2tid`).
+///
+/// Per `partition_id`: keeps versions `> cut_ver`, retains the newest entry `<= cut_ver` as
+/// `#195` anchor, collects strictly older entries as `Superseded`, and drops a `tomb` anchor
+/// (`OrphanTomb`) once no older entry remains (`pid2tid` lookups are strictly per-`partition_id`
+/// with no cross-group dedup, so absence is identical to tomb for all `V >= cut_ver`).
+// glue: #560 S6a chunked GC collector for pid2tid (rs-native-opt; Go GCOldVersion does not prune it)
+fn gc_collect_pid2tid(
+    bt_lock: &Index<IdKey, PartitionItem>,
+    cut_ver: i64,
+    max_items: usize,
+) -> (Vec<PidGcCandidate>, bool) {
+    let mut dels: Vec<PidGcCandidate> = Vec::new();
+    let mut cursor: Option<IdKey> = None;
+    let mut prev_pid: Option<i64> = None;
+    let mut anchor: Option<(IdKey, bool)> = None;
+    let mut hit_limit = false;
+
+    loop {
+        let mut scanned = 0usize;
+        let mut chunk_paused = false;
+        {
+            let bt = bt_lock.read();
+            let upper = match &cursor {
+                None => Bound::Unbounded,
+                Some(last) => Bound::Excluded(*last),
+            };
+            for (k, item) in bt.range((Bound::Unbounded, upper)).rev() {
+                scanned += 1;
+                let same = prev_pid == Some(k.0);
+                if !same {
+                    if let Some((ak, true)) = anchor.take() {
+                        dels.push(PidGcCandidate::OrphanTomb(ak));
+                        if dels.len() >= max_items {
+                            hit_limit = true;
+                            break;
+                        }
+                    }
+                    prev_pid = Some(k.0);
+                    anchor = None;
+                }
+                if anchor.is_some() {
+                    dels.push(PidGcCandidate::Superseded(*k));
+                    if dels.len() >= max_items {
+                        hit_limit = true;
+                        break;
+                    }
+                } else if item.schema_version <= cut_ver {
+                    anchor = Some((*k, item.tomb));
+                }
+                if scanned >= GC_CHUNK_SCAN {
+                    cursor = Some(*k);
+                    chunk_paused = true;
+                    break;
+                }
+            }
+        }
+        if hit_limit || !chunk_paused {
+            break;
+        }
+    }
+    if !hit_limit && let Some((ak, true)) = anchor.take() {
+        dels.push(PidGcCandidate::OrphanTomb(ak));
+    }
+    (dels, hit_limit)
+}
+
 impl Data {
+    /// Chunked GC for `Data::table_info_resident` (#560 S6a, `rs-native-opt`).
+    /// Prunes only entries strictly older than each `(db_name_l, table_id)` group's `<= cut_ver`
+    /// `#195` anchor (keeping tomb anchors intact to preserve Go `ListTablesWithSpecialAttribute`
+    /// `lastTableID` dedup). Drops freed `Arc<TableInfo>` outside the write lock and advances
+    /// `resident_gc_clean_ver` only under `read()` when `resident_write_gen` is unchanged.
+    // glue: #560 S6a rs-native-opt (departs from Go Data.GCOldVersion pkg/infoschema/infoschema_v2.go:489-510)
+    fn gc_old_table_info_resident(&self, schema_version: i64) -> (usize, bool) {
+        if schema_version <= self.resident_gc_clean_ver.load(Ordering::Acquire) {
+            return (0, false);
+        }
+        let gen_before = self.resident_write_gen.load(Ordering::Acquire);
+        {
+            let bt = self.table_info_resident.read();
+            if bt.is_empty() {
+                if self.resident_write_gen.load(Ordering::Acquire) == gen_before {
+                    self.resident_gc_clean_ver
+                        .store(schema_version, Ordering::Release);
+                }
+                return (0, false);
+            }
+        }
+        let (candidates, hit_limit) =
+            gc_collect_table_info_resident(&self.table_info_resident, schema_version, 1024);
+        let mut removed = 0usize;
+        for batch in candidates.chunks(GC_DELETE_BATCH) {
+            let mut dropped: Vec<TableInfoItem> = Vec::with_capacity(batch.len());
+            {
+                let mut bt = self.table_info_resident.write();
+                for k in batch {
+                    if k.2 < schema_version {
+                        let upper = (k.0.clone(), k.1, schema_version);
+                        let has_anchor = bt
+                            .range((Bound::Excluded(k), Bound::Included(&upper)))
+                            .next()
+                            .is_some();
+                        if has_anchor && let Some(v) = bt.remove(k) {
+                            dropped.push(v);
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+            // Drop freed `Arc<TableInfo>` outside the `table_info_resident` write lock.
+            drop(dropped);
+        }
+        if !hit_limit {
+            let _r = self.table_info_resident.read();
+            if self.resident_write_gen.load(Ordering::Acquire) == gen_before {
+                self.resident_gc_clean_ver
+                    .store(schema_version, Ordering::Release);
+            }
+        }
+        (removed, hit_limit)
+    }
+
+    /// Chunked GC for `Data::pid2tid` (#560 S6a, `rs-native-opt`).
+    /// Returns `(removed, has_more)`.
+    // glue: #560 S6a rs-native-opt (departs from Go Data.GCOldVersion pkg/infoschema/infoschema_v2.go:489-510)
+    fn gc_old_pid2tid(&self, schema_version: i64) -> (usize, bool) {
+        if schema_version <= self.pid2tid_gc_clean_ver.load(Ordering::Acquire) {
+            return (0, false);
+        }
+        let gen_before = self.pid2tid_write_gen.load(Ordering::Acquire);
+        {
+            let bt = self.pid2tid.read();
+            if bt.is_empty() {
+                if self.pid2tid_write_gen.load(Ordering::Acquire) == gen_before {
+                    self.pid2tid_gc_clean_ver
+                        .store(schema_version, Ordering::Release);
+                }
+                return (0, false);
+            }
+        }
+        let (candidates, hit_limit) = gc_collect_pid2tid(&self.pid2tid, schema_version, 1024);
+        let mut removed = 0usize;
+        let mut skipped_orphan = false;
+        for batch in candidates.chunks(GC_DELETE_BATCH) {
+            let mut bt = self.pid2tid.write();
+            for cand in batch {
+                match cand {
+                    PidGcCandidate::Superseded(k) => {
+                        if k.1 < schema_version {
+                            let upper = (k.0, schema_version);
+                            let has_anchor = bt
+                                .range((Bound::Excluded(k), Bound::Included(&upper)))
+                                .next()
+                                .is_some();
+                            if has_anchor && bt.remove(k).is_some() {
+                                removed += 1;
+                            }
+                        }
+                    }
+                    PidGcCandidate::OrphanTomb(k) => {
+                        if k.1 <= schema_version && bt.get(k).is_some_and(|v| v.tomb) {
+                            let has_older = if k.1 == i64::MIN {
+                                false
+                            } else {
+                                let lower = (k.0, i64::MIN);
+                                bt.range((Bound::Included(&lower), Bound::Excluded(k)))
+                                    .next()
+                                    .is_some()
+                            };
+                            if !has_older {
+                                if bt.remove(k).is_some() {
+                                    removed += 1;
+                                }
+                            } else {
+                                skipped_orphan = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !hit_limit && !skipped_orphan {
+            let _r = self.pid2tid.read();
+            if self.pid2tid_write_gen.load(Ordering::Acquire) == gen_before {
+                self.pid2tid_gc_clean_ver
+                    .store(schema_version, Ordering::Release);
+            }
+        }
+        (removed, hit_limit || skipped_orphan)
+    }
+
     /// gcOldFKVersion performs GC of old referredForeignKeyItem entries up to maxItems using
     /// chunked read-lock collection and small-batch write-lock removal with re-verification.
     // go: Data.gcOldFKVersion L2 (A3: chunked read + small-batch write under lock; Go's CAS cannot conflict)
@@ -1481,21 +2077,38 @@ impl Data {
     }
 
     /// GCOldVersion compacts btree nodes by removing items older than schema version using
-    /// three-phase lock minimization (D06.3 part2-560-spec.md §5.2):
+    /// three-phase lock minimization (D06.3 part2-560-spec.md §5.2, §10.3.1 S6a):
     /// 1. Serialize concurrent GC callers via `gc_mu.try_lock()`.
     /// 2. Collect up to 1,024 obsolete candidates in 4,096-entry `by_name.read()` chunks.
     /// 3. Delete in 64-entry batches under independent `by_name.write()` (re-verifying each
     ///    entry still has a newer `<= schema_version` anchor) and `by_id.write()` locks, then
     ///    evict from `table_cache` outside all index locks.
-    // go: Data.GCOldVersion L2 (A3: lock-minimized chunked read + independent batch writes; Go's CAS cannot conflict)
+    /// 4. Prune obsolete versions & orphan tombs from `table_info_resident` and `pid2tid`
+    ///    (`rs-native-opt`, departing from Go `GCOldVersion` `pkg/infoschema/infoschema_v2.go:489-510`).
+    // go: Data.GCOldVersion L2 (A3: lock-minimized chunked read + independent batch writes; S6a rs-native-opt adds table_info_resident/pid2tid GC)
     pub fn gc_old_version(&self, schema_version: i64) -> (usize, i64) {
+        let (deleted, _aux_has_more, remaining) = self.gc_old_version_with_aux(schema_version);
+        (deleted, remaining)
+    }
+
+    /// Variant of [`Self::gc_old_version`] that also reports whether `table_info_resident` or
+    /// `pid2tid` still have obsolete entries to drain in subsequent rounds.
+    // glue: allows InfoCache::gc_old_version to continue draining aux indices after by_name finishes
+    pub(crate) fn gc_old_version_with_aux(&self, schema_version: i64) -> (usize, bool, i64) {
         // log-skip: pkg/infoschema/infoschema_v2.go:510 A3 RwLock<BTreeMap> cannot have CAS write conflicts
         let Some(_gc_guard) = self.gc_mu.try_lock() else {
-            return (0, self.by_name_entries.load(Ordering::Relaxed) as i64);
+            return (
+                0,
+                false,
+                self.by_name_entries.load(Ordering::Relaxed) as i64,
+            );
         };
         if self.by_name_entries.load(Ordering::Relaxed) == 0 {
+            let _ = self.gc_old_fk_version(schema_version);
+            let (_, res_more) = self.gc_old_table_info_resident(schema_version);
+            let (_, pid_more) = self.gc_old_pid2tid(schema_version);
             self.prune_db_interner();
-            return (0, 0);
+            return (0, res_more || pid_more, 0);
         }
 
         // Phase 1: chunked read-lock collection (never blocks readers, never holds write lock).
@@ -1542,6 +2155,9 @@ impl Data {
                         by_name.remove(ti.db.name_l.as_ref());
                     }
                 }
+                if !confirmed.is_empty() {
+                    self.bump_mutation_epoch();
+                }
             }
             if !confirmed.is_empty() {
                 {
@@ -1558,6 +2174,7 @@ impl Data {
                             by_id.remove(&ti.table_id);
                         }
                     }
+                    self.bump_mutation_epoch();
                 }
                 // Intentional Rust improvement over Go `Data.GCOldVersion` (D06.4 part 2): evict
                 // unreachable `(table_id, schema_version)` entries from SIEVE once `by_name`/`by_id`
@@ -1580,10 +2197,18 @@ impl Data {
 
         // collect and remove old referredForeignKeyItems
         let _ = self.gc_old_fk_version(schema_version);
+        if total_deleted > 0 {
+            self.clear_all_hot_caches();
+        }
+        // S6a (rs-native-opt): prune obsolete versions and orphan tombs from `table_info_resident`
+        // and `pid2tid` to prevent unbounded memory/CPU growth across full reloads.
+        let (_, res_more) = self.gc_old_table_info_resident(schema_version);
+        let (_, pid_more) = self.gc_old_pid2tid(schema_version);
         self.prune_db_interner();
 
         (
             total_deleted,
+            res_more || pid_more,
             self.by_name_entries.load(Ordering::Relaxed) as i64,
         )
     }
@@ -1592,16 +2217,37 @@ impl Data {
     /// builder.InitWithDBInfos().
     // go: Data.resetBeforeFullLoad L1
     pub fn reset_before_full_load(&self, schema_version: i64) {
-        reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
+        reset_table_info_resident_before_full_load(
+            &self.table_info_resident,
+            &self.resident_write_gen,
+            &self.resident_gc_clean_ver,
+            schema_version,
+        );
 
-        reset_by_id_before_full_load(&self.by_id, schema_version);
-        reset_by_name_before_full_load(&self.by_name, &self.by_name_entries, schema_version);
+        reset_by_id_before_full_load(&self.by_id, schema_version, &self.mutation_epoch);
+        reset_by_name_before_full_load(
+            &self.by_name,
+            &self.by_name_entries,
+            schema_version,
+            &self.mutation_epoch,
+        );
 
-        reset_schema_map_before_full_load(&self.schema_map, schema_version);
-        reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
+        reset_schema_map_before_full_load(&self.schema_map, schema_version, &self.mutation_epoch);
+        reset_schema_id2_name_before_full_load(
+            &self.schema_id2_name,
+            schema_version,
+            &self.mutation_epoch,
+        );
 
-        reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
+        reset_pid2_tid_before_full_load(
+            &self.pid2tid,
+            &self.pid2tid_write_gen,
+            &self.pid2tid_gc_clean_ver,
+            schema_version,
+        );
         reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
+        self.bump_mutation_epoch();
+        self.clear_all_hot_caches();
     }
 
     /// Non-starving async variant of [`Self::reset_before_full_load`] (D06.3 part2-560-spec.md
@@ -1609,10 +2255,20 @@ impl Data {
     /// Tokio tasks are not starved during full reload.
     // go-part: Data.resetBeforeFullLoad
     pub async fn reset_before_full_load_async(&self, schema_version: i64) {
-        reset_table_info_resident_before_full_load(&self.table_info_resident, schema_version);
+        reset_table_info_resident_before_full_load(
+            &self.table_info_resident,
+            &self.resident_write_gen,
+            &self.resident_gc_clean_ver,
+            schema_version,
+        );
 
         let mut id_cursor: Option<i64> = None;
-        while reset_by_id_chunk(&self.by_id, schema_version, &mut id_cursor) {
+        while reset_by_id_chunk(
+            &self.by_id,
+            schema_version,
+            &mut id_cursor,
+            &self.mutation_epoch,
+        ) {
             tokio::task::yield_now().await;
         }
         let mut name_cursor: Option<(Arc<str>, Arc<str>)> = None;
@@ -1621,15 +2277,27 @@ impl Data {
             &self.by_name_entries,
             schema_version,
             &mut name_cursor,
+            &self.mutation_epoch,
         ) {
             tokio::task::yield_now().await;
         }
 
-        reset_schema_map_before_full_load(&self.schema_map, schema_version);
-        reset_schema_id2_name_before_full_load(&self.schema_id2_name, schema_version);
+        reset_schema_map_before_full_load(&self.schema_map, schema_version, &self.mutation_epoch);
+        reset_schema_id2_name_before_full_load(
+            &self.schema_id2_name,
+            schema_version,
+            &self.mutation_epoch,
+        );
 
-        reset_pid2_tid_before_full_load(&self.pid2tid, schema_version);
+        reset_pid2_tid_before_full_load(
+            &self.pid2tid,
+            &self.pid2tid_write_gen,
+            &self.pid2tid_gc_clean_ver,
+            schema_version,
+        );
         reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
+        self.bump_mutation_epoch();
+        self.clear_all_hot_caches();
     }
 }
 
@@ -1652,7 +2320,12 @@ fn reset_pivots<K: Ord, V: Clone>(bt: &BTreeMap<K, V>, same: impl Fn(&V, &V) -> 
 const RESET_CHUNK: usize = 256;
 
 // glue: advance one 256-entry write chunk of `reset_by_id_before_full_load`
-fn reset_by_id_chunk(ptr: &IdIndex, schema_version: i64, cursor: &mut Option<i64>) -> bool {
+fn reset_by_id_chunk(
+    ptr: &IdIndex,
+    schema_version: i64,
+    cursor: &mut Option<i64>,
+    mutation_epoch: &AtomicU64,
+) -> bool {
     let mut processed = 0usize;
     let mut next_cursor: Option<i64> = None;
     {
@@ -1670,15 +2343,18 @@ fn reset_by_id_chunk(ptr: &IdIndex, schema_version: i64, cursor: &mut Option<i64
                 break;
             }
         }
+        if processed > 0 {
+            mutation_epoch.fetch_add(1, Ordering::Release);
+        }
     }
     *cursor = next_cursor;
     processed >= RESET_CHUNK
 }
 
 // go: resetByIDBeforeFullLoad L2 (A3: chunked in-place chain tombstone update; same items as Go's batches)
-fn reset_by_id_before_full_load(ptr: &IdIndex, schema_version: i64) {
+fn reset_by_id_before_full_load(ptr: &IdIndex, schema_version: i64, mutation_epoch: &AtomicU64) {
     let mut cursor: Option<i64> = None;
-    while reset_by_id_chunk(ptr, schema_version, &mut cursor) {}
+    while reset_by_id_chunk(ptr, schema_version, &mut cursor, mutation_epoch) {}
 }
 
 // glue: advance one 256-entry write chunk of `reset_by_name_before_full_load`
@@ -1687,6 +2363,7 @@ fn reset_by_name_chunk(
     by_name_entries: &AtomicUsize,
     schema_version: i64,
     cursor: &mut Option<(Arc<str>, Arc<str>)>,
+    mutation_epoch: &AtomicU64,
 ) -> bool {
     let mut processed = 0usize;
     let mut added = 0usize;
@@ -1731,6 +2408,9 @@ fn reset_by_name_chunk(
         if added > 0 {
             by_name_entries.fetch_add(added, Ordering::Relaxed);
         }
+        if processed > 0 {
+            mutation_epoch.fetch_add(1, Ordering::Release);
+        }
     }
     *cursor = next_cursor;
     processed >= RESET_CHUNK
@@ -1741,15 +2421,24 @@ fn reset_by_name_before_full_load(
     ptr: &NameIndex,
     by_name_entries: &AtomicUsize,
     schema_version: i64,
+    mutation_epoch: &AtomicU64,
 ) {
     let mut cursor: Option<(Arc<str>, Arc<str>)> = None;
-    while reset_by_name_chunk(ptr, by_name_entries, schema_version, &mut cursor) {}
+    while reset_by_name_chunk(
+        ptr,
+        by_name_entries,
+        schema_version,
+        &mut cursor,
+        mutation_epoch,
+    ) {}
 }
 
 // glue: chunked write helper for auxiliary index resets (avoids 1 write lock per tombstone)
 fn btree_set_chunked<K: Ord, V>(
     ptr: &Index<K, V>,
+    dirty: Option<(&AtomicU64, &AtomicI64)>,
     items: Vec<V>,
+    mutation_epoch: Option<&AtomicU64>,
     mut to_tomb: impl FnMut(V) -> (K, V),
 ) {
     let mut iter = items.into_iter();
@@ -1765,18 +2454,27 @@ fn btree_set_chunked<K: Ord, V>(
         for (k, v) in batch {
             m.insert(k, v);
         }
+        if let Some(ep) = mutation_epoch {
+            ep.fetch_add(1, Ordering::Release);
+        }
+        if let Some((write_gen, clean_ver)) = dirty {
+            write_gen.fetch_add(1, Ordering::Release);
+            clean_ver.store(i64::MIN, Ordering::Release);
+        }
     }
 }
 
 // go: resetTableInfoResidentBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
 fn reset_table_info_resident_before_full_load(
     ptr: &Index<ResidentKey, TableInfoItem>,
+    write_gen: &AtomicU64,
+    clean_ver: &AtomicI64,
     schema_version: i64,
 ) {
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_id == i.table_id
     });
-    btree_set_chunked(ptr, items, |item| {
+    btree_set_chunked(ptr, Some((write_gen, clean_ver)), items, None, |item| {
         let t = TableInfoItem {
             db_name: item.db_name,
             table_id: item.table_id,
@@ -1789,9 +2487,13 @@ fn reset_table_info_resident_before_full_load(
 }
 
 // go: resetSchemaMapBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
-fn reset_schema_map_before_full_load(ptr: &Index<SchemaKey, SchemaItem>, schema_version: i64) {
+fn reset_schema_map_before_full_load(
+    ptr: &Index<SchemaKey, SchemaItem>,
+    schema_version: i64,
+    mutation_epoch: &AtomicU64,
+) {
     let items = reset_pivots(&ptr.read(), |p, i| p.name() == i.name());
-    btree_set_chunked(ptr, items, |item| {
+    btree_set_chunked(ptr, None, items, Some(mutation_epoch), |item| {
         let s = SchemaItem {
             db_info: item.db_info,
             schema_version,
@@ -1802,9 +2504,13 @@ fn reset_schema_map_before_full_load(ptr: &Index<SchemaKey, SchemaItem>, schema_
 }
 
 // go: resetSchemaID2NameBeforeFullLoad L2 (A3: collects the items, then writes in chunks)
-fn reset_schema_id2_name_before_full_load(ptr: &Index<IdKey, SchemaIDName>, schema_version: i64) {
+fn reset_schema_id2_name_before_full_load(
+    ptr: &Index<IdKey, SchemaIDName>,
+    schema_version: i64,
+    mutation_epoch: &AtomicU64,
+) {
     let items = reset_pivots(&ptr.read(), |p, i| p.id == i.id);
-    btree_set_chunked(ptr, items, |item| {
+    btree_set_chunked(ptr, None, items, Some(mutation_epoch), |item| {
         let s = SchemaIDName {
             id: item.id,
             name: item.name,
@@ -1816,9 +2522,14 @@ fn reset_schema_id2_name_before_full_load(ptr: &Index<IdKey, SchemaIDName>, sche
 }
 
 // go: resetPID2TIDBeforeFullLoad L2 (A3: collects the items, then writes in chunks; same items as Go's batches)
-fn reset_pid2_tid_before_full_load(ptr: &Index<IdKey, PartitionItem>, schema_version: i64) {
+fn reset_pid2_tid_before_full_load(
+    ptr: &Index<IdKey, PartitionItem>,
+    write_gen: &AtomicU64,
+    clean_ver: &AtomicI64,
+    schema_version: i64,
+) {
     let items = reset_pivots(&ptr.read(), |p, i| p.partition_id == i.partition_id);
-    btree_set_chunked(ptr, items, |item| {
+    btree_set_chunked(ptr, Some((write_gen, clean_ver)), items, None, |item| {
         let p = PartitionItem {
             partition_id: item.partition_id,
             table_id: item.table_id,
@@ -1834,7 +2545,7 @@ fn reset_fk_before_full_load(ptr: &Index<FkKey, ReferredForeignKeyItem>, schema_
     let items = reset_pivots(&ptr.read(), |p, i| {
         p.db_name == i.db_name && p.table_name == i.table_name
     });
-    btree_set_chunked(ptr, items, |item| {
+    btree_set_chunked(ptr, None, items, None, |item| {
         let f = ReferredForeignKeyItem {
             db_name: item.db_name,
             table_name: item.table_name,
@@ -1906,6 +2617,9 @@ pub struct InfoSchemaV2 {
     pub(crate) factory: Option<Factory>,
     pub(crate) ts: u64,
     pub(crate) data: Arc<Data>,
+    /// Version-bound wait-free hot lookup slots (`rs-native-opt`, aligned with `#560` / `#1571`).
+    /// Shared across clones of this immutable snapshot; never shared across schema versions.
+    hot: Arc<VersionHotCache>,
 }
 
 /// NewInfoSchemaV2 create infoschemaV2.
@@ -1915,12 +2629,15 @@ pub fn new_info_schema_v2(
     factory: Option<Factory>,
     info_data: Arc<Data>,
 ) -> InfoSchemaV2 {
+    let hot = Arc::new(VersionHotCache::new());
+    info_data.register_hot_cache(&hot);
     InfoSchemaV2 {
         misc: Arc::new(new_info_schema()),
         data: info_data,
         r,
         factory,
         ts: 0,
+        hot,
     }
 }
 
@@ -1952,6 +2669,15 @@ impl InfoSchemaV2 {
     // glue: field access of the embedded *Data
     pub fn data(&self) -> &Arc<Data> {
         &self.data
+    }
+
+    /// Replaces this snapshot's [`VersionHotCache`] with a fresh instance once `Builder::build`
+    /// finishes assembling the finalized `InfoSchemaV2` (`rs-native-opt`).
+    // glue: finalize fresh VersionHotCache after Builder::build (rs-native-opt)
+    pub(crate) fn reset_hot_cache(&mut self) {
+        let hot = Arc::new(VersionHotCache::new());
+        self.data.register_hot_cache(&hot);
+        self.hot = hot;
     }
 
     // go: infoschemaV2.CloneAndUpdateTS L1
@@ -1996,37 +2722,24 @@ impl InfoSchemaV2 {
 
     /// Checked variant of [`Self::table_by_id`] preserving Layer 3/4 `1105` incompatible metadata errors.
     pub async fn table_by_id_checked(&self, ctx: Ctx, id: i64) -> Result<Option<TableRef>, Error> {
-        if !table_id_is_valid(id) {
-            return Ok(None);
+        match self.with_table_by_id_resident_checked(id, |t| t.map(Arc::clone)) {
+            Ok(tbl) => return Ok(tbl),
+            Err(ResidentTableByIdError::Incompatible(err)) => return Err(err),
+            Err(ResidentTableByIdError::NotResident) => {}
         }
 
-        self.keep_alive();
-        if let Some(err) = self.data.incompatible_error_by_id(id) {
-            return Err(err);
-        }
+        // Maybe the table is evicted? need to reload.
         let Some(itm) = self.search_table_item_by_id(id) else {
             return Ok(None);
         };
-
-        if autoid::is_mem_schema_id(id) {
-            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
-                return Ok(sch_tbls.tables.get(itm.table_name_l.as_ref()).cloned());
-            }
-            return Ok(None);
+        if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
+            return Err(err);
         }
-
-        let refill = ctx.refill.unwrap_or(false);
-
-        // get cache with item key
         let key = TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
         };
-        if let Some(tbl) = self.data.table_cache.get(&key) {
-            return Ok(Some(tbl));
-        }
-
-        // Maybe the table is evicted? need to reload.
+        let refill = ctx.refill.unwrap_or(false);
         let ret = match self
             .load_table_info(
                 ctx,
@@ -2174,6 +2887,7 @@ impl InfoSchemaV2 {
             table_id,
             schema_version: item_ver,
         });
+        self.data.clear_all_hot_caches();
     }
 }
 
@@ -2197,16 +2911,11 @@ impl InfoSchemaV2 {
         schema: &CIStr,
         tbl: &CIStr,
     ) -> Result<TableRef, Error> {
-        if is_special_db(&schema.l) {
-            if let Some(tb_names) = self.data.specials.read().get(&schema.l)
-                && let Some(t) = tb_names.tables.get(&tbl.l)
-            {
-                return Ok(Arc::clone(t));
-            }
-            return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
+        if let Some(res) = self.with_table_by_name_resident(schema, tbl, |t| t.map(Arc::clone))? {
+            return Ok(res);
         }
 
-        self.keep_alive();
+        // Maybe the table is evicted? need to reload.
         let Some(itm) = self.search_table_item_by_name(&schema.l, &tbl.l) else {
             if let Some(err) = self
                 .data
@@ -2219,17 +2928,10 @@ impl InfoSchemaV2 {
         if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
             return Err(err);
         }
-
-        // Get from the cache with old key
         let old_key = TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
         };
-        if let Some(res) = self.data.table_cache.get(&old_key) {
-            return Ok(res);
-        }
-
-        // Maybe the table is evicted? need to reload.
         let refill = ctx.refill.unwrap_or(true);
         let ret = self
             .load_table_info(
@@ -2249,25 +2951,52 @@ impl InfoSchemaV2 {
         Ok(ret)
     }
 
-    /// The part of [`Self::table_by_name`] that reads no TiKV, for the synchronous planner
-    /// (spec §11.2): the same index search and cache lookup, `Ok(None)` where `TableByName`
-    /// would load the table from TiKV (the session loads it with `table_by_name` before
-    /// planning). Errors are `TableByName`'s.
-    // glue: the in-memory part of infoschemaV2.TableByName (spec §11.2)
-    pub fn table_by_name_resident(
+    /// Borrowed zero-`Arc`-bump variant of [`Self::table_by_name_resident`] (`rs-native-opt`).
+    /// Serves hot resident tables wait-free from [`Self::hot`] when soundness guards (a)–(d)
+    /// hold, passing `Option<&TableRef>` to `f` without cloning `Arc<dyn Table>`.
+    // glue: wait-free borrowed TableByNameResident using VersionHotCache (rs-native-opt)
+    pub fn with_table_by_name_resident<R>(
         &self,
         schema: &CIStr,
         tbl: &CIStr,
-    ) -> Result<Option<TableRef>, Error> {
+        f: impl FnOnce(Option<&TableRef>) -> R,
+    ) -> Result<R, Error> {
         if is_special_db(&schema.l) {
             if let Some(tb_names) = self.data.specials.read().get(&schema.l)
                 && let Some(t) = tb_names.tables.get(&tbl.l)
             {
-                return Ok(Some(Arc::clone(t)));
+                return Ok(f(Some(t)));
             }
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
         }
         self.keep_alive();
+        let has_incompat = self.data.has_incompatible.load(Ordering::Acquire);
+        let ver = self.schema_meta_version();
+        let slot_idx = hot_table_name_slot_idx(&schema.l, &tbl.l);
+
+        // Guard (a)-(d): wait-free hot-slot hit path.
+        if !has_incompat {
+            let cur_epoch = self.data.mutation_epoch();
+            let guard = self.hot.by_name[slot_idx].load();
+            if let Some(slot) = guard.as_deref() {
+                if slot.bound_ver == ver && slot.data_epoch == cur_epoch && !slot.entry.is_evicted()
+                {
+                    if slot.db_l.as_ref() == schema.l.as_str()
+                        && slot.tbl_l.as_ref() == tbl.l.as_str()
+                    {
+                        slot.entry.mark_visited();
+                        self.data.table_cache.record_hit();
+                        return Ok(f(Some(slot.entry.value())));
+                    }
+                } else {
+                    // Eagerly release stale/evicted entry Arc without racing a concurrent fill.
+                    let _ = self.hot.by_name[slot_idx].compare_and_swap(&guard, None);
+                }
+            }
+        }
+
+        // Authoritative path: capture `epoch_before` BEFORE reading `Data::by_name`.
+        let epoch_before = self.data.mutation_epoch();
         let Some(itm) = self.search_table_item_by_name(&schema.l, &tbl.l) else {
             if let Some(err) = self
                 .data
@@ -2280,10 +3009,45 @@ impl InfoSchemaV2 {
         if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
             return Err(err);
         }
-        Ok(self.data.table_cache.get(&TableCacheKey {
+        let Some(entry) = self.data.table_cache.get_entry_ref(&TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
-        }))
+        }) else {
+            return Ok(f(None));
+        };
+        #[cfg(test)]
+        invoke_hot_slot_pre_publish_hook();
+        // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
+        // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
+        // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
+        // never delay RAII `ImmutableKvCache` / `CancellationToken` cleanup on GC/eviction.
+        if !self.data.has_incompatible.load(Ordering::Acquire)
+            && self.data.mutation_epoch() == epoch_before
+            && !entry.is_evicted()
+            && entry.value().as_cached_table().is_none()
+        {
+            self.hot.by_name[slot_idx].store(Some(Arc::new(HotTableNameSlot {
+                bound_ver: ver,
+                data_epoch: epoch_before,
+                db_l: Arc::clone(&itm.db.name_l),
+                tbl_l: Arc::clone(&itm.table_name_l),
+                entry: entry.clone(),
+            })));
+        }
+        Ok(f(Some(entry.value())))
+    }
+
+    /// The part of [`Self::table_by_name`] that reads no TiKV, for the synchronous planner
+    /// (spec §11.2): the same index search and cache lookup, `Ok(None)` where `TableByName`
+    /// would load the table from TiKV (the session loads it with `table_by_name` before
+    /// planning). Errors are `TableByName`'s.
+    // glue: the in-memory part of infoschemaV2.TableByName (spec §11.2)
+    pub fn table_by_name_resident(
+        &self,
+        schema: &CIStr,
+        tbl: &CIStr,
+    ) -> Result<Option<TableRef>, Error> {
+        self.with_table_by_name_resident(schema, tbl, |t| t.map(Arc::clone))
     }
 
     /// Synchronous bridge for [`Self::table_by_name`]: hits [`Self::table_by_name_resident`]
@@ -2413,35 +3177,92 @@ impl InfoSchemaV2 {
         }
     }
 
+    /// Borrowed zero-`Arc`-bump variant of [`Self::table_by_id_resident_checked`] (`rs-native-opt`).
+    /// Serves hot resident tables wait-free from [`Self::hot`] when soundness guards (a)–(d)
+    /// hold, passing `Option<&TableRef>` to `f` without cloning `Arc<dyn Table>`.
+    // glue: wait-free borrowed TableByIDResident using VersionHotCache (rs-native-opt)
+    pub fn with_table_by_id_resident_checked<R>(
+        &self,
+        id: i64,
+        f: impl FnOnce(Option<&TableRef>) -> R,
+    ) -> Result<R, ResidentTableByIdError> {
+        if !table_id_is_valid(id) {
+            return Ok(f(None));
+        }
+        self.keep_alive();
+        let is_mem = autoid::is_mem_schema_id(id);
+        let has_incompat = self.data.has_incompatible.load(Ordering::Acquire);
+        let ver = self.schema_meta_version();
+        let slot_idx = hot_table_id_slot_idx(id);
+
+        // Guard (a)-(d): wait-free hot-slot hit path.
+        if !is_mem && !has_incompat {
+            let cur_epoch = self.data.mutation_epoch();
+            let guard = self.hot.by_id[slot_idx].load();
+            if let Some(slot) = guard.as_deref() {
+                if slot.bound_ver == ver && slot.data_epoch == cur_epoch && !slot.entry.is_evicted()
+                {
+                    if slot.table_id == id {
+                        slot.entry.mark_visited();
+                        self.data.table_cache.record_hit();
+                        return Ok(f(Some(slot.entry.value())));
+                    }
+                } else {
+                    // Eagerly release stale/evicted entry Arc without racing a concurrent fill.
+                    let _ = self.hot.by_id[slot_idx].compare_and_swap(&guard, None);
+                }
+            }
+        }
+
+        if let Some(err) = self.data.incompatible_error_by_id(id) {
+            return Err(ResidentTableByIdError::Incompatible(err));
+        }
+
+        // Authoritative path: capture `epoch_before` BEFORE reading `Data::by_id`.
+        let epoch_before = self.data.mutation_epoch();
+        let Some(itm) = self.search_table_item_by_id(id) else {
+            return Ok(f(None));
+        };
+        if is_mem {
+            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
+                return Ok(f(sch_tbls.tables.get(itm.table_name_l.as_ref())));
+            }
+            return Ok(f(None));
+        }
+        let Some(entry) = self.data.table_cache.get_entry_ref(&TableCacheKey {
+            table_id: itm.table_id,
+            schema_version: itm.schema_version,
+        }) else {
+            return Err(ResidentTableByIdError::NotResident);
+        };
+        #[cfg(test)]
+        invoke_hot_slot_pre_publish_hook();
+        // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
+        // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
+        // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
+        // never delay RAII `ImmutableKvCache` / `CancellationToken` cleanup on GC/eviction.
+        if !self.data.has_incompatible.load(Ordering::Acquire)
+            && self.data.mutation_epoch() == epoch_before
+            && !entry.is_evicted()
+            && entry.value().as_cached_table().is_none()
+        {
+            self.hot.by_id[slot_idx].store(Some(Arc::new(HotTableIdSlot {
+                bound_ver: ver,
+                data_epoch: epoch_before,
+                table_id: id,
+                entry: entry.clone(),
+            })));
+        }
+        Ok(f(Some(entry.value())))
+    }
+
     /// Checked variant of [`Self::table_by_id_resident`] that surfaces Layer 3 `1105`
     /// incompatible metadata errors before checking index/cache residency.
     pub fn table_by_id_resident_checked(
         &self,
         id: i64,
     ) -> Result<Option<TableRef>, ResidentTableByIdError> {
-        if !table_id_is_valid(id) {
-            return Ok(None);
-        }
-        self.keep_alive();
-        if let Some(err) = self.data.incompatible_error_by_id(id) {
-            return Err(ResidentTableByIdError::Incompatible(err));
-        }
-        let Some(itm) = self.search_table_item_by_id(id) else {
-            return Ok(None);
-        };
-        if autoid::is_mem_schema_id(id) {
-            if let Some(sch_tbls) = self.data.specials.read().get(&itm.db.name.l) {
-                return Ok(sch_tbls.tables.get(itm.table_name_l.as_ref()).cloned());
-            }
-            return Ok(None);
-        }
-        match self.data.table_cache.get(&TableCacheKey {
-            table_id: itm.table_id,
-            schema_version: itm.schema_version,
-        }) {
-            Some(t) => Ok(Some(t)),
-            None => Err(ResidentTableByIdError::NotResident),
-        }
+        self.with_table_by_id_resident_checked(id, |t| t.map(Arc::clone))
     }
 
     /// TableInfoByName implements InfoSchema.TableInfoByName
@@ -2714,6 +3535,21 @@ impl InfoSchemaV2 {
                 .map(|s| Arc::clone(&s.db_info));
         }
 
+        let ver = self.schema_meta_version();
+        let slot_idx = hot_schema_name_slot_idx(&schema.l);
+        let cur_epoch = self.data.mutation_epoch();
+        {
+            let guard = self.hot.by_schema[slot_idx].load();
+            if let Some(slot) = guard.as_deref()
+                && slot.bound_ver == ver
+                && slot.data_epoch == cur_epoch
+                && slot.db_l.as_ref() == schema.l.as_str()
+            {
+                return Some(Arc::clone(&slot.db_info));
+            }
+        }
+
+        let epoch_before = self.data.mutation_epoch();
         let mut val = None;
         let bt = self.data.schema_map.read();
         for item in bt
@@ -2724,13 +3560,24 @@ impl InfoSchemaV2 {
             if item.name() != schema.l {
                 break;
             }
-            if item.schema_version <= self.schema_meta_version() {
+            if item.schema_version <= ver {
                 if !item.tomb {
                     // If the item is a tomb record, the database is dropped.
                     val = Some(Arc::clone(&item.db_info));
                 }
                 break;
             }
+        }
+        drop(bt);
+        if let Some(ref db_info) = val
+            && self.data.mutation_epoch() == epoch_before
+        {
+            self.hot.by_schema[slot_idx].store(Some(Arc::new(HotSchemaSlot {
+                bound_ver: ver,
+                data_epoch: epoch_before,
+                db_l: Arc::from(db_info.name.l.as_str()),
+                db_info: Arc::clone(db_info),
+            })));
         }
         val
     }
@@ -3471,7 +4318,7 @@ impl Builder {
                     table_id: table.meta().id,
                     tomb: true,
                 };
-                btree_set(&self.info_data.pid2tid, partition_item_key(&p), p);
+                self.info_data.insert_pid2tid(p);
             }
         }
 
@@ -4507,21 +5354,12 @@ mod tests {
             schema_version: 1,
             tomb: false,
         });
-        btree_set(
-            &data.pid2tid,
-            partition_item_key(&PartitionItem {
-                partition_id: 31040,
-                schema_version: 1,
-                table_id: 3104,
-                tomb: false,
-            }),
-            PartitionItem {
-                partition_id: 31040,
-                schema_version: 1,
-                table_id: 3104,
-                tomb: false,
-            },
-        );
+        data.insert_pid2tid(PartitionItem {
+            partition_id: 31040,
+            schema_version: 1,
+            table_id: 3104,
+            tomb: false,
+        });
 
         let s = crate::structure::new_structure(
             Arc::new(RecordingSnap {
@@ -5344,5 +6182,1886 @@ mod tests {
             1,
             "empty db_interner buckets must be pruned on GC"
         );
+    }
+
+    fn make_versioned_table(db_id: i64, id: i64, name: &str, revision: u64) -> TableRef {
+        let meta = Arc::new(TableInfo {
+            id,
+            dbid: db_id,
+            name: ci(name),
+            revision,
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        });
+        crate::table::mock_table_from_meta(meta).expect("mock_table_from_meta")
+    }
+
+    fn make_is_at(data: &Arc<Data>, ver: i64, ts: u64) -> InfoSchemaV2 {
+        let mut is = new_info_schema_v2(None, None, Arc::clone(data));
+        Arc::make_mut(&mut is.misc).schema_meta_version = ver;
+        is.ts = ts;
+        is
+    }
+
+    /// PR-C (#1571 / #560): `AS OF TIMESTAMP` / `tidb_snapshot` multi-version isolation.
+    /// Populating hot slots on V1 and V2/V3 concurrently across RENAME / DROP / TRUNCATE must
+    /// never leak entries across schema versions.
+    #[test]
+    fn pr_c_hot_slots_as_of_timestamp_and_snapshot_isolation() {
+        let data = new_data();
+        let db = ci("app");
+        data.add_db(
+            1,
+            DBInfo {
+                id: 1,
+                name: db.clone(),
+                ..Default::default()
+            },
+        );
+        // V1: t_a (id=10, rev=1), t_drop (id=20, rev=1), t_trunc (id=30, rev=1).
+        for (id, name) in [(10, "t_a"), (20, "t_drop"), (30, "t_trunc")] {
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: ci(name),
+                    table_id: id,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                make_versioned_table(1, id, name, 1),
+            );
+        }
+        // V2: RENAME t_a -> t_renamed (same id=10, rev=2), DROP t_drop (tomb), TRUNCATE t_trunc (new id=31).
+        data.remove(TableItem {
+            db_name: db.clone(),
+            db_id: 1,
+            table_name: ci("t_a"),
+            table_id: 10,
+            schema_version: 2,
+            tomb: true,
+        });
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("t_renamed"),
+                table_id: 10,
+                schema_version: 2,
+                tomb: false,
+            },
+            make_versioned_table(1, 10, "t_renamed", 2),
+        );
+        data.remove(TableItem {
+            db_name: db.clone(),
+            db_id: 1,
+            table_name: ci("t_drop"),
+            table_id: 20,
+            schema_version: 2,
+            tomb: true,
+        });
+        data.remove(TableItem {
+            db_name: db.clone(),
+            db_id: 1,
+            table_name: ci("t_trunc"),
+            table_id: 30,
+            schema_version: 2,
+            tomb: true,
+        });
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("t_trunc"),
+                table_id: 31,
+                schema_version: 2,
+                tomb: false,
+            },
+            make_versioned_table(1, 31, "t_trunc", 2),
+        );
+
+        // Two snapshots sharing `data`: V1 (historical AS OF TIMESTAMP / tidb_snapshot) and V2 (latest).
+        let is_v1 = Arc::new(make_is_at(&data, 1, 100));
+        let is_v2 = Arc::new(make_is_at(&data, 2, 200));
+
+        // Warm both snapshots' hot slots and verify strict isolation under concurrent reads.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let v1 = Arc::clone(&is_v1);
+            let v2 = Arc::clone(&is_v2);
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                let ta = ci("t_a");
+                let tr = ci("t_renamed");
+                let td = ci("t_drop");
+                let tt = ci("t_trunc");
+                for _ in 0..500 {
+                    // V1 sees pre-DDL state.
+                    assert_eq!(
+                        v1.table_by_name_resident(&db, &ta)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .revision,
+                        1
+                    );
+                    assert!(v1.table_by_name_resident(&db, &tr).is_err());
+                    assert_eq!(
+                        v1.table_by_name_resident(&db, &td)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .id,
+                        20
+                    );
+                    assert_eq!(
+                        v1.table_by_name_resident(&db, &tt)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .id,
+                        30
+                    );
+                    assert_eq!(
+                        v1.table_by_id_resident_checked(10)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .revision,
+                        1
+                    );
+                    assert!(v1.table_by_id_resident_checked(31).unwrap().is_none());
+
+                    // V2 sees post-DDL state.
+                    assert!(v2.table_by_name_resident(&db, &ta).is_err());
+                    assert_eq!(
+                        v2.table_by_name_resident(&db, &tr)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .revision,
+                        2
+                    );
+                    assert!(v2.table_by_name_resident(&db, &td).is_err());
+                    assert_eq!(
+                        v2.table_by_name_resident(&db, &tt)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .id,
+                        31
+                    );
+                    assert_eq!(
+                        v2.table_by_id_resident_checked(10)
+                            .unwrap()
+                            .unwrap()
+                            .meta()
+                            .revision,
+                        2
+                    );
+                    assert!(v2.table_by_id_resident_checked(20).unwrap().is_none());
+                    assert!(v2.table_by_id_resident_checked(30).unwrap().is_none());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Cloned snapshot with updated ts (`clone_and_update_ts`) shares the same immutable version's slots.
+        let v1_asof = is_v1.clone_and_update_ts(150);
+        assert_eq!(
+            v1_asof
+                .table_by_name_resident(&db, &ci("t_a"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .revision,
+            1
+        );
+    }
+
+    /// PR-C (#1571 / #560): validates DDL epoch invalidation, per-entry SIEVE `evicted` isolation
+    /// (evicting a cold table does NOT invalidate an unrelated hot slot, while evicting the hot
+    /// table immediately invalidates it and releases memory), `replace_shared_db_info`,
+    /// `reset_before_full_load`, Layer-3 `1105` priority, and 700k-table O(1) memory cap.
+    #[test]
+    fn pr_c_hot_slots_ddl_eviction_incompatible_and_memory_cap() {
+        // 1. O(1) memory cap regardless of total cluster table count (700k tables -> 0 B/table).
+        assert!(
+            std::mem::size_of::<VersionHotCache>() < 4096,
+            "VersionHotCache must stay strictly bounded (<4KB/version), got {}",
+            std::mem::size_of::<VersionHotCache>()
+        );
+
+        let data = new_data();
+        let db = ci("test");
+        let db_v1 = Arc::new(DBInfo {
+            id: 1,
+            name: db.clone(),
+            charset: "utf8".to_owned(),
+            ..Default::default()
+        });
+        data.add_db_arc(1, Arc::clone(&db_v1));
+        let hot_idx = hot_table_name_slot_idx("test", "hot_tbl");
+        let cold_name = (0..64)
+            .map(|i| format!("cold_tbl_{i}"))
+            .find(|n| hot_table_name_slot_idx("test", n) != hot_idx)
+            .expect("distinct direct-mapped slot");
+        let cold_idx = hot_table_name_slot_idx("test", &cold_name);
+        assert_ne!(hot_idx, cold_idx);
+        for (id, name) in [(100, "hot_tbl"), (200, cold_name.as_str())] {
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: ci(name),
+                    table_id: id,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                make_versioned_table(1, id, name, 1),
+            );
+        }
+
+        let is = make_is_at(&data, 1, 100);
+        // Populate hot slots for hot_tbl, cold_tbl, and schema `test`.
+        assert_eq!(
+            is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .id,
+            100
+        );
+        assert_eq!(
+            is.table_by_id_resident_checked(100)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .id,
+            100
+        );
+        assert_eq!(
+            is.table_by_name_resident(&db, &ci(&cold_name))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .id,
+            200
+        );
+        assert_eq!(is.schema_by_name(&db).unwrap().charset, "utf8");
+
+        // 2. Per-entry SIEVE `evicted` isolation (Rule B): removing cold_tbl directly from SIEVE
+        // invalidates cold_tbl's slot WITHOUT invalidating hot_tbl's slot!
+        let hot_slot_before = is.hot.by_name[hot_idx].load_full().expect("hot populated");
+        assert_eq!(hot_slot_before.tbl_l.as_ref(), "hot_tbl");
+        assert!(data.table_cache.remove(&TableCacheKey {
+            table_id: 200,
+            schema_version: 1,
+        }));
+        assert!(
+            !hot_slot_before.entry.is_evicted(),
+            "evicting cold_tbl must not mark hot_tbl evicted"
+        );
+        assert!(
+            is.table_by_name_resident(&db, &ci(&cold_name))
+                .unwrap()
+                .is_none(),
+            "evicted cold_tbl must miss immediately via per-entry evicted flag"
+        );
+        assert_eq!(
+            is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .id,
+            100
+        );
+        // Same hot Arc slot was reused (no spurious invalidation from cold eviction).
+        let hot_slot_after = is.hot.by_name[hot_idx].load_full().unwrap();
+        assert!(Arc::ptr_eq(&hot_slot_before, &hot_slot_after));
+
+        // 3. `evict_table` marks evicted AND eagerly clears VersionHotCache so EntryMeta drops.
+        let hot_entry_handle = hot_slot_before.entry.clone();
+        drop(hot_slot_after);
+        drop(hot_slot_before);
+        is.evict_table(&db, &ci("hot_tbl"));
+        assert!(hot_entry_handle.is_evicted());
+        assert_eq!(
+            hot_entry_handle.strong_count(),
+            1,
+            "evict_table must eagerly release VersionHotCache references to evicted EntryMeta"
+        );
+        assert!(
+            is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            is.table_by_id_resident_checked(100),
+            Err(ResidentTableByIdError::NotResident)
+        ));
+
+        // 4. Re-add hot_tbl, verify `replace_shared_db_info` invalidates schema slot via epoch.
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("hot_tbl"),
+                table_id: 100,
+                schema_version: 1,
+                tomb: false,
+            },
+            make_versioned_table(1, 100, "hot_tbl", 2),
+        );
+        assert_eq!(
+            is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .revision,
+            2
+        );
+        let db_v2 = Arc::new(DBInfo {
+            id: 1,
+            name: db.clone(),
+            charset: "utf8mb4".to_owned(),
+            ..Default::default()
+        });
+        data.replace_shared_db_info(&db_v1, &db_v2);
+        assert_eq!(is.schema_by_name(&db).unwrap().charset, "utf8mb4");
+
+        // 5. Layer-3 `1105` incompatible marker ALWAYS takes precedence over hot slots.
+        let _ = data.record_incompatible_table(IncompatibleTableEntry {
+            table_id: 100,
+            db_name: "test".to_owned(),
+            table_name: "hot_tbl".to_owned(),
+            version: 99,
+            error: "newer version".to_owned(),
+        });
+        assert!(is_incompatible_metadata(
+            &is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .err()
+                .expect("expected 1105 incompatible error")
+        ));
+        assert!(matches!(
+            is.table_by_id_resident_checked(100),
+            Err(ResidentTableByIdError::Incompatible(err)) if is_incompatible_metadata(&err)
+        ));
+        data.clear_incompatible_table(100);
+        assert_eq!(
+            is.table_by_name_resident(&db, &ci("hot_tbl"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .revision,
+            2
+        );
+
+        // 6. `reset_before_full_load` bumps epoch and clears slots.
+        data.reset_before_full_load(2);
+        let is2 = make_is_at(&data, 2, 200);
+        assert!(is2.table_by_name_resident(&db, &ci("hot_tbl")).is_err());
+    }
+
+    /// PR-C (#1571): explicitly exercises the check-to-store race window (Maya point #1):
+    /// a reader captures `epoch_before`, finishes its authoritative lookup, passes the
+    /// `mutation_epoch == epoch_before` check, and is preempted before `slot.store(...)` while
+    /// a DDL mutates `Data` (bumping `mutation_epoch`). Because the slot stores `epoch_before`
+    /// (NEVER a re-read epoch at store time), every subsequent reader immediately rejects the
+    /// stale slot and observes the post-DDL table.
+    #[test]
+    fn pr_c_hot_slots_epoch_before_check_to_store_race_window() {
+        let data = new_data();
+        let db = ci("race_db");
+        let tbl = ci("race_tbl");
+        data.add_db(
+            1,
+            DBInfo {
+                id: 1,
+                name: db.clone(),
+                ..Default::default()
+            },
+        );
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: tbl.clone(),
+                table_id: 500,
+                schema_version: 1,
+                tomb: false,
+            },
+            make_versioned_table(1, 500, "race_tbl", 1),
+        );
+        let is = make_is_at(&data, 1, 100);
+
+        // Simulate Reader R capturing `epoch_before` and completing authoritative lookup.
+        let epoch_before = data.mutation_epoch();
+        let stale_itm = is.search_table_item_by_name("race_db", "race_tbl").unwrap();
+        let stale_entry = data
+            .table_cache
+            .get_entry_ref(&TableCacheKey {
+                table_id: stale_itm.table_id,
+                schema_version: stale_itm.schema_version,
+            })
+            .unwrap();
+        assert_eq!(data.mutation_epoch(), epoch_before);
+
+        // Preemption window: AFTER the post-read check passed, BEFORE `slot.store(...)`, a
+        // writer mutates `Data` at version 1 (replacing table_id 500 -> 501, bumping epoch).
+        data.remove(TableItem {
+            db_name: db.clone(),
+            db_id: 1,
+            table_name: tbl.clone(),
+            table_id: 500,
+            schema_version: 1,
+            tomb: true,
+        });
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: tbl.clone(),
+                table_id: 501,
+                schema_version: 1,
+                tomb: false,
+            },
+            make_versioned_table(1, 501, "race_tbl", 2),
+        );
+        assert!(data.mutation_epoch() > epoch_before);
+
+        // Reader R resumes and stores its pre-built slot tagged with `epoch_before`.
+        let name_idx = hot_table_name_slot_idx("race_db", "race_tbl");
+        is.hot.by_name[name_idx].store(Some(Arc::new(HotTableNameSlot {
+            bound_ver: 1,
+            data_epoch: epoch_before,
+            db_l: Arc::clone(&stale_itm.db.name_l),
+            tbl_l: Arc::clone(&stale_itm.table_name_l),
+            entry: stale_entry.clone(),
+        })));
+        let id_idx = hot_table_id_slot_idx(500);
+        is.hot.by_id[id_idx].store(Some(Arc::new(HotTableIdSlot {
+            bound_ver: 1,
+            data_epoch: epoch_before,
+            table_id: 500,
+            entry: stale_entry,
+        })));
+
+        // Subsequent readers MUST reject the stale slot automatically and observe id=501 (and None for id=500).
+        let got = is
+            .table_by_name_resident(&db, &tbl)
+            .expect("must see new table")
+            .expect("must be resident");
+        assert_eq!(got.meta().id, 501);
+        assert_eq!(got.meta().revision, 2);
+        assert!(
+            is.table_by_id_resident_checked(500).unwrap().is_none(),
+            "stale id=500 slot must be rejected"
+        );
+    }
+
+    /// PR-C (#1571 / #560): randomized differential test interleaving concurrent DDL
+    /// (add / rename / drop / truncate / add_db / delete_db / gc_old_version), SIEVE evictions
+    /// (per-key remove / purge / capacity churn), and hot-slot reads across multiple versions.
+    /// Every hot-slot lookup is compared against the authoritative index+SIEVE path, including
+    /// exercising the check-to-store race window under real thread contention.
+    #[test]
+    fn pr_c_hot_slots_randomized_concurrent_differential_ddl_eviction() {
+        let data = new_data();
+        let db = ci("diffdb");
+        data.add_db(
+            1,
+            DBInfo {
+                id: 1,
+                name: db.clone(),
+                ..Default::default()
+            },
+        );
+        const NUM_NAMES: usize = 8;
+        let names: Vec<CIStr> = (0..NUM_NAMES).map(|i| ci(&format!("t{i}"))).collect();
+        for (i, n) in names.iter().enumerate() {
+            let tid = (i + 1) as i64;
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: n.clone(),
+                    table_id: tid,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                make_versioned_table(1, tid, &n.o, 1),
+            );
+        }
+
+        // Authoritative oracle bypassing `VersionHotCache` entirely.
+        let auth_by_name =
+            |is: &InfoSchemaV2, db: &CIStr, tbl: &CIStr| -> Option<Option<(i64, u64)>> {
+                let itm = is.search_table_item_by_name(&db.l, &tbl.l)?;
+                let res = is
+                    .data
+                    .table_cache
+                    .peek(&TableCacheKey {
+                        table_id: itm.table_id,
+                        schema_version: itm.schema_version,
+                    })
+                    .map(|t| (t.meta().id, t.meta().revision));
+                Some(res)
+            };
+        let auth_by_id = |is: &InfoSchemaV2, tid: i64| -> Option<Option<(i64, u64)>> {
+            let itm = is.search_table_item_by_id(tid)?;
+            let res = is
+                .data
+                .table_cache
+                .peek(&TableCacheKey {
+                    table_id: itm.table_id,
+                    schema_version: itm.schema_version,
+                })
+                .map(|t| (t.meta().id, t.meta().revision));
+            Some(res)
+        };
+
+        // Phase 1: deterministic step-by-step randomized differential fuzzing with exact
+        // hot-slot vs authoritative comparison after EVERY mutation & eviction step.
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_rand = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut next_tid = 100i64;
+        let mut cur_ver = 1i64;
+        let mut snapshots: Vec<Arc<InfoSchemaV2>> = vec![Arc::new(make_is_at(&data, 1, 100))];
+
+        for step in 0..300u64 {
+            let op = next_rand() % 7;
+            let idx = (next_rand() as usize) % NUM_NAMES;
+            let tbl = &names[idx];
+            match op {
+                0 | 1 => {
+                    // Add / replace (truncate-like new table ID) at next version.
+                    cur_ver += 1;
+                    let tid = next_tid;
+                    next_tid += 1;
+                    if let Some(prev) = snapshots
+                        .last()
+                        .unwrap()
+                        .search_table_item_by_name(&db.l, &tbl.l)
+                    {
+                        data.remove(TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: tbl.clone(),
+                            table_id: prev.table_id,
+                            schema_version: cur_ver,
+                            tomb: true,
+                        });
+                    }
+                    data.add(
+                        TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: tbl.clone(),
+                            table_id: tid,
+                            schema_version: cur_ver,
+                            tomb: false,
+                        },
+                        make_versioned_table(1, tid, &tbl.o, step + 2),
+                    );
+                    snapshots.push(Arc::new(make_is_at(&data, cur_ver, (cur_ver as u64) * 100)));
+                    if snapshots.len() > 6 {
+                        snapshots.remove(0);
+                    }
+                }
+                2 => {
+                    // Drop table at next version.
+                    if let Some(prev) = snapshots
+                        .last()
+                        .unwrap()
+                        .search_table_item_by_name(&db.l, &tbl.l)
+                    {
+                        cur_ver += 1;
+                        data.remove(TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: tbl.clone(),
+                            table_id: prev.table_id,
+                            schema_version: cur_ver,
+                            tomb: true,
+                        });
+                        snapshots.push(Arc::new(make_is_at(
+                            &data,
+                            cur_ver,
+                            (cur_ver as u64) * 100,
+                        )));
+                        if snapshots.len() > 6 {
+                            snapshots.remove(0);
+                        }
+                    }
+                }
+                3 => {
+                    // Rename table `tbl` -> `dst` at next version.
+                    let dst_idx =
+                        (idx + 1 + ((next_rand() as usize) % (NUM_NAMES - 1))) % NUM_NAMES;
+                    let dst = &names[dst_idx];
+                    if let Some(prev) = snapshots
+                        .last()
+                        .unwrap()
+                        .search_table_item_by_name(&db.l, &tbl.l)
+                        && snapshots
+                            .last()
+                            .unwrap()
+                            .search_table_item_by_name(&db.l, &dst.l)
+                            .is_none()
+                    {
+                        cur_ver += 1;
+                        data.remove(TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: tbl.clone(),
+                            table_id: prev.table_id,
+                            schema_version: cur_ver,
+                            tomb: true,
+                        });
+                        data.add(
+                            TableItem {
+                                db_name: db.clone(),
+                                db_id: 1,
+                                table_name: dst.clone(),
+                                table_id: prev.table_id,
+                                schema_version: cur_ver,
+                                tomb: false,
+                            },
+                            make_versioned_table(1, prev.table_id, &dst.o, step + 2),
+                        );
+                        snapshots.push(Arc::new(make_is_at(
+                            &data,
+                            cur_ver,
+                            (cur_ver as u64) * 100,
+                        )));
+                        if snapshots.len() > 6 {
+                            snapshots.remove(0);
+                        }
+                    }
+                }
+                4 => {
+                    // Direct SIEVE eviction of one random table (exercises per-entry `evicted` flag).
+                    if let Some(prev) = snapshots
+                        .last()
+                        .unwrap()
+                        .search_table_item_by_name(&db.l, &tbl.l)
+                    {
+                        data.table_cache.remove(&TableCacheKey {
+                            table_id: prev.table_id,
+                            schema_version: prev.schema_version,
+                        });
+                    }
+                }
+                5 => {
+                    // Same-key SIEVE overwrite (exercises `evicted` on displaced EntryMeta).
+                    if let Some(prev) = snapshots
+                        .last()
+                        .unwrap()
+                        .search_table_item_by_name(&db.l, &tbl.l)
+                    {
+                        data.table_cache.set(
+                            TableCacheKey {
+                                table_id: prev.table_id,
+                                schema_version: prev.schema_version,
+                            },
+                            make_versioned_table(1, prev.table_id, &tbl.o, step + 10_000),
+                        );
+                    }
+                }
+                _ => {
+                    // GC versions strictly older than the oldest pinned snapshot.
+                    let oldest_ver = snapshots.first().unwrap().schema_meta_version();
+                    if oldest_ver > 1 {
+                        let _ = data.gc_old_version(oldest_ver);
+                    }
+                }
+            }
+
+            // Differential assertion: check EVERY snapshot's hot-slot path twice (cold + hot)
+            // against the authoritative oracle on EVERY table name and resident ID.
+            for snap in &snapshots {
+                for n in &names {
+                    let expected = auth_by_name(snap, &db, n);
+                    for _pass in 0..2 {
+                        let actual = match snap.table_by_name_resident(&db, n) {
+                            Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                            Ok(None) => Some(None),
+                            Err(_) => None,
+                        };
+                        assert_eq!(
+                            actual,
+                            expected,
+                            "step={step} ver={} name={}: hot-slot diverged from authoritative path",
+                            snap.schema_meta_version(),
+                            n.o
+                        );
+                    }
+                    if let Some(Some((tid, _))) = expected {
+                        let exp_id = auth_by_id(snap, tid);
+                        for _pass in 0..2 {
+                            let act_id = match snap.table_by_id_resident_checked(tid) {
+                                Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                                Ok(None) => None,
+                                Err(ResidentTableByIdError::NotResident) => Some(None),
+                                Err(ResidentTableByIdError::Incompatible(e)) => {
+                                    panic!("unexpected 1105: {e}")
+                                }
+                            };
+                            assert_eq!(
+                                act_id,
+                                exp_id,
+                                "step={step} ver={} id={tid}: hot-slot by_id diverged",
+                                snap.schema_meta_version()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: multi-threaded concurrent DDL + SIEVE eviction + hot-slot readers
+        // (exercises real check-to-store races and verifies zero panics / zero stale reads once
+        // writers quiescent).
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(arc_swap::ArcSwap::from(Arc::clone(
+            snapshots.last().unwrap(),
+        )));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let latest = Arc::clone(&latest);
+            let stop = Arc::clone(&stop);
+            let db = db.clone();
+            let names = names.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut ops = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let snap = latest.load();
+                    for n in &names {
+                        if let Ok(Some(t)) = snap.table_by_name_resident(&db, n) {
+                            let id = t.meta().id;
+                            let _ = snap.table_by_id_resident_checked(id);
+                        }
+                    }
+                    let _ = snap.schema_by_name(&db);
+                    ops += 1;
+                }
+                ops
+            }));
+        }
+        // Concurrent DDL + eviction writer thread.
+        for step in 0..250u64 {
+            let idx = (next_rand() as usize) % NUM_NAMES;
+            let tbl = &names[idx];
+            cur_ver += 1;
+            let tid = next_tid;
+            next_tid += 1;
+            if let Some(prev) = latest.load().search_table_item_by_name(&db.l, &tbl.l) {
+                data.remove(TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: tbl.clone(),
+                    table_id: prev.table_id,
+                    schema_version: cur_ver,
+                    tomb: true,
+                });
+            }
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: tbl.clone(),
+                    table_id: tid,
+                    schema_version: cur_ver,
+                    tomb: false,
+                },
+                make_versioned_table(1, tid, &tbl.o, 100_000 + step),
+            );
+            if step % 15 == 0 {
+                data.table_cache.purge();
+            }
+            latest.store(Arc::new(make_is_at(&data, cur_ver, (cur_ver as u64) * 100)));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        // After writers stop, hot-slot view on final snapshot must match authoritative 100%.
+        let final_snap = latest.load();
+        for n in &names {
+            let expected = auth_by_name(&final_snap, &db, n);
+            for _ in 0..2 {
+                let actual = match final_snap.table_by_name_resident(&db, n) {
+                    Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                    Ok(None) => Some(None),
+                    Err(_) => None,
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn pr_c_hot_slots_concurrent_same_version_linearizability() {
+        // S1 review test: readers pin ONE fixed snapshot `snap` at version `V = 5` while a writer
+        // concurrently performs same-version mutations visible at `V` (`data.remove` / `data.add`,
+        // `table_cache.set` overwrites with strictly monotonic revisions, `table_cache.remove`,
+        // `table_cache.purge`, and `gc_old_version(V)`). Every reader lookup brackets its real
+        // hot-slot call with atomic sequence numbers `[seq_before, seq_after]` and asserts the
+        // returned result appears in the authoritative locked-path state history over that exact
+        // interval — catching any stale check-to-store fill under real multi-threaded races.
+        type NameObs = Option<Option<(i64, u64)>>; // None=ErrNotExists, Some(None)=NotResident, Some(Some((tid,rev)))=Hit
+        type IdObs = Option<Option<(i64, u64)>>; // None=Ok(None), Some(None)=NotResident, Some(Some((tid,rev)))=Hit
+
+        let make_test_db = |id: i64, name: &str| {
+            Arc::new(DBInfo {
+                id,
+                name: CIStr::new(name),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })
+        };
+        let data = new_data();
+        let db = CIStr::new("test");
+        data.add_db_arc(1, make_test_db(1, "test"));
+        const V: i64 = 5;
+        const NUM_NAMES: usize = 6;
+        let names: Vec<CIStr> = (0..NUM_NAMES)
+            .map(|i| CIStr::new(&format!("lin_t{i}")))
+            .collect();
+
+        let mut next_tid: i64 = 500;
+        let mut next_rev: u64 = 1;
+        // Seed an older version (v=1) so `gc_old_version(V)` has real entries to reclaim, then
+        // seed the active version `V`.
+        let mut active_tids = Vec::with_capacity(NUM_NAMES);
+        for n in &names {
+            let old_tid = next_tid;
+            next_tid += 1;
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: n.clone(),
+                    table_id: old_tid,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                make_versioned_table(1, old_tid, &n.o, next_rev),
+            );
+            next_rev += 1;
+
+            let tid = next_tid;
+            next_tid += 1;
+            let rev = next_rev;
+            next_rev += 1;
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: n.clone(),
+                    table_id: tid,
+                    schema_version: V,
+                    tomb: false,
+                },
+                make_versioned_table(1, tid, &n.o, rev),
+            );
+            active_tids.push(tid);
+        }
+
+        let snap = Arc::new(make_is_at(&data, V, (V as u64) * 100));
+
+        // Authoritative locked oracle bypassing `snap.hot`.
+        let auth_name = |n: &CIStr| -> NameObs {
+            let itm = snap.search_table_item_by_name(&db.l, &n.l)?;
+            let key = TableCacheKey {
+                table_id: itm.table_id,
+                schema_version: itm.schema_version,
+            };
+            Some(
+                data.table_cache
+                    .peek(&key)
+                    .map(|t| (t.meta().id, t.meta().revision)),
+            )
+        };
+        let auth_id = |tid: i64| -> IdObs {
+            let itm = snap.search_table_item_by_id(tid)?;
+            let key = TableCacheKey {
+                table_id: itm.table_id,
+                schema_version: itm.schema_version,
+            };
+            Some(
+                data.table_cache
+                    .peek(&key)
+                    .map(|t| (t.meta().id, t.meta().revision)),
+            )
+        };
+
+        // Append-only per-step allowed-state history indexed by monotonic `write_seq`.
+        // `history[seq]` holds the exact set of observations linearizable during step `seq`.
+        #[derive(Clone)]
+        struct HistStep {
+            by_name: [Vec<NameObs>; NUM_NAMES],
+            by_id: HashMap<i64, Vec<IdObs>>,
+        }
+
+        let snapshot_quiescent = |tids: &[i64]| -> HistStep {
+            let by_name = std::array::from_fn(|i| vec![auth_name(&names[i])]);
+            let mut by_id = HashMap::with_capacity(tids.len());
+            for &tid in tids {
+                by_id.insert(tid, vec![auth_id(tid)]);
+            }
+            HistStep { by_name, by_id }
+        };
+
+        let mut tracked_tids: Vec<i64> = active_tids.clone();
+        let history = Arc::new(RwLock::new(vec![snapshot_quiescent(&tracked_tids)]));
+        let write_seq = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tracked_tids_shared = Arc::new(RwLock::new(tracked_tids.clone()));
+
+        let mut readers = Vec::new();
+        for r_id in 0..4usize {
+            let snap = Arc::clone(&snap);
+            let db = db.clone();
+            let names = names.clone();
+            let history = Arc::clone(&history);
+            let write_seq = Arc::clone(&write_seq);
+            let stop = Arc::clone(&stop);
+            let tracked_tids_shared = Arc::clone(&tracked_tids_shared);
+            readers.push(std::thread::spawn(move || {
+                // Widen the lookup->publish window deterministically on reader threads (test-only
+                // hook, zero release overhead) so concurrent same-version writes land inside it.
+                let _hook = ScopedHotSlotPrePublishHook::install(|| {
+                    std::thread::sleep(Duration::from_micros(50));
+                });
+                let mut checks = 0u64;
+                let mut x = (r_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let idx = (x as usize) % NUM_NAMES;
+                    let n = &names[idx];
+
+                    // Real hot-slot lookup by name, bracketed by [seq_before, seq_after].
+                    let seq_before = write_seq.load(Ordering::Acquire);
+                    let actual: NameObs = match snap.table_by_name_resident(&db, n) {
+                        Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                        Ok(None) => Some(None),
+                        Err(_) => None,
+                    };
+                    let seq_after = write_seq.load(Ordering::Acquire);
+                    {
+                        let h = history.read();
+                        let valid = (seq_before..=seq_after)
+                            .any(|s| h[s].by_name[idx].contains(&actual));
+                        assert!(
+                            valid,
+                            "non-linearizable hot-slot by_name read on {}: actual={actual:?}, bracket=[{seq_before}..={seq_after}]",
+                            n.o
+                        );
+                    }
+                    checks += 1;
+
+                    // Real hot-slot lookup by id on a tracked table ID, bracketed by [seq_before, seq_after].
+                    let tid = {
+                        let ts = tracked_tids_shared.read();
+                        ts[(x as usize >> 8) % ts.len()]
+                    };
+                    let seq_before = write_seq.load(Ordering::Acquire);
+                    let actual_id: IdObs = match snap.table_by_id_resident_checked(tid) {
+                        Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                        Ok(None) => None,
+                        Err(ResidentTableByIdError::NotResident) => Some(None),
+                        Err(ResidentTableByIdError::Incompatible(e)) => {
+                            panic!("unexpected 1105: {e}")
+                        }
+                    };
+                    let seq_after = write_seq.load(Ordering::Acquire);
+                    {
+                        let h = history.read();
+                        let valid = (seq_before..=seq_after).any(|s| {
+                            h[s].by_id
+                                .get(&tid)
+                                .is_some_and(|v| v.contains(&actual_id))
+                        });
+                        assert!(
+                            valid,
+                            "non-linearizable hot-slot by_id read on tid={tid}: actual={actual_id:?}, bracket=[{seq_before}..={seq_after}]"
+                        );
+                    }
+                    checks += 1;
+                }
+                checks
+            }));
+        }
+
+        // Helper: push a transition step BEFORE mutating, run `op`, then push the exact quiescent
+        // post-state step AFTER mutating.
+        let push_step = |step: HistStep| {
+            let mut h = history.write();
+            h.push(step);
+            let new_seq = h.len() - 1;
+            write_seq.store(new_seq, Ordering::Release);
+        };
+
+        let mut rng: u64 = 0x5601_5811_beef_cafe;
+        for step in 0..400u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let idx = (rng as usize) % NUM_NAMES;
+            let n = &names[idx];
+            match (rng >> 8) % 6 {
+                0 => {
+                    // Same-version `table_cache.set` overwrite with a fresh monotonic revision.
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let rev = next_rev;
+                        next_rev += 1;
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(Some((prev.table_id, rev))));
+                        trans
+                            .by_id
+                            .entry(prev.table_id)
+                            .or_default()
+                            .push(Some(Some((prev.table_id, rev))));
+                        push_step(trans);
+
+                        data.table_cache.set(
+                            TableCacheKey {
+                                table_id: prev.table_id,
+                                schema_version: prev.schema_version,
+                            },
+                            make_versioned_table(1, prev.table_id, &n.o, rev),
+                        );
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                1 => {
+                    // Same-version `data.remove` (tombstone at V).
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(None));
+                        trans.by_name[idx].push(None);
+                        let id_vec = trans.by_id.entry(prev.table_id).or_default();
+                        id_vec.push(Some(None));
+                        id_vec.push(None);
+                        push_step(trans);
+
+                        data.remove(TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: n.clone(),
+                            table_id: prev.table_id,
+                            schema_version: V,
+                            tomb: true,
+                        });
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                2 => {
+                    // Same-version `data.add` with a brand-new `(tid, rev)` at V.
+                    let tid = next_tid;
+                    next_tid += 1;
+                    let rev = next_rev;
+                    next_rev += 1;
+                    tracked_tids.push(tid);
+                    let mut trans = snapshot_quiescent(&tracked_tids);
+                    trans.by_name[idx].push(Some(None));
+                    trans.by_name[idx].push(Some(Some((tid, rev))));
+                    let id_vec = trans.by_id.entry(tid).or_default();
+                    id_vec.push(None);
+                    id_vec.push(Some(None));
+                    id_vec.push(Some(Some((tid, rev))));
+                    push_step(trans);
+                    tracked_tids_shared.write().push(tid);
+
+                    data.add(
+                        TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: n.clone(),
+                            table_id: tid,
+                            schema_version: V,
+                            tomb: false,
+                        },
+                        make_versioned_table(1, tid, &n.o, rev),
+                    );
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+                3 => {
+                    // Single-entry SIEVE eviction (`table_cache.remove`).
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(None));
+                        trans
+                            .by_id
+                            .entry(prev.table_id)
+                            .or_default()
+                            .push(Some(None));
+                        push_step(trans);
+
+                        data.table_cache.remove(&TableCacheKey {
+                            table_id: prev.table_id,
+                            schema_version: prev.schema_version,
+                        });
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                4 => {
+                    // Full SIEVE `purge()` (evicts all resident entries concurrently with readers).
+                    let mut trans = snapshot_quiescent(&tracked_tids);
+                    for i in 0..NUM_NAMES {
+                        if trans.by_name[i][0].is_some() {
+                            trans.by_name[i].push(Some(None));
+                        }
+                    }
+                    for v in trans.by_id.values_mut() {
+                        if v[0].is_some() {
+                            v.push(Some(None));
+                        }
+                    }
+                    push_step(trans);
+
+                    data.table_cache.purge();
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+                _ => {
+                    // `gc_old_version(V)`: removes `< V` entries and MUST NOT disturb `V` lookups.
+                    let trans = snapshot_quiescent(&tracked_tids);
+                    push_step(trans);
+                    let _ = data.gc_old_version(V);
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+            }
+            if step % 20 == 0 {
+                std::thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let total_checks: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(
+            total_checks > 1000,
+            "expected substantial concurrent checks, got {total_checks}"
+        );
+
+        // S3 check: after eviction, probing the hot slot eagerly releases its `Arc<SieveEntryRef>`.
+        let clean_data = new_data();
+        clean_data.add_db_arc(1, make_test_db(1, "test"));
+        let t_name = CIStr::new("evict_drop");
+        let tbl = make_versioned_table(1, 9001, "evict_drop", 1);
+        let weak_tbl = Arc::downgrade(&tbl);
+        clean_data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: t_name.clone(),
+                table_id: 9001,
+                schema_version: 1,
+                tomb: false,
+            },
+            tbl,
+        );
+        let clean_snap = make_is_at(&clean_data, 1, 100);
+        // Populate both by_name and by_id hot slots.
+        assert!(
+            clean_snap
+                .table_by_name_resident(&db, &t_name)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            clean_snap
+                .table_by_id_resident_checked(9001)
+                .unwrap()
+                .is_some()
+        );
+        // Evict from SIEVE, then probe both hot slots -> eager compare_and_swap clears both slots
+        // so the evicted TableRef is immediately dropped (`weak_tbl.upgrade().is_none()`).
+        clean_snap.evict_table(&db, &t_name);
+        assert!(
+            clean_snap
+                .table_by_name_resident(&db, &t_name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            clean_snap.table_by_id_resident_checked(9001),
+            Err(ResidentTableByIdError::NotResident)
+        ));
+        assert!(
+            weak_tbl.upgrade().is_none(),
+            "evicted table Arc must be released eagerly once hot slots observe eviction"
+        );
+
+        // Deterministic pre-publish race test (catches Mutant C on BOTH `by_name` and `by_id`
+        // independently with zero timing dependence): seed `(old_tid, schema_version = 4)` (rev 10)
+        // while the reader pins `race_snap` at `schema_version = 5`. Inside the lookup->publish
+        // hook, `data.add` inserts an ALTER at `schema_version = 5` (rev 20) under cache key
+        // `(old_tid, 5)`. Because the old SIEVE entry `(old_tid, 4)` is NOT evicted
+        // (`entry.is_evicted() == false`), ONLY `epoch_before` guards against publishing rev 10
+        // under the post-mutation epoch.
+        for by_id_mode in [false, true] {
+            let race_data = new_data();
+            race_data.add_db_arc(1, make_test_db(1, "test"));
+            let r_name = CIStr::new("det_race_t");
+            let old_tid = 9100i64;
+            race_data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: r_name.clone(),
+                    table_id: old_tid,
+                    schema_version: 4,
+                    tomb: false,
+                },
+                make_versioned_table(1, old_tid, "det_race_t", 10),
+            );
+            let race_snap = make_is_at(&race_data, 5, 500);
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_c = Arc::clone(&fired);
+            let data_c = Arc::clone(&race_data);
+            let db_c = db.clone();
+            let name_c = r_name.clone();
+            {
+                let _hook = ScopedHotSlotPrePublishHook::install(move || {
+                    if fired_c.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    // ALTER at snapshot's own version (v5): cache key `(old_tid, 5)` leaves
+                    // `(old_tid, 4)` unevicted in SIEVE, so only `epoch_before` catches this race.
+                    data_c.add(
+                        TableItem {
+                            db_name: db_c.clone(),
+                            db_id: 1,
+                            table_name: name_c.clone(),
+                            table_id: old_tid,
+                            schema_version: 5,
+                            tomb: false,
+                        },
+                        make_versioned_table(1, old_tid, "det_race_t", 20),
+                    );
+                });
+
+                // First lookup observes pre-ALTER v4 entry (rev 10); hook adds v5 entry (rev 20)
+                // BEFORE hot-slot publish runs.
+                if by_id_mode {
+                    let first = race_snap
+                        .table_by_id_resident_checked(old_tid)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(first.meta().revision, 10);
+                } else {
+                    let first = race_snap
+                        .table_by_name_resident(&db, &r_name)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(first.meta().revision, 10);
+                }
+            }
+            assert!(
+                fired.load(Ordering::Acquire),
+                "pre-publish hook must have fired"
+            );
+
+            // Second lookup (now that v5 ALTER is committed): MUST observe rev 20, never stale rev 10!
+            if by_id_mode {
+                let second = race_snap
+                    .table_by_id_resident_checked(old_tid)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    second.meta().revision,
+                    20,
+                    "by_id hot slot must reject pre-publish stale entry (got rev={})",
+                    second.meta().revision
+                );
+            } else {
+                let second = race_snap
+                    .table_by_name_resident(&db, &r_name)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    second.meta().revision,
+                    20,
+                    "by_name hot slot must reject pre-publish stale entry (got rev={})",
+                    second.meta().revision
+                );
+            }
+        }
+    }
+
+    fn make_special_table(id: i64, name: &str, revision: u64, pids: &[i64], ttl: bool) -> TableRef {
+        let mut ti = TableInfo {
+            id,
+            name: ci(name),
+            revision,
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        };
+        if !pids.is_empty() {
+            ti.partition = Some(Box::new(tidb_model::PartitionInfo {
+                enable: true,
+                definitions: pids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &pid)| {
+                        Some(PartitionDefinition {
+                            id: pid,
+                            name: ci(&format!("p{i}")),
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+        }
+        if ttl {
+            ti.ttl_info = Some(Box::new(tidb_model::TTLInfo {
+                enable: true,
+                ..Default::default()
+            }));
+        }
+        crate::table::table_from_meta(crate::autoid::Allocators::default(), Arc::new(ti)).unwrap()
+    }
+
+    fn make_is_at_s6a(data: &Arc<Data>, ver: i64) -> InfoSchemaV2 {
+        let mut is = new_info_schema_v2(None, None, Arc::clone(data));
+        Arc::make_mut(&mut is.misc).schema_meta_version = ver;
+        is
+    }
+
+    type SpecialTablesSnapshot = Vec<(String, Vec<(i64, String, u64)>)>;
+
+    fn snapshot_special_tables(data: &Arc<Data>, ver: i64) -> SpecialTablesSnapshot {
+        let is = make_is_at_s6a(data, ver);
+        is.list_tables_with_special_attribute(|_| true)
+            .into_iter()
+            .map(|r| {
+                let tbls = r
+                    .table_infos
+                    .into_iter()
+                    .map(|t| (t.id, t.name.l.clone(), t.revision))
+                    .collect();
+                (r.db_name.l, tbls)
+            })
+            .collect()
+    }
+
+    fn snapshot_pid_map(data: &Arc<Data>, ver: i64, pids: &[i64]) -> Vec<(i64, Option<i64>)> {
+        let is = make_is_at_s6a(data, ver);
+        pids.iter()
+            .map(|&pid| (pid, is.table_id_by_partition_id(pid)))
+            .collect()
+    }
+
+    fn add_tbl(data: &Data, db: &str, db_id: i64, ver: i64, tbl: TableRef) {
+        let ti = tbl.meta();
+        data.add(
+            TableItem {
+                db_name: ci(db),
+                db_id,
+                table_name: ti.name.clone(),
+                table_id: ti.id,
+                schema_version: ver,
+                tomb: false,
+            },
+            tbl,
+        );
+    }
+
+    fn drop_tbl(data: &Data, db: &str, db_id: i64, name: &str, tid: i64, ver: i64, pids: &[i64]) {
+        for &pid in pids {
+            data.insert_pid2tid(PartitionItem {
+                partition_id: pid,
+                schema_version: ver,
+                table_id: tid,
+                tomb: true,
+            });
+        }
+        data.remove(TableItem {
+            db_name: ci(db),
+            db_id,
+            table_name: ci(name),
+            table_id: tid,
+            schema_version: ver,
+            tomb: false,
+        });
+    }
+
+    /// #560 S6a differential test: across multi-reload + create/alter/drop/recreate/cross-DB-rename
+    /// history, `ListTablesWithSpecialAttribute` and `TableIDByPartitionID` must return identical
+    /// results before and after `gc_old_version(cut_ver)` for every snapshot `V >= cut_ver`, while
+    /// reclaiming superseded versions, orphan tombs, and old `Arc<TableInfo>` allocations.
+    #[test]
+    fn s6a_gc_table_info_resident_and_pid2tid_differential_semantics() {
+        let all_pids = [101, 102, 103, 201, 202, 203];
+
+        let build_history = || -> (Arc<Data>, Weak<TableInfo>, Weak<TableInfo>) {
+            let data = new_data();
+            // v1: initial special & plain tables
+            let t1_v1 = make_special_table(1, "t1", 1, &[101, 102], false);
+            let t1_v1_weak = Arc::downgrade(t1_v1.meta());
+            add_tbl(&data, "db1", 1, 1, t1_v1);
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                1,
+                make_special_table(2, "t2", 1, &[201, 202], false),
+            );
+            let t3_v1 = make_special_table(3, "t3", 1, &[], true);
+            let t3_v1_weak = Arc::downgrade(t3_v1.meta());
+            add_tbl(&data, "db1", 1, 1, t3_v1);
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                1,
+                make_special_table(4, "plain", 1, &[], false),
+            );
+
+            // v2: alter t1 (add pid 103), drop plain t4 (writes orphan tomb in table_info_resident)
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                2,
+                make_special_table(1, "t1", 2, &[101, 102, 103], false),
+            );
+            drop_tbl(&data, "db1", 1, "plain", 4, 2, &[]);
+
+            // v3: drop partitioned t2 (tomb in both table_info_resident and pid2tid)
+            drop_tbl(&data, "db1", 1, "t2", 2, 3, &[201, 202]);
+
+            // v4: full reload (resets all known keys with tombs, re-adds surviving t1 & t3)
+            data.reset_before_full_load(4);
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                4,
+                make_special_table(1, "t1", 4, &[101, 102, 103], false),
+            );
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                4,
+                make_special_table(3, "t3", 4, &[], true),
+            );
+
+            // v5: recreate t2 (same tid=2, new pid 203 + reused 201) & cross-DB rename t3 db1 -> db2
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                5,
+                make_special_table(2, "t2", 5, &[201, 203], false),
+            );
+            drop_tbl(&data, "db1", 1, "t3", 3, 5, &[]);
+            add_tbl(
+                &data,
+                "db2",
+                2,
+                5,
+                make_special_table(3, "t3", 5, &[], true),
+            );
+
+            // v6: drop t1
+            drop_tbl(&data, "db1", 1, "t1", 1, 6, &[101, 102, 103]);
+
+            // v7: full reload (only t2 in db1 & t3 in db2 survive)
+            data.reset_before_full_load(7);
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                7,
+                make_special_table(2, "t2", 7, &[201, 203], false),
+            );
+            add_tbl(
+                &data,
+                "db2",
+                2,
+                7,
+                make_special_table(3, "t3", 7, &[], true),
+            );
+
+            // v8: re-add t1 in db1 (live again after v6/v7 tomb!)
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                8,
+                make_special_table(1, "t1", 8, &[101, 102], false),
+            );
+
+            // v9: full reload with t1, t2, t3 all live
+            data.reset_before_full_load(9);
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                9,
+                make_special_table(1, "t1", 9, &[101, 102], false),
+            );
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                9,
+                make_special_table(2, "t2", 9, &[201, 203], false),
+            );
+            add_tbl(
+                &data,
+                "db2",
+                2,
+                9,
+                make_special_table(3, "t3", 9, &[], true),
+            );
+
+            (data, t1_v1_weak, t3_v1_weak)
+        };
+
+        for cut_ver in [2i64, 3, 5, 6, 7, 9] {
+            let (data, t1_v1_weak, t3_v1_weak) = build_history();
+            let before_special: Vec<_> = (cut_ver..=10)
+                .map(|v| (v, snapshot_special_tables(&data, v)))
+                .collect();
+            let before_pids: Vec<_> = (cut_ver..=10)
+                .map(|v| (v, snapshot_pid_map(&data, v, &all_pids)))
+                .collect();
+
+            // Drain GC completely for this cut_ver.
+            loop {
+                let (d, more, _) = data.gc_old_version_with_aux(cut_ver);
+                if d == 0 && !more {
+                    break;
+                }
+            }
+
+            // Differential check: every snapshot V >= cut_ver must match pre-GC output exactly.
+            for (v, expected) in before_special {
+                assert_eq!(
+                    snapshot_special_tables(&data, v),
+                    expected,
+                    "list_tables_with_special_attribute mismatch at cut_ver={cut_ver}, snapshot={v}"
+                );
+            }
+            for (v, expected) in before_pids {
+                assert_eq!(
+                    snapshot_pid_map(&data, v, &all_pids),
+                    expected,
+                    "table_id_by_partition_id mismatch at cut_ver={cut_ver}, snapshot={v}"
+                );
+            }
+
+            if cut_ver == 9 {
+                // table_info_resident retains 1 entry per distinct historical (db, tid) group
+                // (3 live: (db1,1), (db1,2), (db2,3) + 2 tomb anchors: (db1,3), (db1,4) = 5 total),
+                // with zero superseded versions and zero per-reload growth; pid2tid drops orphan
+                // tombs too, leaving only the 4 live partitions (101,102,201,203).
+                assert_eq!(
+                    data.table_info_resident.read().len(),
+                    5,
+                    "table_info_resident must keep exactly 1 anchor per historical (db, tid) at cut_ver=9"
+                );
+                assert_eq!(
+                    data.pid2tid.read().len(),
+                    4,
+                    "all superseded partition entries and orphan tombs must be reclaimed at cut_ver=9"
+                );
+                assert!(
+                    t1_v1_weak.upgrade().is_none(),
+                    "superseded TableInfo Arc for t1@v1 must be dropped"
+                );
+                assert!(
+                    t3_v1_weak.upgrade().is_none(),
+                    "superseded TableInfo Arc for t3@v1 must be dropped"
+                );
+            }
+            if cut_ver == 6 {
+                // At cut_ver=6, t1 was dropped at v6 (tomb anchor, retained), reset at v7
+                // (tomb > cut_ver), and re-added at v8: v1/v2/v4 are pruned, leaving [6, 7, 8, 9].
+                let t1_vers: Vec<i64> = data
+                    .table_info_resident
+                    .read()
+                    .range(("db1".to_owned(), 1, i64::MIN)..=("db1".to_owned(), 1, i64::MAX))
+                    .map(|(k, _)| k.2)
+                    .collect();
+                assert_eq!(t1_vers, vec![6, 7, 8, 9]);
+            }
+            if cut_ver == 7 {
+                // At cut_ver=7, v7 is the <= cut_ver tomb anchor (retained) and v6 is pruned,
+                // leaving [7, 8, 9] for (db1, tid=1).
+                let t1_vers: Vec<i64> = data
+                    .table_info_resident
+                    .read()
+                    .range(("db1".to_owned(), 1, i64::MIN)..=("db1".to_owned(), 1, i64::MAX))
+                    .map(|(k, _)| k.2)
+                    .collect();
+                assert_eq!(t1_vers, vec![7, 8, 9]);
+            }
+        }
+    }
+
+    /// #560 S6a M1 regression test: Go's `ListTablesWithSpecialAttribute` dedups by `lastTableID`
+    /// across the whole `(db_name_l, table_id, ver)` descending scan, so an adjacent `(dbb, 5)`
+    /// tomb suppresses `(dba, 5)`. Retaining tomb anchors in `table_info_resident` keeps pre-GC
+    /// and post-GC output identical, while `pid2tid` (strictly per-`partition_id` lookup) safely
+    /// drops orphan tombs without affecting adjacent partition IDs or re-added partitions.
+    #[test]
+    fn s6a_gc_adjacent_cross_db_rename_roundtrip_and_pid2tid_orphan_tomb() {
+        // 1. table_info_resident adjacent cross-DB rename roundtrip probe: dba.t -> dbb.t -> dba.t
+        let data = new_data();
+        add_tbl(&data, "dba", 1, 1, make_special_table(5, "t", 1, &[], true));
+        drop_tbl(&data, "dba", 1, "t", 5, 2, &[]);
+        add_tbl(&data, "dbb", 2, 2, make_special_table(5, "t", 2, &[], true));
+        drop_tbl(&data, "dbb", 2, "t", 5, 3, &[]);
+        add_tbl(&data, "dba", 1, 3, make_special_table(5, "t", 3, &[], true));
+
+        let before = snapshot_special_tables(&data, 3);
+        // Go v8.5.8 hides dba.t because adjacent (dbb, 5, v3) tomb sets lastTableID=5.
+        assert!(before.is_empty());
+        for _ in 0..4 {
+            let _ = data.gc_old_version(3);
+        }
+        assert_eq!(
+            snapshot_special_tables(&data, 3),
+            before,
+            "GC must not change ListTablesWithSpecialAttribute output on adjacent cross-DB rename"
+        );
+        // Superseded versions (v1, v2) are pruned, leaving 1 anchor per (db, tid) group: (dba,5,v3) and (dbb,5,v3).
+        assert_eq!(data.table_info_resident.read().len(), 2);
+
+        // Repeat with a full reload at v4 to confirm zero per-reload growth for tomb anchors.
+        data.reset_before_full_load(4);
+        add_tbl(&data, "dba", 1, 4, make_special_table(5, "t", 4, &[], true));
+        let before_v4 = snapshot_special_tables(&data, 4);
+        for _ in 0..4 {
+            let _ = data.gc_old_version(4);
+        }
+        assert_eq!(snapshot_special_tables(&data, 4), before_v4);
+        assert_eq!(data.table_info_resident.read().len(), 2);
+
+        // 2. pid2tid equivalent: adjacent partition IDs (500, 501) where 501 is dropped & re-added
+        // across versions and 500 stays live; orphan-tomb removal on 501 never affects 500 or 501.
+        let pdata = new_data();
+        add_tbl(
+            &pdata,
+            "dba",
+            1,
+            1,
+            make_special_table(10, "p_a", 1, &[500], false),
+        );
+        add_tbl(
+            &pdata,
+            "dbb",
+            2,
+            1,
+            make_special_table(11, "p_b", 1, &[501], false),
+        );
+        drop_tbl(&pdata, "dbb", 2, "p_b", 11, 2, &[501]);
+        // Re-add partition 501 on a new table at v4 (after cut_ver=3).
+        add_tbl(
+            &pdata,
+            "dba",
+            1,
+            4,
+            make_special_table(12, "p_c", 4, &[501], false),
+        );
+        let before_v3 = snapshot_pid_map(&pdata, 3, &[500, 501]);
+        let before_v4 = snapshot_pid_map(&pdata, 4, &[500, 501]);
+        loop {
+            let (d, more, _) = pdata.gc_old_version_with_aux(3);
+            if d == 0 && !more {
+                break;
+            }
+        }
+        assert_eq!(snapshot_pid_map(&pdata, 3, &[500, 501]), before_v3);
+        assert_eq!(snapshot_pid_map(&pdata, 4, &[500, 501]), before_v4);
+        // Partition 501's v1 & v2 orphan tomb are both reclaimed, leaving only (500, v1) and (501, v4).
+        assert_eq!(pdata.pid2tid.read().len(), 2);
+    }
+
+    /// #560 S6a multi-cycle regression test: repeated full reloads + DDL churn across >1,024
+    /// special-attribute tables (spanning multiple GC rounds and write batches) must leave
+    /// `table_info_resident` and `pid2tid` flat after every cycle, and the `clean_ver` watermark
+    /// must stay race-free and invalidate on subsequent writes.
+    #[test]
+    fn s6a_gc_multi_cycle_reload_keeps_resident_and_pid2tid_flat() {
+        let data = new_data();
+        let num_special = 1_500i64; // exceeds 1,024 per-round cap and 64-entry delete batch
+        let num_plain = 400i64;
+        let mut ver = 1i64;
+
+        let load_all = |data: &Data, ver: i64| {
+            for i in 1..=num_special {
+                add_tbl(
+                    data,
+                    "db1",
+                    1,
+                    ver,
+                    make_special_table(
+                        i,
+                        &format!("sp_{i}"),
+                        ver as u64,
+                        &[i * 10 + 1, i * 10 + 2],
+                        false,
+                    ),
+                );
+            }
+        };
+
+        load_all(&data, ver);
+        for i in 1..=num_plain {
+            let tid = 100_000 + i;
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                ver,
+                make_special_table(tid, &format!("pl_{i}"), ver as u64, &[], false),
+            );
+        }
+        ver += 1;
+        // Drop all plain tables -> injects 400 tombs into table_info_resident (1 anchor per dropped
+        // table is retained, with zero per-reload growth across subsequent reloads).
+        for i in 1..=num_plain {
+            let tid = 100_000 + i;
+            drop_tbl(&data, "db1", 1, &format!("pl_{i}"), tid, ver, &[]);
+        }
+
+        // Run 5 full-reload -> GC-drain cycles and verify entry counts stay flat across all cycles.
+        let expected_resident = (num_special + num_plain) as usize;
+        for cycle in 1..=5 {
+            ver += 1;
+            data.reset_before_full_load(ver);
+            load_all(&data, ver);
+            assert!(
+                data.table_info_resident.read().len() > expected_resident,
+                "cycle {cycle}: reload must accumulate historical entries before GC"
+            );
+
+            let mut rounds = 0;
+            loop {
+                rounds += 1;
+                let (d, more, _) = data.gc_old_version_with_aux(ver);
+                if d == 0 && !more {
+                    break;
+                }
+                assert!(rounds < 100, "GC drain did not converge");
+            }
+            assert_eq!(
+                data.table_info_resident.read().len(),
+                expected_resident,
+                "cycle {cycle}: table_info_resident must stay flat (1 anchor per live + dropped group)"
+            );
+            assert_eq!(
+                data.pid2tid.read().len(),
+                (num_special * 2) as usize,
+                "cycle {cycle}: pid2tid must return to exact live partition count"
+            );
+            assert_eq!(data.resident_gc_clean_ver.load(Ordering::Acquire), ver);
+            assert_eq!(data.pid2tid_gc_clean_ver.load(Ordering::Acquire), ver);
+        }
+
+        // Verify a new write invalidates the clean_ver watermark immediately.
+        ver += 1;
+        drop_tbl(&data, "db1", 1, "sp_1", 1, ver, &[11, 12]);
+        assert_eq!(data.resident_gc_clean_ver.load(Ordering::Acquire), i64::MIN);
+        assert_eq!(data.pid2tid_gc_clean_ver.load(Ordering::Acquire), i64::MIN);
+        loop {
+            let (d, more, _) = data.gc_old_version_with_aux(ver);
+            if d == 0 && !more {
+                break;
+            }
+        }
+        // sp_1's live v7 entry is pruned and its v8 tomb anchor stays; pid2tid drops its 2 orphan tombs.
+        assert_eq!(data.table_info_resident.read().len(), expected_resident);
+        assert!(
+            data.table_info_resident
+                .read()
+                .get(&("db1".to_owned(), 1, ver))
+                .is_some_and(|item| item.tomb)
+        );
+        assert_eq!(data.pid2tid.read().len(), ((num_special - 1) * 2) as usize);
+    }
+
+    /// #560 S6a concurrency test: deleting `[v1 (live), v2 (tomb)]` across multiple 64-entry
+    /// write batches must never expose `v1` to a concurrent reader at `V = 2` (verifies
+    /// `Superseded` is always removed before `OrphanTomb` on `pid2tid`, and tomb anchors stay
+    /// intact on `table_info_resident`).
+    #[test]
+    fn s6a_gc_concurrent_readers_never_see_resurrected_live_under_orphan_tomb_pruning() {
+        let data = new_data();
+        let count = 300i64;
+        for i in 1..=count {
+            add_tbl(
+                &data,
+                "db1",
+                1,
+                1,
+                make_special_table(i, &format!("t_{i}"), 1, &[i * 10 + 1], false),
+            );
+        }
+        for i in 1..=count {
+            drop_tbl(&data, "db1", 1, &format!("t_{i}"), i, 2, &[i * 10 + 1]);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let data_r = Arc::clone(&data);
+            let stop_r = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let is_v2 = make_is_at_s6a(&data_r, 2);
+                while !stop_r.load(Ordering::Relaxed) {
+                    let special = is_v2.list_tables_with_special_attribute(|_| true);
+                    assert!(
+                        special.is_empty(),
+                        "reader at v2 saw resurrected special tables during GC: {}",
+                        special.len()
+                    );
+                    for i in (1..=count).step_by(17) {
+                        assert_eq!(
+                            is_v2.table_id_by_partition_id(i * 10 + 1),
+                            None,
+                            "reader at v2 saw resurrected partition during GC"
+                        );
+                    }
+                }
+            }));
+        }
+
+        loop {
+            let (d, more, _) = data.gc_old_version_with_aux(2);
+            if d == 0 && !more {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in readers {
+            h.join().expect("reader thread panicked");
+        }
+        // table_info_resident retains the 300 v2 tomb anchors (all 300 v1 live TableInfos freed);
+        // pid2tid drops all 300 v1 entries and all 300 v2 orphan tombs -> 0 entries.
+        assert_eq!(data.table_info_resident.read().len(), count as usize);
+        assert!(
+            data.table_info_resident
+                .read()
+                .values()
+                .all(|v| v.tomb && v.table_info.is_none())
+        );
+        assert_eq!(data.pid2tid.read().len(), 0);
     }
 }

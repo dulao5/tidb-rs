@@ -2,8 +2,7 @@
 //!
 //! The plan digest: the normalized plan (`NormalizeFlatPlan`, `NormalizePlan`) and its
 //! SHA-256 (specs/D14.2-stmtsummary/spec.md §1); the encoded plan of the slow log and the
-//! statements summary (`EncodeFlatPlan`, spec §5). The tree form `EncodePlan` has no caller
-//! on the new stack (the executor encodes the flat plan).
+//! statements summary (`EncodeFlatPlan`, spec §5) and the legacy tree form (`EncodePlan`).
 //!
 //! The pooled `planDigester` / `planEncoder` are not kept (M-POOL): their buffers, hasher
 //! and the set of encoded plans are locals of each call. `ExplainNormalizedInfo`,
@@ -20,21 +19,21 @@ use tidb_observe::plancodec::codec::{
 use tidb_parser::{Digest, new_digest};
 
 use crate::PhysicalPlanRef;
-use crate::base::PhysicalKind;
+use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::common_plans::{Explain, get_runtime_info_str};
 use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan};
 use crate::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader, PhysicalTableReader,
+    PhysicalCTE, PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader,
+    PhysicalTableReader,
 };
 use crate::planctx::PlanCtx;
 
 /// EncodeFlatPlan encodes a FlatPhysicalPlan with compression.
 ///
 /// Go dereferences `flat` first: a nil flat plan (no plan in the statement context) panics,
-/// and the caller (`ExecStmt.GetEncodedPlan`) recovers it. The CTE definitions (`flat.CTEs`)
-/// are not encoded: `FlattenPhysicalPlan` does not build them yet (the CTE block D09.5), so
-/// the list is always empty; the failpoint `mockPlanRowCount` is a test hook of Go.
-// go: EncodeFlatPlan L2 (no CTE definitions: FlattenPhysicalPlan does not build them before D09.5; M-POOL, M-CTX)
+/// and the caller (`ExecStmt.GetEncodedPlan`) recovers it. The failpoint `mockPlanRowCount`
+/// is a test hook of Go.
+// go: EncodeFlatPlan L1 [M-POOL, M-CTX]
 pub fn encode_flat_plan(ctx: &PlanCtx<'_>, flat: Option<&FlatPhysicalPlan>) -> String {
     let flat = flat.expect("runtime error: invalid memory address or nil pointer dereference");
     if flat.main.0.is_empty() {
@@ -146,6 +145,183 @@ fn encode_flat_plan_tree(
         } else {
             // Normally, we just go to the next element in the slice.
             i += 1;
+        }
+    }
+}
+
+/// The state of one `EncodePlan` call (Go's pooled `planEncoder`).
+#[derive(Default)]
+struct PlanEncoder {
+    buf: String,
+    encoded_plans: HashSet<i32>,
+    ctes: Vec<PhysicalCTE>,
+}
+
+/// EncodePlan is used to encodePlan the plan to the plan tree with compressing.
+/// Deprecated: FlattenPhysicalPlan() + EncodeFlatPlan() is preferred.
+// go: EncodePlan L1 [M-POOL, M-CTX]
+pub fn encode_plan(ctx: &PlanCtx<'_>, p: Option<&PhysicalPlanRef>) -> String {
+    let p = match p {
+        Some(plan) if plan.kind() == PhysicalKind::Explain => plan
+            .as_any()
+            .downcast_ref::<Explain>()
+            .and_then(|e| e.target_plan.as_ref()),
+        other => other,
+    };
+    let Some(p) = p else {
+        return String::new();
+    };
+    let mut pn = PlanEncoder::default();
+    pn.encode_plan_tree(ctx, p)
+}
+
+impl PlanEncoder {
+    // go: planEncoder.encodePlanTree L1 [M-CTX]
+    fn encode_plan_tree(&mut self, ctx: &PlanCtx<'_>, p: &PhysicalPlanRef) -> String {
+        self.encoded_plans = HashSet::new();
+        self.buf.clear();
+        self.ctes.clear();
+        self.encode_plan(ctx, p, true, kv::TiKV, 0);
+        self.encode_cte_plan(ctx);
+        compress(self.buf.as_bytes())
+    }
+
+    // go: planEncoder.encodeCTEPlan L1 [M-CTX]
+    fn encode_cte_plan(&mut self, ctx: &PlanCtx<'_>) {
+        if self.ctes.is_empty() {
+            return;
+        }
+        let mut explained_cte_plan = HashSet::new();
+        let mut i = 0;
+        while i < self.ctes.len() {
+            let cte = self.ctes[i].clone();
+            i += 1;
+            let x = cte.to_cte_definition();
+            let id_for_storage = x.cte.lock().id_for_storage;
+            // skip if the CTE has been explained, the same CTE has same IDForStorage
+            if explained_cte_plan.contains(&id_for_storage) {
+                continue;
+            }
+            let task_type_info = encode_task_type(true, kv::TiKV);
+            let (act_rows, analyze_info, memory_info, disk_info) =
+                get_runtime_info_str(ctx.vars.stmt_ctx(), i64::from(x.id()), None);
+            let row_count = x.stats_info().map_or(0.0, |s| s.row_count);
+            encode_plan_node(
+                0,
+                &id_for_storage.to_string(),
+                crate::logicalop::TYPE_CTE_DEFINITION,
+                row_count,
+                &task_type_info,
+                &x.explain_info(ctx),
+                &act_rows,
+                &analyze_info,
+                &memory_info,
+                &disk_info,
+                &mut self.buf,
+            );
+            if let Some(seed) = &x.seed_plan {
+                self.encode_plan(ctx, seed, true, kv::TiKV, 1);
+            }
+            if let Some(recur) = &x.recur_plan {
+                self.encode_plan(ctx, recur, true, kv::TiKV, 1);
+            }
+            explained_cte_plan.insert(id_for_storage);
+        }
+    }
+
+    // go: planEncoder.encodePlan L1 [M-CTX, M-INT]
+    fn encode_plan(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        p: &PhysicalPlanRef,
+        is_root: bool,
+        store: StoreType,
+        mut depth: isize,
+    ) {
+        let task_type_info = encode_task_type(is_root, store);
+        let (act_rows, analyze_info, memory_info, disk_info) =
+            get_runtime_info_str(ctx.vars.stmt_ctx(), i64::from(p.id()), None);
+        // `is_physical_plan` matches Go's `p.(base.PhysicalPlan)` type assertion (so wrappers like
+        // `Simple`/`Explain` fall through to `stats_info()`); below, `get_select_plan` unwraps to
+        // recurse into children.
+        let row_count = if crate::core::common_plans::is_physical_plan(p.as_ref()) {
+            p.get_est_row_count_for_display()
+        } else if let Some(stats_info) = p.stats_info() {
+            stats_info.row_count
+        } else {
+            0.0
+        };
+        encode_plan_node(
+            depth,
+            &p.id().to_string(),
+            p.tp(),
+            row_count,
+            &task_type_info,
+            &p.explain_info(ctx),
+            &act_rows,
+            &analyze_info,
+            &memory_info,
+            &disk_info,
+            &mut self.buf,
+        );
+        self.encoded_plans.insert(p.id());
+        depth += 1;
+
+        let Some(select_plan) = get_select_plan(p) else {
+            return;
+        };
+        if !self.encoded_plans.contains(&select_plan.id()) {
+            self.encode_plan(ctx, &select_plan, is_root, store, depth);
+            return;
+        }
+        for child in select_plan.children() {
+            if self.encoded_plans.contains(&child.id()) {
+                continue;
+            }
+            self.encode_plan(ctx, child, is_root, store, depth);
+        }
+        let any = select_plan.as_any();
+        match select_plan.kind() {
+            PhysicalKind::TableReader => {
+                if let Some(cop_plan) = any.downcast_ref::<PhysicalTableReader>()
+                    && let Some(table_plan) = &cop_plan.table_plan
+                {
+                    self.encode_plan(ctx, table_plan, false, cop_plan.store_type, depth);
+                }
+            }
+            PhysicalKind::IndexReader => {
+                if let Some(cop_plan) = any.downcast_ref::<PhysicalIndexReader>()
+                    && let Some(index_plan) = &cop_plan.index_plan
+                {
+                    self.encode_plan(ctx, index_plan, false, store, depth);
+                }
+            }
+            PhysicalKind::IndexLookUpReader => {
+                if let Some(cop_plan) = any.downcast_ref::<PhysicalIndexLookUpReader>() {
+                    if let Some(index_plan) = &cop_plan.index_plan {
+                        self.encode_plan(ctx, index_plan, false, store, depth);
+                    }
+                    if let Some(table_plan) = &cop_plan.table_plan {
+                        self.encode_plan(ctx, table_plan, false, store, depth);
+                    }
+                }
+            }
+            PhysicalKind::IndexMergeReader => {
+                if let Some(cop_plan) = any.downcast_ref::<PhysicalIndexMergeReader>() {
+                    for partial in &cop_plan.partial_plans {
+                        self.encode_plan(ctx, partial, false, store, depth);
+                    }
+                    if let Some(table_plan) = &cop_plan.table_plan {
+                        self.encode_plan(ctx, table_plan, false, store, depth);
+                    }
+                }
+            }
+            PhysicalKind::CTE => {
+                if let Some(cop_plan) = any.downcast_ref::<PhysicalCTE>() {
+                    self.ctes.push(cop_plan.clone());
+                }
+            }
+            _ => {}
         }
     }
 }

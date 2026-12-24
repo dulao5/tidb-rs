@@ -206,7 +206,7 @@ fn coreusage_extract_cor_columns_logical_and_physical() {
     // Physical plan extraction matches logical extraction.
     let p_leaf = physical_dual(&ctx, vec![Arc::clone(&inner_c3)], 10.0);
     let mut p_sel = PhysicalSelection {
-        conditions: vec![cond1, cond2, cond3],
+        conditions: vec![cond1, cond2, cond3].into(),
         ..Default::default()
     }
     .init(&ctx, None, 0, vec![None]);
@@ -503,10 +503,13 @@ fn physical_apply_exhaust_attach_resolve_indices_cost_and_explain() {
         Arc::clone(&c_outer0),
         Arc::clone(&c_outer1),
     ])));
-    agg.sp.set_output_names(vec![
-        Arc::new(FieldName::default()),
-        Arc::new(FieldName::default()),
-    ]);
+    agg.sp.set_output_names(
+        vec![
+            Arc::new(FieldName::default()),
+            Arc::new(FieldName::default()),
+        ]
+        .into(),
+    );
     let mut outer_ndvs = HashMap::new();
     outer_ndvs.insert(10, 10.0); // 1 - 10/100 = 0.9 > 0.1 -> can_use_cache = true
     outer_ndvs.insert(11, 10.0);
@@ -904,16 +907,19 @@ fn projection_elimination_preserves_correlated_slots_in_apply_and_outer_schema()
         Arc::clone(&col_x),
         Arc::clone(&col_y),
     ])));
-    proj.sp.set_output_names(vec![
-        Arc::new(FieldName {
-            col_name: CIStr::new("x"),
-            ..Default::default()
-        }),
-        Arc::new(FieldName {
-            col_name: CIStr::new("y"),
-            ..Default::default()
-        }),
-    ]);
+    proj.sp.set_output_names(
+        vec![
+            Arc::new(FieldName {
+                col_name: CIStr::new("x"),
+                ..Default::default()
+            }),
+            Arc::new(FieldName {
+                col_name: CIStr::new("y"),
+                ..Default::default()
+            }),
+        ]
+        .into(),
+    );
     let proj_id = ctx.arena.alloc(Box::new(proj));
 
     // Inner side `t2(c1, c2)` filtered by `t2.c1 = cor(v.x) AND t2.c2 = cor(v.y)`.
@@ -953,10 +959,13 @@ fn projection_elimination_preserves_correlated_slots_in_apply_and_outer_schema()
     top_proj
         .sp
         .set_schema(Some(new_schema(vec![Arc::clone(&out_col)])));
-    top_proj.sp.set_output_names(vec![Arc::new(FieldName {
-        col_name: CIStr::new("out_c1"),
-        ..Default::default()
-    })]);
+    top_proj.sp.set_output_names(
+        vec![Arc::new(FieldName {
+            col_name: CIStr::new("out_c1"),
+            ..Default::default()
+        })]
+        .into(),
+    );
     let root_id = ctx.arena.alloc(Box::new(top_proj));
 
     // Eliminate `v`'s projection, then run ColumnPruner (which calls
@@ -1003,7 +1012,7 @@ fn projection_elimination_preserves_correlated_slots_in_apply_and_outer_schema()
     let outer_phys = physical_dual(&ctx, vec![Arc::clone(&col_a)], 10.0);
     let inner_phys_dual = physical_dual(&ctx, vec![Arc::clone(&t2_c1), Arc::clone(&t2_c2)], 5.0);
     let mut inner_phys_sel = PhysicalSelection {
-        conditions: inner_sel.conditions.clone(),
+        conditions: inner_sel.conditions.clone().into(),
         ..Default::default()
     }
     .init(&ctx, None, 1, vec![None]);

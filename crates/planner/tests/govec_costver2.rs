@@ -405,7 +405,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
         let mut pg = PointGetPlan {
             tbl_info: Arc::new(tbl),
             schema: new_schema(cols.clone()),
-            access_cols: cols,
+            access_cols: cols.into(),
             ..Default::default()
         };
         pg.base.plan = new_base_plan(&ctx, "Point_Get", 0);
@@ -482,7 +482,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
             let mut next: Box<dyn PhysicalPlan> = match o["kind"].as_str().unwrap() {
                 "sel" => Box::new(
                     PhysicalSelection {
-                        conditions: exprs,
+                        conditions: exprs.into(),
                         ..Default::default()
                     }
                     .init(ctx, st, 0, Vec::new()),
@@ -490,7 +490,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
                 "proj" => {
                     let n = exprs.len();
                     let mut p = PhysicalProjection {
-                        exprs,
+                        exprs: exprs.into(),
                         ..Default::default()
                     }
                     .init(ctx, st, 0, Vec::new());
@@ -997,7 +997,7 @@ fn factor(args: &[Value]) -> Value {
     };
     let sel = |child: PhysicalPlanRef| -> PhysicalPlanRef {
         let mut s = PhysicalSelection {
-            conditions: vec![Arc::new(Expr::Column((*col).clone()))],
+            conditions: vec![Arc::new(Expr::Column((*col).clone()))].into(),
             ..Default::default()
         }
         .init(
@@ -1411,7 +1411,7 @@ fn costing_shared_children_copies_no_node() {
     ts.set_schema(new_schema(vec![Arc::clone(&col)]));
     ts.set_stats(st(100.0));
     let mut sel = PhysicalSelection {
-        conditions: vec![expr(&ctx, "f", &col)],
+        conditions: vec![expr(&ctx, "f", &col)].into(),
         ..Default::default()
     }
     .init(&ctx, st(10.0), 0, Vec::new());
@@ -1493,8 +1493,8 @@ fn costing_shared_children_copies_no_node() {
     let mut is = PhysicalIndexScan {
         table: Arc::clone(&tbl_info),
         index: Arc::clone(&idx_info),
-        idx_cols: vec![Arc::clone(&col)],
-        idx_col_lens: vec![UnspecifiedLength],
+        idx_cols: vec![Arc::clone(&col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
         tbl_col_hists: Some(Arc::new(HistColl::default())),
         ranges: full_int_range(false),
         ..Default::default()

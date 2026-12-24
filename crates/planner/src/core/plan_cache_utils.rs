@@ -55,6 +55,18 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `TableByName(ctx, schema, table)`: the table's meta (Go's `table.Table.Meta()`).
     // glue: interface method infoschema.InfoSchema.TableByName
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error>;
+    /// Borrowed zero-`Arc`-bump lookup of `&TableInfo` by `(schema, table)` (`rs-native-opt`).
+    // glue: borrowed TableByName avoiding Arc<dyn Table> + Arc<TableInfo> refcount traffic (rs-native-opt)
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        let t = self.table_by_name(schema, table)?;
+        f(&t);
+        Ok(())
+    }
     /// `TableByName(ctx, schema, table)` returning the full [`tidb_infoschema::table::TableRef`]
     /// (shares the cached `Arc<dyn Table>` in `InfoSchemaV2` per N13; mock lookups fall back
     /// to `mock_table_from_meta`).
@@ -70,6 +82,17 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `TableByID(ctx, id)`.
     // glue: interface method infoschema.InfoSchema.TableByID
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error>;
+    /// Borrowed zero-`Arc`-bump lookup of `Option<&Arc<TableInfo>>` by `table_id` (`rs-native-opt`).
+    // glue: borrowed TableByID avoiding Arc<dyn Table> + Arc<TableInfo> refcount traffic (rs-native-opt)
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        let t = self.table_by_id(id)?;
+        f(t.as_ref());
+        Ok(())
+    }
     /// `TableByID(ctx, id)` returning the full [`tidb_infoschema::table::TableRef`] (shares
     /// the cached `Arc<dyn Table>` in `InfoSchemaV2` per N13; mock lookups fall back to
     /// `mock_table_from_meta`).
@@ -289,6 +312,20 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
         self.inner.table_by_name(schema, table)
     }
 
+    // glue: borrowed zero-Arc-bump TableByName with pinned-table fast path (rs-native-opt)
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        if let Some(t) = self.pinned.get_by_name(&schema.l, &table.l) {
+            f(t.meta());
+            return Ok(());
+        }
+        self.inner.with_table_by_name(schema, table, f)
+    }
+
     // glue: InfoSchemaLookup::full_table_by_name with pinned-table fast path
     fn full_table_by_name(
         &self,
@@ -307,6 +344,19 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
             return Ok(Some(Arc::clone(t.meta())));
         }
         self.inner.table_by_id(id)
+    }
+
+    // glue: borrowed zero-Arc-bump TableByID with pinned-table fast path (rs-native-opt)
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        if let Some(t) = self.pinned.get_by_id(id) {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        self.inner.with_table_by_id(id, f)
     }
 
     // glue: InfoSchemaLookup::full_table_by_id with pinned-table fast path
@@ -466,6 +516,42 @@ impl InfoSchemaLookup for SessionExtendedLookup {
         self.inner.table_by_name(schema, table)
     }
 
+    // glue: borrowed zero-Arc-bump TableByName over SessionExtendedLookup (rs-native-opt)
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            f(t.meta());
+            return Ok(());
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_name(schema, table))
+        {
+            f(t.meta());
+            return Ok(());
+        }
+        if let Some(t) = self
+            .pinned
+            .as_deref()
+            .and_then(|p| p.get_by_name(&schema.l, &table.l))
+        {
+            f(t.meta());
+            return Ok(());
+        }
+        self.inner.with_table_by_name(schema, table, f)
+    }
+
     // glue: SessionExtendedInfoSchema.TableByName (full TableRef) precedence over InfoSchemaLookup
     fn full_table_by_name(
         &self,
@@ -523,6 +609,41 @@ impl InfoSchemaLookup for SessionExtendedLookup {
             return Ok(Some(Arc::clone(t.meta())));
         }
         self.inner.table_by_id(id)
+    }
+
+    // glue: borrowed zero-Arc-bump TableByID over SessionExtendedLookup (rs-native-opt)
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        if id <= 0 {
+            f(None);
+            return Ok(());
+        }
+        if let Some(t) = self
+            .local_temporary_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        if let Some(t) = self
+            .mdl_tables
+            .read()
+            .as_ref()
+            .and_then(|st| st.table_by_id(id))
+        {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        if let Some(t) = self.pinned.as_deref().and_then(|p| p.get_by_id(id)) {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        self.inner.with_table_by_id(id, f)
     }
 
     // glue: SessionExtendedInfoSchema.TableByID (full TableRef) precedence over InfoSchemaLookup
@@ -681,13 +802,40 @@ impl InfoSchemaLookup for SessionExtendedLookup {
 impl InfoSchemaLookup for InfoSchemaV2 {
     // glue: interface method infoschema.InfoSchema.TableByName (infoschemaV2.TableByName without the TiKV load)
     fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
-        match self.table_by_name_resident(schema, table)? {
-            Some(t) => Ok(Arc::clone(t.meta())),
+        match self
+            .with_table_by_name_resident(schema, table, |t| t.map(|t| Arc::clone(t.meta())))?
+        {
+            Some(meta) => Ok(meta),
             None => Err(table_not_resident_by_name_error(
                 schema,
                 table,
                 self.schema_meta_version(),
             )),
+        }
+    }
+    // glue: borrowed zero-Arc-bump TableByName via InfoSchemaV2 hot slots (rs-native-opt)
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        let hit = self.with_table_by_name_resident(schema, table, |t| {
+            if let Some(t) = t {
+                f(t.meta());
+                true
+            } else {
+                false
+            }
+        })?;
+        if hit {
+            Ok(())
+        } else {
+            Err(table_not_resident_by_name_error(
+                schema,
+                table,
+                self.schema_meta_version(),
+            ))
         }
     }
     // glue: interface method infoschema.InfoSchema.TableByName (resident TableRef, N13 M-SHARE)
@@ -707,28 +855,42 @@ impl InfoSchemaLookup for InfoSchemaV2 {
     }
     // glue: interface method infoschema.InfoSchema.TableByID (infoschemaV2.TableByID without the TiKV load)
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        if let Some(err) = self.data().incompatible_error_by_id(id) {
-            return Err(err);
+        match self.with_table_by_id_resident_checked(id, |t| t.map(|t| Arc::clone(t.meta()))) {
+            Ok(t) => Ok(t),
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                Err(err)
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => Err(
+                table_not_resident_by_id_error(id, self.schema_meta_version()),
+            ),
         }
-        match self.table_by_id_resident(id) {
-            Ok(t) => Ok(t.map(|t| Arc::clone(t.meta()))),
-            Err(()) => Err(table_not_resident_by_id_error(
-                id,
-                self.schema_meta_version(),
-            )),
+    }
+    // glue: borrowed zero-Arc-bump TableByID via InfoSchemaV2 hot slots (rs-native-opt)
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        match self.with_table_by_id_resident_checked(id, |t| f(t.map(|t| t.meta()))) {
+            Ok(()) => Ok(()),
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                Err(err)
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => Err(
+                table_not_resident_by_id_error(id, self.schema_meta_version()),
+            ),
         }
     }
     // glue: interface method infoschema.InfoSchema.TableByID (resident TableRef, N13 M-SHARE)
     fn full_table_by_id(&self, id: i64) -> Result<Option<tidb_infoschema::table::TableRef>, Error> {
-        if let Some(err) = self.data().incompatible_error_by_id(id) {
-            return Err(err);
-        }
-        match self.table_by_id_resident(id) {
+        match self.table_by_id_resident_checked(id) {
             Ok(t) => Ok(t),
-            Err(()) => Err(table_not_resident_by_id_error(
-                id,
-                self.schema_meta_version(),
-            )),
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
+                Err(err)
+            }
+            Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::NotResident) => Err(
+                table_not_resident_by_id_error(id, self.schema_meta_version()),
+            ),
         }
     }
     // glue: interface method infoschema.FindTableByTblOrPartID (infoschemaV2 without the TiKV load)
@@ -2224,26 +2386,36 @@ pub fn new_plan_cache_key(
     Ok((binding, true, String::new()))
 }
 
-/// parseParamTypes get parameters' types in PREPARE statement
-/// (`pkg/planner/core/plan_cache_utils.go:778`).
-///
-/// `out` is the caller's buffer (A3 spec §3.4).
-// go: parseParamTypes L1
+/// Convenience `Vec<FieldType>` wrapper over [`parse_param_types_into`].
+// glue: Vec<FieldType> wrapper over parse_param_types_into
 pub fn parse_param_types(
     vars: &SessionVars,
     eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
     params: &[tidb_expression::ExprRef],
     out: &mut Vec<FieldType>,
 ) {
-    use tidb_sessionctx::exprctx::UserVarsReader as _;
     out.clear();
+    parse_param_types_into(vars, eval_ctx, params, out);
+}
+
+/// parseParamTypes gets parameters' types in PREPARE statement
+/// (`pkg/planner/core/plan_cache_utils.go:778`), appending into any `Extend<FieldType>` buffer
+/// (such as a stack `SmallVec<[FieldType; 8]>` on the plan-cache hit hot path, `rs-native-opt`).
+// go: parseParamTypes L2 (appends into caller-provided Extend<FieldType> buffer, rs-native-opt)
+pub fn parse_param_types_into(
+    vars: &SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    params: &[tidb_expression::ExprRef],
+    out: &mut impl Extend<FieldType>,
+) {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
     for param in params {
         if let tidb_expression::Expr::Constant(c) = param.as_ref() {
             // from binary protocol
-            out.push(
+            out.extend(std::iter::once(
                 c.get_type(eval_ctx)
                     .map_or_else(|| c.ret_type.clone(), std::borrow::Cow::into_owned),
-            );
+            ));
             continue;
         }
         // from text protocol, there must be a GetVar function
@@ -2260,7 +2432,7 @@ pub fn parse_param_types(
             .user_vars
             .get_user_var_type(&name)
             .unwrap_or_else(|| tidb_types::field_type::new_field_type(tidb_base::mysql::TypeNull));
-        out.push(tp);
+        out.extend(std::iter::once(tp));
     }
 }
 
@@ -2586,7 +2758,7 @@ mod vs2_09_tests {
             );
         }
 
-        // Verify BEGIN ... AS OF returns blocked-by:D05.4.
+        // Verify BEGIN ... AS OF uses prefetched_begin_stale_ts and fails closed if missing.
         let mut vars = new_vars();
         let mut stmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
         let mut nw = new_node_w(&mut stmt);
@@ -2594,8 +2766,45 @@ mod vs2_09_tests {
         let mut pctx = new_ctx(&mut vars);
         let err = optimize_stmt(&mut pctx, &mut nw, &is, None)
             .err()
-            .expect("AS OF must be blocked by D05.4");
-        assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+            .expect("unprefetched AS OF BEGIN must return internal error");
+        assert!(
+            blocked_by(&err).is_none() && err.to_string().contains("not prefetched"),
+            "{err}"
+        );
+        vars.state.prefetched_begin_stale_ts = Some(Ok(424242));
+        let mut stmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut nw = new_node_w(&mut stmt);
+        nw.set_text("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut pctx = new_ctx(&mut vars);
+        let (plan, _) = optimize_stmt(&mut pctx, &mut nw, &is, None)
+            .expect("prefetched AS OF BEGIN must plan cleanly");
+        match plan {
+            crate::optimize::OptimizedPlan::Physical(p) => {
+                let s = p
+                    .as_any()
+                    .downcast_ref::<crate::core::common_plans::Simple>()
+                    .expect("expected Simple physical plan");
+                assert_eq!(s.stale_txn_start_ts, 424242);
+            }
+            _ => panic!("expected Physical(Simple) plan"),
+        }
+        // Verify preprocess sets StmtCtx.IsStaleness for `BEGIN ... AS OF`.
+        let mut pvars = new_vars();
+        let mut pstmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut pnw = new_node_w(&mut pstmt);
+        let (pret, pres) = crate::core::preprocess::preprocess(
+            &mut pvars,
+            &mut pnw,
+            vec![crate::core::preprocess::with_preprocessor_return(
+                crate::core::preprocess::PreprocessorReturn {
+                    info_schema: Some(crate::core::preprocess::InfoSchemaHandle(Arc::new(EmptyIs))),
+                    ..Default::default()
+                },
+            )],
+        );
+        pres.expect("preprocess BEGIN AS OF");
+        assert!(pvars.stmt_ctx().is_staleness);
+        assert!(pret.is_staleness);
 
         // Verify Fix49736 forces stmt_cacheable=true at prepare time, while Simple still
         // refuses instance caching.

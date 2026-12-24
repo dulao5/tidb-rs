@@ -45,7 +45,7 @@ pub fn resolve_expr_and_replace(origin: &mut ExprRef, replace: &ReplaceMap) {
                 f.function.args = new_args;
             }
         }
-        Expr::Constant(_) => {}
+        Expr::Constant(_) | Expr::ScalarSubQuery(_) => {}
     }
 }
 

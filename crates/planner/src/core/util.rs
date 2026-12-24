@@ -12,7 +12,7 @@
 //!   unique-index key of a point get, D12.1 spec §5) take the statement context, SQL mode and
 //!   connection ID instead of the session (`M-CTX`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use tidb_base::Error;
@@ -101,11 +101,30 @@ const SIZE_OF_POINTER: i64 = 8;
 const SIZE_OF_SLICE: i64 = 24;
 
 /// physicalSchemaProducer stores the schema for the physical plans who can produce schema directly.
-#[derive(Clone, Debug, Default)]
+///
+/// The lazily initialized schema is wrapped in `Arc<Schema>` (`rs-native-opt`) so cloning a
+/// physical operator on plan-cache path-copying bumps a single `Arc` instead of cloning each
+/// `Schema` field separately; [`Self::schema_mut`] copies on write via `Arc::make_mut`.
+#[derive(Debug, Default)]
 pub struct PhysicalSchemaProducer {
-    schema: OnceLock<Schema>,
+    schema: OnceLock<Arc<Schema>>,
     /// The embedded `physicalop.BasePhysicalPlan`.
     pub base: BasePhysicalPlan,
+}
+
+impl Clone for PhysicalSchemaProducer {
+    // glue: omit schema Arc clone when sealed and schema is consolidated in base.sealed_node_meta (rs-native-opt)
+    fn clone(&self) -> Self {
+        let schema = if self.base.is_sealed() && self.base.sealed_schema().is_some() {
+            OnceLock::new()
+        } else {
+            self.schema.clone()
+        };
+        Self {
+            schema,
+            base: self.base.clone(),
+        }
+    }
 }
 
 impl PhysicalSchemaProducer {
@@ -118,12 +137,45 @@ impl PhysicalSchemaProducer {
         }
     }
 
+    /// Seals `self.base` with `self`'s schema consolidated inside `SealedNodeMeta` so path-copied
+    /// clones skip cloning `self.schema` separately (`rs-native-opt`).
+    // glue: consolidated schema seal for PhysicalSchemaProducer (rs-native-opt)
+    pub fn seal(&self) {
+        let schema = self
+            .schema
+            .get()
+            .cloned()
+            .or_else(|| self.base.sealed_schema().cloned());
+        self.base.seal_with_schema(schema);
+    }
+
+    /// Structural path-copy clone replacing `base.children` directly without cloning old child
+    /// `Arc`s (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper replacing children (rs-native-opt)
+    pub(crate) fn clone_with_children(
+        &self,
+        children: Vec<PhysicalPlanRef>,
+    ) -> PhysicalSchemaProducer {
+        let schema = if self.base.is_sealed() && self.base.sealed_schema().is_some() {
+            OnceLock::new()
+        } else {
+            match self.schema.get() {
+                Some(s) => OnceLock::from(Arc::clone(s)),
+                None => OnceLock::new(),
+            }
+        };
+        PhysicalSchemaProducer {
+            schema,
+            base: self.base.clone_with_children(children),
+        }
+    }
+
     // go: physicalSchemaProducer.cloneForPlanCacheWithSelf L1 [M-SELF, M-CTX]
     pub fn clone_for_plan_cache_with_self(&self) -> Option<PhysicalSchemaProducer> {
         let schema = self.schema().clone_schema();
         let base = self.base.clone_for_plan_cache_with_self()?;
         Some(PhysicalSchemaProducer {
-            schema: OnceLock::from(schema),
+            schema: OnceLock::from(Arc::new(schema)),
             base,
         })
     }
@@ -133,37 +185,53 @@ impl PhysicalSchemaProducer {
         let base = self.base.clone_with_self()?;
         Ok(PhysicalSchemaProducer {
             base,
-            schema: OnceLock::from(self.schema().clone_schema()),
+            schema: OnceLock::from(Arc::new(self.schema().clone_schema())),
         })
     }
 
     /// Schema implements the Plan.Schema interface.
     // go: physicalSchemaProducer.Schema L1
     pub fn schema(&self) -> &Schema {
-        self.schema.get_or_init(|| {
-            if self.base.children().len() == 1 {
-                // default implementation for plans has only one child: proprgate child schema.
-                // multi-children plans are likely to have particular implementation.
-                self.base.children()[0].schema().clone_schema()
-            } else {
-                new_schema(Vec::new())
-            }
-        })
+        if let Some(s) = self.schema.get() {
+            return s.as_ref();
+        }
+        if let Some(s) = self.base.sealed_schema() {
+            return s.as_ref();
+        }
+        self.schema
+            .get_or_init(|| {
+                if self.base.children().len() == 1 {
+                    // default implementation for plans has only one child: proprgate child schema.
+                    // multi-children plans are likely to have particular implementation.
+                    Arc::new(self.base.children()[0].schema().clone_schema())
+                } else {
+                    Arc::new(new_schema(Vec::new()))
+                }
+            })
+            .as_ref()
     }
 
     /// Go's writes through `p.schema` (`p.schema.Columns[i] = ...`, `column.Index = i`):
     /// the schema for writing, initialized as [`PhysicalSchemaProducer::schema`] first.
     // glue: M-SELF (the mutable side of the lazily initialized schema)
     pub fn schema_mut(&mut self) -> &mut Schema {
+        if self.schema.get().is_none()
+            && let Some(s) = self.base.sealed_schema()
+        {
+            let _ = self.schema.set(Arc::clone(s));
+        }
         self.schema();
-        self.schema.get_mut().expect("initialized by schema()")
+        Arc::make_mut(self.schema.get_mut().expect("initialized by schema()"))
     }
 
     /// SetSchema implements the Plan.SetSchema interface. `None` is Go's nil.
     // go: physicalSchemaProducer.SetSchema L1
     pub fn set_schema(&mut self, schema: Option<Schema>) {
+        if schema.is_none() && self.base.sealed_schema().is_some() {
+            self.base.detach_sealed_node_meta();
+        }
         self.schema = match schema {
-            Some(s) => OnceLock::from(s),
+            Some(s) => OnceLock::from(Arc::new(s)),
             None => OnceLock::new(),
         };
     }
@@ -255,10 +323,20 @@ impl BaseSchemaProducer {
 /// GetStatsInfo gets the statistics info from a physical plan tree.
 /// Deprecated: FlattenPhysicalPlan() + GetStatsInfoFromFlatPlan() is preferred.
 ///
-/// It reads `Insert` / `Update` / `Delete` plans and `CollectPlanStatsVersion` (D10.9).
-// glue: stub of GetStatsInfo, blocked-by:D10.9 (CollectPlanStatsVersion, the DML plans)
-pub fn get_stats_info() -> Result<(), Error> {
-    Err(blocked("D10.9", "GetStatsInfo (CollectPlanStatsVersion)"))
+/// Go handles `*Insert` / `*Update` / `*Delete` (via `SelectPlan`) and `base.PhysicalPlan`.
+/// DML plans are deferred (`D09.15`); all read-path physical plans delegate directly to
+/// [`crate::core::physical_plans::collect_plan_stats_version`].
+// go: GetStatsInfo L2 (no Insert/Update/Delete DML plans yet, D09.15)
+pub fn get_stats_info(plan: Option<&dyn PhysicalPlan>) -> HashMap<String, u64> {
+    let Some(p) = plan else {
+        return HashMap::new();
+    };
+    if !crate::core::common_plans::is_physical_plan(p) {
+        return HashMap::new();
+    }
+    let mut stats_infos = HashMap::new();
+    crate::core::physical_plans::collect_plan_stats_version(p, &mut stats_infos);
+    stats_infos
 }
 
 /// BuildPhysicalJoinSchema builds the schema of PhysicalJoin from it's children's schema.
@@ -462,18 +540,19 @@ pub fn encode_unique_index_values_for_key(
 }
 
 /// tableHasDirtyContent: whether the transaction wrote the table (or a partition of it).
-/// The session's dirty-table check is handed over through the planning context; without
-/// it this is a boundary stub (`blocked-by:D09.13`, the optimizer driver that sets up the
-/// planning context, VS1-24).
-// go: tableHasDirtyContent L2 (the session's dirty check comes through PlanCtx)
+/// The session's dirty-table check is handed over through the planning context; `Session::get_plan_ctx`
+/// supplies `Some(NO_DIRTY_CONTENT)` for every read-only, inactive, or pipelined transaction.
+/// `None` is only reached for a write transaction with a dirty membuffer, which does not exist on
+/// the read-only compute node (`blocked-by:X`).
+// go: tableHasDirtyContent L2 (the session's dirty check comes through PlanCtx; write-txn membuffer is X)
 pub fn table_has_dirty_content(
     ctx: &crate::planctx::PlanCtx<'_>,
     table_info: &tidb_model::TableInfo,
 ) -> Result<bool, Error> {
     let Some(has_dirty_content) = &ctx.has_dirty_content else {
-        // glue: blocked-by:D09.13 (the session's HasDirtyContent, handed over with the planning context)
+        // glue: blocked-by:X (write-transaction membuffer dirty-table check; read-only sessions always supply Some(NO_DIRTY_CONTENT))
         return Err(blocked(
-            "D09.13",
+            "X",
             "the transaction's dirty tables of the planning context (HasDirtyContent)",
         ));
     };

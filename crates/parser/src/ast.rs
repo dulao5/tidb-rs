@@ -893,11 +893,54 @@ impl FromNode for FrameClause {
     }
 }
 
-/// `ast.FulltextSearchModifier*`.
+/// `ast.FulltextSearchModifier*` (`pkg/parser/ast/dml.go:4125-4144`).
 pub mod fulltext_modifier {
+    pub const NATURAL_LANGUAGE_MODE: i64 = 0;
     pub const BOOLEAN_MODE: i64 = 1;
     pub const MODE_MASK: i64 = 0xF;
     pub const WITH_QUERY_EXPANSION: i64 = 1 << 4;
+
+    /// `FulltextSearchModifier.IsBooleanMode` (`pkg/parser/ast/dml.go:4134-4136`).
+    // go: pkg/parser/ast/dml.go FulltextSearchModifier.IsBooleanMode L1
+    pub const fn is_boolean_mode(m: i64) -> bool {
+        m & MODE_MASK == BOOLEAN_MODE
+    }
+
+    /// `FulltextSearchModifier.WithQueryExpansion` (`pkg/parser/ast/dml.go:4142-4144`).
+    // go: pkg/parser/ast/dml.go FulltextSearchModifier.WithQueryExpansion L1
+    pub const fn with_query_expansion(m: i64) -> bool {
+        m & WITH_QUERY_EXPANSION == WITH_QUERY_EXPANSION
+    }
+}
+
+/// `ast.Ident` (`pkg/parser/ast/misc.go:3837-3848`): a `(schema, name)` identifier pair.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Ident {
+    pub schema: crate::model::CIStr,
+    pub name: crate::model::CIStr,
+}
+
+impl Ident {
+    /// `ast.Ident.String` (`pkg/parser/ast/misc.go:3843-3848`).
+    // go: pkg/parser/ast/misc.go Ident.String L1
+    pub fn string(&self) -> String {
+        if self.schema.o.is_empty() {
+            self.name.o.clone()
+        } else {
+            format!("{}.{}", self.schema.o, self.name.o)
+        }
+    }
+}
+
+impl std::fmt::Display for Ident {
+    // glue: fmt::Display delegating to Ident::string
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.schema.o.is_empty() {
+            f.write_str(&self.name.o)
+        } else {
+            write!(f, "{}.{}", self.schema.o, self.name.o)
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -905,6 +948,23 @@ pub struct ColumnName {
     pub schema: CIStr,
     pub table: CIStr,
     pub name: CIStr,
+}
+
+impl ColumnName {
+    /// `ast.ColumnName.OrigColName` (`pkg/parser/ast/expressions.go:550-561`): original-case
+    /// qualified column name (`[schema.][table.]name`).
+    // go: pkg/parser/ast/expressions.go ColumnName.OrigColName L1
+    pub fn orig_col_name(&self) -> String {
+        let mut ret = self.name.o.clone();
+        if self.table.o.is_empty() {
+            return ret;
+        }
+        ret = format!("{}.{ret}", self.table.o);
+        if self.schema.o.is_empty() {
+            return ret;
+        }
+        format!("{}.{ret}", self.schema.o)
+    }
 }
 impl FromNode for ColumnName {
     fn from_node(_: Node) -> Self {
@@ -1956,6 +2016,46 @@ impl FromNode for Join {
     }
 }
 
+/// `ast.NewCrossJoin` (`pkg/parser/ast/dml.go:129-158`): builds a `CrossJoin` and re-associates
+/// `a JOIN (b LEFT JOIN c ...)` into `(a JOIN b) LEFT JOIN c` (flipping parenthesized right joins
+/// on the right-hand spine to left joins), preserving explicit parenthesized name scopes.
+// go: pkg/parser/ast/dml.go NewCrossJoin L1
+pub fn new_cross_join(left: ResultSetNode, right: ResultSetNode) -> Box<Join> {
+    let mut rj = match right {
+        ResultSetNode::Join(j) if j.right.is_some() && !j.explicit_parens => j,
+        other => {
+            return Box::new(Join {
+                left: Some(left),
+                right: Some(other),
+                tp: JoinType::CrossJoin,
+                ..Default::default()
+            });
+        }
+    };
+    let mut cur: &mut Join = &mut rj;
+    loop {
+        if cur.tp == JoinType::RightJoin && cur.explicit_parens {
+            std::mem::swap(&mut cur.left, &mut cur.right);
+            cur.tp = JoinType::LeftJoin;
+        }
+        if !matches!(&cur.left, Some(ResultSetNode::Join(j)) if j.right.is_some()) {
+            break;
+        }
+        cur = match cur.left.as_mut() {
+            Some(ResultSetNode::Join(j)) => j,
+            _ => unreachable!(),
+        };
+    }
+    let ll = cur.left.take();
+    cur.left = Some(ResultSetNode::Join(Box::new(Join {
+        left: Some(left),
+        right: ll,
+        tp: JoinType::CrossJoin,
+        ..Default::default()
+    })));
+    rj
+}
+
 #[derive(Debug)]
 pub struct TableSource {
     pub source: ResultSetNode,
@@ -1987,6 +2087,7 @@ pub struct TableName {
     pub index_hints: Vec<IndexHint>,
     pub as_of: Option<Box<AsOfClause>>,
     pub table_sample: Option<Box<TableSample>>,
+    pub is_alias: bool,
 }
 impl FromNode for TableName {
     fn from_node(_: Node) -> Self {
@@ -2467,5 +2568,103 @@ mod deep_equal_tests {
         assert!(!expression_deep_equal(&exprs[0], &exprs[2]));
         // Go's exprCleaner only folds FuncCallExpr.FnName.O, not ColumnName.Name.O.
         assert!(!expression_deep_equal(&exprs[0], &exprs[3]));
+    }
+
+    #[test]
+    fn d021_column_name_ident_fulltext_and_new_cross_join() {
+        // ColumnName.OrigColName (original case)
+        let col = ColumnName {
+            schema: CIStr::new("MyDB"),
+            table: CIStr::new("MyTbl"),
+            name: CIStr::new("MyCol"),
+        };
+        assert_eq!(col.orig_col_name(), "MyDB.MyTbl.MyCol");
+
+        let col_tbl = ColumnName {
+            schema: CIStr::default(),
+            table: CIStr::new("T1"),
+            name: CIStr::new("A"),
+        };
+        assert_eq!(col_tbl.orig_col_name(), "T1.A");
+
+        let col_only = ColumnName {
+            schema: CIStr::new("IgnoredSchemaWithoutTable"),
+            table: CIStr::default(),
+            name: CIStr::new("OnlyCol"),
+        };
+        // Go ColumnName.OrigColName returns Name.O early when Table.O == "".
+        assert_eq!(col_only.orig_col_name(), "OnlyCol");
+
+        // Ident.String
+        assert_eq!(
+            Ident {
+                schema: crate::model::CIStr::default(),
+                name: crate::model::CIStr::new("TblA"),
+            }
+            .string(),
+            "TblA"
+        );
+        assert_eq!(
+            Ident {
+                schema: crate::model::CIStr::new("DbA"),
+                name: crate::model::CIStr::new("TblA"),
+            }
+            .string(),
+            "DbA.TblA"
+        );
+
+        // FulltextSearchModifier helpers
+        assert!(!fulltext_modifier::is_boolean_mode(
+            fulltext_modifier::NATURAL_LANGUAGE_MODE
+        ));
+        assert!(fulltext_modifier::is_boolean_mode(
+            fulltext_modifier::BOOLEAN_MODE
+        ));
+        assert!(fulltext_modifier::with_query_expansion(
+            fulltext_modifier::NATURAL_LANGUAGE_MODE | fulltext_modifier::WITH_QUERY_EXPANSION
+        ));
+        assert!(!fulltext_modifier::with_query_expansion(
+            fulltext_modifier::BOOLEAN_MODE
+        ));
+
+        // NewCrossJoin re-association: t1 JOIN (t2 LEFT JOIN t3 ON 1) -> (t1 JOIN t2) LEFT JOIN t3 ON 1
+        let mk_tbl = |n: &str| {
+            ResultSetNode::TableSource(Box::new(TableSource {
+                source: ResultSetNode::TableName(Box::new(TableName {
+                    name: CIStr::new(n),
+                    ..Default::default()
+                })),
+                as_name: CIStr::default(),
+                lateral: false,
+                column_names: Vec::new(),
+            }))
+        };
+        let right_join = ResultSetNode::Join(Box::new(Join {
+            left: Some(mk_tbl("t2")),
+            right: Some(mk_tbl("t3")),
+            tp: JoinType::LeftJoin,
+            ..Default::default()
+        }));
+        let re = new_cross_join(mk_tbl("t1"), right_join);
+        assert_eq!(re.tp, JoinType::LeftJoin);
+        assert!(matches!(
+            re.left.as_ref(),
+            Some(ResultSetNode::Join(inner)) if inner.tp == JoinType::CrossJoin
+        ));
+
+        // Explicit parens preserve right-hand join without re-association.
+        let paren_join = ResultSetNode::Join(Box::new(Join {
+            left: Some(mk_tbl("t2")),
+            right: Some(mk_tbl("t3")),
+            tp: JoinType::LeftJoin,
+            explicit_parens: true,
+            ..Default::default()
+        }));
+        let kept = new_cross_join(mk_tbl("t1"), paren_join);
+        assert_eq!(kept.tp, JoinType::CrossJoin);
+        assert!(matches!(
+            kept.right.as_ref(),
+            Some(ResultSetNode::Join(r)) if r.explicit_parens && r.tp == JoinType::LeftJoin
+        ));
     }
 }

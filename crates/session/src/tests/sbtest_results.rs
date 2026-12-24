@@ -7944,14 +7944,12 @@ fn show6a_session_status_diagnostic_end_to_end() {
         decoded.user_vars.as_ref().unwrap()["show6a_v"].get_int64(),
         42
     );
+    // Bare `Session` without a server-layer `TiDBContext` has no `StatePreparedStmts` handler
+    // registered (matching Go `pkg/server/driver_tidb.go:325`), so `prepared_stmts` is `None`;
+    // `TiDBContext` / `PocSessionCtx` prepared-statement migration is covered in `tidb-server`.
     assert!(
-        decoded
-            .prepared_stmts
-            .as_ref()
-            .unwrap()
-            .values()
-            .any(|p| p.name == "show6a_ps" && p.stmt_text == "SELECT 1"),
-        "{:?}",
+        decoded.prepared_stmts.is_none(),
+        "bare Session without TiDBContext must leave prepared_stmts None: {:?}",
         decoded.prepared_stmts
     );
 

@@ -1153,3 +1153,24 @@ async fn infoschema_v2_unrelated_ddl_nocache_cancel_and_sieve_reload() {
         "SIEVE-evicted cached table reloaded via load_table_info_once must be initialized"
     );
 }
+
+#[test]
+fn immutable_kv_cache_find_index_and_val_at_match_get() {
+    let mut builder = ImmutableKvCacheBuilder::new(1024);
+    builder.push(b"k1", b"v1").unwrap();
+    builder.push(b"k2", b"").unwrap();
+    builder.push(b"k4", b"v4444").unwrap();
+    let cache = builder.finish();
+    assert_eq!(cache.find_index(b"k0"), None);
+    assert_eq!(cache.find_index(b"k1"), Some(0));
+    assert_eq!(cache.val_at(0), b"v1");
+    assert_eq!(cache.find_index(b"k2"), Some(1));
+    assert_eq!(cache.val_at(1), b"");
+    assert_eq!(cache.find_index(b"k3"), None);
+    assert_eq!(cache.find_index(b"k4"), Some(2));
+    assert_eq!(cache.val_at(2), b"v4444");
+    assert_eq!(cache.find_index(b"k5"), None);
+    for k in [b"k0".as_slice(), b"k1", b"k2", b"k3", b"k4", b"k5"] {
+        assert_eq!(cache.get(k), cache.find_index(k).map(|i| cache.val_at(i)));
+    }
+}
