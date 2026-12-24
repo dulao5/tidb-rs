@@ -128,6 +128,13 @@ impl TxnManager {
         }
 
         sctx.external_info_schema()
+            .or_else(|| {
+                sctx.vars.state.snapshot_infoschema.as_ref().and_then(|is| {
+                    std::sync::Arc::clone(&is.0)
+                        .downcast::<tidb_infoschema::InfoSchemaV2>()
+                        .ok()
+                })
+            })
             .or_else(|| Some(sctx.get_domain_info_schema()))
     }
 

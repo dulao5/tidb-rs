@@ -422,6 +422,7 @@ enum PNode<'n> {
     CreateIndex(&'n ast::CreateIndexStmt),
     CreateBinding(&'n mut ast::CreateBindingStmt),
     DropBinding(&'n mut ast::DropBindingStmt),
+    Begin(&'n ast::BeginStmt),
     Other,
 }
 
@@ -567,6 +568,26 @@ impl Preprocessor<'_> {
                 let with = &mut self.preprocess_with;
                 let before_offset = with.cte_can_used.len();
                 with.cte_before_offset.push(before_offset);
+            }
+            PNode::Begin(node) => {
+                // If the begin statement was like:
+                //   start transaction read only as of timestamp ...
+                // or:
+                //   set transaction read only as of timestamp ...; begin
+                // set StmtCtx.IsStaleness = true to avoid taking TSO in PrepareTSFuture.
+                if node.as_of.is_some()
+                    || self
+                        .vars
+                        .state
+                        .txn_read_ts
+                        .as_ref()
+                        .is_some_and(|t| t.peak_txn_read_ts() > 0)
+                {
+                    self.vars.stmt_ctx_mut().is_staleness = true;
+                    if let Some(ret) = self.ret.as_mut() {
+                        ret.is_staleness = true;
+                    }
+                }
             }
             PNode::Variable(node) => {
                 // Use lowercase for consistency with how user variables are stored (session.go) and
@@ -1588,7 +1609,7 @@ fn try_lock_mdl_inner(
     if is.schema_meta_version() == 0 {
         return Ok(tbl);
     }
-    if vars.state.snapshot_infoschema {
+    if vars.state.snapshot_infoschema.is_some() {
         return Ok(tbl);
     }
     if vars.state.txn_ctx.is_staleness {
@@ -1893,6 +1914,17 @@ impl Walker<'_, '_> {
                 }
                 if let Some(w) = &mut admin.where_
                     && !self.expr(w)
+                {
+                    return false;
+                }
+                self.0.leave(PNode::Other)
+            }
+            Stmt::Begin(b) => {
+                if self.0.enter(PNode::Begin(b)) {
+                    return self.0.leave(PNode::Other);
+                }
+                if let Some(as_of) = &mut b.as_of
+                    && !self.expr(&mut as_of.ts_expr)
                 {
                     return false;
                 }
