@@ -286,6 +286,117 @@ class TestTwoPhaseColdSteady(unittest.TestCase):
         self.assertIn("| `cold_uniform:steady` | `cold` | **SANITY_MISMATCH** |", out)
         self.assertNotIn("| `cold_uniform:steady` | `cold` | **rust/go** |", out)
 
+    def test_atomic_signal_file_and_empty_read_retry(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sig = os.path.join(tmpdir, "start_ns.txt")
+            # Simulate a non-atomic writer that creates an empty file first, then populates it.
+            with open(sig, "w", encoding="utf-8"):
+                pass
+
+            def delayed_write():
+                time.sleep(0.03)
+                e2e_driver.write_file_atomic(sig, "1766600000123456789\n")
+
+            th = threading.Thread(target=delayed_write)
+            th.start()
+            val = e2e_driver.read_int_signal_file(sig, proc=None, deadline=time.time() + 2.0)
+            th.join()
+            self.assertEqual(val, 1766600000123456789)
+
+    def test_swap_growth_marks_regime_invalid_and_suppresses_ratio(self):
+        go_rec = _make_regime_rec(
+            "go",
+            "cold_uniform:steady",
+            150,
+            150.0,
+            hits=15000,
+            misses=85000,
+            evicts=85000,
+            tables=200000,
+            cs_start=150.0,
+            cs_end=150.0,
+            phase_meta={"phase": "steady", "steady_reached": True, "stabilize_wait_s": 20.0},
+        )
+        go_rec["target_vmswap_delta_mb"] = 128.5
+        go_rec["host_swap_delta_mb"] = 256.0
+        go_rec["swap_growth_detected"] = True
+        go_rec["go_gc_cpu_fraction_end"] = 0.245
+
+        rust_rec = _make_regime_rec(
+            "rust",
+            "cold_uniform:steady",
+            150,
+            150.0,
+            hits=12000,
+            misses=88000,
+            evicts=88000,
+            tables=200000,
+            cs_start=150.0,
+            cs_end=150.0,
+            phase_meta={"phase": "steady", "steady_reached": True, "stabilize_wait_s": 20.0},
+        )
+        rust_rec["target_vmswap_delta_mb"] = 0.0
+        rust_rec["host_swap_delta_mb"] = 0.0
+        rust_rec["swap_growth_detected"] = False
+        rust_rec["poc_schema_full_load_delta"] = 0.0
+
+        records = [
+            _make_verify_rec("go", 150, 5242.0),
+            _make_verify_rec("rust", 150, 6553.0),
+            go_rec,
+            rust_rec,
+        ]
+        out = _render_summary(records)
+        self.assertIn("WARNING — INVALID (SWAP_GROWTH)", out)
+        self.assertIn("INVALID (SWAP_GROWTH: r1: target +128.5 MiB, host +256.0 MiB)", out)
+        self.assertIn("| `cold_uniform:steady` | `cold` | **INVALID (SWAP_GROWTH)** |", out)
+        self.assertNotIn("| `cold_uniform:steady` | `cold` | **rust/go** |", out)
+        self.assertIn("24.50%", out)
+
+    def test_poc_schema_full_load_nonzero_marks_rust_invalid(self):
+        go_rec = _make_regime_rec(
+            "go",
+            "concurrent_ddl",
+            150,
+            150.0,
+            hits=50000,
+            misses=100,
+            evicts=0,
+            tables=200000,
+            cs_start=10.0,
+            cs_end=12.0,
+        )
+        rust_rec = _make_regime_rec(
+            "rust",
+            "concurrent_ddl",
+            150,
+            150.0,
+            hits=50000,
+            misses=100,
+            evicts=0,
+            tables=200000,
+            cs_start=10.0,
+            cs_end=12.0,
+        )
+        go_rec["point"] = go_rec["cold"]
+        go_rec["range"] = go_rec["cold"]
+        rust_rec["point"] = rust_rec["cold"]
+        rust_rec["range"] = rust_rec["cold"]
+        rust_rec["poc_schema_full_load_delta"] = 1.0
+        records = [
+            _make_verify_rec("go", 150, 5242.0),
+            _make_verify_rec("rust", 150, 6553.0),
+            go_rec,
+            rust_rec,
+        ]
+        out = _render_summary(records)
+        self.assertIn("WARNING — INVALID (POC_FULL_LOAD)", out)
+        self.assertIn("INVALID (POC_FULL_LOAD: r1: +1)", out)
+        self.assertIn("| `concurrent_ddl` | `point` | **INVALID (POC_FULL_LOAD)** |", out)
+
 
 if __name__ == "__main__":
     unittest.main()

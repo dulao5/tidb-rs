@@ -136,6 +136,79 @@ def parse_proc_status_mb(pid):
     return rss_mb, hwm_mb
 
 
+def read_proc_vmswap_mb(pid):
+    """Returns process VmSwap in MiB from `/proc/<pid>/status`, or None if unavailable."""
+    if not pid or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmSwap:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, IndexError, ValueError):
+        return None
+    return None
+
+
+def read_host_swap_used_mb():
+    """Returns host SwapTotal - SwapFree in MiB from `/proc/meminfo`, or None if unavailable."""
+    total_kb = None
+    free_kb = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("SwapTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("SwapFree:"):
+                    free_kb = int(line.split()[1])
+    except (OSError, IndexError, ValueError):
+        return None
+    if total_kb is None or free_kb is None:
+        return None
+    return max(0.0, (total_kb - free_kb) / 1024.0)
+
+
+def evaluate_swap_growth(host_swap_delta_mb, target_vmswap_delta_mb, host_threshold_mb=1.0):
+    """Returns True if swap grew materially during a regime (invalidating latency/QPS numbers)."""
+    if target_vmswap_delta_mb is not None and target_vmswap_delta_mb > 0.0:
+        return True
+    if host_swap_delta_mb is not None and host_swap_delta_mb > host_threshold_mb:
+        return True
+    return False
+
+
+def write_file_atomic(path, content):
+    """Writes content to a sibling temp file and atomically replaces `path`."""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+        f.flush()
+    os.replace(tmp, path)
+
+
+def read_int_signal_file(path, proc, deadline):
+    """Waits until `path` exists and contains a complete integer (handling concurrent writers)."""
+    while True:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw:
+                    return int(raw)
+            except (OSError, ValueError):
+                pass
+        if proc is not None and proc.poll() is not None:
+            so, se = proc.communicate()
+            raise RuntimeError(
+                f"load-client exited before writing valid start signal (rc={proc.returncode}): {(se or so)[-600:]}"
+            )
+        if time.time() > deadline:
+            if proc is not None:
+                proc.kill()
+            raise RuntimeError(f"timed out waiting for non-empty integer signal file: {path}")
+        time.sleep(0.005)
+
+
 def read_proc_cpu_s(pid):
     """Returns process user+sys CPU seconds from `/proc/<pid>/stat` (fields 14 + 15)."""
     if not pid or pid <= 0:
@@ -225,6 +298,10 @@ def scrape_metrics(status_port):
             out["go_gc_count"] = val
         elif name == "go_gc_duration_seconds_sum":
             out["go_gc_sum"] = val
+        elif name == "go_memstats_gc_cpu_fraction":
+            out["go_gc_cpu_fraction"] = val
+        elif name == "tidbrs_poc_schema_full_load_total":
+            out["poc_schema_full_load_total"] = val
     return out
 
 
@@ -879,6 +956,8 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
             )
             metrics_before = scrape_metrics(args.status_port)
             rss_start, _ = parse_proc_status_mb(args.pid)
+            target_vmswap_start = read_proc_vmswap_mb(args.pid)
+            host_swap_start = read_host_swap_used_mb()
             cpu_before = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
             proc_cpus_allowed = {
                 k: read_proc_cpus_allowed(p) for k, p in tracked_pids.items()
@@ -889,21 +968,8 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
                     verify_proc_affinity(k, actual_cpus, exp)
 
             # Release load-client into measurement phase and wait for its exact t0 timestamp.
-            with open(go_file, "w", encoding="utf-8") as f:
-                f.write("go\n")
-            while not os.path.exists(sig_file):
-                if load_proc.poll() is not None:
-                    so, se = load_proc.communicate()
-                    raise RuntimeError(
-                        f"load-client exited right after go barrier (rc={load_proc.returncode}): {(se or so)[-600:]}"
-                    )
-                if time.time() > sig_deadline:
-                    load_proc.kill()
-                    raise RuntimeError("timed out waiting for load-client start signal")
-                time.sleep(0.005)
-
-            with open(sig_file, "r", encoding="utf-8") as f:
-                load_t0_ns_holder[0] = int(f.read().strip())
+            write_file_atomic(go_file, "go\n")
+            load_t0_ns_holder[0] = read_int_signal_file(sig_file, load_proc, sig_deadline)
 
             bg_threads = [threading.Thread(target=mem_sampler, daemon=True)]
             if regime in ("concurrent_ddl", "concurrent_reload_ddl"):
@@ -925,6 +991,8 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
 
             cpu_after = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
             rss_end, hwm_end = parse_proc_status_mb(args.pid)
+            target_vmswap_end = read_proc_vmswap_mb(args.pid)
+            host_swap_end = read_host_swap_used_mb()
             if rss_end is not None:
                 rss_samples.append(rss_end)
             if hwm_end is not None:
@@ -1030,6 +1098,17 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         reload_parity_ok = log_ok and metric_ok
 
     cg_rel, cg_mem_max = read_cgroup_info(args.pid)
+    target_vmswap_delta = (
+        round(target_vmswap_end - target_vmswap_start, 2)
+        if target_vmswap_start is not None and target_vmswap_end is not None
+        else None
+    )
+    host_swap_delta = (
+        round(host_swap_end - host_swap_start, 2)
+        if host_swap_start is not None and host_swap_end is not None
+        else None
+    )
+    swap_growth_detected = evaluate_swap_growth(host_swap_delta, target_vmswap_delta)
 
     rec = {
         "kind": "regime",
@@ -1071,6 +1150,13 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         "rss_median_mb": round(statistics.median(rss_samples), 2) if rss_samples else None,
         "rss_peak_mb": round(max(rss_samples), 2) if rss_samples else None,
         "vmhwm_mb": round(max(hwm_samples), 2) if hwm_samples else None,
+        "target_vmswap_start_mb": round(target_vmswap_start, 2) if target_vmswap_start is not None else None,
+        "target_vmswap_end_mb": round(target_vmswap_end, 2) if target_vmswap_end is not None else None,
+        "target_vmswap_delta_mb": target_vmswap_delta,
+        "host_swap_start_mb": round(host_swap_start, 2) if host_swap_start is not None else None,
+        "host_swap_end_mb": round(host_swap_end, 2) if host_swap_end is not None else None,
+        "host_swap_delta_mb": host_swap_delta,
+        "swap_growth_detected": swap_growth_detected,
         "cache_hits": mdelta("is_cache_hit"),
         "cache_misses": mdelta("is_cache_miss"),
         "cache_evicts": mdelta("is_cache_evict"),
@@ -1086,6 +1172,9 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         "metric_load_diff_count": metric_load_diff,
         "go_gc_count": mdelta("go_gc_count"),
         "go_gc_sum_s": mdelta("go_gc_sum"),
+        "go_gc_cpu_fraction_end": metrics_after.get("go_gc_cpu_fraction"),
+        "poc_schema_full_load_delta": mdelta("poc_schema_full_load_total"),
+        "poc_schema_full_load_end": metrics_after.get("poc_schema_full_load_total"),
         "ddl": ddl_stats if regime in ("concurrent_ddl", "concurrent_reload_ddl") else None,
         "reload": reload_stats if regime == "concurrent_reload_ddl" else None,
         "reload_parity_ok": reload_parity_ok,
@@ -1157,8 +1246,7 @@ def run_stabilization_window(args, regime, window_s, seed_salt=""):
             time.sleep(0.01)
 
         m_before = scrape_metrics(args.status_port)
-        with open(go_file, "w", encoding="utf-8") as f:
-            f.write("go\n")
+        write_file_atomic(go_file, "go\n")
         so, se = load_proc.communicate()
         if load_proc.returncode != 0:
             raise RuntimeError(

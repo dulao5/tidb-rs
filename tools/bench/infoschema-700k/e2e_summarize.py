@@ -111,6 +111,49 @@ def cold_uniform_sanity_status(rg, rows, probe_bpt, max_diff_pp=5.0):
     return True, f"sanity OK (est. {expected_pct:.2f}%, {diff_pp:+.2f} pp)"
 
 
+def row_swap_status(rows, host_threshold_mb=1.0):
+    """Returns (swap_ok: bool, note: str) flagging SWAP_GROWTH if target VmSwap grew (>0)
+    or host SwapUsed grew (>host_threshold_mb) during any round in `rows`.
+    """
+    bad_rounds = []
+    for x in rows:
+        t_delta = x.get("target_vmswap_delta_mb")
+        h_delta = x.get("host_swap_delta_mb")
+        flagged = bool(x.get("swap_growth_detected"))
+        if not flagged:
+            if t_delta is not None and t_delta > 0.0:
+                flagged = True
+            elif h_delta is not None and h_delta > host_threshold_mb:
+                flagged = True
+        if flagged:
+            parts = []
+            if t_delta is not None and t_delta > 0.0:
+                parts.append(f"target +{t_delta:.1f} MiB")
+            if h_delta is not None and h_delta > 0.0:
+                parts.append(f"host +{h_delta:.1f} MiB")
+            detail = ", ".join(parts) if parts else "swap grew"
+            bad_rounds.append(f"r{x.get('round', '?')}: {detail}")
+    if bad_rounds:
+        return False, f"INVALID (SWAP_GROWTH: {'; '.join(bad_rounds)})"
+    return True, ""
+
+
+def row_poc_full_load_status(rows):
+    """Returns (ok: bool, note: str) asserting Rust `tidbrs_poc_schema_full_load_total` stays 0."""
+    bad = []
+    for x in rows:
+        if x.get("engine") != "rust":
+            continue
+        delta = x.get("poc_schema_full_load_delta")
+        end_v = x.get("poc_schema_full_load_end")
+        if (delta is not None and delta > 0) or (delta is None and end_v is not None and end_v > 0):
+            cnt = int(round(delta if delta is not None else end_v))
+            bad.append(f"r{x.get('round', '?')}: +{cnt}")
+    if bad:
+        return False, f"INVALID (POC_FULL_LOAD: {', '.join(bad)})"
+    return True, ""
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: e2e_summarize.py <results.jsonl>", file=sys.stderr)
@@ -211,6 +254,23 @@ def main():
         for ok, reason in [regime_cache_limit_status(rg)]
         if not ok
     ]
+    swap_invalid_regimes = [
+        (rg, eng, note)
+        for rg in regime_order
+        for eng in ("go", "rust")
+        for rows in [grouped.get((rg, eng), [])]
+        if rows
+        for ok, note in [row_swap_status(rows)]
+        if not ok
+    ]
+    poc_load_invalid_regimes = [
+        (rg, note)
+        for rg in regime_order
+        for rows in [grouped.get((rg, "rust"), [])]
+        if rows
+        for ok, note in [row_poc_full_load_status(rows)]
+        if not ok
+    ]
     asym_regimes = [
         (rg, pair)
         for rg in regime_order
@@ -228,6 +288,23 @@ def main():
             + ", ".join(f"`{rg}`: {rsn}" for rg, rsn in invalid_regimes[:3])
             + (f", ... +{len(invalid_regimes) - 3} more" if len(invalid_regimes) > 3 else "")
             + "). Affected comparison rows are marked **INVALID** below."
+        )
+        print()
+    if swap_invalid_regimes:
+        print(
+            "> **WARNING — INVALID (SWAP_GROWTH)**: Swap usage grew during one or more regimes ("
+            + ", ".join(f"`{rg}`/{eng}: {note}" for rg, eng, note in swap_invalid_regimes[:3])
+            + (f", ... +{len(swap_invalid_regimes) - 3} more" if len(swap_invalid_regimes) > 3 else "")
+            + "). Affected rows and comparisons are marked **INVALID (SWAP_GROWTH)** below."
+        )
+        print()
+    if poc_load_invalid_regimes:
+        print(
+            "> **WARNING — INVALID (POC_FULL_LOAD)**: Legacy PoC full-catalog schema loads (`tidbrs_poc_schema_full_load_total`) "
+            "were non-zero during one or more Rust regimes ("
+            + ", ".join(f"`{rg}`: {note}" for rg, note in poc_load_invalid_regimes[:3])
+            + (f", ... +{len(poc_load_invalid_regimes) - 3} more" if len(poc_load_invalid_regimes) > 3 else "")
+            + "). Affected rows are marked **INVALID (POC_FULL_LOAD)** below."
         )
         print()
     if asym_regimes:
@@ -284,16 +361,24 @@ def main():
                 }
                 s_srv = f"{fmt(med(savg_v), 3)} / {fmt(med(smax_v))}"
                 st_ok, st_note = row_steady_status(rows)
+                sw_ok, sw_note = row_swap_status(rows)
+                poc_ok, poc_note = row_poc_full_load_status(rows)
                 sane_ok, sane_note = (
                     cold_uniform_sanity_status(rg, rows, probe_bpt_by_eng.get(eng))
                     if st_ok
                     else (True, "")
                 )
                 stats_eng[eng]["steady_ok"] = st_ok
+                stats_eng[eng]["swap_ok"] = sw_ok
+                stats_eng[eng]["poc_ok"] = poc_ok
                 stats_eng[eng]["sane_ok"] = sane_ok
                 stats_eng[eng]["sane_note"] = sane_note
                 if not rg_valid:
                     eng_label = f"`{eng}` (**INVALID**)"
+                elif not sw_ok:
+                    eng_label = f"`{eng}` (**{sw_note}**)"
+                elif not poc_ok:
+                    eng_label = f"`{eng}` (**{poc_note}**)"
                 elif not st_ok:
                     eng_label = f"`{eng}` (**{st_note}**)"
                 elif not sane_ok:
@@ -317,6 +402,16 @@ def main():
                     print(
                         f"| `{rg}` | `{qt}` | **INVALID** | **INVALID** ({rg_invalid_reason}) | "
                         "INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | — |"
+                    )
+                elif not (stats_eng["go"]["swap_ok"] and stats_eng["rust"]["swap_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **INVALID (SWAP_GROWTH)** | **INVALID (SWAP_GROWTH)** | "
+                        "— | — | — | — | — | — | — | — | — |"
+                    )
+                elif not (stats_eng["go"]["poc_ok"] and stats_eng["rust"]["poc_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **INVALID (POC_FULL_LOAD)** | **INVALID (POC_FULL_LOAD)** | "
+                        "— | — | — | — | — | — | — | — | — |"
                     )
                 elif not (stats_eng["go"]["steady_ok"] and stats_eng["rust"]["steady_ok"]):
                     print(
@@ -406,6 +501,8 @@ def main():
             lim_med = med([x.get("cache_limit_mb") for x in rows])
             lim_s = fmt(lim_med, 1)
             st_ok, st_note = row_steady_status(rows)
+            sw_ok, sw_note = row_swap_status(rows)
+            poc_ok, poc_note = row_poc_full_load_status(rows)
             sane_ok, sane_note = (
                 cold_uniform_sanity_status(rg, rows, probe_bpt) if st_ok else (True, "")
             )
@@ -415,6 +512,10 @@ def main():
             else:
                 if rg_invalid_reason != "OK":
                     parts.append(rg_invalid_reason)
+                if not sw_ok:
+                    parts.append(f"**{sw_note}**")
+                if not poc_ok:
+                    parts.append(f"**{poc_note}**")
                 if not st_ok:
                     parts.append(f"**{st_note}**")
                 elif st_note:
@@ -443,9 +544,9 @@ def main():
     print("## 4. Per-Process CPU Accounting & Verified Allowed CPUs (Median CPU s & % of Pinned Cores)")
     print()
     print(
-        "| Regime | Engine | Target `tidb-server` | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
+        "| Regime | Engine | Target `tidb-server` | Go GC CPU% | PoC Full Loads | Swap Delta (Target / Host MiB) | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
     )
-    print("|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---:|---|---|---|---|---|---|")
 
     def fmt_cpu(rows, key):
         s_vals = [((x.get("proc_cpu") or {}).get(key) or {}).get("cpu_s") for x in rows]
@@ -467,9 +568,20 @@ def main():
             rows = grouped.get((rg, eng), [])
             if not rows:
                 continue
+            gc_frac = med([x.get("go_gc_cpu_fraction_end") for x in rows])
+            gc_s = f"{gc_frac * 100.0:.2f}%" if gc_frac is not None else "—"
+            poc_loads = [x.get("poc_schema_full_load_delta") for x in rows if x.get("poc_schema_full_load_delta") is not None]
+            poc_s = f"{int(round(sum(poc_loads)))}" if poc_loads else "—"
+            t_sw = med([x.get("target_vmswap_delta_mb") for x in rows])
+            h_sw = med([x.get("host_swap_delta_mb") for x in rows])
+            sw_s = (
+                f"{fmt(t_sw, 1)} / {fmt(h_sw, 1)}"
+                if (t_sw is not None or h_sw is not None)
+                else "—"
+            )
             print(
-                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {fmt_cpu(rows, 'load_client')} | "
-                f"{fmt_cpu(rows, 'tikv')} | {fmt_cpu(rows, 'pd')} | "
+                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {gc_s} | {poc_s} | {sw_s} | "
+                f"{fmt_cpu(rows, 'load_client')} | {fmt_cpu(rows, 'tikv')} | {fmt_cpu(rows, 'pd')} | "
                 f"{fmt_cpu(rows, 'ddl_helper')} | {fmt_cpu(rows, 'reload_daemon')} |"
             )
     print()
