@@ -10,9 +10,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use tidb_model::TableNameInfo;
 use tidb_parser::model::CIStr;
@@ -444,6 +445,50 @@ impl BaseIndex {
     }
 }
 
+const DELTA_SNAP_PUBLISH_READS: u32 = 8;
+const DELTA_SNAP_MAX_ENTRIES: usize = 1024;
+
+/// Wait-free lazily published per-shard read snapshot (same `RwLock` + `ArcSwapOption` protocol
+/// as `Sieve::Shard`): writers invalidate while holding `map.write()`, readers publish while
+/// holding `map.read()` after `DELTA_SNAP_PUBLISH_READS` reads, eliminating `RwLock` cacheline
+/// bouncing across concurrent readers when `DeltaIndex` is non-empty.
+struct DeltaSnap<M> {
+    snap: ArcSwapOption<M>,
+    has_snap: AtomicBool,
+    read_streak: AtomicU32,
+}
+
+impl<M: Clone> DeltaSnap<M> {
+    fn new() -> Self {
+        Self {
+            snap: ArcSwapOption::empty(),
+            has_snap: AtomicBool::new(false),
+            read_streak: AtomicU32::new(0),
+        }
+    }
+
+    /// Must be called while holding the corresponding shard's `map.write()`.
+    #[inline]
+    fn invalidate_locked(&self) {
+        self.read_streak.store(0, Ordering::Relaxed);
+        if self.has_snap.swap(false, Ordering::AcqRel) {
+            self.snap.store(None);
+        }
+    }
+
+    /// Must be called while holding the corresponding shard's `map.read()`.
+    #[inline]
+    fn maybe_publish_locked(&self, map: &M, entry_count: impl FnOnce(&M) -> usize) {
+        if self.read_streak.fetch_add(1, Ordering::Relaxed) + 1 == DELTA_SNAP_PUBLISH_READS {
+            let n = entry_count(map);
+            if n > 0 && n <= DELTA_SNAP_MAX_ENTRIES {
+                self.snap.store(Some(Arc::new(map.clone())));
+                self.has_snap.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// 64-shard incremental overlay shared via `Arc<DeltaIndex>` across [`IndexState`] generations.
 ///
 /// Memory-ordering contract for `*_shard_max_ver`:
@@ -455,8 +500,10 @@ impl BaseIndex {
 ///   the shard write lock after pruning entries.
 pub(crate) struct DeltaIndex {
     pub(crate) by_name_shards: [RwLock<NameShardMap>; DELTA_SHARDS],
+    by_name_snaps: [DeltaSnap<NameShardMap>; DELTA_SHARDS],
     pub(crate) by_name_shard_max_ver: [AtomicI64; DELTA_SHARDS],
     pub(crate) by_id_shards: [RwLock<BTreeMap<i64, VersionChain>>; DELTA_SHARDS],
+    by_id_snaps: [DeltaSnap<BTreeMap<i64, VersionChain>>; DELTA_SHARDS],
     pub(crate) by_id_shard_max_ver: [AtomicI64; DELTA_SHARDS],
     pub(crate) entry_count: AtomicUsize,
     pub(crate) entries_above_latest_base: AtomicUsize,
@@ -473,8 +520,10 @@ impl DeltaIndex {
     pub(crate) fn new() -> Self {
         Self {
             by_name_shards: std::array::from_fn(|_| RwLock::new(BTreeMap::new())),
+            by_name_snaps: std::array::from_fn(|_| DeltaSnap::new()),
             by_name_shard_max_ver: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             by_id_shards: std::array::from_fn(|_| RwLock::new(BTreeMap::new())),
+            by_id_snaps: std::array::from_fn(|_| DeltaSnap::new()),
             by_id_shard_max_ver: std::array::from_fn(|_| AtomicI64::new(i64::MIN)),
             entry_count: AtomicUsize::new(0),
             entries_above_latest_base: AtomicUsize::new(0),
@@ -506,6 +555,7 @@ impl DeltaIndex {
                 }
             }
             self.by_id_shard_max_ver[id_s].fetch_max(ver, Ordering::Release);
+            self.by_id_snaps[id_s].invalidate_locked();
         }
 
         let name_s = name_shard(compact.db.name_l.as_ref());
@@ -528,6 +578,7 @@ impl DeltaIndex {
                 true
             };
             self.by_name_shard_max_ver[name_s].fetch_max(ver, Ordering::Release);
+            self.by_name_snaps[name_s].invalidate_locked();
             added
         };
 
@@ -565,6 +616,7 @@ impl DeltaIndex {
                 }
             }
             self.by_id_shard_max_ver[id_s].fetch_max(compact.schema_version, Ordering::Release);
+            self.by_id_snaps[id_s].invalidate_locked();
         }
 
         let name_s = name_shard(db_l.as_ref());
@@ -592,6 +644,7 @@ impl DeltaIndex {
                 }
             }
             self.by_name_shard_max_ver[name_s].fetch_max(max_v, Ordering::Release);
+            self.by_name_snaps[name_s].invalidate_locked();
             added
         };
 
@@ -633,6 +686,7 @@ impl DeltaIndex {
                 !inner.is_empty()
             });
             self.by_name_shard_max_ver[s].store(new_max, Ordering::Release);
+            self.by_name_snaps[s].invalidate_locked();
         }
         for s in 0..DELTA_SHARDS {
             if self.by_id_shard_max_ver[s].load(Ordering::Acquire) < target_ver {
@@ -650,6 +704,7 @@ impl DeltaIndex {
                 }
             });
             self.by_id_shard_max_ver[s].store(new_max, Ordering::Release);
+            self.by_id_snaps[s].invalidate_locked();
         }
         if total_removed > 0 {
             self.entry_count.fetch_sub(total_removed, Ordering::Relaxed);
@@ -720,10 +775,20 @@ impl DeltaIndex {
         if max_v == i64::MIN || max_v < floor_ver {
             return None;
         }
+        let snap_guard = self.by_id_snaps[s].snap.load();
+        if let Some(map) = snap_guard.as_deref() {
+            return map
+                .get(&table_id)
+                .and_then(|chain| chain.latest_in_range(floor_ver, query_ver))
+                .map(Arc::clone);
+        }
         let map = self.by_id_shards[s].read();
-        map.get(&table_id)
+        let res = map
+            .get(&table_id)
             .and_then(|chain| chain.latest_in_range(floor_ver, query_ver))
-            .map(Arc::clone)
+            .map(Arc::clone);
+        self.by_id_snaps[s].maybe_publish_locked(&map, BTreeMap::len);
+        res
     }
 
     #[inline]
@@ -739,12 +804,22 @@ impl DeltaIndex {
         if max_v == i64::MIN || max_v < floor_ver {
             return None;
         }
+        let snap_guard = self.by_name_snaps[s].snap.load();
+        if let Some(outer) = snap_guard.as_deref() {
+            return outer
+                .get(db_l)
+                .and_then(|inner| inner.get(tbl_l))
+                .and_then(|chain| chain.latest_in_range(floor_ver, query_ver))
+                .map(Arc::clone);
+        }
         let outer = self.by_name_shards[s].read();
-        outer
+        let res = outer
             .get(db_l)
             .and_then(|inner| inner.get(tbl_l))
             .and_then(|chain| chain.latest_in_range(floor_ver, query_ver))
-            .map(Arc::clone)
+            .map(Arc::clone);
+        self.by_name_snaps[s].maybe_publish_locked(&outer, |m| m.values().map(BTreeMap::len).sum());
+        res
     }
 
     /// Sweeps obsolete delta entries under `reload_write_mu`:
@@ -823,6 +898,7 @@ impl DeltaIndex {
                     !inner.is_empty()
                 });
                 self.by_name_shard_max_ver[s].store(new_max, Ordering::Release);
+                self.by_name_snaps[s].invalidate_locked();
             }
             drop(dropped_items);
         }
@@ -878,6 +954,7 @@ impl DeltaIndex {
                     }
                 });
                 self.by_id_shard_max_ver[s].store(new_max, Ordering::Release);
+                self.by_id_snaps[s].invalidate_locked();
             }
             drop(dropped_items);
         }

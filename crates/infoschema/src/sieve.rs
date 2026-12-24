@@ -578,27 +578,71 @@ where
         false
     }
 
-    /// Removes all entries whose key satisfies `pred`, scanning shards under read locks without
-    /// holding `evict_mu` and then removing matching keys cleanly (used by S6b generation GC to
-    /// evict unreachable old-generation cache entries in O(cache_len)).
-    // glue: S6b rs-native-opt O(cache_len) eviction on generation drop
+    /// Removes all entries whose key satisfies `pred`, batching per shard so `evict_mu`,
+    /// `shard.map.write()`, snapshot invalidation, and hook updates happen once per 64-entry chunk
+    /// instead of per key, and dropping removed values strictly outside all locks (used by S6b
+    /// generation GC to avoid stalling concurrent readers).
+    // glue: S6b rs-native-opt batched O(cache_len) eviction on generation drop
     pub(crate) fn remove_where(&self, mut pred: impl FnMut(&K) -> bool) -> usize {
-        let mut to_remove: Vec<K> = Vec::new();
+        const REMOVE_CHUNK: usize = 64;
+        let mut total_removed = 0usize;
+        let mut shard_keys: Vec<K> = Vec::new();
         for shard in 0..MAP_SHARDS {
-            let map = self.shards[shard].map.read();
-            for k in map.keys() {
-                if pred(k) {
-                    to_remove.push(k.clone());
+            shard_keys.clear();
+            {
+                let map = self.shards[shard].map.read();
+                for k in map.keys() {
+                    if pred(k) {
+                        shard_keys.push(k.clone());
+                    }
                 }
             }
-        }
-        let mut removed = 0usize;
-        for k in &to_remove {
-            if self.remove(k) {
-                removed += 1;
+            if shard_keys.is_empty() {
+                continue;
+            }
+            for chunk in shard_keys.chunks(REMOVE_CHUNK) {
+                let mut to_drop: Vec<Arc<EntryMeta<V>>> = Vec::with_capacity(chunk.len());
+                {
+                    let mut ev = self.evict_mu.lock();
+                    {
+                        let mut map = self.shards[shard].map.write();
+                        for k in chunk {
+                            if let Some(meta) = map.remove(k) {
+                                meta.evicted.store(true, Ordering::Release);
+                                to_drop.push(meta);
+                            }
+                        }
+                        if !to_drop.is_empty() {
+                            self.shards[shard].invalidate_snap_locked();
+                        }
+                    }
+                    if !to_drop.is_empty() {
+                        for meta in &to_drop {
+                            let element = meta.element;
+                            if matches!(ev.hand, Hand::Node(h) if h == element) {
+                                ev.hand = match ev.ll.prev(element) {
+                                    Some(p) => Hand::Node(p),
+                                    None => Hand::None,
+                                };
+                            }
+                            if ev.ll.nodes.get(element).is_some_and(Option::is_some) {
+                                ev.ll.remove(element);
+                            }
+                            ev.size -= meta.size;
+                        }
+                        self.size.store(ev.size, Ordering::Release);
+                        self.len.store(ev.ll.len, Ordering::Release);
+                        let hook = self.hook.load();
+                        hook.0.on_update_size(ev.size);
+                        total_removed += to_drop.len();
+                    }
+                }
+                // Drop removed `EntryMeta<V>` (and thus `TableRef` / `CachedTableImpl`) strictly
+                // outside `evict_mu` and `shard.map`.
+                drop(to_drop);
             }
         }
-        removed
+        total_removed
     }
 
     // go: Sieve.Contains L1 [M-LOCK]
