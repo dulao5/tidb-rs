@@ -126,15 +126,15 @@ func loadBenchConfig() benchConfig {
 // -----------------------------------------------------------------------------
 
 type benchMem struct {
-	VmRSSBytes    uint64 `json:"vm_rss_bytes"`
-	VmHWMBytes    uint64 `json:"vm_hwm_bytes"`
-	AllocBytes    uint64 `json:"alloc_bytes"`
-	HeapInuse     uint64 `json:"heap_inuse_bytes"`
-	HeapSys       uint64 `json:"heap_sys_bytes"`
-	NumGC         uint32 `json:"num_gc"`
-	PauseTotalMS  float64 `json:"gc_pause_total_ms"`
-	PauseMaxMS    float64 `json:"gc_pause_max_ms"`
-	PauseP99MS    float64 `json:"gc_pause_p99_ms"`
+	VmRSSBytes   uint64  `json:"vm_rss_bytes"`
+	VmHWMBytes   uint64  `json:"vm_hwm_bytes"`
+	AllocBytes   uint64  `json:"alloc_bytes"`
+	HeapInuse    uint64  `json:"heap_inuse_bytes"`
+	HeapSys      uint64  `json:"heap_sys_bytes"`
+	NumGC        uint32  `json:"num_gc"`
+	PauseTotalMS float64 `json:"gc_pause_total_ms"`
+	PauseMaxMS   float64 `json:"gc_pause_max_ms"`
+	PauseP99MS   float64 `json:"gc_pause_p99_ms"`
 }
 
 func readBenchMem() benchMem {
@@ -490,7 +490,7 @@ type benchReq struct {
 	store kv.Storage
 }
 
-func (r *benchReq) Store() kv.Storage                 { return r.store }
+func (r *benchReq) Store() kv.Storage                    { return r.store }
 func (r *benchReq) AutoIDClient() *autoid.ClientDiscover { return nil }
 
 type benchSnapshot struct {
@@ -649,8 +649,8 @@ func (it *benchIter) advance() {
 	}
 }
 
-func (it *benchIter) Valid() bool  { return it.valid }
-func (it *benchIter) Key() kv.Key  { return it.curKey }
+func (it *benchIter) Valid() bool   { return it.valid }
+func (it *benchIter) Key() kv.Key   { return it.curKey }
 func (it *benchIter) Value() []byte { return it.curVal }
 func (it *benchIter) Next() error {
 	it.advance()
@@ -975,6 +975,11 @@ func goRunReaderWorkloadWithCache(phase string, cfg benchConfig, is InfoSchema, 
 	maxPtMS := maxPtUS / 1000.0
 	maxLstMS := maxLstUS / 1000.0
 
+	if counters != nil && data != nil {
+		// Force GC after readers stop (outside timed window) so HeapAlloc reflects true live
+		// bytes comparable to Rust jemalloc stats::allocated (M1).
+		runtime.GC()
+	}
 	payload := map[string]any{
 		"engine":             "go",
 		"phase":              phase,
@@ -1045,6 +1050,8 @@ func emitGoDDLMemCurvePoint(
 		"max_ms":                      maxMS,
 		"gc_rounds":                   gcRounds,
 		"by_name_entries":             data.byName.Load().Len(),
+		"table_info_resident_entries": data.tableInfoResident.Load().Len(),
+		"pid2tid_entries":             data.pid2tid.Load().Len(),
 		"cache_entries":               data.tableCache.Len(),
 		"cache_size_bytes":            data.tableCache.Size(),
 		"mem_after":                   memNow,
@@ -1192,24 +1199,25 @@ func goRunDDLMemCurve(
 		emitGoDDLMemCurvePoint(cfg, "07_ddl_gc_drain", ver, gcMS, removed, gcP50, gcP99, gcMax, rounds, data, memBefore, readBenchMem())
 	}
 
-	for r := 1; r <= 3; r++ {
+	for c := 1; c <= 4; c++ {
 		ver++
 		reloadedIS, scanW, _, buildW, _ := goFullLoad(store, data, ver, cacheBytes)
 		curIS = reloadedIS
 		runtime.GC()
-		step := fmt.Sprintf("%02d_reload_%d", r+7, r)
-		emitGoDDLMemCurvePoint(cfg, step, ver, scanW+buildW, cfg.tables, 0, 0, 0, 0, data, memBefore, readBenchMem())
-	}
+		reloadStep := fmt.Sprintf("%02d_cycle_%d_reload", 6+c*2, c)
+		emitGoDDLMemCurvePoint(cfg, reloadStep, ver, scanW+buildW, cfg.tables, 0, 0, 0, 0, data, memBefore, readBenchMem())
 
-	if useV2 {
-		rounds, removed, gcMS, gcP50, gcP99, gcMax := goDrainGCOldVersion(data, ver)
-		runtime.GC()
-		emitGoDDLMemCurvePoint(cfg, "11_post_reload_gc_drain", ver, gcMS, removed, gcP50, gcP99, gcMax, rounds, data, memBefore, readBenchMem())
+		if useV2 {
+			rounds, removed, gcMS, gcP50, gcP99, gcMax := goDrainGCOldVersion(data, ver)
+			runtime.GC()
+			drainStep := fmt.Sprintf("%02d_cycle_%d_gc_drain", 7+c*2, c)
+			emitGoDDLMemCurvePoint(cfg, drainStep, ver, gcMS, removed, gcP50, gcP99, gcMax, rounds, data, memBefore, readBenchMem())
+		}
 	}
 
 	warm2MS := goWarmup(cfg, curIS, hot)
 	runtime.GC()
-	emitGoDDLMemCurvePoint(cfg, "12_post_gc_warmup_10k", ver, warm2MS, hot, 0, 0, 0, 0, data, memBefore, readBenchMem())
+	emitGoDDLMemCurvePoint(cfg, "16_post_gc_warmup_10k", ver, warm2MS, hot, 0, 0, 0, 0, data, memBefore, readBenchMem())
 	store.clearOverlay()
 }
 

@@ -203,8 +203,8 @@ def main():
 
     if ddl_curve:
         print("## 9. Sustained DDL + Multi-Reload + GC Drain Memory Curve\n")
-        print("| Tables | Cache (MiB) | Step | Engine | Elapsed (ms) | Ops/Removed | GC Rounds | p99 (us) | Max (ms) | byName Entries | Cache Entries | VmRSS (MiB) | VmHWM (MiB) | Alloc (MiB) | RSS B/tbl | Alloc B/tbl |")
-        print("|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        print("| Tables | Cache (MiB) | Step | Engine | Elapsed (ms) | Ops/Removed | GC Rounds | p99 (us) | Max (ms) | byName | Resident | pid2tid | Cache | VmRSS (MiB) | VmHWM (MiB) | Alloc (MiB) | RSS B/tbl | Alloc B/tbl |")
+        print("|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         by_key = {}
         steps = []
         seen_steps = set()
@@ -224,7 +224,8 @@ def main():
                 ma = r["mem_after"]
                 print(
                     f"| {t:,} | {c} | `{st}` | {eng} | {r['elapsed_ms']:.1f} | {r['ops_or_removed']:,} | {r['gc_rounds']:,} | "
-                    f"{r['p99_us']:.1f} | {r['max_ms']:.2f} | {r['by_name_entries']:,} | {r['cache_entries']:,} | "
+                    f"{r['p99_us']:.1f} | {r['max_ms']:.2f} | {r['by_name_entries']:,} | {r.get('table_info_resident_entries', 0):,} | "
+                    f"{r.get('pid2tid_entries', 0):,} | {r['cache_entries']:,} | "
                     f"{mib(ma['vm_rss_bytes']):.1f} | {mib(ma['vm_hwm_bytes']):.1f} | {mib(ma['alloc_bytes']):.1f} | "
                     f"{r['rss_delta_bytes_per_table']:.0f} | {r['alloc_delta_bytes_per_table']:.0f} |"
                 )

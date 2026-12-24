@@ -1445,6 +1445,8 @@ fn emit_ddl_mem_curve_point(
         "max_ms": max_ms,
         "gc_rounds": gc_rounds,
         "by_name_entries": data.by_name_entry_count(),
+        "table_info_resident_entries": data.table_info_resident_entry_count(),
+        "pid2tid_entries": data.pid2tid_entry_count(),
         "cache_entries": data.cache_len(),
         "cache_size_bytes": data.cache_size(),
         "mem_after": mem_json(mem_now),
@@ -1672,16 +1674,17 @@ async fn run_ddl_mem_curve(
         read_mem(),
     );
 
-    // 3 consecutive full reloads
-    for r in 1..=3usize {
+    // 4 per-cycle (full reload -> full GC drain) rounds to directly measure post-drain memory
+    // slope (cycle 4 vs cycle 2) and absolute bound across repeated reload+GC cycles.
+    for c in 1..=4usize {
         ver += 1;
         let (reloaded_is, scan_w, _, build_w, _) =
             full_load_strict(storage, data, ver, cache_bytes, unbounded_all).await;
         cur_is = reloaded_is;
-        let step = format!("{:02}_reload_{r}", r + 7);
+        let reload_step = format!("{:02}_cycle_{c}_reload", 6 + c * 2);
         emit_ddl_mem_curve_point(
             cfg,
-            &step,
+            &reload_step,
             ver,
             scan_w + build_w,
             cfg.tables,
@@ -1693,28 +1696,29 @@ async fn run_ddl_mem_curve(
             mem_before,
             read_mem(),
         );
-    }
 
-    let (rounds, removed, gc_ms, gc_p50, gc_p99, gc_max) = drain_gc_old_version(data, ver);
-    emit_ddl_mem_curve_point(
-        cfg,
-        "11_post_reload_gc_drain",
-        ver,
-        gc_ms,
-        removed,
-        gc_p50,
-        gc_p99,
-        gc_max,
-        rounds,
-        data,
-        mem_before,
-        read_mem(),
-    );
+        let (rounds, removed, gc_ms, gc_p50, gc_p99, gc_max) = drain_gc_old_version(data, ver);
+        let drain_step = format!("{:02}_cycle_{c}_gc_drain", 7 + c * 2);
+        emit_ddl_mem_curve_point(
+            cfg,
+            &drain_step,
+            ver,
+            gc_ms,
+            removed,
+            gc_p50,
+            gc_p99,
+            gc_max,
+            rounds,
+            data,
+            mem_before,
+            read_mem(),
+        );
+    }
 
     let warm2_ms = warmup_hot_set(cfg, &cur_is, hot).await;
     emit_ddl_mem_curve_point(
         cfg,
-        "12_post_gc_warmup_10k",
+        "16_post_gc_warmup_10k",
         ver,
         warm2_ms,
         hot,
