@@ -350,6 +350,71 @@ pub const DefaultStmtErrLevels: errctx::LevelMap = {
     l
 };
 
+/// Per-`PlanCacheValue` opaque slot for server-side column metadata and pre-serialized MySQL
+/// `ColumnDefinition41` wire packets (`rs-native-opt`, #658).
+///
+/// Bound to a single immutable `PlanCacheValue` (keyed by SQL, `param_types`, table schema
+/// versions, `sql_mode`, and session charset/collation), so DDL, schema changes, prepared
+/// parameter-type changes (`R19`/`R20`/`R49`), and plan-cache flushes invalidate the slot
+/// automatically.
+// glue: opaque per-PlanCacheValue server column-metadata cache slot (#658)
+pub struct PlanCacheColSlot {
+    /// Number of output columns in the `PlanCacheValue` that owns this slot.
+    output_names_len: usize,
+    /// First `Arc<FieldName>` from `PlanCacheValue.output_columns` (`None` if 0 columns);
+    /// checked with `Arc::ptr_eq` before attaching to a `RecordSet` so wrapper statements
+    /// like `EXPLAIN` never inherit an inner query's column metadata slot.
+    first_output_name: Option<Arc<tidb_types::field_name::FieldName>>,
+    /// Lazily initialized server-owned cache payload (`tidb_server::column::CachedColumnMeta`).
+    pub inner: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+impl PlanCacheColSlot {
+    /// Maximum `current_db` byte length allowed when populating a `default_db`-dependent slot.
+    ///
+    /// Matches the per-column default-DB padding reserved by `plan_cache_value_heap_size` so
+    /// `PlanCacheValue::memory_usage()` always remains an upper bound on actual heap usage even
+    /// for 64-byte database names on wide derived tables/views (`#658`).
+    pub const MAX_CACHED_DEFAULT_DB_LEN: usize = 16;
+
+    /// Creates an empty column-metadata cache slot bound to `output_names`.
+    // glue: constructor for PlanCacheValue::server_col_cache
+    pub fn new(output_names: &[Arc<tidb_types::field_name::FieldName>]) -> Self {
+        Self {
+            output_names_len: output_names.len(),
+            first_output_name: output_names.first().map(Arc::clone),
+            inner: OnceLock::new(),
+        }
+    }
+
+    /// Returns `true` iff `output_names` is the exact `NameSlice` of the `PlanCacheValue` that
+    /// owns this slot (O(1) length + `Arc::ptr_eq` check).
+    // glue: O(1) guard preventing EXPLAIN / wrapper plans from inheriting an inner SELECT's slot
+    pub fn matches_output_names(
+        &self,
+        output_names: &[Arc<tidb_types::field_name::FieldName>],
+    ) -> bool {
+        if self.output_names_len != output_names.len() {
+            return false;
+        }
+        match (&self.first_output_name, output_names.first()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for PlanCacheColSlot {
+    // glue: Debug for PlanCacheColSlot
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanCacheColSlot")
+            .field("output_names_len", &self.output_names_len)
+            .field("initialized", &self.inner.get().is_some())
+            .finish()
+    }
+}
+
 /// StatementContext contains variables for a statement. It should be reset before executing
 /// a statement.
 pub struct StatementContext {
@@ -458,6 +523,9 @@ pub struct StatementContext {
     /// Fields below are for the plan; they are `any` in Go (the plan types are not here).
     flat_plan: Option<Arc<dyn Any + Send + Sync>>,
     plan: Option<Arc<dyn Any + Send + Sync>>,
+    /// Per-`PlanCacheValue` column metadata / wire cache slot propagated from the planner to
+    /// `RecordSet` (`rs-native-opt`, #658).
+    plan_cache_col_slot: Option<Arc<PlanCacheColSlot>>,
 
     /// `execdetails.SyncExecDetails`, embedded in Go (its methods are promoted to the
     /// statement context; here they are called through this field). Read the details through
@@ -715,6 +783,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         index_force: false,
         flat_plan: None,
         plan: None,
+        plan_cache_col_slot: None,
         sync_exec_details: Arc::new(SyncExecDetails::default()),
         runtime_stats_coll: None,
         tables: Vec::new(),
@@ -988,6 +1057,7 @@ impl StatementContext {
             cached_disk_log_action: _, // released when recycled disk_tracker drops its hard-limit action
             cached_runtime_stats_coll,
             runaway_checker,
+            plan_cache_col_slot,
         } = self;
 
         *stmt_hints = crate::hint::StmtHints::default();
@@ -1151,6 +1221,7 @@ impl StatementContext {
         *used_stats_info = OnceLock::new();
         *lock(cte_storage_map) = None;
         *runaway_checker = None;
+        *plan_cache_col_slot = None;
         true
     }
 
@@ -1442,6 +1513,18 @@ impl StatementContext {
     // go: StatementContext.SetPlan L1
     pub fn set_plan(&mut self, plan: Option<Arc<dyn Any + Send + Sync>>) {
         self.plan = plan;
+    }
+
+    /// Returns the per-`PlanCacheValue` column metadata cache slot for this statement, if any.
+    // glue: accessor for PlanCacheColSlot propagated from planner to RecordSet (#658)
+    pub fn plan_cache_col_slot(&self) -> Option<Arc<PlanCacheColSlot>> {
+        self.plan_cache_col_slot.as_ref().map(Arc::clone)
+    }
+
+    /// Sets the per-`PlanCacheValue` column metadata cache slot for this statement.
+    // glue: setter for PlanCacheColSlot propagated from planner to RecordSet (#658)
+    pub fn set_plan_cache_col_slot(&mut self, slot: Option<Arc<PlanCacheColSlot>>) {
+        self.plan_cache_col_slot = slot;
     }
 
     /// GetFlatPlan gets the flatPlan field of stmtctx

@@ -5141,11 +5141,21 @@ fn plan_cache_entry_memory_is_what_its_drop_frees() {
         let v = values.into_iter().next().unwrap();
         assert_eq!(Arc::strong_count(&v), 1, "{sql}");
         assert_eq!(Arc::strong_count(&v.plan), 1, "{sql}");
-        let charged = v.memory_usage() as f64;
+        assert!(
+            v.server_col_cache.inner.get().is_none(),
+            "{sql}: session-only execution should leave server_col_cache slot unpopulated"
+        );
+        let lazy_col_reserved =
+            tidb_planner::core::plan_cache_heap_size::server_col_cache_lazy_payload_reserved_bytes(
+                &v,
+            );
+        let charged = (v.memory_usage() - lazy_col_reserved) as f64;
         FREED.with(|f| f.set(Some(0)));
         drop(v);
         let freed = FREED.with(|f| f.replace(None)).unwrap() as f64;
-        eprintln!("{sql}: charged {charged} bytes, freed {freed} bytes");
+        eprintln!(
+            "{sql}: charged {charged} bytes (excl. {lazy_col_reserved} B lazy server_col_cache), freed {freed} bytes"
+        );
         assert!(
             (charged - freed).abs() <= 0.10 * freed,
             "{sql}: charged {charged}, freed {freed}"

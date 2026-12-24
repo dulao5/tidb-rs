@@ -621,6 +621,8 @@ fn adjust_cached_plan(
         );
     }
     vars.stmt_ctx_mut().stmt_hints = cached_val.stmt_hints.clone_hints();
+    vars.stmt_ctx_mut()
+        .set_plan_cache_col_slot(Some(Arc::clone(&cached_val.server_col_cache)));
     Ok(Some((plan, cached_val.output_columns.clone())))
 }
 
@@ -718,7 +720,12 @@ fn generate_new_plan_with_privs(
         if let Some((vis, dvis)) = shared_privs {
             cached.set_visit_infos(vis, dvis);
         }
-        cache.put(&stmt.cache_key, Arc::new(cached), param_types, flush_gen);
+        let cached = Arc::new(cached);
+        let col_slot = Arc::clone(&cached.server_col_cache);
+        cache.put(&stmt.cache_key, cached, param_types, flush_gen);
+        vars.stmt_ctx_mut().set_plan_cache_col_slot(Some(col_slot));
+    } else {
+        vars.stmt_ctx_mut().set_plan_cache_col_slot(None);
     }
     vars.found_in_plan_cache = false;
     Ok((p, names))
