@@ -3175,6 +3175,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn serves_shadow_mismatches_with_limit() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
         let buf = Arc::new(tidb_server::shadow_compare::ShadowMismatchBuffer::new(10));
         for conn_id in [11u64, 22u64] {
             buf.push(tidb_server::shadow_compare::ShadowCompareRecord {
@@ -3244,6 +3245,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn optimize_trace_dump_local_hit_validation_miss_and_peer_forward() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
         use tidb_domain::infosync::{
             EtcdBackend, EtcdKv, EtcdSession, InfoSyncer, ServerInfo, TopologyInfo,
         };

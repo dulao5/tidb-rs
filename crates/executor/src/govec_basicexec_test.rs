@@ -1097,8 +1097,42 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
     Ok(Value::Object(out))
 }
 
-#[tokio::test]
-async fn govec_basicexec() {
+const PREPARE_EXEC_OWN_PROCESS_ENV: &str = "TIDB_EXECUTOR_PREPARE_EXEC_OWN_PROCESS";
+
+/// Re-runs `test` alone in a child process of the current test binary so `prepare_exec` vectors
+/// that lower process-wide `MaxPreparedStmtCountValue` or depend on `PreparedStmtCount` never
+/// race with sibling `tidb-executor` tests (same isolation pattern as `#1382` / `#1128`).
+fn runs_in_own_process(test: &str) -> bool {
+    if std::env::var_os(PREPARE_EXEC_OWN_PROCESS_ENV).is_some() {
+        return false;
+    }
+    let exe = std::env::current_exe().expect("locate the current test binary");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            &format!("govec_basicexec_test::{test}"),
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(PREPARE_EXEC_OWN_PROCESS_ENV, "1")
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    // A name that matches no test passes with 0 tests run.
+    assert!(
+        stdout.contains("test result: ok. 1 passed;"),
+        "{test}: the child process did not run exactly this test:\nstdout:\n{stdout}"
+    );
+    true
+}
+
+fn load_basicexec_vectors() -> (Value, Vec<String>) {
     let path = format!(
         "{}/tests/vectors/v8.5.8/{GO_TARGET}/basicexec.jsonl.gz",
         env!("CARGO_MANIFEST_DIR")
@@ -1109,10 +1143,16 @@ async fn govec_basicexec() {
     let mut lines = text.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["domain"], "basicexec");
-    let mut n = 0;
+    let records: Vec<String> = lines.map(ToOwned::to_owned).collect();
+    assert_eq!(records.len() as u64, header["records"].as_u64().unwrap());
+    (header, records)
+}
+
+#[tokio::test]
+async fn govec_basicexec() {
+    let (_header, lines) = load_basicexec_vectors();
     for line in lines {
-        n += 1;
-        let rec: Value = serde_json::from_str(line).unwrap();
+        let rec: Value = serde_json::from_str(&line).unwrap();
         let a = rec["args"].as_array().unwrap();
         let got = match rec["op"].as_str().unwrap() {
             "limit" => limit(&a[0]).await,
@@ -1122,7 +1162,8 @@ async fn govec_basicexec() {
             "max_one_row" => max_one_row(&a[0]).await,
             "set_user_var" => set_user_var(&a[0]).await,
             "set_sys_var" => set_sys_var(&a[0]).await,
-            "prepare_exec" => prepare_exec(&a[0]).await,
+            // Replayed in `govec_basicexec_prepare_exec` in an isolated child process (#1383).
+            "prepare_exec" => continue,
             op => panic!("unknown op {op}"),
         };
         match (&rec["err"], got) {
@@ -1132,5 +1173,29 @@ async fn govec_basicexec() {
             (err, Err(e)) => assert_eq!(e.to_string(), err["msg"].as_str().unwrap(), "{line}"),
         }
     }
-    assert_eq!(n as u64, header["records"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn govec_basicexec_prepare_exec() {
+    if runs_in_own_process("govec_basicexec_prepare_exec") {
+        return;
+    }
+    let (_header, lines) = load_basicexec_vectors();
+    let mut ran = 0usize;
+    for line in lines {
+        let rec: Value = serde_json::from_str(&line).unwrap();
+        if rec["op"].as_str().unwrap() != "prepare_exec" {
+            continue;
+        }
+        ran += 1;
+        let a = rec["args"].as_array().unwrap();
+        let got = prepare_exec(&a[0]).await;
+        match (&rec["err"], got) {
+            (Value::Null, Ok(out)) => assert_eq!(out, rec["out"], "{line}"),
+            (Value::Null, Err(e)) => panic!("{line}: unexpected error {e}"),
+            (err, Ok(out)) => panic!("{line}: Go's error {err}, got {out}"),
+            (err, Err(e)) => assert_eq!(e.to_string(), err["msg"].as_str().unwrap(), "{line}"),
+        }
+    }
+    assert!(ran > 0, "expected at least one prepare_exec govec vector");
 }
