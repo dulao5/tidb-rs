@@ -363,6 +363,23 @@ impl PhysicalPlan for Simple {
     }
 }
 
+/// PhysicalSimpleWrapper is a wrapper of `Simple` to implement physical plan interface.
+///
+/// Used for simple statements executing in coprocessor (`pkg/planner/core/common_plans.go:361`).
+#[derive(Clone)]
+pub struct PhysicalSimpleWrapper {
+    pub base: BasePhysicalPlan,
+    pub inner: Simple,
+}
+
+impl PhysicalSimpleWrapper {
+    /// MemoryUsage return the memory usage of PhysicalSimpleWrapper
+    // go: PhysicalSimpleWrapper.MemoryUsage L1
+    pub fn memory_usage(&self) -> i64 {
+        self.base.memory_usage() + self.inner.memory_usage()
+    }
+}
+
 /// Set represents a plan for set stmt (`pkg/planner/core/common_plans.go:255`).
 #[derive(Clone)]
 pub struct Set {
@@ -1159,7 +1176,7 @@ pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Erro
 /// Whether `p` is a `base.PhysicalPlan` in Go (`Explain`, `Simple`, `Set`, `Prepare`,
 /// `Deallocate`, `DDL`, `ShowNextRowID`, and `CTEDefinition` implement only `base.Plan`).
 // glue: Go type assertion `p.(base.PhysicalPlan)`
-fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
+pub(crate) fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
     !matches!(
         p.kind(),
         PhysicalKind::Explain
