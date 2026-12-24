@@ -529,7 +529,7 @@ async fn write_cached_bytes(
 async fn cached_column_wire_byte_parity_across_seq_wrap_compression_and_shadow_sink() {
     for col_count in [0usize, 1, 147] {
         let cols = sample_wide_columns(col_count);
-        let meta = CachedColumnMeta::new("wide_db".into(), false, Arc::from(cols.as_slice()));
+        let meta = CachedColumnMeta::new("wide_db".into(), false, Arc::new(cols.clone()));
 
         let charsets = [
             None,
@@ -601,11 +601,11 @@ async fn cached_column_wire_byte_parity_across_seq_wrap_compression_and_shadow_s
     }
 
     // Explicit `default_db` invalidation rule unit check.
-    let db_invariant = CachedColumnMeta::new(String::new(), false, Arc::from([]));
+    let db_invariant = CachedColumnMeta::new(String::new(), false, Arc::new(Vec::new()));
     assert!(db_invariant.matches_default_db("db1"));
     assert!(db_invariant.matches_default_db("db2"));
 
-    let db_dependent = CachedColumnMeta::new("db1".into(), true, Arc::from([]));
+    let db_dependent = CachedColumnMeta::new("db1".into(), true, Arc::new(Vec::new()));
     assert!(db_dependent.matches_default_db("db1"));
     assert!(!db_dependent.matches_default_db("db2"));
 }
@@ -1688,8 +1688,8 @@ async fn plan_cache_memory_accounting_covers_col_meta_and_evicts_cleanly() {
     use tidb_sessionctx::context::InstancePlanCache as _;
 
     assert!(
-        std::mem::size_of::<Info>() <= 192,
-        "Info struct grew beyond SERVER_COL_INFO_STRUCT_BYTES (192): {}",
+        std::mem::size_of::<Info>() <= 184,
+        "Info struct grew beyond SERVER_COL_INFO_STRUCT_BYTES (184): {}",
         std::mem::size_of::<Info>()
     );
 
@@ -2036,22 +2036,23 @@ fn concurrent_multi_charset_wire_cache_cap_and_integrity() {
     use std::sync::Barrier;
     use tidb_server::column::{CachedColumnWire, MAX_CACHED_WIRE_CHARSETS};
 
-    let cols: Arc<[Info]> = (0..147)
-        .map(|i| Info {
-            schema: "test".to_owned(),
-            table: "wide_t".to_owned(),
-            org_table: "wide_t".to_owned(),
-            name: format!("列_{i:03}"),
-            org_name: format!("col_{i:03}"),
-            column_length: 256,
-            charset: mysql::DefaultCollationID as u16,
-            flag: mysql::NotNullFlag as u16,
-            decimal: 0,
-            tp: mysql::TypeVarchar,
-            ..Default::default()
-        })
-        .collect::<Vec<_>>()
-        .into();
+    let cols: Arc<Vec<Info>> = Arc::new(
+        (0..147)
+            .map(|i| Info {
+                schema: "test".to_owned(),
+                table: "wide_t".to_owned(),
+                org_table: "wide_t".to_owned(),
+                name: format!("列_{i:03}"),
+                org_name: format!("col_{i:03}"),
+                column_length: 256,
+                charset: mysql::DefaultCollationID as u16,
+                flag: mysql::NotNullFlag as u16,
+                decimal: 0,
+                tp: mysql::TypeVarchar,
+                ..Default::default()
+            })
+            .collect(),
+    );
 
     let charsets = [
         "utf8mb4", "gbk", "latin1", "ascii", "binary", "utf8", "", "gb18030",
@@ -2262,5 +2263,142 @@ async fn wire_framing_metrics_compression_and_max_payload_fallback() {
     assert!(
         CachedColumnWire::build(std::slice::from_ref(&huge_col), None).is_none(),
         "packet payload >= MaxPayloadLen (0xffffff) must return None to trigger fallback"
+    );
+}
+
+/// S1 memory-accounting bound: a 147-column derived table whose `output_names` depend on
+/// `current_db` (`db_name == ""` with non-empty `tbl_name`):
+/// - Under a 64-byte DB name (`> MAX_CACHED_DEFAULT_DB_LEN = 16`): `ResultSet` MUST skip
+///   populating `server_col_cache.inner`, fall back to uncached encoding matching `main`
+///   byte-for-byte, and keep `memory_usage() >= actual_memory_usage()`.
+/// - Under a 16-byte DB name (`<= MAX_CACHED_DEFAULT_DB_LEN`): `ResultSet` populates the slot
+///   and `memory_usage() >= actual_memory_usage()` still holds strictly.
+#[tokio::test]
+async fn long_default_db_name_147_cols_skips_slot_and_preserves_memory_bound() {
+    let long_db = "d".repeat(64);
+    let max_cached_db =
+        "d".repeat(tidb_sessionctx::stmtctx::PlanCacheColSlot::MAX_CACHED_DEFAULT_DB_LEN);
+
+    let is = build_all_types_is(1, 100, false, 147).await;
+    // Build a 147-column derived table over `wide_t` where every output column is an expression
+    // (`col_i + 0` / `CONCAT(col_i, '')`) aliased inside derived table `d`, so every output column
+    // has `db_name == ""` and `tbl_name == "d"` (`depends_on_default_db == true`) while remaining
+    // plan-cacheable (not TableDual).
+    let inner_exprs: Vec<String> = (0..147)
+        .map(|i| {
+            if i % 2 == 1 {
+                format!("CONCAT(col_{i:03}, '') AS c_{i:03}")
+            } else {
+                format!("col_{i:03} + 0 AS c_{i:03}")
+            }
+        })
+        .collect();
+    let sql = format!(
+        "SELECT d.* FROM (SELECT {} FROM test.wide_t WHERE col_000 = ?) AS d",
+        inner_exprs.join(", ")
+    );
+    let sql = sql.as_str();
+
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let ipc_long = Arc::new(new_instance_plan_cache(32 << 20, 64 << 20));
+    let (mut cc_long, mut cl_long) = open_conn_pair(&is, cap, Some(Arc::clone(&ipc_long)));
+    let (mut cc_long_u, mut cl_long_u) = open_conn_pair(&is, cap, None);
+
+    cc_long
+        .get_ctx_mut()
+        .unwrap()
+        .as_tidb_session_mut()
+        .unwrap()
+        .vars_mut()
+        .current_db = long_db.clone();
+    cc_long_u
+        .get_ctx_mut()
+        .unwrap()
+        .as_tidb_session_mut()
+        .unwrap()
+        .vars_mut()
+        .current_db = long_db.clone();
+
+    let (id_c, _) = run_binary_prepare_raw(&mut cc_long, &mut cl_long, sql, true).await;
+    let (id_u, _) = run_binary_prepare_raw(&mut cc_long_u, &mut cl_long_u, sql, true).await;
+    let pkts1_c = run_binary_execute_raw(&mut cc_long, &mut cl_long, id_c, Some(1), true).await;
+    let pkts2_c = run_binary_execute_raw(&mut cc_long, &mut cl_long, id_c, Some(2), true).await;
+    let pkts_u = run_binary_execute_raw(&mut cc_long_u, &mut cl_long_u, id_u, Some(2), true).await;
+    assert_eq!(
+        pkts1_c, pkts_u,
+        "64-byte DB derived table miss must match uncached"
+    );
+    assert_eq!(
+        pkts2_c, pkts_u,
+        "64-byte DB derived table hit must match uncached"
+    );
+
+    let wide_long = ipc_long
+        .values()
+        .into_iter()
+        .find(|v| v.output_columns.len() == 147)
+        .expect("147-col derived-table PlanCacheValue in cache");
+    assert!(
+        wide_long
+            .output_columns
+            .iter()
+            .all(|n| n.db_name.l.is_empty() && !n.tbl_name.l.is_empty()),
+        "all 147 derived-table columns must depend on default_db (empty db_name, non-empty tbl_name)"
+    );
+    assert!(
+        wide_long.server_col_cache.inner.get().is_none(),
+        "64-byte current_db on default_db-dependent plan must NOT populate server_col_cache slot"
+    );
+    let actual_long = 0i64;
+    assert!(
+        wide_long.memory_usage() >= actual_long,
+        "memory_usage() ({}) must bound actual slot memory ({actual_long})",
+        wide_long.memory_usage()
+    );
+
+    // Now test the boundary: 16-byte DB name (`== MAX_CACHED_DEFAULT_DB_LEN`) DOES populate the
+    // slot and `memory_usage()` strictly covers `actual_memory_usage()`.
+    let ipc_ok = Arc::new(new_instance_plan_cache(32 << 20, 64 << 20));
+    let (mut cc_ok, mut cl_ok) = open_conn_pair(&is, cap, Some(Arc::clone(&ipc_ok)));
+    let (mut cc_ok_u, mut cl_ok_u) = open_conn_pair(&is, cap, None);
+    cc_ok
+        .get_ctx_mut()
+        .unwrap()
+        .as_tidb_session_mut()
+        .unwrap()
+        .vars_mut()
+        .current_db = max_cached_db.clone();
+    cc_ok_u
+        .get_ctx_mut()
+        .unwrap()
+        .as_tidb_session_mut()
+        .unwrap()
+        .vars_mut()
+        .current_db = max_cached_db.clone();
+
+    let (id_ok_c, _) = run_binary_prepare_raw(&mut cc_ok, &mut cl_ok, sql, true).await;
+    let (id_ok_u, _) = run_binary_prepare_raw(&mut cc_ok_u, &mut cl_ok_u, sql, true).await;
+    let _ = run_binary_execute_raw(&mut cc_ok, &mut cl_ok, id_ok_c, Some(1), true).await;
+    let ok_hit = run_binary_execute_raw(&mut cc_ok, &mut cl_ok, id_ok_c, Some(2), true).await;
+    let ok_u = run_binary_execute_raw(&mut cc_ok_u, &mut cl_ok_u, id_ok_u, Some(2), true).await;
+    assert_eq!(ok_hit, ok_u, "16-byte DB derived table must match uncached");
+
+    let wide_ok = ipc_ok
+        .values()
+        .into_iter()
+        .find(|v| v.output_columns.len() == 147)
+        .expect("147-col derived-table PlanCacheValue in cache (16B DB)");
+    let meta_ok = wide_ok
+        .server_col_cache
+        .inner
+        .get()
+        .expect("16-byte current_db should populate server_col_cache slot")
+        .downcast_ref::<CachedColumnMeta>()
+        .expect("CachedColumnMeta");
+    let actual_ok = meta_ok.actual_memory_usage();
+    assert!(
+        wide_ok.memory_usage() >= actual_ok,
+        "16-byte DB memory_usage() ({}) must be >= CachedColumnMeta actual_memory_usage() ({actual_ok})",
+        wide_ok.memory_usage()
     );
 }

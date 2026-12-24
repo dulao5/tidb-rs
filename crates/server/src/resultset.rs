@@ -23,7 +23,7 @@ use crate::driver::{self, QueryCtx, TryDetachResult};
 /// `tidbResultSet`.
 pub struct ResultSet {
     record_set: Option<ExecStmtResult>,
-    columns: Option<Arc<[Info]>>,
+    columns: Option<Arc<Vec<Info>>>,
     cached_meta: Option<Arc<CachedColumnMeta>>,
     closed: bool,
 }
@@ -124,11 +124,18 @@ impl ResultSet {
             if slot.inner.get().is_none() {
                 let fields = self.rs()?.fields_arc(se)?;
                 let depends_on_default_db = self.rs()?.output_names_depend_on_default_db(se)?;
-                let columns: Arc<[Info]> = fields
-                    .iter()
-                    .map(convert_column_info)
-                    .collect::<Vec<_>>()
-                    .into();
+                let columns: Arc<Vec<Info>> =
+                    Arc::new(fields.iter().map(convert_column_info).collect::<Vec<_>>());
+                // S1 memory-accounting bound: skip populating the slot when a default-DB-dependent
+                // plan runs under a DB name longer than the planner's reserved per-column padding,
+                // so `PlanCacheValue::memory_usage()` stays a strict upper bound on actual heap.
+                if depends_on_default_db
+                    && current_db.len()
+                        > tidb_sessionctx::stmtctx::PlanCacheColSlot::MAX_CACHED_DEFAULT_DB_LEN
+                {
+                    self.columns = Some(columns);
+                    return Ok(());
+                }
                 let built = Arc::new(CachedColumnMeta::new(
                     if depends_on_default_db {
                         current_db.to_owned()
@@ -156,32 +163,28 @@ impl ResultSet {
             }
         }
         let fields = self.rs()?.fields_arc(se)?;
-        self.columns = Some(
-            fields
-                .iter()
-                .map(convert_column_info)
-                .collect::<Vec<_>>()
-                .into(),
-        );
+        self.columns = Some(Arc::new(
+            fields.iter().map(convert_column_info).collect::<Vec<_>>(),
+        ));
         Ok(())
     }
 
     /// Columns gets result columns.
-    // go: tidbResultSet.Columns L2 (per-PlanCacheValue Arc<[Info]> cache; R19/R20: never cached on PlanCacheStmt)
+    // go: tidbResultSet.Columns L2 (per-PlanCacheValue Arc<Vec<Info>> cache; R19/R20: never cached on PlanCacheStmt)
     pub fn columns(&mut self, se: &Session) -> Result<&[Info], Error> {
         self.resolve_columns(se)?;
-        Ok(self.columns.as_deref().unwrap_or_default())
+        Ok(self.columns.as_deref().map_or(&[], Vec::as_slice))
     }
 
-    /// Returns the result columns as a shared `Arc<[Info]>` without cloning (`rs-native-opt`, #658).
+    /// Returns the result columns as a shared `Arc<Vec<Info>>` without cloning (`rs-native-opt`, #658).
     // glue: zero-clone Arc accessor for ResultSet::columns
-    pub fn columns_arc(&mut self, se: &Session) -> Result<Arc<[Info]>, Error> {
+    pub fn columns_arc(&mut self, se: &Session) -> Result<Arc<Vec<Info>>, Error> {
         self.resolve_columns(se)?;
         Ok(self
             .columns
             .as_ref()
             .map(Arc::clone)
-            .unwrap_or_else(|| Arc::from([])))
+            .unwrap_or_else(|| Arc::new(Vec::new())))
     }
 
     /// Returns per-`PlanCacheValue` cached column metadata and pre-serialized wire-packet cache
@@ -195,12 +198,13 @@ impl ResultSet {
         Ok(self.cached_meta.as_ref().map(Arc::clone))
     }
 
-    /// The cached column definitions, moved out (empty if `columns` was never called).
+    /// The cached column definitions, moved out without cloning when unique (empty if `columns`
+    /// was never called).
     // glue: hands the definitions sent to the router (`ResultPackets.infos`) without a copy when unique
     pub fn take_columns(&mut self) -> Vec<Info> {
         self.columns
             .take()
-            .map(|cols| cols.to_vec())
+            .map(|cols| Arc::try_unwrap(cols).unwrap_or_else(|shared| (*shared).clone()))
             .unwrap_or_default()
     }
 
@@ -239,7 +243,7 @@ impl ResultSet {
 /// Session-independent [`driver::ResultSet`] wrapping a detached [`CursorRecordSet`].
 pub struct DetachedResultSet {
     record_set: Option<CursorRecordSet>,
-    columns: Arc<[Info]>,
+    columns: Arc<Vec<Info>>,
     field_types: Vec<FieldType>,
     closed: bool,
 }
@@ -248,11 +252,7 @@ impl DetachedResultSet {
     // glue: construct DetachedResultSet from CursorRecordSet
     pub fn new(crs: CursorRecordSet) -> Self {
         let fields = crs.fields();
-        let columns: Arc<[Info]> = fields
-            .iter()
-            .map(convert_column_info)
-            .collect::<Vec<_>>()
-            .into();
+        let columns: Arc<Vec<Info>> = Arc::new(fields.iter().map(convert_column_info).collect());
         let field_types = fields.iter().map(|f| f.column_type.clone()).collect();
         Self {
             record_set: Some(crs),
@@ -311,7 +311,7 @@ impl driver::ResultSet for DetachedResultSet {
     }
 
     // glue: DetachedResultSet::columns_arc
-    fn columns_arc(&mut self, _ctx: &dyn QueryCtx) -> Result<Arc<[Info]>, Error> {
+    fn columns_arc(&mut self, _ctx: &dyn QueryCtx) -> Result<Arc<Vec<Info>>, Error> {
         Ok(Arc::clone(&self.columns))
     }
 

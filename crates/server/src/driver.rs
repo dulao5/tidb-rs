@@ -134,10 +134,10 @@ pub trait ResultSet: Send {
     // glue: trait method for ResultSet.Columns
     fn columns<'a>(&'a mut self, ctx: &dyn QueryCtx) -> Result<&'a [Info], Error>;
 
-    /// Returns the protocol column metadata as a shared `Arc<[Info]>` (`rs-native-opt`, #658).
+    /// Returns the protocol column metadata as a shared `Arc<Vec<Info>>` (`rs-native-opt`, #658).
     // glue: zero-clone Arc accessor for ResultSet::columns
-    fn columns_arc(&mut self, ctx: &dyn QueryCtx) -> Result<Arc<[Info]>, Error> {
-        Ok(Arc::from(self.columns(ctx)?))
+    fn columns_arc(&mut self, ctx: &dyn QueryCtx) -> Result<Arc<Vec<Info>>, Error> {
+        Ok(Arc::new(self.columns(ctx)?.to_vec()))
     }
 
     /// Returns per-`PlanCacheValue` cached column metadata and pre-serialized wire-packet cache,

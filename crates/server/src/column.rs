@@ -385,10 +385,9 @@ pub fn dump_binary_row(
 }
 
 /// Maximum number of distinct `@@character_set_results` wire encodings cached per
-/// [`CachedColumnMeta`] (bounds per-plan memory on wide tables while keeping primary + one
-/// alternate charset cached without thrashing; any additional rare charsets are serialized on
-/// the fly without evicting the cached entries).
-pub const MAX_CACHED_WIRE_CHARSETS: usize = 2;
+/// [`CachedColumnMeta`] (bounds per-plan memory on wide tables to a single primary charset; any
+/// additional rare charsets are serialized on the fly without evicting the cached entry).
+pub const MAX_CACHED_WIRE_CHARSETS: usize = 1;
 
 /// Pre-serialized MySQL column-count + `ColumnDefinition41` wire packets for a single
 /// `@@character_set_results` value (`rs-native-opt`, #658).
@@ -468,7 +467,7 @@ pub struct CachedColumnMeta {
     /// (requiring `default_db == current_db` on cache hits).
     pub depends_on_default_db: bool,
     /// Shared immutable protocol column definitions (`ResultSet::columns` & row encoders).
-    pub columns: Arc<[Info]>,
+    pub columns: Arc<Vec<Info>>,
     /// Wait-free per-`@@character_set_results` wire cache (capped at `MAX_CACHED_WIRE_CHARSETS`).
     wire_cache: ArcSwap<Vec<Arc<CachedColumnWire>>>,
 }
@@ -476,7 +475,7 @@ pub struct CachedColumnMeta {
 impl CachedColumnMeta {
     /// Constructs a new [`CachedColumnMeta`] from converted protocol column infos.
     // glue: constructor for per-PlanCacheValue CachedColumnMeta (#658)
-    pub fn new(default_db: String, depends_on_default_db: bool, columns: Arc<[Info]>) -> Self {
+    pub fn new(default_db: String, depends_on_default_db: bool, columns: Arc<Vec<Info>>) -> Self {
         Self {
             default_db,
             depends_on_default_db,
@@ -493,6 +492,7 @@ impl CachedColumnMeta {
     }
 
     /// Returns the number of charset wire buffers currently cached.
+    #[doc(hidden)]
     // glue: wire cache slot-count introspection for tests (#658)
     pub fn cached_wire_count(&self) -> usize {
         self.wire_cache.load().len()
@@ -500,10 +500,13 @@ impl CachedColumnMeta {
 
     /// Returns the approximate heap bytes currently held by this [`CachedColumnMeta`] and all
     /// populated [`CachedColumnWire`] entries (for plan-cache memory-accounting verification).
+    #[doc(hidden)]
     // glue: memory usage introspection for CachedColumnMeta (#658)
     pub fn actual_memory_usage(&self) -> i64 {
         let mut bytes = std::mem::size_of::<Self>() as i64 + 16 + self.default_db.capacity() as i64;
-        bytes += 16 + (self.columns.len() * std::mem::size_of::<Info>()) as i64;
+        bytes += std::mem::size_of::<Vec<Info>>() as i64
+            + 16
+            + (self.columns.capacity() * std::mem::size_of::<Info>()) as i64;
         for col in self.columns.iter() {
             bytes += (col.schema.capacity()
                 + col.table.capacity()

@@ -176,15 +176,76 @@ pub fn plan_cache_value_heap_size(v: &PlanCacheValue) -> i64 {
 
 /// Conservative upper bound on `size_of::<tidb_server::column::Info>()` (kept in planner without
 /// depending on `tidb-server`; asserted `>= size_of::<Info>()` in `tidb-server` tests).
-const SERVER_COL_INFO_STRUCT_BYTES: i64 = 192;
+const SERVER_COL_INFO_STRUCT_BYTES: i64 = 184;
 /// Matches `tidb_server::column::MAX_CACHED_WIRE_CHARSETS`.
-const SERVER_COL_WIRE_MAX_CHARSETS: i64 = 2;
-/// Upper bound on `CachedColumnMeta` + `Arc` + `ArcSwap` control overhead.
-const SERVER_COL_META_OVERHEAD_BYTES: i64 = 192;
+const SERVER_COL_WIRE_MAX_CHARSETS: i64 = 1;
+/// Upper bound on `CachedColumnMeta` + `Arc` + `ArcSwap` + `Vec<Info>` control overhead.
+const SERVER_COL_META_OVERHEAD_BYTES: i64 = 128;
 /// Upper bound on one `CachedColumnWire` struct + `Arc` + charset name buffer.
-const SERVER_COL_WIRE_OVERHEAD_BYTES: i64 = 96;
-/// Fallback padding when `db_name` is empty with non-empty `tbl_name` (`current_db` substitution).
-const SERVER_COL_DEFAULT_DB_PAD: i64 = 16;
+const SERVER_COL_WIRE_OVERHEAD_BYTES: i64 = 80;
+/// Fallback padding when `db_name` is empty with non-empty `tbl_name` (`current_db` substitution),
+/// shared with `tidb-server` via `PlanCacheColSlot::MAX_CACHED_DEFAULT_DB_LEN`.
+const SERVER_COL_DEFAULT_DB_PAD: i64 =
+    tidb_sessionctx::stmtctx::PlanCacheColSlot::MAX_CACHED_DEFAULT_DB_LEN as i64;
+
+/// Bytes reserved upfront in [`plan_cache_value_heap_size`] for the lazily populated
+/// `tidb-server` `CachedColumnMeta` + bounded `CachedColumnWire` payload inside
+/// [`PlanCacheValue::server_col_cache`] (excluding the `PlanCacheColSlot` struct + `Arc` header
+/// itself, which is always allocated on the `PlanCacheValue`).
+#[doc(hidden)]
+// glue: upfront lazy payload reservation introspection for memory-accounting tests (#658)
+pub fn server_col_cache_lazy_payload_reserved_bytes(v: &PlanCacheValue) -> i64 {
+    server_col_cache_lazy_payload_bytes(&v.output_columns)
+}
+
+// glue: computes deterministic lazy payload bytes for server_col_cache (#658)
+fn server_col_cache_lazy_payload_bytes(names: &tidb_types::field_name::NameSlice) -> i64 {
+    let n = names.len();
+    if n == 0 {
+        return 0;
+    }
+    let n_i64 = n as i64;
+    let mut info_str_bytes: i64 = 0;
+    let mut wire_payload_bytes: i64 = 13; // 4B header + up to 9B column-count lenenc
+    let mut depends_on_default_db = false;
+    for name in names.iter() {
+        let db_pad = if name.db_name.l.is_empty() && !name.tbl_name.l.is_empty() {
+            depends_on_default_db = true;
+            SERVER_COL_DEFAULT_DB_PAD
+        } else {
+            0
+        };
+        let db_len = name.db_name.o.len() as i64 + db_pad;
+        let tbl_len = name.tbl_name.o.len() as i64;
+        let orig_tbl_len = name.orig_tbl_name.o.len() as i64;
+        let col_len = name.col_name.o.len().min(256) as i64;
+        let orig_col_len = name.orig_col_name.o.len().min(256) as i64;
+        let raw_len = name
+            .raw_col_name
+            .as_ref()
+            .map_or(0, |r| r.len().min(256) as i64);
+        let col_strs = db_len + tbl_len + orig_tbl_len + col_len + orig_col_len + raw_len;
+        info_str_bytes += col_strs;
+        // 4B packet header + 4B "def" + 13B fixed tail + 5B lenenc prefixes + name bytes
+        // (all supported MySQL `@@character_set_results` encodings are <= UTF-8 byte length).
+        wire_payload_bytes +=
+            26 + db_len + tbl_len + orig_tbl_len + col_len.max(raw_len) + orig_col_len;
+    }
+    // CachedColumnMeta: struct + default_db + Arc<Vec<Info>> + Info strings.
+    let meta_bytes = SERVER_COL_META_OVERHEAD_BYTES
+        + if depends_on_default_db {
+            SERVER_COL_DEFAULT_DB_PAD
+        } else {
+            0
+        }
+        + ARC_HEADER
+        + n_i64 * SERVER_COL_INFO_STRUCT_BYTES
+        + info_str_bytes;
+    // Bounded wire cache: up to SERVER_COL_WIRE_MAX_CHARSETS framed packet buffers + offsets.
+    let one_wire_bytes =
+        SERVER_COL_WIRE_OVERHEAD_BYTES + wire_payload_bytes + (n_i64 + 1) * size_of::<u32>() as i64;
+    meta_bytes + SERVER_COL_WIRE_MAX_CHARSETS * one_wire_bytes
+}
 
 /// The walk of [`plan_cache_value_heap_size`]: the bytes so far and the `Arc`s already
 /// counted.
@@ -196,58 +257,13 @@ struct HeapSizer {
 
 impl HeapSizer {
     /// Deterministic upfront memory accounting for [`PlanCacheValue::server_col_cache`]
-    /// (`PlanCacheColSlot` + `CachedColumnMeta` + bounded `CachedColumnWire` charset buffers)
+    /// (`PlanCacheColSlot` + `CachedColumnMeta` + bounded `CachedColumnWire` charset buffer)
     /// so `PlanCacheValue::memory_usage()` remains immutable after `InstancePlanCache::put`
     /// while covering the server column-metadata cache's heap footprint (`#658`).
     // glue: upfront plan-cache memory accounting for server column-definition cache (#658)
     fn server_col_cache(&mut self, names: &tidb_types::field_name::NameSlice) {
         self.bytes += size_of::<tidb_sessionctx::stmtctx::PlanCacheColSlot>() as i64 + ARC_HEADER;
-        let n = names.len();
-        if n == 0 {
-            return;
-        }
-        let n_i64 = n as i64;
-        let mut info_str_bytes: i64 = 0;
-        let mut wire_payload_bytes: i64 = 13; // 4B header + up to 9B column-count lenenc
-        let mut depends_on_default_db = false;
-        for name in names.iter() {
-            let db_pad = if name.db_name.l.is_empty() && !name.tbl_name.l.is_empty() {
-                depends_on_default_db = true;
-                SERVER_COL_DEFAULT_DB_PAD
-            } else {
-                0
-            };
-            let db_len = name.db_name.o.len() as i64 + db_pad;
-            let tbl_len = name.tbl_name.o.len() as i64;
-            let orig_tbl_len = name.orig_tbl_name.o.len() as i64;
-            let col_len = name.col_name.o.len().min(256) as i64;
-            let orig_col_len = name.orig_col_name.o.len().min(256) as i64;
-            let raw_len = name
-                .raw_col_name
-                .as_ref()
-                .map_or(0, |r| r.len().min(256) as i64);
-            let col_strs = db_len + tbl_len + orig_tbl_len + col_len + orig_col_len + raw_len;
-            info_str_bytes += col_strs;
-            // 4B packet header + 4B "def" + 13B fixed tail + 5B lenenc prefixes + name bytes
-            // (all supported MySQL `@@character_set_results` encodings are <= UTF-8 byte length).
-            wire_payload_bytes +=
-                26 + db_len + tbl_len + orig_tbl_len + col_len.max(raw_len) + orig_col_len;
-        }
-        // CachedColumnMeta: struct + default_db + Arc<[Info]> + Info strings.
-        self.bytes += SERVER_COL_META_OVERHEAD_BYTES
-            + if depends_on_default_db {
-                SERVER_COL_DEFAULT_DB_PAD
-            } else {
-                0
-            }
-            + ARC_HEADER
-            + n_i64 * SERVER_COL_INFO_STRUCT_BYTES
-            + info_str_bytes;
-        // Bounded wire cache: up to SERVER_COL_WIRE_MAX_CHARSETS framed packet buffers + offsets.
-        let one_wire_bytes = SERVER_COL_WIRE_OVERHEAD_BYTES
-            + wire_payload_bytes
-            + (n_i64 + 1) * size_of::<u32>() as i64;
-        self.bytes += SERVER_COL_WIRE_MAX_CHARSETS * one_wire_bytes;
+        self.bytes += server_col_cache_lazy_payload_bytes(names);
     }
 
     /// Whether the `Arc` at `addr` is counted for the first time.

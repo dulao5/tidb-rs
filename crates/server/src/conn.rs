@@ -3473,7 +3473,7 @@ impl ClientConn {
             }
         };
         let mut got_column_info = false;
-        let mut row_columns: Option<Arc<[Info]>> = None;
+        let mut row_columns: Option<Arc<Vec<Info>>> = None;
         let mut first_next = true;
         let mut shadow_eval_ctx: Option<(
             tidb_sessionctx::exprctx::EvalContextRef,
@@ -3603,7 +3603,7 @@ impl ClientConn {
             }
             first_next = false;
 
-            let columns = row_columns.as_deref().unwrap_or(&[]);
+            let columns = row_columns.as_deref().map_or(&[][..], Vec::as_slice);
             for i in 0..row_count {
                 data.truncate(4);
                 let row = req.get_row(i);
@@ -3681,7 +3681,7 @@ impl ClientConn {
         data.resize(4, 0);
         let start = stmt_detail.as_ref().map(|_| Instant::now());
 
-        let columns: Arc<[Info]> = {
+        let columns: Arc<Vec<Info>> = {
             let Some(ctx) = self.ctx.as_deref() else {
                 return Err(errors::new("clientConn has no QueryCtx"));
             };

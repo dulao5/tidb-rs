@@ -370,6 +370,13 @@ pub struct PlanCacheColSlot {
 }
 
 impl PlanCacheColSlot {
+    /// Maximum `current_db` byte length allowed when populating a `default_db`-dependent slot.
+    ///
+    /// Matches the per-column default-DB padding reserved by `plan_cache_value_heap_size` so
+    /// `PlanCacheValue::memory_usage()` always remains an upper bound on actual heap usage even
+    /// for 64-byte database names on wide derived tables/views (`#658`).
+    pub const MAX_CACHED_DEFAULT_DB_LEN: usize = 16;
+
     /// Creates an empty column-metadata cache slot bound to `output_names`.
     // glue: constructor for PlanCacheValue::server_col_cache
     pub fn new(output_names: &[Arc<tidb_types::field_name::FieldName>]) -> Self {
