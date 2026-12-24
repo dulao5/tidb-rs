@@ -10016,10 +10016,16 @@ impl<'ast> PlanBuilder<'ast> {
             let schema_cols = &ds.sp.schema_opt().expect("ds schema set above").columns;
             let (cols, lens) = index_info2_full_cols(&ds.columns, schema_cols, primary_idx);
             if cols.iter().any(Option::is_none) {
-                // glue: blocked-by:D09.1 (a clustered primary key over a column that is not public)
-                return Err(blocked(
-                    "D09.1",
-                    "a clustered primary key over a column that is not public",
+                // Go keeps the nil entry that `indexInfo2ColsImpl` (pkg/planner/util/column.go)
+                // puts for a primary key column missing from the public columns. In Go v8.5.8 no
+                // DDL leaves a column of a clustered primary key in a non-public state:
+                // `onModifyColumn` cancels a reorg of a primary key column
+                // (pkg/ddl/modify_column.go:345-347, also checkModifyTypes at 1966-1968) and
+                // `isColumnCanDropWithIndex` rejects dropping it (pkg/ddl/column.go:1186-1196).
+                // A SELECT cannot reach this: an internal invariant error (D09.1 spec section 7).
+                return Err(ErrInternal.gen_with_stack(
+                    "a column of the clustered primary key is not public",
+                    vec![],
                 ));
             }
             ds.common_handle_cols = cols.into_iter().flatten().collect();

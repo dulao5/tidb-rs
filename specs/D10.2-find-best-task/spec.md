@@ -379,3 +379,25 @@ Go `CopTask.finishIndexPlan` 与 `PhysicalLimit.sinkIntoIndexLookUp`（`task.go:
 - D12.1 / D13.1 / D13.3：读取类执行器 / 实例级计划缓存（A3） / Optimizer Hints
 - A3 / N1 / N13 / EXC.B / EXC.B3 / M-MAPORDER / M-FMA：计划缓存设计 / 计划树 `Arc` 表示 / 共享元数据 / Cascades 优化器例外 / map 遍历顺序确定化 / 浮点乘加
 
+
+## 15. 收尾（issue #1556）
+
+状态：本块收尾。converge（`scripts/converge.py --block D10.2`，不带 `--part`，所有带 `go-file` 的 planner 文件）：收尾前 179 个函数中 165 个移植、8 个缺失、4 个桩（`D09.17` 2 个、`X` 1 个、`DEF.MPP` 1 个，均属他块）、2 个例外（`EXC.B3`），另有一个本块的行内桩（`getPossibleAccessPaths` 中 EXPLAIN 的假设 TiFlash 副本）；收尾后 171 个函数，165 个移植，0 个缺失，0 个本块的桩。
+
+### 15.1 假设 TiFlash 副本（`getPossibleAccessPaths`，planbuilder.go:1270-1278）
+
+按 L1 移植：在 EXPLAIN 中（`StmtCtx.InExplainStmt`），会话的 `HypoTiFlashReplicas`（库名 → 表名集合，都是小写；在 tidb-rs 中通过 `SET SESSION_STATES` 迁移得到）包含这张表时，加一条与真实可用 TiFlash 副本相同的 TiFlash 路径（`genTiFlashPath`）。原来的实现只要会话有假设副本就报 `blocked-by:D10.2`，现在：表不在集合中时不加路径，在集合中时加路径，之后与真实 TiFlash 副本走相同的路（TiFlash / MPP 计划仍是 `DEF.MPP` 的边界）。READ COMMITTED 与加锁读时读取域中最新的索引状态（`GetLatestIndexInfo`）、`HYPO_INDEX` 假设索引此前已经移植。
+
+### 15.2 改归其他块的函数（Go v8.5.8 调用处）
+
+| 函数 | 改归 | 依据 |
+|---|---|---|
+| `GetPhysicalIndexScan4LogicalIndexScan`（find_best_task.go:2969） | `EXC.B` | 唯一调用处 `pkg/planner/cascades/implementation_rules.go:223`（旧 cascades 优化器） |
+| `deriveStats4LogicalIndexScan`、`deriveStats4LogicalTableScan`（stats.go:91、60） | `EXC.B` | 经 `core_init.go:69-70` 注册为 `LogicalIndexScan` / `LogicalTableScan` 的 `DeriveStats`（logical_index_scan.go:128、logical_table_scan.go:91）；这两个算子只由 cascades 创建（`cascades/transformation_rules.go:209、286`，以及只被 `transformation_rules.go:383` 调用的 `DataSource.Convert2Gathers`） |
+| `iterateChildPlan4LogicalSequence`（find_best_task.go:296） | `DEF.MPP` | 只在子算子是 `LogicalSequence` 时使用（find_best_task.go:193-195）；`LogicalSequence` 只在 `tidb_opt_enable_mpp_shared_cte_execution` 打开时由 `tryToBuildSequence` 建立（logical_plan_builder.go:4683-4710）或由 `rule_push_down_sequence.go:53` 下推，是 MPP 共享 CTE 的计划 |
+| `PlanBuilder.buildPhysicalIndexLookUpReader`、`buildPhysicalIndexLookUpReaders`（planbuilder.go:1754、1914） | `X` | 只被 `buildAdminCheckTable`（planbuilder.go:2016、2018，`ADMIN CHECK TABLE / INDEX`）调用，与同一路径上的 `tryGetCommonHandleCols`（`blocked-by:X`）一致：ADMIN CHECK 不移植 |
+| `GetStats4Test`、`RecursiveDeriveStats4Test`（stats.go:56、51） | `X` | 只给 Go 测试用的导出函数，没有非测试调用方 |
+
+### 15.3 新走新栈的语句
+
+会话带有假设 TiFlash 副本时的 EXPLAIN 语句，原来在 `getPossibleAccessPaths` 停在 `blocked-by:D10.2`（回退模式回退到原型），现在继续规划：表不在假设副本中时与没有假设副本时相同；在假设副本中时与有真实 TiFlash 副本时相同，即在 MPP 执行（#853）移植之前适用裁定 R62（`tiflash-mpp-replanned-on-tikv`）：Go 选 `mpp[tiflash]` 时 tidb-rs 用 TiKV 路径重新规划（`cop[tikv]`，带 Go 的 1815 warning），Go 同时探索 TiFlash/MPP 方案时列编号可能不同；结果与 Go 在 `tidb_isolation_read_engines = 'tikv,tidb'` 下相同。

@@ -9,10 +9,9 @@
 //!   [`attach2_task`] over `p.kind()` (`M-IFACE`). The plan is passed as an owned
 //!   [`PhysicalPlanRef`]: `exhaustPhysicalPlans` builds a fresh candidate for every call, so
 //!   `make_mut_plan` writes it in place (Go writes `p` in place).
-//! - `Attach2Task` returns a `Result`: the index readers, the index merge reader and the
-//!   MPP exchange are boundary stubs on the branch Go takes (`blocked`, error 1235), and the
-//!   push-down checks read the push-down context, which is a boundary until the planning
-//!   context has a store client (D09.13).
+//! - `Attach2Task` returns a `Result`: unported boundaries (e.g. MPP exchange) return
+//!   `blocked` (error 1235), and the push-down checks read the push-down context, which
+//!   returns `blocked-by:X` when a test planning context has no store client wired.
 //! - The context is the planning context argument (`M-CTX`).
 
 use std::collections::HashMap;
