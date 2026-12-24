@@ -118,6 +118,29 @@ impl OuterJoinProbe {
             spilled_partitions,
         )?;
         self.prepare_is_not_matched_rows();
+        // When the probe side is the outer side (e.g. LeftOuterJoin with right build) and all
+        // partitions spilled in Round 0, any NULL-key or probe-filtered rows were NOT spilled and
+        // must still run through `probe_for_inner_side_build` to emit `(probe_row, NULLs)`.
+        if !self.is_outer_side_build && self.base.spilled_idx.len() < self.base.chunk_rows {
+            self.base.current_probe_row = 0;
+        }
+        Ok(())
+    }
+
+    /// Loads a restored probe chunk and initializes outer-join unmatched-row tracking
+    /// (Go `outerJoinProbe.SetRestoredChunkForProbe`).
+    // go: outerJoinProbe.SetRestoredChunkForProbe L1
+    pub fn set_restored_chunk_for_probe(
+        &mut self,
+        chk: &Chunk,
+        ctx: &HashJoinCtxV2Core,
+        ht: &HashTableV2,
+        tag_helper: &TagPtrHelper,
+        spilled_partitions: &[bool],
+    ) -> Result<(), Error> {
+        self.base
+            .set_restored_chunk_for_probe(chk, ctx, ht, tag_helper, spilled_partitions)?;
+        self.prepare_is_not_matched_rows();
         Ok(())
     }
 

@@ -5895,21 +5895,10 @@ pub fn get_physical_table_id(t: &dyn tidb_infoschema::table::Table) -> i64 {
 }
 
 impl ExecutorBuilder {
-    /// buildHashJoin builds hash join v1 (`join.HashJoinV1Exec`, D12.6, spec
-    /// `specs/D12.6-hash-join/spec.md` §3) from a `PhysicalHashJoin`.
-    ///
-    /// With `tidb_hash_join_version=optimized` (`UseHashJoinV2`) Go builds hash join v2 when
-    /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()` (an inner, left or right
-    /// outer join with at least one equal key, no null-aware key and no `<=>`); every other
-    /// hash join runs on v1, as here. During Slices S3–S4 (`v2-spec.md` §9.1), a temporary
-    /// spill gate routes to `build_hash_join_v2` only when Go v2 itself cannot spill
-    /// (`!EnableTmpStorageOnOOM || partition_number <= 1`), falling back to v1 otherwise until
-    /// S5 lands full v2 spill/restore. The session values the executor reads are taken here (N2);
-    /// Go's `ChunkAllocPool = e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
-    /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
-    /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
-    /// planner never sets an empty non-nil slice), as for the merge join.
-    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    /// Builds a hash join executor, routing eligible plans to `HashJoinV2Exec` when
+    /// `tidb_hash_join_version = optimized` (`use_hash_join_v2`) and falling back to
+    /// `HashJoinV1Exec` otherwise (Go `executorBuilder.buildHashJoin`).
+    // go: executorBuilder.buildHashJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
     pub async fn build_hash_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -5920,14 +5909,7 @@ impl ExecutorBuilder {
             && crate::join::hash_join_v2_core::is_hash_join_v2_supported()
             && v.can_use_hash_join_v2()
         {
-            let part_num =
-                crate::join::hash_join_v2_core::gen_hash_join_partition_number(v.concurrency);
-            let spill_enabled = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
-                .load(std::sync::atomic::Ordering::SeqCst);
-            // glue: blocked-by:D12.6 (temporary S3/S4 spill gate per v2-spec §9.1: route to v2 only when Go v2 cannot spill, i.e. !EnableTmpStorageOnOOM || partition_number <= 1; removed in S5)
-            if !spill_enabled || part_num <= 1 {
-                return Box::pin(self.build_hash_join_v2(sctx, v, spill_enabled)).await;
-            }
+            return Box::pin(self.build_hash_join_v2(sctx, v)).await;
         }
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
         if self.err.is_some() {
@@ -6635,7 +6617,6 @@ impl ExecutorBuilder {
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &PhysicalHashJoin,
-        enable_tmp_storage_on_oom: bool,
     ) -> Option<Box<dyn Executor>> {
         use tidb_planner::PhysicalPlan as _;
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
@@ -6648,14 +6629,8 @@ impl ExecutorBuilder {
             return None;
         }
         let right_exec = right_exec?;
-        self.build_hash_join_v2_from_child_execs(
-            sctx,
-            v,
-            left_exec,
-            right_exec,
-            enable_tmp_storage_on_oom,
-        )
-        .map(|e| Box::new(e) as Box<dyn Executor>)
+        self.build_hash_join_v2_from_child_execs(sctx, v, left_exec, right_exec)
+            .map(|e| Box::new(e) as Box<dyn Executor>)
     }
 
     /// The part of `buildHashJoinV2` after children are built (callable directly in unit tests).
@@ -6666,7 +6641,6 @@ impl ExecutorBuilder {
         v: &PhysicalHashJoin,
         left_exec: Box<dyn Executor>,
         right_exec: Box<dyn Executor>,
-        enable_tmp_storage_on_oom: bool,
     ) -> Option<crate::join::hash_join_v2::HashJoinV2Exec> {
         use tidb_planner::PhysicalPlan as _;
         let right_as_build_side = !((v.inner_child_idx == 1 && v.use_outer_to_build)
@@ -6813,7 +6787,6 @@ impl ExecutorBuilder {
         let cfg = crate::join::hash_join_v2::HashJoinV2Config {
             eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
             enable_vectorized_expression: vars.enable_vectorized_expression,
-            enable_tmp_storage_on_oom,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
             join_type: v.join_type,
