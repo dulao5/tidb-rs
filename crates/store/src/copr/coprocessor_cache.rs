@@ -83,6 +83,10 @@ struct Slot {
 
 /// Immutable per-shard read snapshot published lazily under `CacheShard::lock.read()` and
 /// cleared in O(1) under `CacheShard::lock.write()` on every mutation (`rs-native-opt`, #658).
+///
+/// Snapshot publication allocates and populates `index` in `O(shard_len)` while holding
+/// `CacheShard::lock.read()`, so a concurrent writer to the same shard waits for an in-progress
+/// rebuild (the write-side latency trade-off for mutual exclusion between publish and clear).
 struct ShardReadSnap {
     index: HashMap<Bytes, Arc<Slot>>,
 }
@@ -134,6 +138,10 @@ const SAMPLE_DRAWS: usize = 8;
 
 /// The bytes an entry holds besides its key, data and paging keys: the value, the `Arc`
 /// headers (`CoprCacheValue` + `Slot`), the slot and the index entry (A3 spec §3.4).
+///
+/// Note: the transient per-shard [`ShardReadSnap`] `HashMap` (~40–50 B per entry when
+/// published) is not counted in `tot_cost`; it is small relative to cached coprocessor
+/// payloads and is dropped on the next mutation to the shard.
 const ENTRY_FIXED_BYTES: usize = std::mem::size_of::<CoprCacheValue>()
     + 4 * std::mem::size_of::<usize>()
     + std::mem::size_of::<Slot>()
@@ -331,11 +339,7 @@ impl CoprCache {
     #[inline]
     fn invalidate_shard_snap_locked(shard: &CacheShard) -> Option<Arc<ShardReadSnap>> {
         shard.reads_since_write.store(0, Ordering::Relaxed);
-        if shard.read_snap.load().is_some() {
-            shard.read_snap.swap(None)
-        } else {
-            None
-        }
+        shard.read_snap.swap(None)
     }
 
     /// Get gets a cache item according to cache key.
@@ -1066,6 +1070,136 @@ mod tests {
         cache.close();
         assert!(cache.shards.iter().all(|s| s.read_snap.load().is_none()));
         assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn evict_invalidates_victim_shard_read_snap() {
+        // Capacity fits roughly ~2 entries of 1 KiB payload each (~2.6 KiB total).
+        let cache = new_copr_cache(Some(&cfg(0.0025, 1.0, 5, 0)))
+            .unwrap()
+            .unwrap();
+        let victim_key = Bytes::from_static(b"victim-shard-key");
+        let victim_shard_idx = cache.shard_idx(&victim_key);
+        let victim_shard = &cache.shards[victim_shard_idx];
+
+        assert!(cache.set(victim_key.clone(), value(&[0x11; 1024])));
+        // Warm victim_shard's snapshot past SNAP_BUILD_MIN_READS.
+        for _ in 0..SNAP_BUILD_MIN_READS {
+            assert!(cache.get(&victim_key).is_some());
+        }
+        assert!(
+            victim_shard.read_snap.load().is_some(),
+            "victim shard read_snap must be published before eviction"
+        );
+
+        // Sleep past LAST_USED_GRANULARITY_NANOS so subsequent inserts on OTHER shards have a
+        // strictly newer `last_used` and sampled eviction deterministically picks `victim_key`.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+
+        let mut evicted_via_other_shards = false;
+        for i in 0..256u32 {
+            let k = Bytes::from(format!("other-shard-key-{i}"));
+            if cache.shard_idx(&k) == victim_shard_idx {
+                continue;
+            }
+            assert!(cache.set(k, value(&[0x22; 1024])));
+            if !victim_shard
+                .lock
+                .read()
+                .index
+                .contains_key(victim_key.as_ref())
+            {
+                evicted_via_other_shards = true;
+                break;
+            }
+        }
+        assert!(
+            evicted_via_other_shards,
+            "victim key must be evicted by sets on other shards"
+        );
+        assert!(
+            cache.get(&victim_key).is_none(),
+            "evicted key must miss after eviction (must not be served from stale read_snap)"
+        );
+        assert!(
+            victim_shard.read_snap.load().is_none(),
+            "evict must invalidate the victim shard's read_snap"
+        );
+        assert!(
+            cache.total_cost() <= cache.capacity,
+            "total_cost ({}) must remain <= capacity ({})",
+            cache.total_cost(),
+            cache.capacity
+        );
+    }
+
+    #[test]
+    fn concurrent_reads_are_monotonic_across_updates_and_evictions() {
+        // Small capacity (~12 KiB) so filler writes continuously force evictions while the
+        // hot keys receive strictly increasing versions and concurrent readers warm/use snapshots.
+        let cache = Arc::new(
+            new_copr_cache(Some(&cfg(0.012, 1.0, 5, 0)))
+                .unwrap()
+                .unwrap(),
+        );
+        let hot_keys: Arc<Vec<Bytes>> = Arc::new(
+            (0..4usize)
+                .map(|i| Bytes::from(format!("mono-hot-{i}")))
+                .collect(),
+        );
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let hot_keys = Arc::clone(&hot_keys);
+                let start = Arc::clone(&start);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut max_seen = vec![0u64; hot_keys.len()];
+                    let mut hits = 0u64;
+                    start.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        for (idx, key) in hot_keys.iter().enumerate() {
+                            if let Some(v) = cache.get(key) {
+                                let ver = v.time_stamp;
+                                assert!(
+                                    ver >= max_seen[idx],
+                                    "reader observed non-monotonic version for key {idx}: {} < {}",
+                                    ver,
+                                    max_seen[idx]
+                                );
+                                max_seen[idx] = ver;
+                                hits += 1;
+                            }
+                        }
+                    }
+                    hits
+                })
+            })
+            .collect();
+
+        start.wait();
+        for step in 1..=600u64 {
+            let key_idx = (step as usize) % hot_keys.len();
+            let mut v = value(&[0x55; 512]);
+            v.time_stamp = step;
+            assert!(cache.set(hot_keys[key_idx].clone(), v));
+            // Periodically insert distinct filler keys to trigger sampled evictions across shards.
+            if step % 3 == 0 {
+                let filler = Bytes::from(format!("mono-filler-{step}"));
+                assert!(cache.set(filler, value(&[0xAA; 1024])));
+            }
+            // Give readers brief bursts to cross SNAP_BUILD_MIN_READS and publish snapshots.
+            if step % 16 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total_hits: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_hits > 0, "readers must observe cache hits");
+        assert!(cache.total_cost() <= cache.capacity);
     }
 
     #[test]
