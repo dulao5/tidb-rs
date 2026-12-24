@@ -632,6 +632,13 @@ impl Time {
     pub fn parse_old_slow_log_time(s: &str) -> Result<Time, String> {
         parse_layout(OLD_SLOW_LOG_TIME_FORMAT, &OLD_SLOW_LOG_CHUNKS, s.as_bytes())
     }
+
+    /// `time.Parse("20060102-15:04:05 -0700", s)` for TiKV GC safe-point timestamps
+    /// (`client-go/util.gcTimeFormatOld`, accepting optional fractional seconds like Go's `05`).
+    // glue: time.Parse wrapper for client-go gcTimeFormatOld via parse_layout
+    pub fn parse_gc_time(s: &str) -> Result<Time, String> {
+        parse_layout(GC_TIME_FORMAT_OLD, &GC_TIME_CHUNKS, s.as_bytes())
+    }
 }
 
 /// `parseRFC3339`: the fast path of RFC 3339 parsing. The zone of a non-`Z` time is a fixed
@@ -735,6 +742,9 @@ const RFC3339: &str = "2006-01-02T15:04:05Z07:00";
 /// The legacy TiDB slow-log layout `logutil.OldSlowLogTimeFormat`.
 const OLD_SLOW_LOG_TIME_FORMAT: &str = "2006-01-02-15:04:05.999999999 -0700";
 
+/// The TiKV GC worker layout `client-go/util.gcTimeFormatOld`.
+const GC_TIME_FORMAT_OLD: &str = "20060102-15:04:05 -0700";
+
 /// The layout elements handled by [`parse_layout`] (`nextStdChunk`).
 #[derive(Clone, Copy)]
 enum LayoutStd {
@@ -763,6 +773,17 @@ const OLD_SLOW_LOG_CHUNKS: [(&str, LayoutStd, &str); 8] = [
     ("", LayoutStd::LongYear, "2006"),
     ("-", LayoutStd::ZeroMonth, "01"),
     ("-", LayoutStd::ZeroDay, "02"),
+    ("-", LayoutStd::Hour, "15"),
+    (":", LayoutStd::ZeroMinute, "04"),
+    (":", LayoutStd::ZeroSecond, "05"),
+    ("", LayoutStd::FracSecond9, ".999999999"),
+    (" ", LayoutStd::NumTz, "-0700"),
+];
+
+const GC_TIME_CHUNKS: [(&str, LayoutStd, &str); 8] = [
+    ("", LayoutStd::LongYear, "2006"),
+    ("", LayoutStd::ZeroMonth, "01"),
+    ("", LayoutStd::ZeroDay, "02"),
     ("-", LayoutStd::Hour, "15"),
     (":", LayoutStd::ZeroMinute, "04"),
     (":", LayoutStd::ZeroSecond, "05"),

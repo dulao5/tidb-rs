@@ -25,9 +25,9 @@ tracker 豁免理由写 "D05.4 part 2"。
   - [x] SR3 自动提交的 `SELECT ... AS OF`、预处理语句的 `SnapshotTSEvaluator`、`validateStatementReadOnlyInStaleness`（桩 −3，解锁 6 条），分两个 PR：
     - [x] SR3a 处理器接线：预处理器的 `handleTableName` / `resolveExecuteStmt` / `updateStateFromStaleReadProcessor`、compile 换 provider、`PlanCacheStmt.SnapshotTSEvaluator`、三个 `Preprocess` 调用方的预取（compile、`PREPARE`、计划缓存第 4 步）、`validateStatementReadOnlyInStaleness`（桩 −3；spec §2.7 第 6 条、§4 SR3）
     - [x] SR3b 路由：`AS OF` 不再被预检查拒绝、不回退 PoC；stale 的 `Get` / `BatchGet` / coprocessor 请求不报 learner 的 1235；minstartts 核对（Go 不登记自动提交的 `AS OF`，不需要代码）；6 条语句的端到端解锁（spec §4 SR3b、§5.4 第 7 条）
-  - [ ] SR4 stale 事务：`START TRANSACTION READ ONLY AS OF`、`SET TRANSACTION READ ONLY AS OF` / `tx_read_ts`（桩 −2）
-  - [ ] SR5 `tidb_read_staleness` 与外部 ts 读（解锁 9 条）
-  - [ ] SR6 `tidb_snapshot` 历史读（`SnapshotInfoschema`、`gcutil.ValidateSnapshot`）
+  - [x] SR4 stale 事务：`START TRANSACTION READ ONLY AS OF`、`SET TRANSACTION READ ONLY AS OF` / `tx_read_ts`（桩 −2）
+  - [x] SR5 `tidb_read_staleness` 与外部 ts 读（解锁 9 条）
+  - [x] SR6 `tidb_snapshot` 历史读（`SnapshotInfoschema`、`gcutil.ValidateSnapshot`）
 - `tidb_rc_read_check_ts` 的读检查（client-rust 支持 `RcCheckTs` 之后，N11 D11 (a)）
-- `failpoint.go`、`staleread/failpoint.go`（测试钩子）、`isolation/metrics`（D14.1 指标）
-- `pkg/session/txninfo`（事务摘要与 `TxnInfo.ToDatum`：`information_schema.trx_summary` / `TIDB_TRX`，D06.6 / D14.x 的读取者）
+- `failpoint.go`、`staleread/failpoint.go`（测试钩子，已归 `X`）、`isolation/metrics`（已移交 `D14.1` 指标）
+- `pkg/session/txninfo`（事务摘要与 `TxnInfo.ToDatum` 已移植于 `crates/sessionctx/src/txninfo.rs` 支撑 `information_schema.trx_summary` / `TIDB_TRX`，指标函数已移交 `D14.1`）
