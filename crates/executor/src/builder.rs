@@ -6956,6 +6956,9 @@ pub enum IndexJoinInner {
         start_ts: u64,
         in_dml: bool,
         enable_vectorized_expression: bool,
+        /// Cached-table snapshot resolved once pre-open in `prepare_index_join_inner`
+        /// (`rs-native-opt`, #658) instead of re-resolving on every inner lookup task.
+        resolved_cache: Option<Arc<tidb_infoschema::table::ImmutableKvCache>>,
         child: Box<IndexJoinInner>,
     },
 }
@@ -7050,6 +7053,7 @@ impl IndexJoinInner {
                 start_ts,
                 in_dml,
                 enable_vectorized_expression,
+                resolved_cache,
                 child,
             } => IndexJoinInner::UnionScan {
                 plan: Arc::clone(plan),
@@ -7062,6 +7066,7 @@ impl IndexJoinInner {
                 start_ts: *start_ts,
                 in_dml: *in_dml,
                 enable_vectorized_expression: *enable_vectorized_expression,
+                resolved_cache: resolved_cache.clone(),
                 child: Box::new(child.copy_for_task()),
             },
         }
@@ -7206,9 +7211,16 @@ pub async fn prepare_index_join_inner(
         b.encounter_union_scan = true;
         let child_res = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await;
         b.encounter_union_scan = ori_encounter;
-        let child = child_res?;
+        let mut child = child_res?;
         let start_ts = b.get_snapshot_ts(sctx).await?;
         let vars = sctx.get_session_vars();
+        let stmt_ctx = vars.stmt_ctx_arc();
+        let in_dml = b.in_update_stmt || b.in_delete_stmt || b.in_insert_stmt;
+        // rs-native-opt (#658): resolve the cached-table snapshot and mark the leaf template
+        // dummy once pre-open so every per-task `copy_for_task()` reuses it without repeating
+        // `TableCacheLease.load(SeqCst)` + `try_read_from_cache` per inner lookup task.
+        let resolved_cache =
+            resolve_cached_table_for_index_join_inner(&mut child, &stmt_ctx, start_ts, in_dml);
         return Ok(IndexJoinInner::UnionScan {
             plan: Arc::clone(plan),
             base: new_base_executor_v2(
@@ -7219,13 +7231,14 @@ pub async fn prepare_index_join_inner(
                 Vec::new(),
             ),
             expr_ctx: sctx.get_expr_ctx(),
-            stmt_ctx: vars.stmt_ctx_arc(),
+            stmt_ctx,
             loc: vars.location(),
             sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
             connection_id: vars.connection_id,
             start_ts,
-            in_dml: b.in_update_stmt || b.in_delete_stmt || b.in_insert_stmt,
+            in_dml,
             enable_vectorized_expression: vars.enable_vectorized_expression,
+            resolved_cache,
             child: Box::new(child),
         });
     }
@@ -7886,6 +7899,7 @@ impl DataReaderBuilder {
                     start_ts,
                     in_dml,
                     enable_vectorized_expression,
+                    resolved_cache,
                     child,
                 } => {
                     let v = plan
@@ -7904,6 +7918,7 @@ impl DataReaderBuilder {
                         start_ts,
                         in_dml,
                         enable_vectorized_expression,
+                        resolved_cache,
                         *child,
                         lookup_contents,
                         index_ranges,
@@ -7936,7 +7951,8 @@ impl DataReaderBuilder {
         start_ts: u64,
         in_dml: bool,
         enable_vectorized_expression: bool,
-        mut child: IndexJoinInner,
+        resolved_cache: Option<Arc<tidb_infoschema::table::ImmutableKvCache>>,
+        child: IndexJoinInner,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
         key_off2_idx_off: &[isize],
@@ -7946,8 +7962,6 @@ impl DataReaderBuilder {
         mem_tracker: Option<&Arc<Tracker>>,
         interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Box<dyn Executor>, Error> {
-        let resolved_cache =
-            resolve_cached_table_for_index_join_inner(&mut child, &stmt_ctx, start_ts, in_dml);
         let reader = self
             .build_executor_for_index_join_internal(
                 ctx,

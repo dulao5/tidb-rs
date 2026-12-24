@@ -209,9 +209,10 @@ impl ImmutableKvCache {
         &self.key_bytes[k_start..k_end]
     }
 
-    // glue: slice value bytes at index
+    /// Returns the raw value slice at `idx`. Panics if `idx >= self.len()`.
+    // glue: slice value bytes at index (rs-native-opt, #658)
     #[inline]
-    fn val_at(&self, idx: usize) -> &[u8] {
+    pub fn val_at(&self, idx: usize) -> &[u8] {
         let v_start = if idx == 0 {
             0
         } else {
@@ -390,15 +391,23 @@ impl ImmutableKvCache {
         self.lookup_sorted_exact_by(sorted_keys.len(), &|i| sorted_keys[i], lo, hi, out);
     }
 
-    /// Point lookup for `key` in O(log N) with zero heap allocations.
-    // glue: zero-copy point lookup
-    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+    /// Point lookup for `key` returning its entry index in O(log N) with zero heap allocations.
+    // glue: zero-copy point lookup returning entry index (rs-native-opt, #658)
+    #[inline]
+    pub fn find_index(&self, key: &[u8]) -> Option<usize> {
         let idx = self.partition_point(key);
         if idx < self.ends.len() && self.key_at(idx) == key {
-            Some(self.val_at(idx))
+            Some(idx)
         } else {
             None
         }
+    }
+
+    /// Point lookup for `key` in O(log N) with zero heap allocations.
+    // glue: zero-copy point lookup
+    #[inline]
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.find_index(key).map(|idx| self.val_at(idx))
     }
 
     /// Iterates over all `(key, value)` pairs in ascending key order.
@@ -881,7 +890,11 @@ impl CachedTable for CachedTableImpl {
         ts: u64,
         lease_duration: Duration,
     ) -> (Option<Arc<ImmutableKvCache>>, bool) {
-        let Some(entry) = self.inner.cache_data.load_full() else {
+        // rs-native-opt (#658): borrow `CacheEntry` via `ArcSwap::load()` guard instead of
+        // `load_full()` to avoid atomic refcount inc/dec on the shared `CacheEntry` cache line
+        // on every read hit.
+        let guard = self.inner.cache_data.load();
+        let Some(entry) = guard.as_deref() else {
             return (None, false);
         };
         let lease = entry.lease.load(Ordering::Acquire);
