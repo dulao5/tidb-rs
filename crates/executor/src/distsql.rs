@@ -57,6 +57,7 @@ use tidb_store::distsql::{
     new_sorted_select_results,
 };
 use tidb_tablecodec::tablecodec::truncate_index_values;
+use tidb_types::CowVec;
 use tidb_types::collate::new_collation_enabled;
 use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
@@ -211,7 +212,7 @@ pub struct IndexReaderExecutor {
     /// columns are only required by union scan.
     pub columns: tidb_model::ColInfos,
     /// output_columns are only required by union scan.
-    pub output_columns: Vec<Arc<Column>>,
+    pub output_columns: CowVec<Arc<Column>>,
     /// partition_id_map is only required by union scan with global index.
     pub partition_id_map: HashSet<i64>,
 
@@ -224,8 +225,8 @@ pub struct IndexReaderExecutor {
 
     pub cor_col_in_filter: bool,
     pub cor_col_in_access: bool,
-    pub idx_cols: Vec<Arc<Column>>,
-    pub col_lens: Vec<isize>,
+    pub idx_cols: CowVec<Arc<Column>>,
+    pub col_lens: CowVec<isize>,
     pub plans: Vec<Plan>,
 
     pub mem_tracker: Option<Arc<Tracker>>,
@@ -1379,8 +1380,8 @@ pub struct IndexLookUpExecutor {
     pub idx_plans: Vec<Plan>,
     pub idx_plan_un_nature_orders: HashMap<isize, isize>,
     pub tbl_plans: Vec<Plan>,
-    pub idx_cols: Vec<Arc<Column>>,
-    pub col_lens: Vec<isize>,
+    pub idx_cols: CowVec<Arc<Column>>,
+    pub col_lens: CowVec<isize>,
     pub pushed_limit: Option<PushedDownLimit>,
 
     pub stats: Option<Arc<IndexLookUpRunTimeStats>>,
@@ -3562,7 +3563,7 @@ mod tests {
         let mut reader = PhysicalIndexReader {
             index_plan: Some(Arc::clone(&scan_ref)),
             index_plans: vec![scan_ref],
-            output_columns,
+            output_columns: output_columns.into(),
             ..Default::default()
         };
         reader.set_id(11);
@@ -4040,7 +4041,8 @@ mod tests {
                     ..Default::default()
                 }))
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
             plan.index_plans = vec![scan_ref];
@@ -4405,7 +4407,7 @@ mod tests {
             table_plan: Some(Arc::clone(table_plans.last().unwrap())),
             index_plans,
             index_plans_un_nature_orders: un_nature,
-            table_plans,
+            table_plans: table_plans.into(),
             extra_handle_col: Some(Arc::clone(&tbl_col_id)),
             keep_order,
             index_look_up_push_down: push_down,
@@ -5012,7 +5014,8 @@ mod tests {
                     ..Default::default()
                 }))
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.index_plan = Some(Arc::clone(&scan_ref));
             plan.index_plans = vec![scan_ref];

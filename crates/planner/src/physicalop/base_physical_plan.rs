@@ -25,7 +25,7 @@
 //! - The context argument of `Clone` / `CloneWithSelf` / `CloneForPlanCacheWithSelf`
 //!   (`newCtx`) is dropped (`M-CTX`, the node keeps none).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tidb_base::kv::StoreType;
 use tidb_base::{Error, errors};
@@ -33,6 +33,7 @@ use tidb_execdetails::execdetails::RuntimeStatsColl;
 use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
 use tidb_expression::{CorrelatedColumn, Schema};
 use tidb_sessionctx::planctx::BuildPBContext;
+use tidb_types::CowVec;
 
 use parking_lot::Mutex;
 
@@ -82,7 +83,7 @@ pub struct BasePhysicalPlan {
     /// The embedded `baseimpl.Plan`.
     pub plan: Plan,
 
-    children_req_props: Vec<Option<Arc<PhysicalProperty>>>,
+    children_req_props: CowVec<Option<Arc<PhysicalProperty>>>,
     /// children.
     pub children: Vec<PhysicalPlanRef>,
 
@@ -90,6 +91,28 @@ pub struct BasePhysicalPlan {
     /// through `&self` (see the module doc), never on a sealed node.
     // interior: (c) the cost memo (A3 spec §3.6: not written once the node is sealed)
     pub cost: Mutex<PlanCostCache>,
+
+    /// Frozen snapshot of `cost` populated by [`Self::seal`] before the node is published into
+    /// the instance plan cache. Cloning or reading the cost of a sealed cached plan reads this
+    /// lock-free (`OnceLock::get`) instead of contending on `self.cost` across cores
+    /// (`rs-native-opt`).
+    // interior: (a) written once in seal() before publication, read lock-free afterwards
+    sealed_cost: OnceLock<PlanCostCache>,
+
+    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated once when the finalized
+    /// physical plan is sealed after optimization (`seal_exec_meta_tree` / `seal_plan`). Cloned
+    /// in O(1) across `plan_cache_rebuild` path copies (which never mutate any operator's schema)
+    /// so `ExecutorBuilder` (`new_executor_meta`) clones 1 `Arc` instead of N `Arc<FieldType>`s
+    /// (`rs-native-opt`).
+    // interior: (a) written once after planning completes, immutable afterwards
+    sealed_ret_field_types: OnceLock<Arc<[Arc<tidb_parser::types::FieldType>]>>,
+
+    /// Frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] populated once on
+    /// `PointGetPlan` / `BatchPointGetPlan` when finalized so `PointGetExecutor::init` and
+    /// `BatchPointGetExec::new` share column/handle metadata without per-column `Arc<FieldType>`
+    /// cloning (`rs-native-opt`).
+    // interior: (a) written once after planning completes, immutable afterwards
+    sealed_row_decoder_meta: OnceLock<Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>>,
 
     /// Set when the plan goes into the instance plan cache (A3 spec §3.6): from then on the
     /// node is shared by sessions, and a cost computed on it is returned without being
@@ -126,13 +149,28 @@ pub struct ProbeParent {
 
 impl Clone for BasePhysicalPlan {
     /// Go's struct copy: the cost memo is copied with the other fields.
-    // glue: Clone of a struct with a lock (Go copies the fields)
+    // glue: Clone of a struct with a lock (Go copies the fields; lock-free on sealed nodes)
     fn clone(&self) -> BasePhysicalPlan {
+        let cost = match self.sealed_cost.get() {
+            Some(c) => c.clone(),
+            None => self.cost.lock().clone(),
+        };
+        let sealed_ret_field_types = match self.sealed_ret_field_types.get() {
+            Some(fts) => OnceLock::from(Arc::clone(fts)),
+            None => OnceLock::new(),
+        };
+        let sealed_row_decoder_meta = match self.sealed_row_decoder_meta.get() {
+            Some(meta) => OnceLock::from(Arc::clone(meta)),
+            None => OnceLock::new(),
+        };
         BasePhysicalPlan {
             plan: self.plan.clone(),
             children_req_props: self.children_req_props.clone(),
             children: self.children.clone(),
-            cost: Mutex::new(self.cost.lock().clone()),
+            cost: Mutex::new(cost),
+            sealed_cost: OnceLock::new(),
+            sealed_ret_field_types,
+            sealed_row_decoder_meta,
             sealed: std::sync::atomic::AtomicBool::new(false),
             probe_parents: self.probe_parents.clone(),
             tiflash_fine_grained_shuffle_stream_count: self
@@ -152,10 +190,68 @@ impl std::fmt::Debug for dyn PhysicalPlan {
 
 impl BasePhysicalPlan {
     /// Seals the node (A3 spec §3.6): it is in the instance plan cache.
+    ///
+    /// Freezes the current cost memo into `sealed_cost` before publishing `sealed = true`
+    /// so concurrent cache hits read or clone the cost without locking `self.cost`
+    /// (`rs-native-opt`).
     // glue: A3 spec §3.6
     pub fn seal(&self) {
+        let _ = self.sealed_cost.get_or_init(|| self.cost.lock().clone());
         self.sealed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Freezes this node's output `RetFieldTypes` once after planning is complete
+    /// (`rs-native-opt`).
+    // glue: immutable post-planning RetFieldTypes snapshot (rs-native-opt)
+    pub fn seal_ret_field_types(&self, schema: &Schema) {
+        let _ = self.sealed_ret_field_types.get_or_init(|| {
+            schema
+                .columns
+                .iter()
+                .map(|c| Arc::clone(&c.ret_type))
+                .collect()
+        });
+    }
+
+    /// Returns the frozen output `RetFieldTypes` if this plan has been finalized (`rs-native-opt`).
+    // glue: lock-free post-planning RetFieldTypes accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_ret_field_types(&self) -> Option<&Arc<[Arc<tidb_parser::types::FieldType>]>> {
+        self.sealed_ret_field_types.get()
+    }
+
+    /// Freezes [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] once after planning is
+    /// complete (`rs-native-opt`).
+    // glue: immutable post-planning ChunkDecoderMeta snapshot (rs-native-opt)
+    pub fn seal_row_decoder_meta(
+        &self,
+        build: impl FnOnce() -> tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta,
+    ) {
+        let _ = self
+            .sealed_row_decoder_meta
+            .get_or_init(|| Arc::new(build()));
+    }
+
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.sealed_row_decoder_meta.get()
+    }
+
+    /// Reads the cost memo lock-free when sealed, or via `self.cost.lock()` otherwise.
+    // glue: lock-free sealed cost memo accessor (rs-native-opt)
+    #[inline]
+    pub fn with_cost<R>(&self, f: impl FnOnce(&PlanCostCache) -> R) -> R {
+        if let Some(c) = self.sealed_cost.get() {
+            f(c)
+        } else {
+            f(&self.cost.lock())
+        }
     }
 
     /// Whether the node is in the instance plan cache (A3 spec §3.6): its cost memo is not
@@ -211,12 +307,12 @@ impl BasePhysicalPlan {
         option: &PlanCostOption,
     ) -> Result<f64, Error> {
         let cost_flag = option.cost_flag;
-        {
-            let c = self.cost.lock();
-            if c.plan_cost_init && !has_cost_flag(cost_flag, CostFlagRecalculate) {
-                // just calculate the cost once and always reuse it
-                return Ok(c.plan_cost);
-            }
+        if let Some(cost) = self.with_cost(|c| {
+            (c.plan_cost_init && !has_cost_flag(cost_flag, CostFlagRecalculate))
+                .then_some(c.plan_cost)
+        }) {
+            // just calculate the cost once and always reuse it
+            return Ok(cost);
         }
         let mut plan_cost = 0.0; // the default implementation, the operator have no cost
         for child in &self.children {
@@ -241,11 +337,11 @@ impl BasePhysicalPlan {
         task_type: TaskType,
         option: &PlanCostOption,
     ) -> Result<CostVer2, Error> {
-        {
-            let c = self.cost.lock();
-            if c.plan_cost_init && !has_cost_flag(option.cost_flag, CostFlagRecalculate) {
-                return Ok(c.plan_cost_ver2.clone());
-            }
+        if let Some(cost) = self.with_cost(|c| {
+            (c.plan_cost_init && !has_cost_flag(option.cost_flag, CostFlagRecalculate))
+                .then(|| c.plan_cost_ver2.clone())
+        }) {
+            return Ok(cost);
         }
         let mut child_costs = Vec::with_capacity(self.children.len());
         for child in &self.children {
@@ -494,7 +590,7 @@ impl BasePhysicalPlan {
     /// SetChildrenReqProps set the BasePhysicalPlan's childrenReqProps.
     // go: BasePhysicalPlan.SetChildrenReqProps L1
     pub fn set_children_req_props(&mut self, req_props: Vec<Option<Arc<PhysicalProperty>>>) {
-        self.children_req_props = req_props;
+        self.children_req_props = CowVec::from(req_props);
     }
 
     /// SetXthChildReqProps set the BasePhysicalPlan's x-th child as required property.

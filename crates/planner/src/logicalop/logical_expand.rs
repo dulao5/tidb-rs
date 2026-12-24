@@ -124,7 +124,7 @@ impl LogicalExpand {
             .schema_opt()
             .expect("LogicalExpand schema is set by buildExpand")
             .columns
-            .clone();
+            .to_vec();
         // get all the grouping cols.
         let grouping_set_cols = self.rollup_grouping_sets.all_sets_col_ids();
         (
@@ -334,8 +334,8 @@ impl LogicalPlan for LogicalExpand {
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         // since LogicalExpand is a logical operator which will split the rows out, duplicated rows may exist in the output.
         let self_schema = self.schema_mut(&mut ctx.arena);
-        self_schema.keys = Vec::new();
-        self_schema.unique_keys = Vec::new();
+        self_schema.keys.clear();
+        self_schema.unique_keys.clear();
         Ok(())
     }
 
@@ -477,7 +477,7 @@ mod tests {
         let mut p = LogicalExpand::init(
             rollup_grouping_sets(&exprs),
             cols.to_vec(),
-            Vec::new(),
+            tidb_types::field_name::NameSlice::new(),
             exprs,
             &mut ctx,
             0,

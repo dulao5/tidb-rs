@@ -267,7 +267,7 @@ pub trait Executor: Send {
 
 /// Go's `retFieldTypes []*types.FieldType`, shared by an executor's meta and its chunk
 /// allocator.
-type RetFieldTypes = Arc<[Arc<FieldType>]>;
+pub type RetFieldTypes = Arc<[Arc<FieldType>]>;
 
 /// executorChunkAllocator is a helper to implement `Chunk` related methods in `Executor`
 /// interface.
@@ -401,17 +401,30 @@ pub(crate) fn new_executor_meta(
     id: isize,
     children: Vec<Box<dyn Executor>>,
 ) -> ExecutorMeta {
-    let mut e = ExecutorMeta {
+    new_executor_meta_with_ret_types(schema, None, id, children)
+}
+
+/// Like [`new_executor_meta`], but reuses a pre-built immutable [`RetFieldTypes`] slice
+/// (`Arc<[Arc<FieldType>]>`) from a finalized `PhysicalPlan` when provided, avoiding
+/// per-column `Arc<FieldType>` refcount traffic on wide tables (`rs-native-opt`).
+// glue: zero-clone RetFieldTypes path for ExecutorMeta (rs-native-opt)
+pub(crate) fn new_executor_meta_with_ret_types(
+    schema: Option<Schema>,
+    ret_field_types: Option<RetFieldTypes>,
+    id: isize,
+    children: Vec<Box<dyn Executor>>,
+) -> ExecutorMeta {
+    let ret_field_types = match (&schema, ret_field_types) {
+        (Some(s), Some(ret)) if ret.len() == s.columns.len() => ret,
+        (Some(s), _) => s.columns.iter().map(|c| Arc::clone(&c.ret_type)).collect(),
+        (None, _) => RetFieldTypes::default(),
+    };
+    ExecutorMeta {
         id,
         schema,
         children,
-        ret_field_types: RetFieldTypes::default(),
-    };
-    if let Some(schema) = &e.schema {
-        let cols = &schema.columns;
-        e.ret_field_types = cols.iter().map(|c| Arc::clone(&c.ret_type)).collect();
+        ret_field_types,
     }
-    e
 }
 
 impl ExecutorMeta {
@@ -632,7 +645,21 @@ pub fn new_base_executor_v2(
     id: isize,
     children: Vec<Box<dyn Executor>>,
 ) -> BaseExecutorV2 {
-    let executor_meta = new_executor_meta(schema, id, children);
+    new_base_executor_v2_with_ret_types(vars, killer, schema, None, id, children)
+}
+
+/// Like [`new_base_executor_v2`], reusing a frozen [`RetFieldTypes`] slice from a finalized
+/// `PhysicalPlan` when provided (`rs-native-opt`).
+// glue: zero-clone RetFieldTypes constructor for BaseExecutorV2 (rs-native-opt)
+pub fn new_base_executor_v2_with_ret_types(
+    vars: &SessionVars,
+    killer: &Arc<SqlKiller>,
+    schema: Option<Schema>,
+    ret_field_types: Option<RetFieldTypes>,
+    id: isize,
+    children: Vec<Box<dyn Executor>>,
+) -> BaseExecutorV2 {
+    let executor_meta = new_executor_meta_with_ret_types(schema, ret_field_types, id, children);
     let ret = Arc::clone(&executor_meta.ret_field_types);
     BaseExecutorV2 {
         meta: executor_meta,
@@ -711,7 +738,28 @@ impl BaseExecutorV2 {
         id: isize,
         children: Vec<Box<dyn Executor>>,
     ) -> BaseExecutorV2 {
-        let new_executor_meta = new_executor_meta(schema, id, children);
+        self.build_new_base_executor_v2_with_ret_types(
+            stmt_runtime_stats_coll,
+            schema,
+            None,
+            id,
+            children,
+        )
+    }
+
+    /// Like [`Self::build_new_base_executor_v2`], reusing a frozen [`RetFieldTypes`] slice when
+    /// provided (`rs-native-opt`).
+    // glue: zero-clone RetFieldTypes sub-executor builder (rs-native-opt)
+    pub fn build_new_base_executor_v2_with_ret_types(
+        &self,
+        stmt_runtime_stats_coll: Option<&Arc<RuntimeStatsColl>>,
+        schema: Option<Schema>,
+        ret_field_types: Option<RetFieldTypes>,
+        id: isize,
+        children: Vec<Box<dyn Executor>>,
+    ) -> BaseExecutorV2 {
+        let new_executor_meta =
+            new_executor_meta_with_ret_types(schema, ret_field_types, id, children);
 
         let mut new_executor_stats = self.stats.clone();
         if let Some(coll) = stmt_runtime_stats_coll
@@ -748,8 +796,29 @@ pub fn new_base_executor(
     id: isize,
     children: Vec<Box<dyn Executor>>,
 ) -> BaseExecutor {
+    new_base_executor_with_ret_types(vars, killer, schema, None, id, children)
+}
+
+/// Like [`new_base_executor`], reusing a frozen [`RetFieldTypes`] slice from a finalized
+/// `PhysicalPlan` when provided (`rs-native-opt`).
+// glue: zero-clone RetFieldTypes constructor for BaseExecutor (rs-native-opt)
+pub fn new_base_executor_with_ret_types(
+    vars: &SessionVars,
+    killer: &Arc<SqlKiller>,
+    schema: Option<Schema>,
+    ret_field_types: Option<RetFieldTypes>,
+    id: isize,
+    children: Vec<Box<dyn Executor>>,
+) -> BaseExecutor {
     BaseExecutor {
-        base: new_base_executor_v2(vars, killer, schema, id, children),
+        base: new_base_executor_v2_with_ret_types(
+            vars,
+            killer,
+            schema,
+            ret_field_types,
+            id,
+            children,
+        ),
     }
 }
 
@@ -866,7 +935,7 @@ mod tests {
     use tidb_sessionctx::variable::session::SessionVars;
     use tidb_types::field_type::new_field_type;
 
-    use super::new_base_executor_v2;
+    use super::{RetFieldTypes, new_base_executor_v2, new_base_executor_v2_with_ret_types};
 
     /// Go assigns `cols[i].RetType` to `retFieldTypes[i]` and gives the same slice to the
     /// chunk allocator: no `FieldType` is copied (N13 §8).
@@ -909,5 +978,34 @@ mod tests {
             &schema.columns[0].ret_type
         ));
         assert_eq!(b.alloc.new_chunk().num_cols(), 3);
+
+        // Passing a frozen RetFieldTypes shares the Arc directly without rebuilding the slice.
+        let sealed: RetFieldTypes = schema
+            .columns
+            .iter()
+            .map(|c| Arc::clone(&c.ret_type))
+            .collect();
+        let b_sealed = new_base_executor_v2_with_ret_types(
+            &vars,
+            &SqlKiller::new(),
+            Some(schema.clone()),
+            Some(Arc::clone(&sealed)),
+            3,
+            Vec::new(),
+        );
+        assert!(Arc::ptr_eq(&b_sealed.meta.ret_field_types, &sealed));
+        assert!(Arc::ptr_eq(&b_sealed.alloc.ret_field_types, &sealed));
+
+        // Length mismatch falls back safely to deriving from schema.
+        let short: RetFieldTypes = vec![Arc::clone(&schema.columns[0].ret_type)].into();
+        let b_mismatch = new_base_executor_v2_with_ret_types(
+            &vars,
+            &SqlKiller::new(),
+            Some(schema.clone()),
+            Some(short),
+            4,
+            Vec::new(),
+        );
+        assert_eq!(b_mismatch.meta.ret_field_types().len(), 3);
     }
 }

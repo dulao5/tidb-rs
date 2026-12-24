@@ -2131,6 +2131,13 @@ impl SessCtx {
         ctx
     }
 
+    /// Returns the readonly user variable set recorded by the preprocessor
+    /// (`pkg/planner/plannersession/context.go:65` `PlanCtxExtended.GetReadonlyUserVarMap`).
+    // go: pkg/planner/plannersession/context.go PlanCtxExtended.GetReadonlyUserVarMap L1
+    pub fn get_readonly_user_var_map(&self) -> std::collections::HashSet<String> {
+        self.readonly_user_vars.clone().unwrap_or_default()
+    }
+
     // go: session.isInternal L1
     pub fn is_internal(&self) -> bool {
         self.vars.in_restricted_sql
@@ -7254,11 +7261,8 @@ impl Session {
     /// PrepareStmt is used for executing prepare statement in binary protocol.
     ///
     /// The statement itself is prepared by `executor.NewPrepareExec` (D12.12), which builds
-    /// the plan-cache statement (`PlanCacheStmt`, D13.1). Its preprocessor and plan builder
-    /// are not complete yet: a statement on a table stops at the InfoSchema interface
-    /// (`blocked-by:D06.3`, VS1-17) and every SELECT at `PlanBuilder.Build`, which needs the
-    /// planning context of the optimizer driver (`blocked-by:D09.13`, VS1-24); the router
-    /// then restores the session (spec §6.2) and the
+    /// the plan-cache statement (`PlanCacheStmt`, D13.1). When a statement hits an unsupported
+    /// boundary (e.g. a write-only feature), the router restores the session (spec §6.2) and the
     /// PoC owns the statement.
     ///
     /// The prepare dedup cache (`tidb_enable_cache_prepare_stmt`) keeps `PlanCacheStmt`s for

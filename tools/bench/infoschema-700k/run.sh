@@ -12,7 +12,7 @@
 #   --scales LIST           Comma-separated table counts (default: 100000,300000,700000)
 #   --dbs N                 Number of databases (default: 100)
 #   --cache-mb N            Schema cache size in MiB (default: 512; 0 = unbounded/v1)
-#   --mode MODE             all|memory|load|scan3way|ddl|concurrent|cliff (default: all)
+#   --mode MODE             all|memory|load|scan3way|ddl|concurrent|cliff|evict-churn|ddl-mem-curve (default: all)
 #   --readers LIST          Comma-separated reader counts (default: 1,4,8)
 #   --duration-ms N         Concurrent regime duration in ms (default: 1500)
 #   --ddl-ops N             Number of ApplyDiff ops (default: 200)
