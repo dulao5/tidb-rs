@@ -3840,6 +3840,11 @@ impl Domain {
     /// controlled `StatsStorageReader`).
     // glue: test/setup setter for Domain.statsHandle
     pub fn set_stats_handle(&self, handle: Option<Arc<StatsHandle>>) {
+        if let Some(ref h) = handle {
+            let quota =
+                tidb_sessionctx::variable::tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst);
+            h.stats_cache().set_stats_cache_capacity(quota);
+        }
         *self.stats_handle.write() = handle;
     }
 
@@ -3866,6 +3871,8 @@ impl Domain {
             Ok(parse_analyze_skip_column_types(&val))
         });
         h.set_skip_column_types_provider(Some(skip_provider));
+        let quota = tidb_sessionctx::variable::tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst);
+        h.stats_cache().set_stats_cache_capacity(quota);
         h.start_worker();
         *self.stats_handle.write() = Some(h);
         Ok(())
