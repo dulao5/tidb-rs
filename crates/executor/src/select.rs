@@ -455,7 +455,7 @@ pub struct SelectionExec {
 
     pub(crate) batched: bool,
     pub(crate) has_sleep: bool,
-    pub(crate) filters: Vec<ExprRef>,
+    pub(crate) filters: tidb_types::CowVec<ExprRef>,
     pub(crate) selected: Vec<bool>,
     pub(crate) input_row: Option<usize>,
     pub(crate) child_result: Option<Chunk>,

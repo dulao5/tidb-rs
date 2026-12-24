@@ -1734,3 +1734,155 @@ fn concurrent_sealed_plan_rebuild_isolates_params_and_preserves_cached_plan() {
         assert_eq!(ts_in_vec.ranges[0].high_val[0].get_int64(), p + 100);
     });
 }
+
+/// Concurrency stress test for lock-free `ArcSwap` shards in `InstancePlanCacheImpl`
+/// (`#1571` PR-B): interleaves `get`, `with_cached_value`, `put` under a tight memory limit,
+/// LRU `evict`, and `delete_all`, verifying:
+/// 1. LRU `last_used` refresh via `with_cached_value` keeps hot entries and evicts cold ones, and
+///    no evicted entry is returned by `get` or `with_cached_value` once `evict` returns.
+/// 2. Memory usage never exceeds `hard_mem_limit` and never drifts from the exact sum of live
+///    entries (`mem_usage() == sum(values)` and `size() == values.len()`).
+#[test]
+fn concurrent_get_put_evict_memory_limit_no_evicted_read_no_drift() {
+    // Part 1: Deterministic LRU + post-eviction visibility check for both get and with_cached_value.
+    let pc = new_instance_plan_cache_with_shards(320, 500, 4);
+    for k in 1..=5 {
+        assert!(put(&pc, k, 100, 0));
+    }
+    assert_eq!(pc.mem_usage(), 500);
+    assert_eq!(pc.size(), 5);
+    // Sixth insert must be rejected by hard_mem_limit.
+    assert!(!put(&pc, 6, 100, 0));
+    assert_eq!(pc.mem_usage(), 500);
+
+    after_last_used_granularity();
+    // Refresh keys 1..=3 exclusively via zero-Arc-bump with_cached_value.
+    for k in 1..=3 {
+        let id = pc
+            .with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+            .expect("hot key must hit");
+        assert_eq!(i64::from(id), k);
+    }
+    let (_, num_evicted) = pc.evict();
+    assert_eq!(num_evicted, 2);
+    assert_eq!(pc.mem_usage(), 300);
+    assert_eq!(pc.size(), 3);
+    // Evicted keys must NEVER be returned by either get() or with_cached_value().
+    for k in 4..=5 {
+        assert!(pc.get(&key(k, 0), &[]).is_none());
+        assert!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+                .is_none()
+        );
+    }
+    for k in 1..=3 {
+        assert_eq!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id()),
+            Some(k as i32)
+        );
+    }
+
+    // Part 2: Concurrent stress across 8 threads (readers, writers, evictor, flusher).
+    const SOFT_LIMIT: i64 = 1_500;
+    const HARD_LIMIT: i64 = 2_500;
+    let pc = Arc::new(new_instance_plan_cache_with_shards(
+        SOFT_LIMIT, HARD_LIMIT, 4,
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    // 4 reader threads hammering get + with_cached_value on overlapping keys.
+    for tid in 0..4u64 {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Lcg(100 + tid);
+            while !stop.load(Ordering::Relaxed) {
+                let k = rng.next(64);
+                let kk = key(k, 0);
+                if let Some(id) = pc.with_cached_value(&kk, &[], |v| v.plan.id()) {
+                    assert_eq!(i64::from(id), k);
+                }
+                if let Some(v) = pc.get(&kk, &[]) {
+                    assert_eq!(i64::from(v.plan.id()), k);
+                }
+                let mem = pc.mem_usage();
+                assert!(
+                    (0..=HARD_LIMIT).contains(&mem),
+                    "mem_usage out of bounds: {mem}"
+                );
+            }
+        }));
+    }
+
+    // 2 writer threads inserting varied-size entries racing against hard_mem_limit & eviction.
+    for tid in 0..2u64 {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Lcg(200 + tid);
+            while !stop.load(Ordering::Relaxed) {
+                let k = rng.next(64);
+                let mem = 50 + (rng.next(4) * 50);
+                let _ = put(&pc, k, mem, 0);
+                let cur_mem = pc.mem_usage();
+                assert!(
+                    (0..=HARD_LIMIT).contains(&cur_mem),
+                    "mem_usage exceeded hard limit during put: {cur_mem} > {HARD_LIMIT}"
+                );
+            }
+        }));
+    }
+
+    // 1 evictor thread + 1 occasional flusher thread.
+    {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = pc.evict();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+    }
+    {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..5 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+                let _ = pc.delete_all();
+            }
+        }));
+    }
+
+    std::thread::sleep(Duration::from_millis(250));
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Exact zero-drift accounting check after quiescence.
+    let live = pc.values();
+    let expected_mem: i64 = live.iter().map(|v| v.memory_usage()).sum();
+    assert_eq!(pc.size(), live.len() as i64, "plan count drifted");
+    assert_eq!(pc.mem_usage(), expected_mem, "memory accounting drifted");
+    assert!(pc.mem_usage() <= HARD_LIMIT);
+
+    // Final delete_all must return both counters to exactly 0 and leave no readable keys.
+    let cleared = pc.delete_all();
+    assert_eq!(cleared, live.len());
+    assert_eq!(pc.size(), 0);
+    assert_eq!(pc.mem_usage(), 0);
+    assert!(pc.values().is_empty());
+    for k in 0..64 {
+        assert!(pc.get(&key(k, 0), &[]).is_none());
+        assert!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+                .is_none()
+        );
+    }
+}

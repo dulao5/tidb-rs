@@ -267,7 +267,7 @@ impl PhysicalPlan for PointGetPlan {
     /// sets it, and a read through `&self` cannot (a plan built otherwise must set it).
     // go: PointGetPlan.StatsInfo L2 (the lazy default is set by newPointGetPlan, the read is &self)
     fn stats_info(&self) -> Option<&Arc<StatsInfo>> {
-        self.base.plan.stats_info()
+        self.base.stats_info()
     }
     /// ExtractCorrelatedCols implements PhysicalPlan interface.
     // go: PointGetPlan.ExtractCorrelatedCols L1
@@ -779,7 +779,6 @@ impl PhysicalPlan for BatchPointGetPlan {
     // go: BatchPointGetPlan.StatsCount L1
     fn stats_count(&self) -> f64 {
         self.base
-            .plan
             .stats_info()
             .expect("runtime error: invalid memory address or nil pointer dereference")
             .row_count
@@ -787,7 +786,7 @@ impl PhysicalPlan for BatchPointGetPlan {
     /// StatsInfo will return the StatsInfo of property.StatsInfo for this plan.
     // go: BatchPointGetPlan.StatsInfo L1
     fn stats_info(&self) -> Option<&Arc<StatsInfo>> {
-        self.base.plan.stats_info()
+        self.base.stats_info()
     }
     /// ExtractCorrelatedCols implements PhysicalPlan interface.
     // go: BatchPointGetPlan.ExtractCorrelatedCols L1

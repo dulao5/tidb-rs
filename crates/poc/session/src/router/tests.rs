@@ -10711,3 +10711,421 @@ fn d0916_do_and_explain_for_route_to_new_stack() {
     assert_eq!(r.last_stmt().engine, Engine::New);
     assert_eq!(err.code, 1094);
 }
+
+/// Exhaustive D10.11 regression test: after removing the `allow_mem_table` allowlist,
+/// iterate over EVERY registered memory table across `INFORMATION_SCHEMA` (93),
+/// `PERFORMANCE_SCHEMA` (33), and `METRICS_SCHEMA` (all registered metric tables):
+/// 1. Every non-cluster table plans cleanly via `EXPLAIN SELECT *` on `Engine::New`.
+/// 2. `EXPLAIN SELECT * FROM information_schema.tidb_index_usage WHERE ...` exercises the newly
+///    wired `InfoSchemaTiDBIndexUsageExtractor` pushdown.
+/// 3. Executing `SELECT *` asserts every table's exact expected outcome:
+///    - Expected-success tables assert column count and column names match `TableInfo` metadata;
+///      Go fixed-empty tables (12 `INFORMATION_SCHEMA` + 17 `PERFORMANCE_SCHEMA`) assert 0 rows;
+///      populated tables assert non-empty rows.
+///    - Blocked / permanently-X tables assert exact error code (`1235`) and `blocked-by:` tag.
+///    - Go-only R11 profile tables and store-less PD/TiKV tables assert exact error code and text.
+#[test]
+fn d1011_all_memory_tables_plan_and_execute_without_panic() {
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Expected {
+        /// Must succeed with column count & names matching metadata, and >= 1 row.
+        OkNonEmpty,
+        /// Must succeed with column count & names matching metadata, and 0 rows.
+        OkEmpty,
+        /// Must fail with exact MySQL error code and message substring.
+        Err { code: u16, needle: &'static str },
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut p = poc();
+    p.values.current_db = Some("information_schema".into());
+    let mut r = real(NewStackMode::Strict, &p);
+
+    // 1. Verify InfoSchemaTiDBIndexUsageExtractor is wired in PlanBuilder.buildMemTable.
+    let (_, explain_rows) = decode_encoded_rows(
+        rt.block_on(r.query(
+            &mut p,
+            "EXPLAIN SELECT * FROM information_schema.tidb_index_usage WHERE table_schema = 'test' AND index_name = 'idx_a'",
+        ))
+        .expect("EXPLAIN on tidb_index_usage must succeed"),
+    );
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let explain_text: String = explain_rows
+        .iter()
+        .flat_map(|row| row.iter().filter_map(|c| c.as_deref()))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        explain_text.contains(r#"table_schema:["test"]"#)
+            && explain_text.contains(r#"index_name:["idx_a"]"#),
+        "EXPLAIN for tidb_index_usage must show pushed-down predicates, got: {explain_text}"
+    );
+
+    // 2. Collect every registered table via SQL `SHOW TABLES FROM <db>` across all 3 memory DBs.
+    let mut collect_tables = |db: &str| -> Vec<String> {
+        let sql = format!("SHOW TABLES FROM {db}");
+        let (_, rows) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, &sql))
+                .unwrap_or_else(|e| panic!("`{sql}` failed: {e:?}")),
+        );
+        let mut names: Vec<String> = rows
+            .into_iter()
+            .map(|row| row[0].as_deref().unwrap_or_default().to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let is_tables = collect_tables("information_schema");
+    let ps_tables = collect_tables("performance_schema");
+    let ms_tables = collect_tables("metrics_schema");
+    assert_eq!(
+        is_tables.len(),
+        93,
+        "INFORMATION_SCHEMA must have 93 tables"
+    );
+    assert_eq!(
+        ps_tables.len(),
+        33,
+        "PERFORMANCE_SCHEMA must have 33 tables"
+    );
+    assert!(
+        ms_tables.len() >= 200,
+        "METRICS_SCHEMA must have >= 200 tables, got {}",
+        ms_tables.len()
+    );
+
+    // Tables in INFORMATION_SCHEMA that always return >= 1 row on a fresh local session.
+    const IS_NON_EMPTY: &[&str] = &[
+        "character_sets",
+        "collation_character_set_applicability",
+        "collations",
+        "columns",
+        "engines",
+        "inspection_rules",
+        "key_column_usage",
+        "keywords",
+        "memory_usage",
+        "metrics_tables",
+        "partitions",
+        "schemata",
+        "session_variables",
+        "statements_summary",
+        "statements_summary_history",
+        "statistics",
+        "table_constraints",
+        "tables",
+        "tidb_indexes",
+        "tidb_servers_info",
+        "variables_info",
+    ];
+    // Tables in INFORMATION_SCHEMA that return a specific error on a store-less / mock-store session
+    // (or are explicitly blocked-by:X).
+    const IS_EXPECTED_ERRORS: &[(&str, u16, &str)] = &[
+        ("attributes", 1105, "pd http client is not initialized"),
+        ("cluster_config", 1105, "storage is not an etcd backend"),
+        ("cluster_hardware", 1105, "storage is not an etcd backend"),
+        ("cluster_info", 1105, "storage is not an etcd backend"),
+        ("cluster_load", 1105, "storage is not an etcd backend"),
+        ("cluster_log", 1105, "storage is not an etcd backend"),
+        ("cluster_systeminfo", 1105, "storage is not an etcd backend"),
+        ("data_lock_waits", 8026, "not implemented"),
+        ("ddl_jobs", 1105, "unwired test store"),
+        ("inspection_summary", 1105, "infoSyncer is not initialized"),
+        ("metrics_summary", 1105, "infoSyncer is not initialized"),
+        (
+            "metrics_summary_by_label",
+            1105,
+            "infoSyncer is not initialized",
+        ),
+        (
+            "resource_groups",
+            1105,
+            "resource group client is not initialized",
+        ),
+        (
+            "table_storage_stats",
+            1105,
+            "Please add where clause to filter the column TABLE_SCHEMA",
+        ),
+        ("tidb_hot_regions", 1105, "storage"),
+        ("tidb_hot_regions_history", 1105, "storage"),
+        ("tidb_index_usage", 1235, "blocked-by:X"),
+        (
+            "tiflash_indexes",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        (
+            "tiflash_segments",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        (
+            "tiflash_tables",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        ("tikv_region_peers", 1105, "storage"),
+        ("tikv_region_status", 1105, "storage"),
+        ("tikv_store_status", 1105, "storage"),
+    ];
+    // Explicit PERFORMANCE_SCHEMA profile tables that error on a store-less / profiler-less test.
+    const PS_EXPECTED_ERRORS: &[(&str, u16, &str)] = &[
+        ("tidb_profile_mutex", 1105, "cannot retrieve mutex profile"),
+        (
+            "tidb_profile_allocs",
+            1105,
+            "cannot retrieve allocs profile",
+        ),
+        ("tidb_profile_block", 1105, "cannot retrieve block profile"),
+        (
+            "tidb_profile_goroutines",
+            1105,
+            "cannot retrieve goroutine profile",
+        ),
+        (
+            "tidb_profile_cpu",
+            1105,
+            "CPU profiling is not enabled in this build",
+        ),
+        (
+            "tidb_profile_memory",
+            1105,
+            "heap profiling is not enabled in this build",
+        ),
+        (
+            "tikv_profile_cpu",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_cpu",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_memory",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_mutex",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_allocs",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_block",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_goroutines",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+    ];
+
+    let expected_for = |db: &str, tbl: &str| -> Expected {
+        if db == "metrics_schema" {
+            // Queried with LIMIT 0: exact column metadata + 0 rows.
+            return Expected::OkEmpty;
+        }
+        if db == "performance_schema" {
+            if tbl == "session_variables" {
+                return Expected::OkNonEmpty;
+            }
+            if let Some(&(_, code, needle)) = PS_EXPECTED_ERRORS.iter().find(|(t, _, _)| *t == tbl)
+            {
+                return Expected::Err { code, needle };
+            }
+            // All remaining 19 PERFORMANCE_SCHEMA tables (17 Go fixed-empty + 2 session_connect_attrs
+            // without SessionManager) must succeed with 0 rows and exact metadata columns.
+            return Expected::OkEmpty;
+        }
+        // information_schema
+        if tidb_infoschema::memtables::is_empty_information_schema_table(tbl) {
+            return Expected::OkEmpty;
+        }
+        if let Some(&(_, code, needle)) = IS_EXPECTED_ERRORS.iter().find(|(t, _, _)| *t == tbl) {
+            return Expected::Err { code, needle };
+        }
+        if IS_NON_EMPTY.contains(&tbl) {
+            return Expected::OkNonEmpty;
+        }
+        // Remaining INFORMATION_SCHEMA runtime tables (empty on a fresh store-less test session).
+        Expected::OkEmpty
+    };
+
+    let mut cluster_table_count = 0usize;
+    let mut mem_table_count = 0usize;
+    let mut seen_non_empty_is = BTreeSet::new();
+    let mut seen_err_is = BTreeSet::new();
+    let mut seen_err_ps = BTreeSet::new();
+    let mut fixed_empty_is_count = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+
+    for (db, tables) in [
+        ("information_schema", is_tables),
+        ("performance_schema", ps_tables),
+        ("metrics_schema", ms_tables),
+    ] {
+        for tbl in tables {
+            if tidb_infoschema::cluster::is_cluster_table_by_name(db, &tbl) {
+                cluster_table_count += 1;
+                let explain_sql = format!("EXPLAIN SELECT * FROM {db}.`{tbl}`");
+                match rt.block_on(r.query(&mut p, &explain_sql)) {
+                    Err(err) if err.code == 1235 && err.message.contains("blocked-by:X") => {}
+                    other => {
+                        mismatches.push(format!(
+                            "cluster `{explain_sql}` expected Err(code=1235, blocked-by:X), got {other:?}"
+                        ));
+                    }
+                }
+                continue;
+            }
+            mem_table_count += 1;
+
+            // Fetch expected column names from TableInfo metadata via SHOW COLUMNS.
+            let cols_sql = format!("SHOW COLUMNS FROM {db}.`{tbl}`");
+            let (_, col_rows) = decode_encoded_rows(
+                rt.block_on(r.query(&mut p, &cols_sql))
+                    .unwrap_or_else(|e| panic!("`{cols_sql}` failed: {e:?}")),
+            );
+            let expected_col_names: Vec<String> = col_rows
+                .into_iter()
+                .map(|row| row[0].as_deref().unwrap_or_default().to_owned())
+                .collect();
+            assert!(
+                !expected_col_names.is_empty(),
+                "`{db}.{tbl}` metadata must declare at least 1 column"
+            );
+
+            // (a) EXPLAIN SELECT * must always plan cleanly via buildMemTable on Engine::New.
+            let explain_sql = format!("EXPLAIN SELECT * FROM {db}.`{tbl}`");
+            rt.block_on(r.query(&mut p, &explain_sql))
+                .unwrap_or_else(|e| {
+                    panic!("`{explain_sql}` failed to plan: {e:?}");
+                });
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{explain_sql}`");
+
+            // (b) Execute SELECT * and assert exact expected outcome for every single table.
+            let exec_sql = if db == "metrics_schema" {
+                format!("SELECT * FROM {db}.`{tbl}` LIMIT 0")
+            } else {
+                format!("SELECT * FROM {db}.`{tbl}`")
+            };
+            let expected = expected_for(db, &tbl);
+            if db == "information_schema"
+                && tidb_infoschema::memtables::is_empty_information_schema_table(&tbl)
+            {
+                fixed_empty_is_count += 1;
+            }
+
+            match (expected, rt.block_on(r.query(&mut p, &exec_sql))) {
+                (Expected::OkNonEmpty | Expected::OkEmpty, Ok(resp)) => {
+                    assert_eq!(r.last_stmt().engine, Engine::New, "`{exec_sql}`");
+                    let (actual_cols, rows) = decode_encoded_rows(resp);
+                    let actual_col_names: Vec<String> =
+                        actual_cols.into_iter().map(|c| c.name).collect();
+                    assert_eq!(
+                        actual_col_names, expected_col_names,
+                        "`{exec_sql}` result columns must match TableInfo metadata"
+                    );
+                    match expected {
+                        Expected::OkNonEmpty => {
+                            if rows.is_empty() {
+                                mismatches.push(format!(
+                                    "`{exec_sql}` expected OkNonEmpty, got Ok(0 rows)"
+                                ));
+                            } else if db == "information_schema" {
+                                seen_non_empty_is.insert(tbl.clone());
+                            }
+                        }
+                        Expected::OkEmpty => {
+                            if !rows.is_empty() {
+                                mismatches.push(format!(
+                                    "`{exec_sql}` expected OkEmpty, got Ok({} rows)",
+                                    rows.len()
+                                ));
+                            }
+                        }
+                        Expected::Err { .. } => unreachable!(),
+                    }
+                }
+                (Expected::OkNonEmpty | Expected::OkEmpty, Err(err)) => {
+                    mismatches.push(format!(
+                        "`{exec_sql}` expected {expected:?}, got Err(code={}, msg={:?})",
+                        err.code, err.message
+                    ));
+                }
+                (Expected::Err { code, needle }, Ok(resp)) => {
+                    let (_, rows) = decode_encoded_rows(resp);
+                    mismatches.push(format!(
+                        "`{exec_sql}` expected Err(code={code}, needle={needle:?}), got Ok({} rows)",
+                        rows.len()
+                    ));
+                }
+                (Expected::Err { code, needle }, Err(err)) => {
+                    if err.code != code
+                        || !err
+                            .message
+                            .to_ascii_lowercase()
+                            .contains(&needle.to_ascii_lowercase())
+                    {
+                        mismatches.push(format!(
+                            "`{exec_sql}` expected Err(code={code}, needle={needle:?}), got Err(code={}, msg={:?})",
+                            err.code, err.message
+                        ));
+                    } else {
+                        assert!(
+                            !err.message.contains("D10.11")
+                                && !err.message.contains("unknown memory table"),
+                            "`{exec_sql}` unexpected error: {err:?}"
+                        );
+                        if db == "information_schema" {
+                            seen_err_is.insert(tbl.clone());
+                        } else if db == "performance_schema" {
+                            seen_err_ps.insert(tbl.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "memory-table expectation mismatches ({}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+
+    assert_eq!(
+        fixed_empty_is_count, 12,
+        "all 12 Go fixed-empty INFORMATION_SCHEMA tables must be verified"
+    );
+    assert_eq!(seen_non_empty_is.len(), IS_NON_EMPTY.len());
+    assert_eq!(seen_err_is.len(), IS_EXPECTED_ERRORS.len());
+    assert_eq!(seen_err_ps.len(), PS_EXPECTED_ERRORS.len());
+    assert_eq!(
+        cluster_table_count, 12,
+        "INFORMATION_SCHEMA must have 12 ClusterTables (11 CLUSTER_* + TIFLASH_REPLICA)"
+    );
+    assert!(
+        mem_table_count >= 81 + 33 + 200,
+        "expected >= 314 non-cluster memory tables exercised, got {mem_table_count}"
+    );
+}

@@ -695,7 +695,7 @@ impl ExtractHelper {
     }
 
     /// `extractHelper.parseQuantiles` (`pkg/planner/core/memtable_predicate_extractor.go:620-632`).
-    // glue: Go extractHelper.parseQuantiles (D10.11 HOLD; used by D12.15 P3/P4/P5)
+    // go: extractHelper.parseQuantiles L1
     pub fn parse_quantiles(&self, quantile_set: &BTreeSet<Vec<u8>>) -> Vec<f64> {
         let mut quantiles = Vec::with_capacity(quantile_set.len());
         for k in quantile_set {
@@ -712,7 +712,7 @@ impl ExtractHelper {
     }
 
     /// `extractHelper.extractCols` (`pkg/planner/core/memtable_predicate_extractor.go:648-674`).
-    // glue: Go extractHelper.extractCols (D10.11 HOLD; used by D12.15 P3)
+    // go: extractHelper.extractCols L1
     pub fn extract_cols(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -973,7 +973,7 @@ impl StatementsSummaryExtractor {
         self.build_time_range(start_time, end_time)
     }
 
-    // glue: StatementsSummaryExtractor.buildTimeRange (D10.11 HOLD; when D10.11 opens, retag this existing implementation to `// go: StatementsSummaryExtractor.buildTimeRange L1` instead of translating it again)
+    // go: StatementsSummaryExtractor.buildTimeRange L1
     fn build_time_range(&self, start: i64, end: i64) -> Option<StatementsSummaryTimeRange> {
         const DEFAULT_STATEMENTS_DURATION: i64 = gotime::HOUR;
         if start == 0 && end == 0 {
@@ -1984,7 +1984,7 @@ impl Default for MetricTableExtractor {
 impl MetricTableExtractor {
     /// Creates a `MetricTableExtractor` initialized with the default 10-minute window and
     /// captured session context needed for `EXPLAIN` formatting.
-    // glue: Go newMetricTableExtractor (D10.11 HOLD; used by D12.15 P3)
+    // go: newMetricTableExtractor L2 (captures session tz/range_duration/step for EXPLAIN, N2)
     pub fn with_explain_ctx(
         tz: Arc<Location>,
         metric_schema_range_duration: i64,
@@ -2007,7 +2007,7 @@ impl MetricTableExtractor {
         e
     }
 
-    // glue: Go MetricTableExtractor.getTimeRange (D10.11 HOLD; memtable_predicate_extractor.go:1056-1076)
+    // go: MetricTableExtractor.getTimeRange L1
     pub fn get_time_range(&self, start: i64, end: i64) -> (gotime::Time, gotime::Time) {
         const DEFAULT_METRIC_QUERY_DURATION: gotime::Duration = 10 * gotime::MINUTE;
         if start == 0 && end == 0 {
@@ -2035,7 +2035,7 @@ impl MetricTableExtractor {
 
     /// Generates the comma-joined PromQL string(s) for `lower_table_name`
     /// (`MetricTableExtractor.GetMetricTablePromQL`, `memtable_predicate_extractor.go:1096-1114`).
-    // glue: Go MetricTableExtractor.GetMetricTablePromQL (D10.11 HOLD; used by D12.15 P3)
+    // go: MetricTableExtractor.GetMetricTablePromQL L1
     pub fn get_metric_table_prom_ql(&self, lower_table_name: &str) -> String {
         let Ok(def) = tidb_infoschema::metrics_schema::get_metric_table_def(lower_table_name)
         else {
@@ -2062,7 +2062,7 @@ impl MetricTableExtractor {
 }
 
 impl MemTablePredicateExtractor for MetricTableExtractor {
-    // glue: Go MetricTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1024-1054)
+    // go: MetricTableExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -2108,7 +2108,7 @@ impl MemTablePredicateExtractor for MetricTableExtractor {
         Ok(remained)
     }
 
-    // glue: Go MetricTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1079-1093)
+    // go: MetricTableExtractor.ExplainInfo L1
     fn explain_info(&self, pp: &dyn PhysicalPlan) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
@@ -2151,7 +2151,7 @@ pub struct MetricSummaryTableExtractor {
 }
 
 impl MemTablePredicateExtractor for MetricSummaryTableExtractor {
-    // glue: Go MetricSummaryTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1126-1138)
+    // go: MetricSummaryTableExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -2177,7 +2177,7 @@ impl MemTablePredicateExtractor for MetricSummaryTableExtractor {
         Ok(remained)
     }
 
-    // glue: Go MetricSummaryTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1141-1143)
+    // go: MetricSummaryTableExtractor.ExplainInfo L1
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         String::new()
     }
@@ -2208,7 +2208,7 @@ pub struct InspectionResultTableExtractor {
 }
 
 impl MemTablePredicateExtractor for InspectionResultTableExtractor {
-    // glue: Go InspectionResultTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1158-1171)
+    // go: InspectionResultTableExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -2234,7 +2234,7 @@ impl MemTablePredicateExtractor for InspectionResultTableExtractor {
         Ok(remained)
     }
 
-    // glue: Go InspectionResultTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1174-1182)
+    // go: InspectionResultTableExtractor.ExplainInfo L1
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         if self.skip_inspection {
             return "skip_inspection:true".to_owned();
@@ -2274,7 +2274,7 @@ pub struct InspectionSummaryTableExtractor {
 }
 
 impl MemTablePredicateExtractor for InspectionSummaryTableExtractor {
-    // glue: Go InspectionSummaryTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1197-1213)
+    // go: InspectionSummaryTableExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -2306,7 +2306,7 @@ impl MemTablePredicateExtractor for InspectionSummaryTableExtractor {
         Ok(remained)
     }
 
-    // glue: Go InspectionSummaryTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1216-1245)
+    // go: InspectionSummaryTableExtractor.ExplainInfo L1
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         if self.skip_inspection {
             return "skip_inspection: true".to_owned();
@@ -2374,7 +2374,7 @@ pub struct InspectionRuleTableExtractor {
 }
 
 impl MemTablePredicateExtractor for InspectionRuleTableExtractor {
-    // glue: Go InspectionRuleTableExtractor.Extract (D10.11 HOLD; memtable_predicate_extractor.go:1256-1266)
+    // go: InspectionRuleTableExtractor.Extract L1
     fn extract(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -2393,7 +2393,7 @@ impl MemTablePredicateExtractor for InspectionRuleTableExtractor {
         Ok(remained)
     }
 
-    // glue: Go InspectionRuleTableExtractor.ExplainInfo (D10.11 HOLD; memtable_predicate_extractor.go:1269-1279)
+    // go: InspectionRuleTableExtractor.ExplainInfo L1
     fn explain_info(&self, _p: &dyn PhysicalPlan) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();

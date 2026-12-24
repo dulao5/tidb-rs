@@ -939,6 +939,13 @@ async fn cached_table_union_scan_lifecycle_table_index_lookup_and_order() {
         let prepared = crate::builder::prepare_index_join_inner(&mut b, &mut s, &inner_plan)
             .await
             .expect("prepare_index_join_inner for UnionScan");
+        assert!(
+            s.vars
+                .stmt_ctx()
+                .read_from_table_cache
+                .load(Ordering::Relaxed),
+            "prepare_index_join_inner must resolve cached table once pre-open"
+        );
         let drb = crate::builder::DataReaderBuilder {
             plan: Some(Arc::clone(&inner_plan)),
             builder: b,
@@ -1969,7 +1976,7 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
         let tr_ref: PhysicalPlanRef = Arc::new(tr);
 
         let mut sel = PhysicalSelection {
-            conditions: vec![Arc::clone(&cond)],
+            conditions: vec![Arc::clone(&cond)].into(),
             ..PhysicalSelection::default()
         };
         sel.base.set_children(vec![tr_ref]);

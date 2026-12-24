@@ -1745,8 +1745,22 @@ fn get_col_type(
         ModelCIStr::new(&tbl.schema.o)
     };
     let name = ModelCIStr::new(&tbl.name.o);
-    let tb = match schema.table_by_name(&db, &name) {
-        Ok(tb) => tb,
+    let col_l = col.name.l();
+    let mut found_tp: Option<u8> = None;
+    match schema.with_table_by_name(&db, &name, &mut |tb| {
+        for c in tb
+            .columns
+            .iter()
+            .flatten()
+            .filter(|c| c.state == tidb_model::StatePublic)
+        {
+            if c.name.l == col_l {
+                found_tp = Some(c.field_type.get_type());
+                break;
+            }
+        }
+    }) {
+        Ok(()) => Ok(found_tp),
         Err(err) => {
             if tidb_base::blocked::blocked_by(&err).is_some()
                 || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
@@ -1754,19 +1768,7 @@ fn get_col_type(
             {
                 return Err(err);
             }
-            return Ok(None);
-        }
-    };
-    let col_l = col.name.l();
-    for c in tb
-        .columns
-        .iter()
-        .flatten()
-        .filter(|c| c.state == tidb_model::StatePublic)
-    {
-        if c.name.l == col_l {
-            return Ok(Some(c.field_type.get_type()));
+            Ok(None)
         }
     }
-    Ok(None)
 }

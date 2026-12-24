@@ -206,7 +206,7 @@ fn coreusage_extract_cor_columns_logical_and_physical() {
     // Physical plan extraction matches logical extraction.
     let p_leaf = physical_dual(&ctx, vec![Arc::clone(&inner_c3)], 10.0);
     let mut p_sel = PhysicalSelection {
-        conditions: vec![cond1, cond2, cond3],
+        conditions: vec![cond1, cond2, cond3].into(),
         ..Default::default()
     }
     .init(&ctx, None, 0, vec![None]);
@@ -1012,7 +1012,7 @@ fn projection_elimination_preserves_correlated_slots_in_apply_and_outer_schema()
     let outer_phys = physical_dual(&ctx, vec![Arc::clone(&col_a)], 10.0);
     let inner_phys_dual = physical_dual(&ctx, vec![Arc::clone(&t2_c1), Arc::clone(&t2_c2)], 5.0);
     let mut inner_phys_sel = PhysicalSelection {
-        conditions: inner_sel.conditions.clone(),
+        conditions: inner_sel.conditions.clone().into(),
         ..Default::default()
     }
     .init(&ctx, None, 1, vec![None]);
