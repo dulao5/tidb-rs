@@ -1,8 +1,10 @@
 //! S6b (`rs-native-opt`) integration test (`specs/D06.3-infoschema/part2-560-spec.md` §10.4):
-//! exercises the real `Domain::get_snapshot_info_schema` (`AS OF` / MVCC snapshot load on both
-//! cache-hit and cache-miss paths) and post-compaction historical `Builder::apply_diff` replay
-//! (`<= compact_ver` after `Data::try_compact_delta` swaps `BaseIndex`), verifying the S3
-//! post-swap invariant (`V >= compact_ver` reads unchanged) and historical snapshot accuracy.
+//! - Exercises real `Domain::get_snapshot_info_schema` cache-hit reads on the shared `Data` across
+//!   compacted generations (`BaseIndex` v1 + compacted `BaseIndex` v5 + forward delta v6).
+//! - Exercises real `Domain::get_snapshot_info_schema` cache-miss MVCC snapshot load (which, per
+//!   Go `domain.go`, loads into an isolated `new_data()` rather than inserting into shared `Data`),
+//!   plus post-compaction historical `Builder::apply_diff` replay directly against shared `Data`
+//!   verifying `V >= compact_ver` reads stay unchanged.
 
 mod common;
 

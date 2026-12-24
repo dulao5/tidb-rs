@@ -59,8 +59,8 @@ use crate::context::{self as infoschemacontext, SpecialAttributeFilter, TableInf
 use crate::error::{ErrDatabaseExists, ErrDatabaseNotExists, ErrTableNotExists};
 pub use crate::index_v2::CompactOutcome;
 use crate::index_v2::{
-    BaseIndex, CompactTableItem, DELTA_COMPACT_MAX_RETRIES, IndexState, InternedDb, WriteCoord,
-    compact_table_name_from_orig, insert_generation_desc,
+    BaseIndex, CompactTableItem, DELTA_COMPACT_MAX_RETRIES, IndexState, InternedDb,
+    MAX_LIVE_GENERATIONS, WriteCoord, compact_table_name_from_orig, insert_generation_desc,
 };
 use crate::infoschema::{
     InfoSchemaMisc, SchemaTables, get_table_info, get_table_info_list, new_info_schema,
@@ -903,6 +903,14 @@ impl Data {
         self.index.load().total_entry_count()
     }
 
+    /// Total cloned entries currently held across published wait-free `DeltaSnap` shard snapshots
+    /// (bench/diagnostics only, S4 memory accounting).
+    // glue: bench/diagnostics only (S6b DeltaSnap memory accounting)
+    #[doc(hidden)]
+    pub fn delta_snap_entry_count(&self) -> usize {
+        self.index.load().delta.delta_snap_entry_count()
+    }
+
     /// Total multi-version entries currently stored in `Data::table_info_resident` (bench/diagnostics only).
     // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableInfoResident.Load().Len)
     #[doc(hidden)]
@@ -1659,7 +1667,7 @@ impl Data {
             );
         }
 
-        let replaced = {
+        let clear_hot = {
             let mut coord = self.reload_write_mu.lock();
 
             // 1. Reset auxiliary small indices + apply staged entries without per-item epoch bumps.
@@ -1774,28 +1782,22 @@ impl Data {
 
             // 2. Atomic generational swap + single mutation_epoch bump.
             let cur = self.index.load();
-            let prev_latest = cur.gens.first().map(|g| g.base_version);
             let (next_gens, replaced) = insert_generation_desc(&cur.gens, new_base);
             let new_latest = next_gens.first().map(|g| g.base_version);
-            if replaced {
-                cur.delta.remove_exact_version(schema_version, new_latest);
-            } else if new_latest != prev_latest
-                && let Some(lb) = new_latest
-            {
-                cur.delta
-                    .entries_above_latest_base
-                    .store(cur.delta.count_entries_above(lb), Ordering::Relaxed);
-            }
+            // Always strip any pre-existing delta entries at `schema_version` (not just when
+            // `replaced` is true): delta lookups are inclusive of `base.base_version`, so a stale
+            // diff entry at `schema_version` would otherwise override the newly committed base.
+            let removed_delta = cur.delta.remove_exact_version(schema_version, new_latest);
             coord.gens_insert_seq = coord.gens_insert_seq.wrapping_add(1);
             self.index.store(Arc::new(IndexState {
                 gens: next_gens,
                 delta: Arc::clone(&cur.delta),
             }));
             self.bump_mutation_epoch();
-            replaced
+            replaced || removed_delta
         };
 
-        if replaced {
+        if clear_hot {
             self.clear_all_hot_caches();
         }
     }
@@ -1830,6 +1832,9 @@ impl Data {
                 return CompactOutcome::SkippedBusy;
             }
             let cur = self.index.load();
+            if cur.gens.len() >= MAX_LIVE_GENERATIONS {
+                return CompactOutcome::SkippedGenerationCap;
+            }
             if cur.gens.is_empty()
                 || cur.delta.entries_above_latest_base.load(Ordering::Relaxed)
                     < coord.compact_threshold
@@ -1855,6 +1860,9 @@ impl Data {
                     return CompactOutcome::SkippedBusy;
                 }
                 let cur = self.index.load();
+                if cur.gens.len() >= MAX_LIVE_GENERATIONS {
+                    return CompactOutcome::SkippedGenerationCap;
+                }
                 let Some(base) = cur.gens.first().map(Arc::clone) else {
                     return CompactOutcome::SkippedNotNeeded;
                 };
@@ -1889,20 +1897,24 @@ impl Data {
             drop(base);
 
             // Phase 3: short lock (< 10 us) to verify race guards and swap atomically.
-            let raced = {
+            let phase3 = {
                 let mut coord = self.reload_write_mu.lock();
                 let latest_state = self.index.load();
                 let stale_changed =
                     latest_state.delta.stale_write_seq.load(Ordering::Acquire) != start_stale_seq;
                 let gens_changed = coord.gens_insert_seq != start_gens_insert_seq;
-                if stale_changed || gens_changed || coord.full_reload_in_flight {
+                if latest_state.gens.len() >= MAX_LIVE_GENERATIONS {
+                    coord.active_compact_ver = None;
+                    coord.writes_above_active_compact = 0;
+                    Some(CompactOutcome::SkippedGenerationCap)
+                } else if stale_changed || gens_changed || coord.full_reload_in_flight {
                     latest_state
                         .delta
                         .compaction_aborts
                         .fetch_add(1, Ordering::Relaxed);
                     coord.active_compact_ver = None;
                     coord.writes_above_active_compact = 0;
-                    true
+                    None
                 } else {
                     let (next_gens, _) =
                         insert_generation_desc(&latest_state.gens, Arc::clone(&new_base));
@@ -1918,14 +1930,16 @@ impl Data {
                     self.bump_mutation_epoch();
                     coord.active_compact_ver = None;
                     coord.writes_above_active_compact = 0;
-                    false
+                    Some(CompactOutcome::Compacted {
+                        new_base_ver: compact_ver,
+                    })
                 }
             };
 
-            if !raced {
-                return CompactOutcome::Compacted {
-                    new_base_ver: compact_ver,
-                };
+            if let Some(outcome) = phase3 {
+                // Drop discarded `new_base` strictly OUTSIDE `reload_write_mu` on `SkippedGenerationCap`.
+                drop(new_base);
+                return outcome;
             }
             // Drop discarded `new_base` strictly OUTSIDE `reload_write_mu`.
             drop(new_base);
@@ -2339,10 +2353,16 @@ impl Data {
         let (total_deleted, remaining, dropped_gens, anchor_gen, anchor_base_ver, evict_keys) = {
             let mut coord = self.reload_write_mu.lock();
             let cur = self.index.load();
+            // M2: while compaction is active at `cv`, clamp GC cutoff to `min(schema_version, cv)`
+            // so generation tail-trim and delta sweep keep `build_compacted_base`'s `[base, cv]`
+            // input stable without aborting compaction.
+            let effective_cut = coord
+                .active_compact_ver
+                .map_or(schema_version, |cv| schema_version.min(cv));
             let anchor_idx = cur
                 .gens
                 .iter()
-                .position(|g| g.base_version <= schema_version);
+                .position(|g| g.base_version <= effective_cut);
             let (surviving_gens, dropped_gens, anchor_gen) = match anchor_idx {
                 Some(idx) => {
                     let anchor = Arc::clone(&cur.gens[idx]);
@@ -2459,19 +2479,13 @@ impl Data {
             reset_fk_before_full_load(&self.referred_foreign_keys, schema_version);
 
             let cur = self.index.load();
-            let prev_latest = cur.gens.first().map(|g| g.base_version);
             let empty_base = Arc::new(BaseIndex::empty(schema_version));
-            let (next_gens, replaced) = insert_generation_desc(&cur.gens, empty_base);
+            let (next_gens, _replaced) = insert_generation_desc(&cur.gens, empty_base);
             let new_latest = next_gens.first().map(|g| g.base_version);
-            if replaced {
-                cur.delta.remove_exact_version(schema_version, new_latest);
-            } else if new_latest != prev_latest
-                && let Some(lb) = new_latest
-            {
-                cur.delta
-                    .entries_above_latest_base
-                    .store(cur.delta.count_entries_above(lb), Ordering::Relaxed);
-            }
+            // Always strip any pre-existing delta entries at `schema_version`: delta lookups are
+            // inclusive of `base.base_version`, so stale diff entries at `schema_version` would
+            // otherwise mask the freshly reset empty generation.
+            let _ = cur.delta.remove_exact_version(schema_version, new_latest);
             coord.gens_insert_seq = coord.gens_insert_seq.wrapping_add(1);
             self.index.store(Arc::new(IndexState {
                 gens: next_gens,
@@ -7861,8 +7875,15 @@ mod tests {
         }
         let outcome = data.try_compact_delta();
         *data.compact_mid_scan_hook.lock() = None;
-        assert_eq!(outcome, CompactOutcome::Compacted { new_base_ver: 210 });
-        assert_eq!(data.compaction_aborts(), 1);
+        // Mid-scan insertion of G_180 raised `gens` to `[200, 180]` (at MAX_LIVE_GENERATIONS=2),
+        // so compaction skips instead of stacking a 3rd generation (M3).
+        assert_eq!(outcome, CompactOutcome::SkippedGenerationCap);
+        // Once GC trims G_180 back to 1 generation, compaction succeeds cleanly.
+        data.gc_old_version(200);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 210 }
+        );
         let gen_vers: Vec<i64> = data
             .index
             .load()
@@ -7870,7 +7891,7 @@ mod tests {
             .iter()
             .map(|g| g.base_version)
             .collect();
-        assert_eq!(gen_vers, vec![210, 200, 180]);
+        assert_eq!(gen_vers, vec![210, 200]);
     }
 
     /// S6b §10.4: deterministic compaction race-guard verification:
@@ -7966,6 +7987,9 @@ mod tests {
         data.set_delta_compact_config(1, Duration::from_secs(60));
         // Clear previous attempt timestamp so this call actually enters the retry loop.
         data.reload_write_mu.lock().last_compact_attempt_at = None;
+        // Drain superseded v10 gen so gens.len() == 1 before subtest A2.
+        data.gc_old_version(20);
+        assert_eq!(data.generation_count(), 1);
         let inject_seq = Arc::new(AtomicUsize::new(0));
         {
             let data_c = Arc::clone(&data);
@@ -8920,5 +8944,531 @@ mod tests {
                 .all(|v| v.tomb && v.table_info.is_none())
         );
         assert_eq!(data.pid2tid.read().len(), 0);
+    }
+
+    // ------------------------------------------------------------ S6b review probes & data-level mutation tests
+
+    fn s6b_probe_item(db: &str, db_id: i64, name: &str, tid: i64, ver: i64) -> TableItem {
+        TableItem {
+            db_name: ci(db),
+            db_id,
+            table_name: ci(name),
+            table_id: tid,
+            schema_version: ver,
+            tomb: false,
+        }
+    }
+
+    fn s6b_probe_full(data: &Arc<Data>, db: &str, db_id: i64, ver: i64, tables: &[(i64, &str)]) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut b = crate::builder::new_builder(None, None, Arc::clone(data));
+            b.init_with_db_infos(
+                vec![make_full_load_db(db_id, db, tables, &[])],
+                vec![],
+                vec![],
+                ver,
+            )
+            .await
+            .unwrap();
+            let _ = b.build(ver as u64 * 10).await;
+        });
+    }
+
+    fn s6b_probe_view(data: &Arc<Data>, ver: i64) -> InfoSchemaV2 {
+        let mut is = new_info_schema_v2(None, None, Arc::clone(data));
+        Arc::make_mut(&mut is.misc).schema_meta_version = ver;
+        is
+    }
+
+    /// M1 probe: rename `x -> y` (id 5) at v2, recreate `x` (id 6) at v3, `gc_old_version(3)`.
+    /// Pruning `tomb(x, id=5, v=2)` in `by_name` must NOT delete live `y(id=5, v=2)` in `by_id`
+    /// or evict live `(5, 2)` from SIEVE.
+    #[test]
+    fn s6b_probe_m1_gc_by_name_to_by_id_propagation_preserves_live_rename() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(5, "x")]);
+        data.remove(s6b_probe_item("d", 1, "x", 5, 2));
+        data.add(
+            s6b_probe_item("d", 1, "y", 5, 2),
+            make_versioned_table(1, 5, "y", 2),
+        );
+        data.add(
+            s6b_probe_item("d", 1, "x", 6, 3),
+            make_versioned_table(1, 6, "x", 3),
+        );
+        let before = s6b_probe_view(&data, 3)
+            .table_item_by_id(5)
+            .map(|o| o.table_name.l.clone());
+        assert_eq!(before.as_deref(), Some("y"));
+        data.gc_old_version(3);
+        let after = s6b_probe_view(&data, 3)
+            .table_item_by_id(5)
+            .map(|o| o.table_name.l.clone());
+        assert_eq!(
+            after.as_deref(),
+            Some("y"),
+            "by_id(5) must keep live rename y after GC"
+        );
+        assert!(
+            data.table_cache.contains(&TableCacheKey {
+                table_id: 5,
+                schema_version: 2,
+            }),
+            "live SIEVE entry (5, 2) for renamed table y must not be evicted by tomb(x@2) GC"
+        );
+    }
+
+    /// M2 probe: drop `x` (id 5) at v2; compaction registers `compact_ver = 2`; mid-scan forward
+    /// DDL recreates `x` (id 6) at v3 and `gc_old_version(3)` runs (`cut > compact_ver`).
+    /// Clamping delta GC to `min(cut, compact_ver)` keeps `tomb(x@2)` intact for the build so
+    /// dropped id 5 never resurrects in the new BaseIndex.
+    #[test]
+    fn s6b_probe_m2_compaction_gc_cut_above_compact_ver_never_resurrects_dropped_id() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(5, "x"), (7, "z")]);
+        data.remove(s6b_probe_item("d", 1, "x", 5, 2));
+        data.set_delta_compact_config(1, Duration::ZERO);
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let d = Arc::clone(&data);
+            let f = Arc::clone(&fired);
+            *data.compact_mid_scan_hook.lock() = Some(Arc::new(move |_s| {
+                if !f.swap(true, Ordering::AcqRel) {
+                    d.add(
+                        s6b_probe_item("d", 1, "x", 6, 3),
+                        make_versioned_table(1, 6, "x", 3),
+                    );
+                    d.gc_old_version(3);
+                }
+            }));
+        }
+        let out = data.try_compact_delta();
+        *data.compact_mid_scan_hook.lock() = None;
+        assert_eq!(out, CompactOutcome::Compacted { new_base_ver: 2 });
+        let v3 = s6b_probe_view(&data, 3);
+        assert_eq!(
+            v3.table_item_by_id(6).map(|t| t.table_name.l),
+            Some("x".to_owned())
+        );
+        assert!(
+            v3.table_item_by_id(5).is_none(),
+            "dropped table id 5 must NOT resurrect by ID at v3 after compaction"
+        );
+        assert!(v3.table_item_by_id(7).is_some());
+    }
+
+    /// M3 probe: when GC cut is pinned by a long transaction, live `BaseIndex` generations must
+    /// stay strictly capped at `MAX_LIVE_GENERATIONS` (2), returning `SkippedGenerationCap` while
+    /// delta continues serving all writes; once GC advances, compaction resumes normally.
+    #[test]
+    fn s6b_probe_m3_compaction_caps_live_generations_when_gc_pinned() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(5, "x")]);
+        data.set_delta_compact_config(1, Duration::ZERO);
+        let mut saw_cap = false;
+        for v in 2..12i64 {
+            data.add(
+                s6b_probe_item("d", 1, &format!("t{v}"), 100 + v, v),
+                make_versioned_table(1, 100 + v, &format!("t{v}"), v as u64),
+            );
+            let out = data.try_compact_delta();
+            if out == CompactOutcome::SkippedGenerationCap {
+                saw_cap = true;
+            }
+            data.gc_old_version(0);
+            assert!(
+                data.generation_count() <= MAX_LIVE_GENERATIONS,
+                "gens exceeded cap: {}",
+                data.generation_count()
+            );
+        }
+        assert!(saw_cap, "must observe SkippedGenerationCap once gens == 2");
+        assert_eq!(data.generation_count(), MAX_LIVE_GENERATIONS);
+        // Every table written while capped is still visible via delta overlay.
+        let v11 = s6b_probe_view(&data, 11);
+        for v in 2..12i64 {
+            assert!(
+                v11.table_by_name_resident(&ci("d"), &ci(&format!("t{v}")))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(v11.table_item_by_id(100 + v).is_some());
+        }
+        // Advancing GC frees the older generation, allowing the next compaction to proceed.
+        data.gc_old_version(11);
+        assert_eq!(data.generation_count(), 1);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 11 }
+        );
+    }
+
+    /// S2 mutation test 1 (data-level `stale_write_seq`): injects a late write `<= compact_ver`
+    /// into shard 0 from the LAST shard's mid-scan hook (`s == DELTA_SHARDS - 1`) on attempt 0.
+    /// If `stale_write_seq` re-check were broken, attempt 0 would publish a `BaseIndex(20)` missing
+    /// the late table and both `by_name` and `by_id` lookups at v20 would fail on data.
+    #[test]
+    fn s6b_mutation_guard_late_write_at_last_shard_data_visibility() {
+        let data = new_data();
+        // Find a DB name that hashes to shard 0 (already scanned before `DELTA_SHARDS - 1`).
+        let target_db = (0..10_000)
+            .map(|i| format!("late_db_{i}"))
+            .find(|name| crate::index_v2::name_shard(name) == 0)
+            .expect("db hashing to shard 0");
+        s6b_probe_full(&data, &target_db, 1, 10, &[(1, "seed")]);
+        data.add(
+            s6b_probe_item(&target_db, 1, "trigger", 2, 20),
+            make_versioned_table(1, 2, "trigger", 20),
+        );
+        data.set_delta_compact_config(1, Duration::ZERO);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let d = Arc::clone(&data);
+            let f = Arc::clone(&fired);
+            let db_c = target_db.clone();
+            *data.compact_mid_scan_hook.lock() = Some(Arc::new(move |s| {
+                if s == crate::index_v2::DELTA_SHARDS - 1 && !f.swap(true, Ordering::AcqRel) {
+                    d.add(
+                        s6b_probe_item(&db_c, 1, "late_tbl", 7001, 15),
+                        make_versioned_table(1, 7001, "late_tbl", 15),
+                    );
+                }
+            }));
+        }
+        let out = data.try_compact_delta();
+        *data.compact_mid_scan_hook.lock() = None;
+        assert!(fired.load(Ordering::Acquire));
+        assert_eq!(out, CompactOutcome::Compacted { new_base_ver: 20 });
+        let v20 = s6b_probe_view(&data, 20);
+        assert_eq!(
+            v20.table_by_name_resident(&ci(&target_db), &ci("late_tbl"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7001),
+            "late write in shard 0 must be visible by_name at v20"
+        );
+        assert_eq!(
+            v20.table_item_by_id(7001).map(|t| t.table_name.l),
+            Some("late_tbl".to_owned()),
+            "late write in shard 0 must be visible by_id at v20"
+        );
+    }
+
+    /// S2 mutation test 2 (data-level `gens_insert_seq`): mid-scan `commit_full_load` at v15
+    /// introduces `extra_from_full` (id 7100) not present in v10 base or delta. Compaction must
+    /// abort & retry on `gens_insert_seq` change (after GC trims v10) so v20 sees `extra_from_full`
+    /// by both `by_name` and `by_id`.
+    #[test]
+    fn s6b_mutation_guard_mid_scan_full_load_gens_insert_seq_data_visibility() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 10, &[(1, "seed")]);
+        data.add(
+            s6b_probe_item("d", 1, "delta_t", 2, 20),
+            make_versioned_table(1, 2, "delta_t", 20),
+        );
+        data.set_delta_compact_config(1, Duration::ZERO);
+
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let d = Arc::clone(&data);
+            let f = Arc::clone(&fired);
+            *data.compact_mid_scan_hook.lock() = Some(Arc::new(move |_s| {
+                if !f.swap(true, Ordering::AcqRel) {
+                    s6b_probe_full(&d, "d", 1, 15, &[(1, "seed"), (7100, "extra_from_full")]);
+                    // Trim old v10 gen so retry stays under MAX_LIVE_GENERATIONS=2.
+                    d.gc_old_version(15);
+                }
+            }));
+        }
+        let out = data.try_compact_delta();
+        *data.compact_mid_scan_hook.lock() = None;
+        assert!(fired.load(Ordering::Acquire));
+        assert_eq!(out, CompactOutcome::Compacted { new_base_ver: 20 });
+        let v20 = s6b_probe_view(&data, 20);
+        assert_eq!(
+            v20.table_by_name_resident(&ci("d"), &ci("extra_from_full"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7100),
+            "mid-scan full load table must be visible by_name at v20"
+        );
+        assert_eq!(
+            v20.table_item_by_id(7100).map(|t| t.table_name.l),
+            Some("extra_from_full".to_owned()),
+            "mid-scan full load table must be visible by_id at v20"
+        );
+        assert!(v20.table_item_by_id(2).is_some());
+    }
+
+    /// S2 mutation test 3 (strict `<` vs `<=` read/list/compaction gates): a post-swap write at
+    /// EXACTLY `base_version` (`ver == floor_ver`) must be visible via `by_name`, `by_id`,
+    /// `schema_simple_table_infos` (list), AND survive into the next compacted `BaseIndex`.
+    #[test]
+    fn s6b_mutation_guard_exact_base_version_write_gate_strict_lt() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 10, &[(1, "seed")]);
+        // Post-swap write at EXACTLY base_version = 10.
+        data.add(
+            s6b_probe_item("d", 1, "exact_tbl", 7200, 10),
+            make_versioned_table(1, 7200, "exact_tbl", 10),
+        );
+        let v10 = s6b_probe_view(&data, 10);
+        assert_eq!(
+            v10.table_by_name_resident(&ci("d"), &ci("exact_tbl"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7200),
+            "by_name lookup must see write at exact base_version (fails under <=)"
+        );
+        assert_eq!(
+            v10.table_item_by_id(7200).map(|t| t.table_name.l),
+            Some("exact_tbl".to_owned()),
+            "by_id lookup must see write at exact base_version (fails under <=)"
+        );
+        let listed: Vec<String> = v10
+            .schema_simple_table_infos(&ci("d"))
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name.l)
+            .collect();
+        assert!(
+            listed.contains(&"exact_tbl".to_owned()),
+            "list scan must see write at exact base_version (fails under <=): {listed:?}"
+        );
+
+        // Next compaction must include `exact_tbl` in the new BaseIndex(11), surviving GC(11).
+        data.add(
+            s6b_probe_item("d", 1, "v11_tbl", 7201, 11),
+            make_versioned_table(1, 7201, "v11_tbl", 11),
+        );
+        data.set_delta_compact_config(1, Duration::ZERO);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 11 }
+        );
+        data.gc_old_version(11);
+        assert_eq!(data.generation_count(), 1);
+        let v11 = s6b_probe_view(&data, 11);
+        assert_eq!(
+            v11.table_by_name_resident(&ci("d"), &ci("exact_tbl"))
+                .unwrap()
+                .map(|t| t.meta().id),
+            Some(7200),
+            "exact base_version write must survive into compacted BaseIndex(11)"
+        );
+        assert_eq!(
+            v11.table_item_by_id(7200).map(|t| t.table_name.l),
+            Some("exact_tbl".to_owned()),
+        );
+    }
+
+    /// S2 mutation test 4: `try_compact_delta` and `reset_before_full_load` each bump
+    /// `mutation_epoch` by +1 and invalidate pre-warmed hot slots.
+    #[test]
+    fn s6b_mutation_guard_epoch_and_hot_slot_invalidation_on_compact_and_reset() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(7300, "hot_t")]);
+        data.add(
+            s6b_probe_item("d", 1, "hot_t", 7300, 1),
+            make_versioned_table(1, 7300, "hot_t", 1),
+        );
+        data.add(
+            s6b_probe_item("d", 1, "other_t", 7301, 2),
+            make_versioned_table(1, 7301, "other_t", 2),
+        );
+        let is_v2 = make_is_at(&data, 2, 200);
+        // Warm both hot slots before compaction.
+        assert_eq!(
+            is_v2
+                .table_by_name_resident(&ci("d"), &ci("hot_t"))
+                .unwrap()
+                .unwrap()
+                .meta()
+                .revision,
+            1
+        );
+        assert_eq!(
+            is_v2
+                .table_by_id_resident_checked(7300)
+                .unwrap()
+                .unwrap()
+                .meta()
+                .revision,
+            1
+        );
+        data.set_delta_compact_config(1, Duration::ZERO);
+        let ep_before_compact = data.mutation_epoch();
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 2 }
+        );
+        assert_eq!(
+            data.mutation_epoch(),
+            ep_before_compact + 1,
+            "try_compact_delta must bump mutation_epoch by 1"
+        );
+
+        // Warm hot slots on v3, then call `reset_before_full_load(3)` -> epoch must bump and
+        // hot slots must NOT serve stale pre-reset entries.
+        let is_v3 = make_is_at(&data, 3, 300);
+        assert!(
+            is_v3
+                .table_by_name_resident(&ci("d"), &ci("hot_t"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(is_v3.table_by_id_resident_checked(7300).unwrap().is_some());
+        let ep_before_reset = data.mutation_epoch();
+        data.reset_before_full_load(3);
+        assert!(
+            data.mutation_epoch() > ep_before_reset,
+            "reset_before_full_load must bump mutation_epoch"
+        );
+        assert!(
+            is_v3
+                .table_by_name_resident(&ci("d"), &ci("hot_t"))
+                .is_err(),
+            "hot slot by_name must be invalidated by reset_before_full_load"
+        );
+        assert!(
+            is_v3.table_by_id_resident_checked(7300).unwrap().is_none(),
+            "hot slot by_id must be invalidated by reset_before_full_load"
+        );
+    }
+
+    /// S2 mutation test 5: a panic inside `build_compacted_base` (via mid-scan hook) must unwind
+    /// through `CompactionGuard::drop`, clearing `compacting`, `active_compact_ver`, and
+    /// `writes_above_active_compact`, and recording cooldown so the system never deadlocks.
+    #[test]
+    fn s6b_mutation_guard_panic_in_mid_scan_hook_resets_all_state() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(1, "seed")]);
+        data.add(
+            s6b_probe_item("d", 1, "t2", 2, 2),
+            make_versioned_table(1, 2, "t2", 2),
+        );
+        data.set_delta_compact_config(1, Duration::from_secs(60));
+        *data.compact_mid_scan_hook.lock() = Some(Arc::new(|_s| {
+            panic!("injected mid-scan panic");
+        }));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = data.try_compact_delta();
+        }))
+        .is_err();
+        *data.compact_mid_scan_hook.lock() = None;
+        assert!(panicked, "expected injected panic");
+
+        // Verify CompactionGuard reset every field cleanly.
+        assert!(
+            !data.compacting.load(Ordering::Acquire),
+            "compacting must be reset after panic"
+        );
+        {
+            let coord = data.reload_write_mu.lock();
+            assert_eq!(
+                coord.active_compact_ver, None,
+                "active_compact_ver must be cleared on panic"
+            );
+            assert_eq!(
+                coord.writes_above_active_compact, 0,
+                "writes_above_active_compact must be cleared on panic"
+            );
+            assert!(
+                coord.last_compact_attempt_at.is_some(),
+                "cooldown timestamp must be recorded on panic"
+            );
+        }
+        assert_eq!(data.try_compact_delta(), CompactOutcome::SkippedCooldown);
+
+        // Once cooldown expires, subsequent compaction succeeds normally.
+        data.set_delta_compact_config(1, Duration::ZERO);
+        assert_eq!(
+            data.try_compact_delta(),
+            CompactOutcome::Compacted { new_base_ver: 2 }
+        );
+        assert!(s6b_probe_view(&data, 2).table_item_by_id(2).is_some());
+    }
+
+    /// S2 mutation test 6: S6b-local `DeltaSnap` invalidation across `add`, `remove`,
+    /// `gc_old_version`, and same-version `reset_before_full_load` (`remove_exact_version`).
+    #[test]
+    fn s6b_delta_snap_invalidation_on_add_remove_gc_and_exact_remove() {
+        let data = new_data();
+        s6b_probe_full(&data, "d", 1, 1, &[(1, "seed")]);
+        data.add(
+            s6b_probe_item("d", 1, "snap_t", 7400, 2),
+            make_versioned_table(1, 7400, "snap_t", 2),
+        );
+        let warm_snap = |ver: i64| {
+            // Use fresh views so reads bypass VersionHotCache and directly hit DeltaIndex,
+            // crossing `DELTA_SNAP_PUBLISH_READS` (8) for both `by_name_snaps` and `by_id_snaps`.
+            for _ in 0..16 {
+                let v = s6b_probe_view(&data, ver);
+                let _ = v.table_by_name_resident(&ci("d"), &ci("snap_t"));
+                let _ = v.table_item_by_id(7400);
+            }
+        };
+
+        // 1. Warm snapshots (> DELTA_SNAP_PUBLISH_READS = 8), verify published, then mutate via add.
+        warm_snap(2);
+        assert!(
+            data.delta_snap_entry_count() >= 2,
+            "both by_name and by_id DeltaSnaps should be published after 16 reads"
+        );
+        data.add(
+            s6b_probe_item("d", 1, "snap_t", 7400, 3),
+            make_versioned_table(1, 7400, "snap_t", 3),
+        );
+        assert_eq!(data.delta_snap_entry_count(), 0);
+        let v3 = s6b_probe_view(&data, 3);
+        assert_eq!(
+            v3.table_by_name_resident(&ci("d"), &ci("snap_t"))
+                .unwrap()
+                .map(|t| t.meta().revision),
+            Some(3)
+        );
+        assert_eq!(
+            v3.table_by_id_resident_checked(7400)
+                .unwrap()
+                .map(|t| t.meta().revision),
+            Some(3)
+        );
+
+        // 2. Re-warm snapshots, then drop via remove -> must immediately see NotFound.
+        warm_snap(3);
+        assert!(data.delta_snap_entry_count() >= 2);
+        data.remove(s6b_probe_item("d", 1, "snap_t", 7400, 4));
+        assert_eq!(data.delta_snap_entry_count(), 0);
+        let v4 = s6b_probe_view(&data, 4);
+        assert!(v4.table_by_name_resident(&ci("d"), &ci("snap_t")).is_err());
+        assert!(v4.table_item_by_id(7400).is_none());
+
+        // 3. Re-warm snapshots, then GC -> snapshots cleared and v4 still NotFound.
+        warm_snap(4);
+        assert!(data.delta_snap_entry_count() >= 2);
+        data.gc_old_version(4);
+        assert_eq!(data.delta_snap_entry_count(), 0);
+        assert!(v4.table_by_name_resident(&ci("d"), &ci("snap_t")).is_err());
+        assert!(v4.table_item_by_id(7400).is_none());
+
+        // 4. Re-add at v5, warm snapshots, then same-version reset_before_full_load(5) ->
+        //    `remove_exact_version` must invalidate snapshots and v5 must see NotFound.
+        data.add(
+            s6b_probe_item("d", 1, "snap_t", 7400, 5),
+            make_versioned_table(1, 7400, "snap_t", 5),
+        );
+        warm_snap(5);
+        assert!(data.delta_snap_entry_count() >= 2);
+        data.reset_before_full_load(5);
+        assert_eq!(data.delta_snap_entry_count(), 0);
+        let v5 = s6b_probe_view(&data, 5);
+        assert!(v5.table_by_name_resident(&ci("d"), &ci("snap_t")).is_err());
+        assert!(v5.table_item_by_id(7400).is_none());
     }
 }

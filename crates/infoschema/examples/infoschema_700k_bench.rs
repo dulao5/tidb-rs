@@ -1445,6 +1445,7 @@ fn emit_ddl_mem_curve_point(
         "max_ms": max_ms,
         "gc_rounds": gc_rounds,
         "by_name_entries": data.by_name_entry_count(),
+        "delta_snap_entries": data.delta_snap_entry_count(),
         "table_info_resident_entries": data.table_info_resident_entry_count(),
         "pid2tid_entries": data.pid2tid_entry_count(),
         "cache_entries": data.cache_len(),
@@ -1958,6 +1959,7 @@ async fn run_s6b_delta_bench(
 
     // 4. Compact delta + verify cooldown + drain GC
     let mem_pre = read_mem();
+    let delta_snap_entries_pre = data.delta_snap_entry_count();
     let t0 = Instant::now();
     let outcome = data.try_compact_delta();
     let compact_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1979,6 +1981,8 @@ async fn run_s6b_delta_bench(
         "gc_removed": gc_removed,
         "gc_ms": gc_ms,
         "by_name_entries": data.by_name_entry_count(),
+        "delta_snap_entries_pre_compact": delta_snap_entries_pre,
+        "delta_snap_entries_post_gc": data.delta_snap_entry_count(),
         "mem_before": mem_json(mem_before),
         "mem_pre_compact": mem_json(mem_pre),
         "mem_post_compact": mem_json(mem_post_compact),

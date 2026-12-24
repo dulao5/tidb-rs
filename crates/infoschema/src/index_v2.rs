@@ -30,6 +30,10 @@ pub(crate) const DEFAULT_DELTA_COMPACT_THRESHOLD: usize = 4_096;
 pub(crate) const DEFAULT_DELTA_COMPACT_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum retries within a single compaction attempt before entering cooldown.
 pub(crate) const DELTA_COMPACT_MAX_RETRIES: usize = 2;
+/// Hard cap on live `BaseIndex` generations before skipping compaction (M3): when a long
+/// transaction pins `GCOldVersion`'s cutoff, delta continues serving writes without stacking
+/// unbounded 700k `BaseIndex` copies.
+pub(crate) const MAX_LIVE_GENERATIONS: usize = 2;
 
 /// Interned database identity shared across all [`CompactTableItem`]s belonging to one DB
 /// (`db_id`, original `CIStr` name `O`, and `Arc<str>` lowercase key `L`).
@@ -176,6 +180,41 @@ impl VersionChain {
                     v.insert(idx, item);
                     true
                 }
+            },
+        }
+    }
+
+    /// Remove exact `schema_version` ONLY when the stored `Arc<CompactTableItem>` is the exact
+    /// same instance (`Arc::ptr_eq`) as `target` (M1: prevents by_name→by_id GC propagation of a
+    /// rename tombstone from deleting the live renamed entry sharing `(table_id, schema_version)`).
+    pub(crate) fn remove_matching_item(
+        &mut self,
+        ver: i64,
+        target: &Arc<CompactTableItem>,
+    ) -> VersionRemoveResult {
+        match self {
+            Self::One(cur) => {
+                if cur.schema_version == ver && Arc::ptr_eq(cur, target) {
+                    VersionRemoveResult::RemovedLast
+                } else {
+                    VersionRemoveResult::NotFound
+                }
+            }
+            Self::Many(v) => match v.binary_search_by_key(&ver, |i| i.schema_version) {
+                Err(_) => VersionRemoveResult::NotFound,
+                Ok(idx) if Arc::ptr_eq(&v[idx], target) => {
+                    v.remove(idx);
+                    match v.len() {
+                        0 => VersionRemoveResult::RemovedLast,
+                        1 => {
+                            let sole = v.pop().expect("len == 1");
+                            *self = Self::One(sole);
+                            VersionRemoveResult::RemovedKept
+                        }
+                        _ => VersionRemoveResult::RemovedKept,
+                    }
+                }
+                Ok(_) => VersionRemoveResult::NotFound,
             },
         }
     }
@@ -468,11 +507,16 @@ impl<M: Clone> DeltaSnap<M> {
     }
 
     /// Must be called while holding the corresponding shard's `map.write()`.
+    /// Returns any previously published snapshot so the caller drops it strictly AFTER releasing
+    /// the shard write lock (Nit 1).
     #[inline]
-    fn invalidate_locked(&self) {
+    #[must_use]
+    fn invalidate_locked(&self) -> Option<Arc<M>> {
         self.read_streak.store(0, Ordering::Relaxed);
         if self.has_snap.swap(false, Ordering::AcqRel) {
-            self.snap.store(None);
+            self.snap.swap(None)
+        } else {
+            None
         }
     }
 
@@ -544,7 +588,7 @@ impl DeltaIndex {
         let ver = compact.schema_version;
         let tid = compact.table_id;
         let id_s = id_shard(tid);
-        {
+        let dropped_id_snap = {
             let mut map = self.by_id_shards[id_s].write();
             match map.get_mut(&tid) {
                 Some(chain) => {
@@ -555,11 +599,12 @@ impl DeltaIndex {
                 }
             }
             self.by_id_shard_max_ver[id_s].fetch_max(ver, Ordering::Release);
-            self.by_id_snaps[id_s].invalidate_locked();
-        }
+            self.by_id_snaps[id_s].invalidate_locked()
+        };
+        drop(dropped_id_snap);
 
         let name_s = name_shard(compact.db.name_l.as_ref());
-        let added = {
+        let (added, dropped_name_snap) = {
             let mut outer = self.by_name_shards[name_s].write();
             let added = if let Some(inner) = outer.get_mut(compact.db.name_l.as_ref()) {
                 if let Some(chain) = inner.get_mut(compact.table_name_l.as_ref()) {
@@ -578,9 +623,10 @@ impl DeltaIndex {
                 true
             };
             self.by_name_shard_max_ver[name_s].fetch_max(ver, Ordering::Release);
-            self.by_name_snaps[name_s].invalidate_locked();
-            added
+            let old_snap = self.by_name_snaps[name_s].invalidate_locked();
+            (added, old_snap)
         };
+        drop(dropped_name_snap);
 
         if added {
             self.entry_count.fetch_add(1, Ordering::Relaxed);
@@ -606,21 +652,24 @@ impl DeltaIndex {
         for compact in batch.iter() {
             let tid = compact.table_id;
             let id_s = id_shard(tid);
-            let mut map = self.by_id_shards[id_s].write();
-            match map.get_mut(&tid) {
-                Some(chain) => {
-                    chain.insert(Arc::clone(compact));
+            let dropped_id_snap = {
+                let mut map = self.by_id_shards[id_s].write();
+                match map.get_mut(&tid) {
+                    Some(chain) => {
+                        chain.insert(Arc::clone(compact));
+                    }
+                    None => {
+                        map.insert(tid, VersionChain::One(Arc::clone(compact)));
+                    }
                 }
-                None => {
-                    map.insert(tid, VersionChain::One(Arc::clone(compact)));
-                }
-            }
-            self.by_id_shard_max_ver[id_s].fetch_max(compact.schema_version, Ordering::Release);
-            self.by_id_snaps[id_s].invalidate_locked();
+                self.by_id_shard_max_ver[id_s].fetch_max(compact.schema_version, Ordering::Release);
+                self.by_id_snaps[id_s].invalidate_locked()
+            };
+            drop(dropped_id_snap);
         }
 
         let name_s = name_shard(db_l.as_ref());
-        let added = {
+        let (added, dropped_name_snap) = {
             let mut outer = self.by_name_shards[name_s].write();
             let inner = match outer.get_mut(db_l.as_ref()) {
                 Some(m) => m,
@@ -644,9 +693,10 @@ impl DeltaIndex {
                 }
             }
             self.by_name_shard_max_ver[name_s].fetch_max(max_v, Ordering::Release);
-            self.by_name_snaps[name_s].invalidate_locked();
-            added
+            let old_snap = self.by_name_snaps[name_s].invalidate_locked();
+            (added, old_snap)
         };
+        drop(dropped_name_snap);
 
         if added > 0 {
             self.entry_count.fetch_add(added, Ordering::Relaxed);
@@ -659,22 +709,60 @@ impl DeltaIndex {
     }
 
     /// Removes all delta entries with `schema_version == target_ver` (used on same-version full
-    /// reload under `reload_write_mu`). Recomputes affected shard `max_ver` watermarks downward.
-    pub(crate) fn remove_exact_version(&self, target_ver: i64, latest_base_ver: Option<i64>) {
+    /// reload/reset under `reload_write_mu`). Recomputes affected shard `max_ver` watermarks
+    /// downward and returns whether any delta entry was removed.
+    pub(crate) fn remove_exact_version(
+        &self,
+        target_ver: i64,
+        latest_base_ver: Option<i64>,
+    ) -> bool {
         let mut total_removed = 0usize;
-        let mut above_latest = 0usize;
         for s in 0..DELTA_SHARDS {
             if self.by_name_shard_max_ver[s].load(Ordering::Acquire) < target_ver {
                 // Still count entries above latest_base if needed below.
                 continue;
             }
-            let mut outer = self.by_name_shards[s].write();
-            let mut new_max = i64::MIN;
-            outer.retain(|_, inner| {
-                inner.retain(|_, chain| {
+            let dropped_snap = {
+                let mut outer = self.by_name_shards[s].write();
+                let mut new_max = i64::MIN;
+                let mut removed_in_shard = false;
+                outer.retain(|_, inner| {
+                    inner.retain(|_, chain| {
+                        let res = chain.remove_version(target_ver);
+                        if !matches!(res, VersionRemoveResult::NotFound) {
+                            total_removed += 1;
+                            removed_in_shard = true;
+                        }
+                        if matches!(res, VersionRemoveResult::RemovedLast) {
+                            false
+                        } else {
+                            new_max = new_max.max(chain.latest().schema_version);
+                            true
+                        }
+                    });
+                    !inner.is_empty()
+                });
+                self.by_name_shard_max_ver[s].store(new_max, Ordering::Release);
+                if removed_in_shard {
+                    self.by_name_snaps[s].invalidate_locked()
+                } else {
+                    None
+                }
+            };
+            drop(dropped_snap);
+        }
+        for s in 0..DELTA_SHARDS {
+            if self.by_id_shard_max_ver[s].load(Ordering::Acquire) < target_ver {
+                continue;
+            }
+            let dropped_snap = {
+                let mut map = self.by_id_shards[s].write();
+                let mut new_max = i64::MIN;
+                let mut removed_in_shard = false;
+                map.retain(|_, chain| {
                     let res = chain.remove_version(target_ver);
                     if !matches!(res, VersionRemoveResult::NotFound) {
-                        total_removed += 1;
+                        removed_in_shard = true;
                     }
                     if matches!(res, VersionRemoveResult::RemovedLast) {
                         false
@@ -683,51 +771,23 @@ impl DeltaIndex {
                         true
                     }
                 });
-                !inner.is_empty()
-            });
-            self.by_name_shard_max_ver[s].store(new_max, Ordering::Release);
-            self.by_name_snaps[s].invalidate_locked();
-        }
-        for s in 0..DELTA_SHARDS {
-            if self.by_id_shard_max_ver[s].load(Ordering::Acquire) < target_ver {
-                continue;
-            }
-            let mut map = self.by_id_shards[s].write();
-            let mut new_max = i64::MIN;
-            map.retain(|_, chain| {
-                let res = chain.remove_version(target_ver);
-                if matches!(res, VersionRemoveResult::RemovedLast) {
-                    false
+                self.by_id_shard_max_ver[s].store(new_max, Ordering::Release);
+                if removed_in_shard {
+                    self.by_id_snaps[s].invalidate_locked()
                 } else {
-                    new_max = new_max.max(chain.latest().schema_version);
-                    true
+                    None
                 }
-            });
-            self.by_id_shard_max_ver[s].store(new_max, Ordering::Release);
-            self.by_id_snaps[s].invalidate_locked();
+            };
+            drop(dropped_snap);
         }
         if total_removed > 0 {
             self.entry_count.fetch_sub(total_removed, Ordering::Relaxed);
         }
         if let Some(lb) = latest_base_ver {
-            for s in 0..DELTA_SHARDS {
-                if self.by_name_shard_max_ver[s].load(Ordering::Acquire) <= lb {
-                    continue;
-                }
-                let outer = self.by_name_shards[s].read();
-                for inner in outer.values() {
-                    for chain in inner.values() {
-                        above_latest += chain
-                            .as_slice()
-                            .iter()
-                            .filter(|i| i.schema_version > lb)
-                            .count();
-                    }
-                }
-            }
             self.entries_above_latest_base
-                .store(above_latest, Ordering::Relaxed);
+                .store(self.count_entries_above(lb), Ordering::Relaxed);
         }
+        total_removed > 0
     }
 
     /// Maximum `schema_version` currently present across all `by_name` delta shards, if non-empty.
@@ -844,12 +904,18 @@ impl DeltaIndex {
         anchor_gen: Option<&BaseIndex>,
         surviving_gens: &[Arc<BaseIndex>],
     ) -> (usize, usize, Vec<TableCacheKey>) {
+        // M2: while delta compaction is building a new BaseIndex at `cv`, clamp delta GC cutoff
+        // to `min(cut_ver, cv)` so GC never prunes a `<= cv` tombstone (e.g. dropped `x@v<=cv`
+        // superseded by recreated `x@v'>cv`) out from under `build_compacted_base`, which derives
+        // the new BaseIndex's `by_id` from `by_name`.
+        let effective_cut = active_compact_ver.map_or(cut_ver, |cv| cut_ver.min(cv));
+
         let mut removed_by_name = 0usize;
         let mut remaining_by_name = 0usize;
         let mut above_latest = 0usize;
         let mut pruned_above_compact = 0usize;
         let mut evict_keys: Vec<TableCacheKey> = Vec::new();
-        let mut removed_id_vers_by_shard: [Vec<(i64, i64)>; DELTA_SHARDS] =
+        let mut removed_id_items_by_shard: [Vec<(i64, i64, Arc<CompactTableItem>)>; DELTA_SHARDS] =
             std::array::from_fn(|_| Vec::new());
 
         for s in 0..DELTA_SHARDS {
@@ -857,29 +923,39 @@ impl DeltaIndex {
                 continue;
             }
             let mut dropped_items: Vec<Arc<CompactTableItem>> = Vec::new();
-            {
+            let dropped_snap = {
                 let mut outer = self.by_name_shards[s].write();
                 let mut new_max = i64::MIN;
                 outer.retain(|_, inner| {
                     inner.retain(|_, chain| {
                         let (mut rem, empty) =
-                            chain.gc_prune(anchor_base_ver, cut_ver, drop_at_anchor_base);
+                            chain.gc_prune(anchor_base_ver, effective_cut, drop_at_anchor_base);
                         removed_by_name += rem.len();
                         for it in rem.drain(..) {
-                            removed_id_vers_by_shard[id_shard(it.table_id)]
-                                .push((it.table_id, it.schema_version));
+                            removed_id_items_by_shard[id_shard(it.table_id)].push((
+                                it.table_id,
+                                it.schema_version,
+                                Arc::clone(&it),
+                            ));
                             if active_compact_ver.is_some_and(|cv| it.schema_version > cv) {
                                 pruned_above_compact += 1;
                             }
-                            let still_live_in_anchor = anchor_gen.is_some_and(|g| {
-                                g.lookup_by_id(it.table_id)
-                                    .is_some_and(|live| live.schema_version == it.schema_version)
-                            });
-                            if !still_live_in_anchor {
-                                evict_keys.push(TableCacheKey {
-                                    table_id: it.table_id,
-                                    schema_version: it.schema_version,
+                            // Only evict SIEVE entries for non-tombstone items: a rename writes
+                            // `tomb(old_name, tid, v)` and `live(new_name, tid, v)` at the same
+                            // `(tid, v)`, so pruning the tombstone must never evict the live SIEVE
+                            // entry for `new_name`.
+                            if !it.tomb {
+                                let still_live_in_anchor = anchor_gen.is_some_and(|g| {
+                                    g.lookup_by_id(it.table_id).is_some_and(|live| {
+                                        live.schema_version == it.schema_version
+                                    })
                                 });
+                                if !still_live_in_anchor {
+                                    evict_keys.push(TableCacheKey {
+                                        table_id: it.table_id,
+                                        schema_version: it.schema_version,
+                                    });
+                                }
                             }
                             dropped_items.push(it);
                         }
@@ -898,45 +974,51 @@ impl DeltaIndex {
                     !inner.is_empty()
                 });
                 self.by_name_shard_max_ver[s].store(new_max, Ordering::Release);
-                self.by_name_snaps[s].invalidate_locked();
-            }
+                self.by_name_snaps[s].invalidate_locked()
+            };
+            drop(dropped_snap);
             drop(dropped_items);
         }
 
-        for (s, removed_id_vers) in removed_id_vers_by_shard.iter_mut().enumerate() {
+        for (s, removed_id_items) in removed_id_items_by_shard.iter_mut().enumerate() {
             if self.by_id_shard_max_ver[s].load(Ordering::Acquire) == i64::MIN
-                && removed_id_vers.is_empty()
+                && removed_id_items.is_empty()
             {
                 continue;
             }
             let mut dropped_items: Vec<Arc<CompactTableItem>> = Vec::new();
-            {
+            let dropped_snap = {
                 let mut map = self.by_id_shards[s].write();
-                // First remove exact `(table_id, schema_version)` entries already pruned from
-                // `by_name` (e.g. DROP/TRUNCATE/RECREATE reusing the same name with a new ID).
-                for (tid, ver) in removed_id_vers.drain(..) {
+                // M1: remove `(table_id, schema_version)` entries pruned from `by_name` ONLY when
+                // `by_id` still holds the exact same `Arc<CompactTableItem>` (`Arc::ptr_eq`).
+                // On a rename `x -> y` at `(tid, v)`, `by_id` holds `live(y)` while `by_name`
+                // prunes `tomb(x)`, so `Arc::ptr_eq` is false and the live rename entry is kept.
+                for (tid, ver, target_item) in removed_id_items.drain(..) {
                     let remove_key = match map.get_mut(&tid) {
-                        Some(chain) => {
-                            matches!(chain.remove_version(ver), VersionRemoveResult::RemovedLast)
-                        }
+                        Some(chain) => matches!(
+                            chain.remove_matching_item(ver, &target_item),
+                            VersionRemoveResult::RemovedLast
+                        ),
                         None => false,
                     };
                     if remove_key {
                         map.remove(&tid);
                     }
+                    dropped_items.push(target_item);
                 }
                 let mut new_max = i64::MIN;
                 map.retain(|&tid, chain| {
                     let (mut rem, empty) =
-                        chain.gc_prune(anchor_base_ver, cut_ver, drop_at_anchor_base);
+                        chain.gc_prune(anchor_base_ver, effective_cut, drop_at_anchor_base);
                     dropped_items.append(&mut rem);
                     if empty {
                         false
                     } else {
-                        // If a surviving delta entry `<= cut_ver` strictly supersedes a surviving
-                        // BaseIndex item for `tid`, evict that shadowed BaseIndex SIEVE key so
-                        // CachedTableImpl instances release immediately (e.g. ALTER NOCACHE).
-                        if let Some(anchor) = chain.latest_in_range(anchor_base_ver, cut_ver) {
+                        // If a surviving delta entry `<= effective_cut` strictly supersedes a
+                        // surviving BaseIndex item for `tid`, evict that shadowed BaseIndex SIEVE
+                        // key so CachedTableImpl instances release immediately (e.g. ALTER NOCACHE).
+                        if let Some(anchor) = chain.latest_in_range(anchor_base_ver, effective_cut)
+                        {
                             for g in surviving_gens {
                                 if g.base_version < anchor.schema_version
                                     && let Some(base_item) = g.lookup_by_id(tid)
@@ -954,16 +1036,33 @@ impl DeltaIndex {
                     }
                 });
                 self.by_id_shard_max_ver[s].store(new_max, Ordering::Release);
-                self.by_id_snaps[s].invalidate_locked();
-            }
+                self.by_id_snaps[s].invalidate_locked()
+            };
+            drop(dropped_snap);
             drop(dropped_items);
         }
 
         self.entry_count.store(remaining_by_name, Ordering::Relaxed);
         self.entries_above_latest_base
             .store(above_latest, Ordering::Relaxed);
-        self.last_gc_cut_ver.fetch_max(cut_ver, Ordering::Release);
+        self.last_gc_cut_ver
+            .fetch_max(effective_cut, Ordering::Release);
         (removed_by_name, pruned_above_compact, evict_keys)
+    }
+
+    /// Total cloned entries currently held across published wait-free `DeltaSnap` shard snapshots
+    /// (`by_name_snaps` + `by_id_snaps`, bench/diagnostics memory accounting for S4).
+    pub(crate) fn delta_snap_entry_count(&self) -> usize {
+        let mut total = 0usize;
+        for s in 0..DELTA_SHARDS {
+            if let Some(m) = self.by_name_snaps[s].snap.load().as_deref() {
+                total += m.values().map(BTreeMap::len).sum::<usize>();
+            }
+            if let Some(m) = self.by_id_snaps[s].snap.load().as_deref() {
+                total += m.len();
+            }
+        }
+        total
     }
 
     /// Off-lock merge of `base` + delta entries in `[base.base_version, compact_ver]` into a new
@@ -1644,6 +1743,7 @@ pub enum CompactOutcome {
     SkippedNotNeeded,
     SkippedCooldown,
     SkippedBusy,
+    SkippedGenerationCap,
     AbortedRetriesExhausted,
 }
 

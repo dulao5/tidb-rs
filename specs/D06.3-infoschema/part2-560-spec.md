@@ -831,12 +831,13 @@ struct IndexState {
      - **切换后迟到写不变量（`write_ver <= gens[0].base_version`）**：
        - `stale_write_seq` 仅保护 compaction 窗口**期间**落入的迟到写；若一条 `write_ver <= gens[0].base_version` 的写入在 compaction 切换或全量重载**之后**才到达，它会落入 `delta` 中 `floor_ver` 之下，对 `V >= floor_ver` 的读者不可见（`shard_max_ver` 不会超过 `floor_ver` 且查找过滤 `>= floor_ver`）。
        - **安全不变量**：在 TiDB 单调演进的 schema 版本模型下，任何在最新基线 `gens[0]` 发布后才到达的 `write_ver <= gens[0].base_version` 增量写入，必然是**已经完整反映在 `gens[0]` 中的历史 diff 重放或同版本幂等覆写**，不会携带 `gens[0]` 缺失的新变更（同版本重载测试若需覆盖 `gens[0]` 本身，须经全量重载替换该代，而非增量写入）。
-       - 实现上在 `ApplyDiff` 写路径中对非同版本重载场景以 `debug_assert!`（配合专门的历史重放测试）兜底验证该不变量。
+       - 实现上在 `Domain::try_load_schema_diffs` 中对 `diff.version <= latest_base_ver` 记录结构化 debug 日志（`get_snapshot_info_schema` / 重试路径与后台 compaction 并发时可合法触发，因此不采用会 panic 的 `debug_assert!`）。
      - **写路径 `ApplyDiff` 竞态证明**：
        - 若 `ApplyDiff(v_diff)` 先于切换完成：`v_diff < new_ver` 的效果已包含在全量快照 `new_base(new_ver)` 中，对 `V >= new_ver` 读者由 `floor_ver = new_ver` 屏蔽旧 delta，对 `V < new_ver` 旧快照读者仍经旧世代 + `delta` 可见；`v_diff > new_ver` 写入共享 `Arc<DeltaIndex>`，对新读者立即可见。
        - 若 `ApplyDiff(v_diff)` 在切换后获得 `reload_write_mu`：`v_diff > new_ver` 直接写入共享 `Arc<DeltaIndex>` 并抬高分片 `shard_max_ver`，立即可见；`v_diff <= new_ver` 受上述“切换后迟到写不变量”约束。
        - 同版本重载（`new_ver == existing G_k.base_version`）：替换 `gens` 中同版本世代，并清除 `delta` 中 `schema_version == new_ver` 的同版本条目以兼容同版本重载单测。
-     - **老版本全量加载（`new_ver < gens[0].base_version`，如 `AS OF` / 历史快照共享 `Data` 加载）的中间/尾部插代语义**：
+     - **老版本全量加载（`new_ver < gens[0].base_version`）的中间/尾部插代语义**：
+       - 注：生产路径中 `Domain::get_snapshot_info_schema` 缓存未命中时与 Go 一致加载进独立的临时 `new_data()`，不写入共享 `Data`；因此共享 `Data` 上的老版本中间/尾部插代仅由直接调用 `Data` / `Builder::init_with_db_infos` 的调用方与单测触发，仍按下列规则严格保证正确性。
        - 将 `new_base(new_ver)` 按 `base_version` **严格降序**插入 `gens` 对应位置（例如 `[G_200, G_100]` 插入 `G_150` → `[G_200, G_150, G_100]`，或尾部插入 `G_50` → `[G_200, G_100, G_50]`），并递增 `gens_insert_seq`。
        - **可见性证明**：
          - `query_ver >= 200` 仍命中 `G_200`（`floor_ver = 200`），完全不受 `G_150` 影响；
@@ -850,18 +851,19 @@ struct IndexState {
    - **触发与限频条件（须同时满足）**：
      1. `delta.entries_above_latest_base.load(Ordering::Relaxed) >= DELTA_COMPACT_THRESHOLD`（默认 `4,096`，可配置）；
      2. 距上次**任意压缩尝试结束**时间 `last_compact_attempt_at` `>= DELTA_COMPACT_MIN_INTERVAL`（默认 `30 s`，测试/压测可配置；无论上次成功还是重试用尽中止均更新 `last_compact_attempt_at`，防止连续 DDL 触发重建风暴）；
-     3. 单飞 `compacting.compare_exchange(false, true, ...)` 成功，且当前无全量重载在进行（`!full_reload_in_flight`）。
+     3. 单飞 `compacting.compare_exchange(false, true, ...)` 成功，当前无全量重载在进行（`!full_reload_in_flight`），且当前存活世代数 **`gens.len() < MAX_LIVE_GENERATIONS`（硬上限 `2`）**——若长事务或旧快照压住 GC 水位导致已存在 2 代 `BaseIndex`，则直接跳过本次压缩（`SkippedGenerationCap`），继续由分片 `DeltaIndex` 服务，绝不无限堆叠 700k `BaseIndex` 副本。
    - **退出保护与中止语义（RAII Drop Guard）**：
      - 压缩入口立刻构造 `CompactionGuard`，保证**所有退出路径**（成功切换、重试用尽中止、`compact_ver <= start_base_ver` 早退、锁外构建 panic 或任务取消）在离开作用域时必然清空 `active_compact_ver = None`（在 `reload_write_mu` 下）、更新 `last_compact_attempt_at = Some(Instant::now())` 并重置 `compacting.store(false, Ordering::Release)`；丢弃的 `new_base` 始终在释放 `reload_write_mu` 之后 `drop`。
      - **中止正确性与可观测性**：放弃本轮压缩时 `gens` 与 `delta` 均原封不动，读路径继续通过分片 overlay 正确服务（零读错，仅推迟恢复 0 锁快路径）；每次中止递增 `delta.compaction_aborts` 并在重试用尽时输出 `log_warn!` 告警。
+     - **已接受的大小写 rename 列表差异**：新 `BaseIndex(compact_ver)` 仅保留 `compact_ver` 时刻的存活表（不保留已被大小写 rename 覆盖的旧拼写幽灵项），与 `reset_before_full_load` 行为一致；因此压缩后 `V >= compact_ver` 的列表不再携带 Go B-tree 的旧拼写幽灵项（作为 `rs-native-opt` 已接受差异）。
    - **三阶段竞态安全协议（免 GC 活锁 + 防迟到 `<= compact_ver` diff 遮盖）**：
      1. **短锁登记（`reload_write_mu` `< 1 us`）**：读取当前 `base = Arc::clone(&gens[0])`（`start_base_ver = base.base_version`）、当前 `delta` 中最大版本号 `compact_ver`（若 `compact_ver <= start_base_ver` 则早退）；记录 `start_stale_seq = delta.stale_write_seq` 与 `start_gens_insert_seq = gens_insert_seq`，设置 `active_compact_ver = Some(compact_ver)` 与 `writes_above_active_compact = 0` 后释放 `reload_write_mu`。
         - **`stale_write_seq` 规则与免 GC 活锁证明**：
           - 仅当外部写路径（`ApplyDiff` / `Data::add` / `remove`）写入 **`write_ver <= active_compact_ver`** 时递增 `delta.stale_write_seq`；正常向前 `ApplyDiff(v > compact_ver)` **不**递增 `stale_write_seq`，仅递增 `writes_above_active_compact`。
-          - **`GCOldVersion(cut_ver)` 明确不递增 `stale_write_seq`（且仅截断比 `gens[0]` 更旧的尾部世代时不递增 `gens_insert_seq`）**。**正确性证明**：`GCOldVersion` 仅删除那些“在 `delta` 中仍保留有更新 `#195` 锚点 `<= cut_ver`”的被覆盖条目：
-            - 若 `cut_ver <= compact_ver`：被删条目的更新锚点仍在 `<= compact_ver` 内且留在 `delta` 中，锁外构建仍选中该锚点，构建出的 `new_base(compact_ver)` 结果不变；
-            - 若 `cut_ver > compact_ver`：GC 可能删掉某键最新的 `<= compact_ver` 条目，但前提是该键在 `(compact_ver, cut_ver]` 中存在更新锚点且留在 `delta` 中；即便构建落回 `base` 的更旧值，该 `> compact_ver` 锚点仍保留在 `delta` 中并使 `shard_max_ver > compact_ver == floor_ver`，对所有合法读者 `V >= cut_ver` 仍准确覆盖 `new_base`（`[compact_ver, cut_ver)` 落在 GC 截止版本之下，与现网 `#195` 契约一致）。
-            - 因此持续 DDL 伴随每版本 GC 不会中止 compaction，彻底消除 GC 活锁。
+          - **`GCOldVersion(cut_ver)` 明确不递增 `stale_write_seq`（且仅截断比 `gens[0]` 更旧的尾部世代时不递增 `gens_insert_seq`），但当 `active_compact_ver = Some(cv)` 时，将本次 GC 的截断水位钳制为 `effective_cut = min(cut_ver, cv)`**。**正确性证明**：
+            - 若不钳制且 `cut_ver > cv`，`drop x(id=5)@v<=cv` 后若在压缩扫描期间新建 `x(id=6)@v'>cv` 并触发 `GC(cut>=v')`，`by_name` 清理 `x@v` 的墓碑会导致 `build_compacted_base`（由 `by_name` 派生 `by_id`）把旧基线的 `(5, x)` 带入新基线 `by_id`，使已删表 `id=5` 按 ID 复活；
+            - 将 GC 截断水位钳制为 `effective_cut = min(cut_ver, cv)` 后，任何 `<= cv` 的最新 `#195` 锚点（含墓碑）在压缩扫描期间均不会被 `> cv` 的条目清掉，从而保持 `build_compacted_base` 在 `[start_base_ver, cv]` 上的输入完全稳定，同时 `GCOldVersion` 仍无需中止 compaction，彻底消除 GC 活锁与 `by_id` 复活；
+            - 此外 `by_name → by_id` 的 GC 清理传播仅在 `by_id` 槽位指向**同一 `Arc<CompactTableItem>`（`Arc::ptr_eq`）** 时才删除，防止 rename `x→y`（同 `(tid, ver)` 共享 `by_id` 槽）的 `x` 墓碑误删 `by_id` 中存活的 `y` 或误驱逐 `y` 的 SIEVE 缓存项。
      2. **锁外归并构建（不持 `reload_write_mu`）**：逐分片短读锁读取 `delta` 中满足 `start_base_ver <= item.schema_version <= compact_ver` 的最新有效条目（显式过滤掉 `> compact_ver` 的并发新 DDL），与 `base` 线性归并构建新 `Arc<BaseIndex>`（`base_version = compact_ver`，跳过 tomb）。
      3. **短锁复核与原子切换（`reload_write_mu` `< 10 us`）**：在 `reload_write_mu` 下**复核**：
         - 若 `delta.stale_write_seq != start_stale_seq || gens_insert_seq != start_gens_insert_seq`：递增 `delta.compaction_aborts`，在**释放 `reload_write_mu` 后** `drop(new_base)`；若重试次数 `< DELTA_COMPACT_MAX_RETRIES`（默认 `2`）则进入下一次尝试，否则记录 `log_warn!` 并退出（由 `CompactionGuard` 写入 `last_compact_attempt_at` 进入 `DELTA_COMPACT_MIN_INTERVAL` 冷却，清 `active_compact_ver = None` 与 `compacting = false`）；

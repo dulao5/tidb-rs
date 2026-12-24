@@ -2361,15 +2361,16 @@ impl Domain {
                     "Meets a schema diff with RegenerateSchemaMap flag",
                 )));
             }
-            if let Some(latest_base_ver) = self.info_cache.data.latest_base_version() {
-                // S6b S3 post-swap invariant (specs/D06.3-infoschema/part2-560-spec.md §10.3.2):
-                // Foreground monotonic diff loads only apply diffs strictly newer than `gens[0]`
-                // (historical `AS OF` snapshots use `get_snapshot_info_schema` instead).
-                debug_assert!(
-                    diff.version > latest_base_ver,
-                    "S6b post-swap invariant violated: foreground tryLoadSchemaDiffs version {} <= latest BaseIndex version {}",
-                    diff.version,
-                    latest_base_ver,
+            if let Some(latest_base_ver) = self.info_cache.data.latest_base_version()
+                && diff.version <= latest_base_ver
+            {
+                // S6b S1: `get_snapshot_info_schema` / retry paths can legitimately interleave
+                // with background delta compaction so `diff.version <= latest_base_ver`; log for
+                // observability instead of asserting in debug builds.
+                tidb_base::log_debug!(
+                    "tryLoadSchemaDiffs applying diff at or below latest BaseIndex version",
+                    "diffVersion" => diff.version,
+                    "latestBaseVersion" => latest_base_ver,
                 );
             }
             let ids = match builder.apply_diff(m, diff).await {
