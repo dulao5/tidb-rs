@@ -7,14 +7,20 @@
 //!   [`get_partition_mask_offset`], [`generate_partition_index`], [`check_balance`],
 //!   [`create_build_task_list`].
 //! - S2: [`HashJoinCtxV2Core`] (pure-Core shared configuration for probe workers).
+//! - S3: [`HashJoinRuntimeStatsV2`], [`set_max_value`], worker-table segment helpers for
+//!   concurrent Phase-1 build workers.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use tidb_base::Error;
+use tidb_execdetails::execdetails::{RuntimeStats, TpHashJoinRuntimeStats, format_duration};
 use tidb_expression::ExprRef;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{LabelForHashTableInHashJoinV2, Tracker, new_tracker};
 use tidb_planner::logicalop::logical_join::JoinType;
+
+use super::hash_join_base::HashJoinRuntimeStats;
 
 use super::hash_table_v2::{
     HashTableV2, get_hash_table_length, get_hash_table_memory_usage, new_sub_table,
@@ -96,8 +102,22 @@ impl HashTableContext {
     /// partitions, matching Go `HashJoinCtxV2.initHashTableContext`.
     // go: HashJoinCtxV2.initHashTableContext L2 (uses A1 TrackedAlloc bound to LabelForHashTableInHashJoinV2)
     pub fn new(concurrency: usize, partition_number: usize) -> Self {
+        Self::new_with_held(concurrency, partition_number, None)
+    }
+
+    /// Initializes a [`HashTableContext`] whose `TrackedAlloc` holds `held` (e.g. a `FinalDetach`
+    /// share) until every allocated buffer has been freed and accounted (N3 §3.5).
+    // glue: FinalDetach-holding constructor for HashJoinV2Exec
+    pub fn new_with_held(
+        concurrency: usize,
+        partition_number: usize,
+        held: Option<Arc<dyn Send + Sync>>,
+    ) -> Self {
         let memory_tracker = new_tracker(LabelForHashTableInHashJoinV2, -1);
-        let base_alloc = TrackedAlloc::new(Arc::clone(&memory_tracker));
+        let base_alloc = match held {
+            Some(h) => TrackedAlloc::new_holding(Arc::clone(&memory_tracker), h),
+            None => TrackedAlloc::new(Arc::clone(&memory_tracker)),
+        };
         let mut row_tables = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
             let mut parts = Vec::with_capacity(partition_number);
@@ -248,30 +268,14 @@ impl HashTableContext {
         raw_stride: Option<usize>,
         worker_alloc: &TrackedAlloc,
     ) -> &mut RowTableSegment {
-        let slot = &mut self.row_tables[worker_id][partition_id];
-        if slot.is_none() {
-            *slot = Some(new_row_table());
-        }
-        let rt = slot.as_mut().unwrap();
-        let seg_num = rt.segments.len();
-        if seg_num == 0 || rt.segments[seg_num - 1].finalized {
-            if !allow_create {
-                panic!("logical error, should not reach here");
-            }
-            let row_size_hint = if seg_num == 0 {
-                first_seg_size_hint
-            } else {
-                MAX_ROW_TABLE_SEGMENT_SIZE
-            };
-            let capped_rows = row_size_hint.min(MAX_ROW_TABLE_SEGMENT_SIZE);
-            let raw_byte_hint = raw_stride.map_or(0, |s| {
-                s.saturating_mul(capped_rows)
-                    .min(super::join_row_table::MAX_ROW_TABLE_SEGMENT_BYTE_SIZE)
-            });
-            let seg = RowTableSegment::new(capped_rows, raw_byte_hint, worker_alloc.clone());
-            rt.segments.push(seg);
-        }
-        rt.segments.last_mut().unwrap()
+        get_current_row_segment_in(
+            &mut self.row_tables[worker_id],
+            partition_id,
+            allow_create,
+            first_seg_size_hint,
+            raw_stride,
+            worker_alloc,
+        )
     }
 
     /// Seals the current segment for `(worker_id, partition_id)`, initializes its `used` bitmap
@@ -284,21 +288,12 @@ impl HashTableContext {
         builder: &mut RowTableBuilder,
         need_used_flag: bool,
     ) {
-        let rt = self.row_tables[worker_id][partition_id]
-            .as_mut()
-            .expect("logical error, should not reach here");
-        let seg = rt
-            .segments
-            .last_mut()
-            .expect("logical error, should not reach here");
-        if seg.finalized {
-            panic!("logical error, should not reach here");
-        }
-        builder.row_number_in_current_row_table_seg[partition_id] = 0;
-        seg.init_tagged_bits();
-        seg.init_used_bitmap(need_used_flag);
-        seg.finalized = true;
-        seg.flush_alloc();
+        let _ = finalize_current_seg_in(
+            &mut self.row_tables[worker_id],
+            partition_id,
+            builder,
+            need_used_flag,
+        );
     }
 
     /// Estimates bucket-array memory usage across all partitions.
@@ -370,6 +365,12 @@ impl HashTableContext {
                 tagged_bits = tagged_bits.min(seg.tagged_bits);
             }
             self.hash_table.tables[i] = Some(new_sub_table(rt, self.base_alloc.clone()));
+        }
+
+        if let Err(err) = self.memory_tracker.checkpoint() {
+            self.clear_hash_table();
+            self.clear_all_segments_in_row_table();
+            return Err(err);
         }
 
         self.tag_helper = TagPtrHelper::default();
@@ -496,6 +497,269 @@ pub fn create_build_task_list(
         }
     }
     tasks
+}
+
+/// Returns a mutable reference to the active segment for `partition_id` inside one worker's
+/// private partition table slice (`worker_tables`), creating a new segment when needed.
+// glue: worker-local segment accessor enabling lock-free concurrent Phase-1 build workers
+pub fn get_current_row_segment_in<'a>(
+    worker_tables: &'a mut [Option<RowTable>],
+    partition_id: usize,
+    allow_create: bool,
+    first_seg_size_hint: usize,
+    raw_stride: Option<usize>,
+    worker_alloc: &TrackedAlloc,
+) -> &'a mut RowTableSegment {
+    let slot = &mut worker_tables[partition_id];
+    if slot.is_none() {
+        *slot = Some(new_row_table());
+    }
+    let rt = slot.as_mut().unwrap();
+    let seg_num = rt.segments.len();
+    if seg_num == 0 || rt.segments[seg_num - 1].finalized {
+        if !allow_create {
+            panic!("logical error, should not reach here");
+        }
+        let row_size_hint = if seg_num == 0 {
+            first_seg_size_hint
+        } else {
+            MAX_ROW_TABLE_SEGMENT_SIZE
+        };
+        let capped_rows = row_size_hint.min(MAX_ROW_TABLE_SEGMENT_SIZE);
+        let raw_byte_hint = raw_stride.map_or(0, |s| {
+            s.saturating_mul(capped_rows)
+                .min(super::join_row_table::MAX_ROW_TABLE_SEGMENT_BYTE_SIZE)
+        });
+        let seg = RowTableSegment::new(capped_rows, raw_byte_hint, worker_alloc.clone());
+        rt.segments.push(seg);
+    }
+    rt.segments.last_mut().unwrap()
+}
+
+/// Seals the current segment for `partition_id` inside `worker_tables`, flushes A1 accounting,
+/// and runs `Tracker::checkpoint()` so hard-limit OOM actions (8175 / S4 spill) fire promptly.
+// glue: worker-local segment finalizer with A1 flush + checkpoint
+pub fn finalize_current_seg_in(
+    worker_tables: &mut [Option<RowTable>],
+    partition_id: usize,
+    builder: &mut RowTableBuilder,
+    need_used_flag: bool,
+) -> Result<(), Error> {
+    let rt = worker_tables[partition_id]
+        .as_mut()
+        .expect("logical error, should not reach here");
+    let seg = rt
+        .segments
+        .last_mut()
+        .expect("logical error, should not reach here");
+    if seg.finalized {
+        panic!("logical error, should not reach here");
+    }
+    builder.row_number_in_current_row_table_seg[partition_id] = 0;
+    seg.init_tagged_bits();
+    seg.init_used_bitmap(need_used_flag);
+    seg.finalized = true;
+    seg.flush_alloc();
+    seg.raw_data.allocator().tracker().checkpoint()
+}
+
+/// Atomically updates `addr` to `max(*addr, current_value)`.
+// go: setMaxValue L1
+#[inline]
+pub fn set_max_value(addr: &AtomicI64, current_value: i64) {
+    let mut value = addr.load(Ordering::SeqCst);
+    while current_value > value {
+        match addr.compare_exchange(value, current_value, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(actual) => value = actual,
+        }
+    }
+}
+
+/// Runtime statistics for Hash Join v2 (`EXPLAIN ANALYZE` execution info), matching Go's
+/// `hashJoinRuntimeStatsV2` (`hash_join_v2.go:1462-1557`).
+#[derive(Debug, Default)]
+pub struct HashJoinRuntimeStatsV2 {
+    pub base: HashJoinRuntimeStats,
+    pub probe_collision: AtomicI64,
+    pub partition_data: AtomicI64,
+    pub max_partition_data: AtomicI64,
+    pub build_hash_table: AtomicI64,
+    pub max_build_hash_table: AtomicI64,
+}
+
+impl HashJoinRuntimeStatsV2 {
+    /// Creates a fresh stats object for `concurrency` workers.
+    // glue: constructor for HashJoinV2Exec::open
+    pub fn new(concurrency: usize) -> Self {
+        Self {
+            base: HashJoinRuntimeStats {
+                concurrent: concurrency,
+                ..HashJoinRuntimeStats::default()
+            },
+            probe_collision: AtomicI64::new(0),
+            partition_data: AtomicI64::new(0),
+            max_partition_data: AtomicI64::new(0),
+            build_hash_table: AtomicI64::new(0),
+            max_build_hash_table: AtomicI64::new(0),
+        }
+    }
+
+    /// Takes an owned snapshot of all atomic counters.
+    // glue: Go struct copy of hashJoinRuntimeStatsV2
+    pub fn snapshot(&self) -> HashJoinRuntimeStatsV2 {
+        let mut base = self.base.snapshot();
+        let collisions = self.probe_collision.load(Ordering::SeqCst);
+        base.hash_stat.probe_collision = collisions;
+        HashJoinRuntimeStatsV2 {
+            base,
+            probe_collision: AtomicI64::new(collisions),
+            partition_data: AtomicI64::new(self.partition_data.load(Ordering::SeqCst)),
+            max_partition_data: AtomicI64::new(self.max_partition_data.load(Ordering::SeqCst)),
+            build_hash_table: AtomicI64::new(self.build_hash_table.load(Ordering::SeqCst)),
+            max_build_hash_table: AtomicI64::new(self.max_build_hash_table.load(Ordering::SeqCst)),
+        }
+    }
+
+    /// Atomically merges `other`'s counters into `self`, reading all fields of `other` before
+    /// updating `self` so self-merge (`ptr::eq(self, other)`, matching Go's pointer-based
+    /// `RegisterStats` on re-`Open` + `Close`) is race-free and exact.
+    // glue: atomic merge supporting Go pointer self-merge on re-Open
+    pub fn merge_atomic(&self, other: &HashJoinRuntimeStatsV2) {
+        let fetch_and_build = other.base.fetch_and_build_hash_table.load(Ordering::SeqCst);
+        let build_ht = other.build_hash_table.load(Ordering::SeqCst);
+        let max_build = other.max_build_hash_table.load(Ordering::SeqCst);
+        let part_data = other.partition_data.load(Ordering::SeqCst);
+        let max_part = other.max_partition_data.load(Ordering::SeqCst);
+        let probe_coll = other.probe_collision.load(Ordering::SeqCst);
+        let fetch_and_probe = other.base.fetch_and_probe.load(Ordering::SeqCst);
+        let probe = other.base.probe.load(Ordering::SeqCst);
+        let max_probe = other.base.max_fetch_and_probe.load(Ordering::SeqCst);
+
+        self.base
+            .fetch_and_build_hash_table
+            .fetch_add(fetch_and_build, Ordering::SeqCst);
+        self.build_hash_table.fetch_add(build_ht, Ordering::SeqCst);
+        set_max_value(&self.max_build_hash_table, max_build);
+        self.partition_data.fetch_add(part_data, Ordering::SeqCst);
+        set_max_value(&self.max_partition_data, max_part);
+        self.probe_collision.fetch_add(probe_coll, Ordering::SeqCst);
+        self.base
+            .fetch_and_probe
+            .fetch_add(fetch_and_probe, Ordering::SeqCst);
+        self.base.probe.fetch_add(probe, Ordering::SeqCst);
+        set_max_value(&self.base.max_fetch_and_probe, max_probe);
+    }
+}
+
+/// Thin `RuntimeStats` handle wrapping a shared `Arc<HashJoinRuntimeStatsV2>`, matching Go's
+/// pointer registration (`RegisterStats(e.ID(), e.stats)` at `hash_join_v2.go:702`).
+#[derive(Clone, Debug)]
+pub struct SharedHashJoinRuntimeStatsV2(pub Arc<HashJoinRuntimeStatsV2>);
+
+impl RuntimeStats for SharedHashJoinRuntimeStatsV2 {
+    // glue: delegates to HashJoinRuntimeStatsV2::tp
+    fn tp(&self) -> i64 {
+        self.0.tp()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::string
+    fn string(&self) -> String {
+        self.0.string()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::clone_stats (returns owned snapshot)
+    fn clone_stats(&self) -> Box<dyn RuntimeStats> {
+        self.0.clone_stats()
+    }
+
+    // glue: delegates to HashJoinRuntimeStatsV2::merge_atomic (safe for self-merge)
+    fn merge(&mut self, rs: &dyn RuntimeStats) {
+        if let Some(other) = rs.as_any().downcast_ref::<SharedHashJoinRuntimeStatsV2>() {
+            self.0.merge_atomic(&other.0);
+        } else if let Some(other) = rs.as_any().downcast_ref::<HashJoinRuntimeStatsV2>() {
+            self.0.merge_atomic(other);
+        }
+    }
+
+    // glue: type assertion support
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl RuntimeStats for HashJoinRuntimeStatsV2 {
+    // go: hashJoinRuntimeStatsV2.Tp L1
+    fn tp(&self) -> i64 {
+        TpHashJoinRuntimeStats
+    }
+
+    // go: hashJoinRuntimeStatsV2.String L1
+    fn string(&self) -> String {
+        let mut buf = String::with_capacity(128);
+        let fetch_and_build = self.base.fetch_and_build_hash_table.load(Ordering::SeqCst);
+        if fetch_and_build > 0 {
+            let max_build = self.max_build_hash_table.load(Ordering::SeqCst);
+            let max_part = self.max_partition_data.load(Ordering::SeqCst);
+            let build_ht = self.build_hash_table.load(Ordering::SeqCst);
+            buf.push_str("build_hash_table:{total:");
+            buf.push_str(&format_duration(fetch_and_build));
+            buf.push_str(", fetch:");
+            buf.push_str(&format_duration(fetch_and_build - max_build - max_part));
+            buf.push_str(", build:");
+            buf.push_str(&format_duration(build_ht));
+            buf.push('}');
+        }
+        let probe = self.base.probe.load(Ordering::SeqCst);
+        if probe > 0 {
+            let fetch_and_probe = self.base.fetch_and_probe.load(Ordering::SeqCst);
+            let collisions = self.probe_collision.load(Ordering::SeqCst);
+            buf.push_str(", probe:{concurrency:");
+            buf.push_str(&self.base.concurrent.to_string());
+            buf.push_str(", total:");
+            buf.push_str(&format_duration(fetch_and_probe));
+            buf.push_str(", max:");
+            buf.push_str(&format_duration(
+                self.base.max_fetch_and_probe.load(Ordering::SeqCst),
+            ));
+            buf.push_str(", probe:");
+            buf.push_str(&format_duration(probe));
+            buf.push_str(", fetch and wait:");
+            buf.push_str(&format_duration(fetch_and_probe - probe));
+            if collisions > 0 {
+                buf.push_str(", probe_collision:");
+                buf.push_str(&collisions.to_string());
+            }
+            buf.push('}');
+        }
+        buf
+    }
+
+    // go: hashJoinRuntimeStatsV2.Clone L1
+    fn clone_stats(&self) -> Box<dyn RuntimeStats> {
+        Box::new(self.snapshot())
+    }
+
+    // go: hashJoinRuntimeStatsV2.Merge L1
+    fn merge(&mut self, rs: &dyn RuntimeStats) {
+        let tmp = if let Some(owned) = rs.as_any().downcast_ref::<HashJoinRuntimeStatsV2>() {
+            owned
+        } else if let Some(shared) = rs.as_any().downcast_ref::<SharedHashJoinRuntimeStatsV2>() {
+            &shared.0
+        } else {
+            return;
+        };
+        let tmp_build_elapse = tmp.base.hash_stat.build_table_elapse;
+        let tmp_coll = tmp.probe_collision.load(Ordering::SeqCst);
+        self.merge_atomic(tmp);
+        self.base.hash_stat.build_table_elapse += tmp_build_elapse;
+        self.base.hash_stat.probe_collision += tmp_coll;
+    }
+
+    // glue: type assertion support
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 }
 
 #[cfg(test)]
