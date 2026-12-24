@@ -12,7 +12,7 @@
 //!   unique-index key of a point get, D12.1 spec §5) take the statement context, SQL mode and
 //!   connection ID instead of the session (`M-CTX`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use tidb_base::Error;
@@ -255,10 +255,20 @@ impl BaseSchemaProducer {
 /// GetStatsInfo gets the statistics info from a physical plan tree.
 /// Deprecated: FlattenPhysicalPlan() + GetStatsInfoFromFlatPlan() is preferred.
 ///
-/// It reads `Insert` / `Update` / `Delete` plans and `CollectPlanStatsVersion` (D10.9).
-// glue: stub of GetStatsInfo, blocked-by:D10.9 (CollectPlanStatsVersion, the DML plans)
-pub fn get_stats_info() -> Result<(), Error> {
-    Err(blocked("D10.9", "GetStatsInfo (CollectPlanStatsVersion)"))
+/// Go handles `*Insert` / `*Update` / `*Delete` (via `SelectPlan`) and `base.PhysicalPlan`.
+/// DML plans are deferred (`D09.15`); all read-path physical plans delegate directly to
+/// [`crate::core::physical_plans::collect_plan_stats_version`].
+// go: GetStatsInfo L2 (no Insert/Update/Delete DML plans yet, D09.15)
+pub fn get_stats_info(plan: Option<&dyn PhysicalPlan>) -> HashMap<String, u64> {
+    let Some(p) = plan else {
+        return HashMap::new();
+    };
+    if !crate::core::common_plans::is_physical_plan(p) {
+        return HashMap::new();
+    }
+    let mut stats_infos = HashMap::new();
+    crate::core::physical_plans::collect_plan_stats_version(p, &mut stats_infos);
+    stats_infos
 }
 
 /// BuildPhysicalJoinSchema builds the schema of PhysicalJoin from it's children's schema.

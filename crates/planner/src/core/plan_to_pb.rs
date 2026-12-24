@@ -355,12 +355,12 @@ impl PhysicalLimit {
 impl PhysicalTableScan {
     /// ToPB implements PhysicalPlan ToPB interface.
     ///
-    /// Go's first branch (`partitionTableScanToPBForFlash`, block D10.9) is TiFlash-only and
+    /// Go's first branch (`partitionTableScanToPBForFlash`, block DEF.MPP) is TiFlash-only and
     /// also checks `StmtCtx.UseDynamicPartitionPrune()`, which `ToPB` cannot read here (the
     /// context argument is a `BuildPBContext`); TiFlash table scans are already blocked earlier
-    /// by D10.1/DEF.MPP, so this branch returns `blocked-by:D10.9` for both pruning modes. The
+    /// by D10.1/DEF.MPP, so this branch returns `blocked-by:DEF.MPP` for both pruning modes. The
     /// TiFlash table scan counters (`telemetry`) are not ported.
-    // go: PhysicalTableScan.ToPB L2 (the TiFlash partition branch is blocked-by:D10.9; no telemetry counters)
+    // go: PhysicalTableScan.ToPB L2 (the TiFlash partition branch is blocked-by:DEF.MPP; no telemetry counters)
     pub fn to_pb(
         &self,
         ctx: &BuildPBContext,
@@ -370,9 +370,9 @@ impl PhysicalTableScan {
             && self.table.get_partition_info().is_some()
             && self.is_mpp_or_batch_cop
         {
-            // glue: blocked-by:D10.9 (partitionTableScanToPBForFlash: the TiFlash scan of a partitioned table)
+            // glue: blocked-by:DEF.MPP (partitionTableScanToPBForFlash: the TiFlash scan of a partitioned table)
             return Err(blocked(
-                "D10.9",
+                "DEF.MPP",
                 "the TiFlash table scan of a partitioned table (partitionTableScanToPBForFlash)",
             ));
         }

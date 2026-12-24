@@ -3099,3 +3099,166 @@ fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
     assert_eq!(rb.plan().unwrap().kind(), PhysicalKind::TableReader);
     assert_eq!(rd.plan().unwrap().kind(), PhysicalKind::Projection);
 }
+
+#[test]
+fn d109_closeout_simple_wrapper_encode_plan_and_get_stats_info() {
+    use crate::PlanId;
+    use crate::core::common_plans::{
+        Explain, PhysicalSimpleWrapper, Simple, SimpleKillStmt, SimpleStmt,
+    };
+    use crate::core::encode::{encode_flat_plan, encode_plan};
+    use crate::core::flat_plan::flatten_physical_plan;
+    use crate::core::physical_plans::{PhysicalCTE, PhysicalTableDual, PhysicalUnionAll};
+    use crate::core::util::{PhysicalSchemaProducer, get_stats_info};
+    use crate::logicalop::CTEClass;
+    use crate::physicalop::new_base_physical_plan;
+    use tidb_base::kv::TiKV;
+    use tidb_observe::plancodec::codec::decode_plan;
+    use tidb_parser::model::CIStr;
+
+    let mut vars = session();
+    let ctx = ctx_of(&mut vars);
+
+    // 1. PhysicalSimpleWrapper.MemoryUsage = BasePhysicalPlan.MemoryUsage + Inner.MemoryUsage.
+    let inner = Simple::from_stmt(
+        &ctx,
+        SimpleStmt::Kill(SimpleKillStmt {
+            query: true,
+            connection_id: 99,
+            tidb_extension: false,
+            expr_func_name: None,
+            expr_invalid: false,
+        }),
+        0,
+        None,
+    );
+    let base = new_base_physical_plan(&ctx, "Simple", 0);
+    let expected_mem = base.memory_usage() + inner.memory_usage();
+    let wrapper = PhysicalSimpleWrapper {
+        base,
+        inner: inner.clone(),
+    };
+    assert_eq!(wrapper.memory_usage(), expected_mem);
+    assert!(wrapper.memory_usage() > inner.memory_usage());
+
+    // 2. GetStatsInfo: None / non-physical Simple -> empty; TableReader(TableScan) -> table stats version.
+    assert!(get_stats_info(None).is_empty());
+    assert!(get_stats_info(Some(&inner)).is_empty());
+    let mut ts = PhysicalTableScan {
+        table: Arc::new(TableInfo {
+            id: 42,
+            name: CIStr::new("t_stats"),
+            ..Default::default()
+        }),
+        db_name: CIStr::new("test"),
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    let ts_stats = StatsInfo {
+        row_count: 10.0,
+        stats_version: 123456,
+        ..Default::default()
+    };
+    ts.set_stats(Some(Arc::new(ts_stats)));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+    let mut tr = PhysicalTableReader {
+        table_plan: Some(Arc::clone(&ts_ref)),
+        table_plans: vec![ts_ref],
+        store_type: TiKV,
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    tr.set_stats(stats(10.0));
+    let tr_ref: PhysicalPlanRef = Arc::new(tr);
+    let stats_map = get_stats_info(Some(tr_ref.as_ref()));
+    assert_eq!(stats_map.get("t_stats"), Some(&123456));
+
+    // 3. EncodePlan: None -> ""; TableReader matches EncodeFlatPlan; Explain unwraps TargetPlan.
+    assert_eq!(encode_plan(&ctx, None), "");
+    let encoded_tree = encode_plan(&ctx, Some(&tr_ref));
+    let flat = flatten_physical_plan(Some(&tr_ref), false);
+    let encoded_flat = encode_flat_plan(&ctx, flat.as_ref());
+    assert_eq!(encoded_tree, encoded_flat);
+
+    let explain: PhysicalPlanRef = Arc::new(Explain {
+        target_plan: Some(Arc::clone(&tr_ref)),
+        format: tidb_types::explain_format::ExplainFormatBrief.to_owned(),
+        ..Default::default()
+    });
+    assert_eq!(encode_plan(&ctx, Some(&explain)), encoded_tree);
+
+    // 4. EncodePlan with duplicate PhysicalCTE references deduplicates CTE definition by IDForStorage
+    //    and encodes both SeedPlan and RecurPlan.
+    let seed: PhysicalPlanRef = Arc::new(
+        PhysicalTableDual {
+            row_count: 1,
+            ..Default::default()
+        }
+        .init(&ctx, stats(1.0), 0),
+    );
+    let recur: PhysicalPlanRef = Arc::new(
+        PhysicalTableDual {
+            row_count: 2,
+            ..Default::default()
+        }
+        .init(&ctx, stats(2.0), 0),
+    );
+    let cte_class = Arc::new(parking_lot::Mutex::new(CTEClass {
+        is_distinct: false,
+        seed_part_logical_plan: PlanId(0),
+        recursive_part_logical_plan: None,
+        seed_part_physical_plan: Some(Arc::clone(&seed)),
+        recursive_part_physical_plan: Some(Arc::clone(&recur)),
+        id_for_storage: 7,
+        opt_flag: 0,
+        has_limit: false,
+        limit_beg: 0,
+        limit_end: 0,
+        is_in_apply: false,
+        push_down_predicates: Vec::new(),
+        column_map: Default::default(),
+        is_outer_most_cte: true,
+    }));
+    let cte1: PhysicalPlanRef = Arc::new(
+        PhysicalCTE {
+            sp: PhysicalSchemaProducer::default(),
+            seed_plan: Some(Arc::clone(&seed)),
+            recur_plan: Some(Arc::clone(&recur)),
+            cte: Arc::clone(&cte_class),
+            cte_name: CIStr::new("c"),
+            cte_as_name: CIStr::new("c1"),
+        }
+        .init(&ctx, stats(3.0)),
+    );
+    let cte2: PhysicalPlanRef = Arc::new(
+        PhysicalCTE {
+            sp: PhysicalSchemaProducer::default(),
+            seed_plan: Some(Arc::clone(&seed)),
+            recur_plan: Some(Arc::clone(&recur)),
+            cte: Arc::clone(&cte_class),
+            cte_name: CIStr::new("c"),
+            cte_as_name: CIStr::new("c2"),
+        }
+        .init(&ctx, stats(3.0)),
+    );
+    let mut union_all = PhysicalUnionAll::default().init(&ctx, stats(6.0), 0, Vec::new());
+    union_all.set_children(vec![cte1, cte2]);
+    let union_ref: PhysicalPlanRef = Arc::new(union_all);
+
+    let cte_encoded = encode_plan(&ctx, Some(&union_ref));
+    let decoded = String::from_utf8(decode_plan(&cte_encoded).expect("decode CTE plan")).unwrap();
+    let cte_def_lines = decoded
+        .lines()
+        .filter(|l| l.trim_start().starts_with("CTE_7 "))
+        .count();
+    assert_eq!(
+        cte_def_lines, 1,
+        "CTE definition with id_for_storage=7 must be encoded exactly once, got:\n{decoded}"
+    );
+    assert!(
+        decoded.contains("Recursive CTE")
+            && decoded.contains("rows:1")
+            && decoded.contains("rows:2"),
+        "CTE seed/recur plans must be encoded, got:\n{decoded}"
+    );
+}
