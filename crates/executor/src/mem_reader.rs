@@ -344,6 +344,21 @@ impl TableCacheIter {
     }
 }
 
+// go: getSnapIter L2 (cacheTable != nil branch only; read-only server has empty txn MemBuffer and no local temporary tables)
+fn cache_kv_range_bounds(cache: &ImmutableKvCache, rg: &KeyRange) -> (usize, usize) {
+    let lo = if rg.start_key.0.is_empty() {
+        0
+    } else {
+        cache.partition_point(&rg.start_key.0)
+    };
+    let hi = if rg.end_key.0.is_empty() {
+        cache.len()
+    } else {
+        cache.partition_point(&rg.end_key.0)
+    };
+    (lo, hi)
+}
+
 // go: iterTxnMemBuffer L2 (read-only server has empty txn MemBuffer and no local temp tables; iterates ImmutableKvCache ranges directly)
 fn iter_cache_kv_ranges(
     cache: Option<&Arc<ImmutableKvCache>>,
@@ -355,16 +370,7 @@ fn iter_cache_kv_ranges(
         return Ok(());
     };
     for rg in kv_ranges {
-        let lo = if rg.start_key.0.is_empty() {
-            0
-        } else {
-            cache.partition_point(&rg.start_key.0)
-        };
-        let hi = if rg.end_key.0.is_empty() {
-            cache.len()
-        } else {
-            cache.partition_point(&rg.end_key.0)
-        };
+        let (lo, hi) = cache_kv_range_bounds(cache, rg);
         if !reverse {
             for idx in lo..hi {
                 if let Some((k, v)) = cache.entry_at(idx)
