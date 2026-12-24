@@ -978,9 +978,10 @@ impl Server {
         Ok(())
     }
 
-    /// Exports `token-limit` and `max_connections` to `tidb_config_status{type}` and populates
-    /// `tidb_server_memory_quota_bytes` matching Go `cgmon.refreshCgroupMemory`
-    /// (`min(cgroup::get_memory_limit(), virtual_memory().total)`).
+    /// Exports `token-limit` and `max_connections` to `tidb_config_status{type}` and, on Linux,
+    /// populates `tidb_server_memory_quota_bytes` matching Go v8.5.8 `cgmon.refreshCgroupMemory`
+    /// (`min(cgroup::get_memory_limit(), virtual_memory().total)` when both reads succeed and
+    /// the result is non-zero; otherwise leaves the gauge at `0`).
     // go: Server.reportConfig L1
     pub fn report_config(&self) {
         tidb_metrics::config_status_set("token-limit", self.cfg.token_limit as f64);
@@ -988,12 +989,14 @@ impl Server {
             "max_connections",
             f64::from(self.effective_max_connections()),
         );
-        if let Ok(vmem) = tidb_memory::meminfo::virtual_memory() {
-            let mem_limit = match tidb_memory::cgroup::get_memory_limit() {
-                Ok(cg_limit) if cg_limit > 0 => cg_limit.min(vmem.total),
-                _ => vmem.total,
-            };
-            tidb_metrics::memory_limit_set(mem_limit as f64);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mem_limit) = compute_memory_quota_bytes(
+                tidb_memory::cgroup::get_memory_limit(),
+                tidb_memory::meminfo::virtual_memory().map(|vmem| vmem.total),
+            ) {
+                tidb_metrics::memory_limit_set(mem_limit as f64);
+            }
         }
     }
 
@@ -1890,6 +1893,22 @@ impl tidb_observe::topsql::collector::ProcessCpuTimeUpdater for Server {
     }
 }
 
+/// Computes the value to publish to `tidb_server_memory_quota_bytes`, matching Go v8.5.8
+/// `cgmon.refreshCgroupMemory` (`pkg/util/cgmon/cgmon.go:141-159`).
+///
+/// Returns `Some(min(cgroup_limit, vmem_total))` only when both reads succeed and the resulting
+/// limit is non-zero; otherwise returns `None` so the gauge remains at its initial `0`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compute_memory_quota_bytes<E1, E2>(
+    cgroup_limit: Result<u64, E1>,
+    vmem_total: Result<u64, E2>,
+) -> Option<u64> {
+    let cg_limit = cgroup_limit.ok()?;
+    let total = vmem_total.ok()?;
+    let limit = cg_limit.min(total);
+    (limit != 0).then_some(limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1980,6 +1999,39 @@ mod tests {
             err.to_string().contains("security.enable-sem")
                 && err.to_string().contains("enable-sem = false"),
             "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn compute_memory_quota_bytes_matches_go_v858_cgmon() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Capped by cgroup limit (cg < host).
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Ok(4 * GIB), Ok(16 * GIB)),
+            Some(4 * GIB)
+        );
+        // Uncapped ("max" -> huge cgroup limit, cg > host -> host total).
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Ok(u64::MAX), Ok(16 * GIB)),
+            Some(16 * GIB)
+        );
+        // Read failures leave the gauge unset (0), never falling back to host memory.
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Err("no cgroup"), Ok(16 * GIB)),
+            None
+        );
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Ok(4 * GIB), Err("meminfo failed")),
+            None
+        );
+        // Zero limit equals Go cgmon initial lastMemoryLimit (0) and leaves the gauge unset.
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Ok(0), Ok(16 * GIB)),
+            None
+        );
+        assert_eq!(
+            compute_memory_quota_bytes::<&str, &str>(Ok(4 * GIB), Ok(0)),
+            None
         );
     }
 }

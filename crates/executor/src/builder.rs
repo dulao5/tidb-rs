@@ -1229,7 +1229,7 @@ impl ExecutorBuilder {
     }
 
     /// `buildApply` (`pkg/executor/builder.go:2607-2699`).
-    // go: executorBuilder.buildApply L2 (immutable PhysicalApply per Rule 9: computes outer_schema locally instead of mutating v.OuterSchema; executor metrics D14.1 omitted)
+    // go: executorBuilder.buildApply L2 (immutable PhysicalApply per Rule 9: computes outer_schema locally instead of mutating v.OuterSchema)
     async fn build_apply(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -2819,9 +2819,7 @@ impl ExecutorBuilder {
     /// buildSort: a sort executor over the executor of the plan's child.
     ///
     /// Go keeps the session in the executor; here the executor gets the session values it
-    /// reads (the expression context, the memory limit). The executor counter
-    /// (`executor_metrics.ExecutorCounterSortExec`) is not in the executor's metrics yet (the
-    /// metric vectors of D14.1).
+    /// reads (the expression context, the memory limit).
     // go: executorBuilder.buildSort L2 (the executor gets the session values it reads)
     async fn build_sort(
         &mut self,
@@ -3063,8 +3061,8 @@ impl ExecutorBuilder {
     }
 
     /// buildTopN: a top-n executor over the executor of the plan's child. See `build_sort` for
-    /// the session values and the executor counter (`ExecutorCounterTopNExec`).
-    // go: executorBuilder.buildTopN L2 (the executor gets the session values it reads; the executor counter is not ported, see build_sort)
+    /// the session values.
+    // go: executorBuilder.buildTopN L2 (the executor gets the session values it reads)
     async fn build_top_n(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -3275,8 +3273,7 @@ impl AggBuildEnv {
 /// by unit/govec tests with synthetic plans). `v.IsFinalAgg()` is computed on the aggregate
 /// functions as Go does. The executor gets the session values it reads (N2) from `env`. An
 /// aggregate function that `aggfuncs.Build` cannot build yet is an error; Go's `Build` has no
-/// error. The executor counter (`executor_metrics.ExecutorStreamAggExec`) is not ported (the
-/// metric vectors of D14.1), as `buildSort`'s.
+/// error.
 // go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned)
 pub fn build_stream_agg_from_child_exec_with_env(
     env: &AggBuildEnv,
@@ -3329,8 +3326,7 @@ pub fn build_stream_agg_from_child_exec_with_env(
 /// buildHashAggFromChildExec: the hash aggregation executor over `child_exec`.
 ///
 /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
-/// by unit/govec tests with synthetic plans); the session values from `env`. The executor
-/// counter (`ExecutorCounterHashAggExec`) is not ported (D14.1 metrics).
+/// by unit/govec tests with synthetic plans); the session values from `env`.
 // go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned)
 pub fn build_hash_agg_from_child_exec_with_env(
     env: &AggBuildEnv,
@@ -4877,7 +4873,7 @@ impl ExecutorBuilder {
     /// Unsupported branches (static/dynamic partitioned tables, cached tables, correlated
     /// columns in access conditions) stop here before any `StatementContext` or `TelemetryInfo`
     /// mutation so the router can fall back cleanly (spec §11.1, §11.2).
-    // go: executorBuilder.buildIndexLookUpReader L2 (pre-Open boundary guards for static/dynamic partition, cached table, corColInAccess before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
+    // go: executorBuilder.buildIndexLookUpReader L2 (pre-Open boundary guards for static/dynamic partition, cached table, corColInAccess before mutating StatementContext/TelemetryInfo)
     pub async fn build_index_look_up_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -5041,7 +5037,7 @@ impl ExecutorBuilder {
     /// Unsupported branches (static partitioned tables, cached tables) stop here
     /// before mutating `StatementContext` or `TelemetryInfo` (and roll back on later error) so
     /// the router can fall back cleanly.
-    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guard for static partition blocked-by:EXC.B (B1) before mutating StatementContext/TelemetryInfo; omits D14.1 counter)
+    // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guard for static partition blocked-by:EXC.B (B1) before mutating StatementContext/TelemetryInfo)
     pub async fn build_index_merge_reader(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6197,8 +6193,6 @@ impl ExecutorBuilder {
             ));
         }
         let build_worker = BuildWorkerV1::new(build_key_col_idx, build_na_key_col_idx);
-        // executor_metrics.ExecutorCountHashJoinExec.Inc(): the executor metrics (D14.1) are
-        // not ported.
 
         // We should use JoinKey to construct the type information using by hashing, instead of using the child's schema directly.
         // When a hybrid type column is hashed multiple times, we need to distinguish what field types are used.
@@ -6349,8 +6343,7 @@ impl ExecutorBuilder {
     /// After `newDataReaderBuilder` the inner side's session part is prepared once
     /// (`prepare_index_join_inner`, spec D12.7 §4.3): an error there (a `blocked` reader) is
     /// returned now, before any executor is opened. The session values the workers read are
-    /// taken here (N2). The executor counter (`ExecutorCounterIndexLookUpJoin`) is not ported
-    /// (D14.1 metrics).
+    /// taken here (N2).
     // go: executorBuilder.buildIndexLookUpJoin L2 (the inner side's session part is prepared at build time; the workers' session values are taken here [M-CTX])
     pub async fn build_index_look_up_join(
         &mut self,
@@ -6443,6 +6436,8 @@ impl ExecutorBuilder {
             .idx_col_lens
             .iter()
             .any(|&l| l != tidb_parser::types::UnspecifiedLength);
+
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
 
         let mut reader_builder = match self
             .new_data_reader_builder(sctx, Some(Arc::clone(&inner_plan)))
@@ -6568,7 +6563,6 @@ impl ExecutorBuilder {
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
-        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
         Some(new_index_look_up_join(parts))
     }
 
@@ -6576,8 +6570,7 @@ impl ExecutorBuilder {
     ///
     /// The session values the executor reads are taken here (N2). Go's `defaultValues == nil`
     /// is an empty `DefaultValues` (the planner never sets an empty non-nil slice). The
-    /// executor counter (`ExecutorCounterMergeJoinExec`) is not ported (D14.1 metrics), and
-    /// the `StmtCtx` field is not kept (never read).
+    /// `StmtCtx` field is not kept (never read).
     // go: executorBuilder.buildMergeJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics)
     pub async fn build_merge_join(
         &mut self,
@@ -6816,6 +6809,8 @@ impl ExecutorBuilder {
             .map(|c| tidb_types::collate::get_collator(c.ret_type.get_collate()))
             .collect();
 
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
+
         let mut reader_builder = match self
             .new_data_reader_builder(sctx, Some(Arc::clone(&inner_plan)))
             .await
@@ -6942,7 +6937,6 @@ impl ExecutorBuilder {
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
-        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
         Some(new_index_look_up_merge_join(parts))
     }
 
