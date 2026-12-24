@@ -2958,6 +2958,12 @@ pub fn is_special_db(db_name: &str) -> bool {
         || db_name == metadef::MetricSchemaName.l
 }
 
+/// Lowercased database name returned by `with_table_by_name_resident_inner` (`rs-native-opt`).
+enum ResidentDbLower<'a> {
+    Shared(&'a Arc<str>),
+    Borrowed(&'a str),
+}
+
 impl InfoSchemaV2 {
     /// TableByName implements the InfoSchema interface.
     /// When schema cache miss, it will fetch the TableInfo from TikV and refill cache.
@@ -3020,11 +3026,52 @@ impl InfoSchemaV2 {
         tbl: &CIStr,
         f: impl FnOnce(Option<&TableRef>) -> R,
     ) -> Result<R, Error> {
+        self.with_table_by_name_resident_inner(schema, tbl, false, |res| f(res.map(|(_, t)| t)))
+    }
+
+    /// Resident-only non-view lookup returning `(db_lower, TableRef)` without calling
+    /// `schema_by_id` / `schema_by_name` (`rs-native-opt`).
+    ///
+    /// Preserves `keep_alive()`, `VersionHotCache`, SIEVE `mark_visited()`, and cache-hit
+    /// accounting ONLY when a resident non-view table is actually returned. On a view or evicted
+    /// table, returns `Ok(None)` without touching `visited` or `on_hit`/`on_miss` so the caller's
+    /// fallback to [`Self::table_by_name`] records exact `main` hit/miss counts (`#1600` R2).
+    // glue: wait-free resident non-view lookup returning (db_lower, TableRef) for single-table pinning (rs-native-opt)
+    pub fn table_by_name_resident_non_view_with_db_lower(
+        &self,
+        schema: &CIStr,
+        tbl: &CIStr,
+    ) -> Result<Option<(Arc<str>, TableRef)>, Error> {
+        self.with_table_by_name_resident_inner(schema, tbl, true, |res| {
+            res.map(|(db_l, t)| {
+                let db_arc = match db_l {
+                    ResidentDbLower::Shared(s) => Arc::clone(s),
+                    ResidentDbLower::Borrowed(s) => Arc::from(s),
+                };
+                (db_arc, Arc::clone(t))
+            })
+        })
+    }
+
+    // glue: shared resident TableByName lookup body passing (db_lower, &TableRef) (rs-native-opt)
+    fn with_table_by_name_resident_inner<R>(
+        &self,
+        schema: &CIStr,
+        tbl: &CIStr,
+        non_view_only: bool,
+        f: impl FnOnce(Option<(ResidentDbLower<'_>, &TableRef)>) -> R,
+    ) -> Result<R, Error> {
         if is_special_db(&schema.l) {
             if let Some(tb_names) = self.data.specials.read().get(&schema.l)
                 && let Some(t) = tb_names.tables.get(&tbl.l)
             {
-                return Ok(f(Some(t)));
+                if non_view_only && t.meta().view.is_some() {
+                    return Ok(f(None));
+                }
+                return Ok(f(Some((
+                    ResidentDbLower::Borrowed(&tb_names.db_info.name.l),
+                    t,
+                ))));
             }
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
         }
@@ -3043,9 +3090,15 @@ impl InfoSchemaV2 {
                     if slot.db_l.as_ref() == schema.l.as_str()
                         && slot.tbl_l.as_ref() == tbl.l.as_str()
                     {
+                        if non_view_only && slot.entry.value().meta().view.is_some() {
+                            return Ok(f(None));
+                        }
                         slot.entry.mark_visited();
                         self.data.table_cache.record_hit();
-                        return Ok(f(Some(slot.entry.value())));
+                        return Ok(f(Some((
+                            ResidentDbLower::Shared(&slot.db_l),
+                            slot.entry.value(),
+                        ))));
                     }
                 } else {
                     // Eagerly release stale/evicted entry Arc without racing a concurrent fill.
@@ -3068,10 +3121,18 @@ impl InfoSchemaV2 {
         if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
             return Err(err);
         }
-        let Some(entry) = self.data.table_cache.get_entry_ref(&TableCacheKey {
+        let key = TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
-        }) else {
+        };
+        let entry = if non_view_only {
+            self.data
+                .table_cache
+                .get_entry_ref_if(&key, |t| t.meta().view.is_none())
+        } else {
+            self.data.table_cache.get_entry_ref(&key)
+        };
+        let Some(entry) = entry else {
             return Ok(f(None));
         };
         #[cfg(test)]
@@ -3093,7 +3154,10 @@ impl InfoSchemaV2 {
                 entry: entry.clone(),
             })));
         }
-        Ok(f(Some(entry.value())))
+        Ok(f(Some((
+            ResidentDbLower::Shared(&itm.db.name_l),
+            entry.value(),
+        ))))
     }
 
     /// The part of [`Self::table_by_name`] that reads no TiKV, for the synchronous planner
@@ -9616,6 +9680,255 @@ mod tests {
                 .unwrap()
                 .map(|t| t.meta().id),
             Some(7601)
+        );
+    }
+
+    /// PR-a (`#658`): `table_by_name_resident_with_db_lower` must preserve SIEVE `visited` marks
+    /// and cache-hit hook callbacks on hot-slot hits (so hot tables are never evicted as cold),
+    /// skip `HotTableNameSlot` for `CachedTableImpl` (preserving RAII cleanup), and immediately
+    /// reflect eviction and DDL schema version bumps.
+    #[test]
+    fn pr_a_resident_with_db_lower_preserves_sieve_visited_cached_table_and_ddl() {
+        use std::sync::atomic::AtomicU64;
+
+        struct HitMissCounterHook {
+            hits: Arc<AtomicU64>,
+            misses: Arc<AtomicU64>,
+        }
+        impl crate::sieve::SieveStatusHook for HitMissCounterHook {
+            fn on_hit(&self) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_miss(&self) {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_evict(&self) {}
+            fn on_update_size(&self, _: u64) {}
+            fn on_update_limit(&self, _: u64) {}
+        }
+
+        let hits = Arc::new(AtomicU64::new(0));
+        let misses = Arc::new(AtomicU64::new(0));
+        let data = new_data();
+        data.table_cache
+            .set_status_hook(Box::new(HitMissCounterHook {
+                hits: Arc::clone(&hits),
+                misses: Arc::clone(&misses),
+            }));
+        let db = ci("TestDB");
+        data.add_db(
+            1,
+            DBInfo {
+                id: 1,
+                name: db.clone(),
+                charset: "utf8mb4".into(),
+                collate: "utf8mb4_bin".into(),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            },
+        );
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("hot_t"),
+                table_id: 501,
+                schema_version: 1,
+                tomb: false,
+            },
+            make_versioned_table(1, 501, "hot_t", 1),
+        );
+
+        // SQL view: fast-path non-view probe must return Ok(None) WITHOUT counting hit/miss or
+        // setting SIEVE visited (#1600 R2).
+        let view_info = Arc::new(TableInfo {
+            id: 503,
+            dbid: 1,
+            name: ci("v_t"),
+            state: tidb_model::StatePublic,
+            view: Some(Box::new(tidb_model::ViewInfo {
+                select_stmt: "SELECT 1".to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let view_tbl = crate::tables::table_from_meta(
+            crate::autoid::new_allocators_from_tbl_info(None, 1, &view_info),
+            view_info,
+        )
+        .expect("build view table");
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("v_t"),
+                table_id: 503,
+                schema_version: 1,
+                tomb: false,
+            },
+            view_tbl,
+        );
+
+        // Cached table (`ALTER TABLE ... CACHE`): must resolve without populating VersionHotCache.
+        let cached_info = Arc::new(TableInfo {
+            id: 502,
+            dbid: 1,
+            name: ci("cached_t"),
+            state: tidb_model::StatePublic,
+            table_cache_status_type: tidb_model::TableCacheStatusEnable,
+            ..Default::default()
+        });
+        let cached_tbl = crate::tables::table_from_meta(
+            crate::autoid::new_allocators_from_tbl_info(None, 1, &cached_info),
+            cached_info,
+        )
+        .expect("build CachedTableImpl");
+        assert!(cached_tbl.as_cached_table().is_some());
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("cached_t"),
+                table_id: 502,
+                schema_version: 1,
+                tomb: false,
+            },
+            cached_tbl,
+        );
+
+        let is_v1 = s6b_probe_view(&data, 1);
+
+        // 1. First lookup populates VersionHotCache and returns lowercased db_l + TableRef (1 hit, 0 misses).
+        let (db_l1, tbl1) = is_v1
+            .table_by_name_resident_non_view_with_db_lower(&ci("TESTDB"), &ci("HOT_T"))
+            .unwrap()
+            .expect("hot_t resident");
+        assert_eq!(db_l1.as_ref(), "testdb");
+        assert_eq!(tbl1.meta().id, 501);
+        assert_eq!(
+            (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+            (1, 0)
+        );
+        let hot_idx = hot_table_name_slot_idx("testdb", "hot_t");
+        let slot = is_v1.hot.by_name[hot_idx]
+            .load_full()
+            .expect("hot_t populated in VersionHotCache");
+
+        // 2. Clear visited bit, then hit via `table_by_name_resident_non_view_with_db_lower`: must
+        //    set SIEVE `visited = true` and increment `on_hit` by +1 so SIEVE never evicts hot tables!
+        slot.entry.clear_visited_for_test();
+        assert!(!slot.entry.is_visited());
+        let hits_before = hits.load(Ordering::Relaxed);
+        let (db_l2, tbl2) = is_v1
+            .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("hot_t"))
+            .unwrap()
+            .expect("hot_t hot-slot hit");
+        assert!(Arc::ptr_eq(&db_l1, &db_l2));
+        assert!(Arc::ptr_eq(&tbl1, &tbl2));
+        assert!(
+            slot.entry.is_visited(),
+            "hot-slot hit must set SIEVE visited mark"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            hits_before + 1,
+            "hot-slot hit must invoke SIEVE on_hit hook"
+        );
+        drop(slot);
+        drop(tbl1);
+        drop(tbl2);
+
+        // 3. Resident SQL view (cold SIEVE and warm VersionHotCache): non-view probe returns
+        //    Ok(None) with ZERO hit/miss increments and WITHOUT setting SIEVE visited.
+        let (h0, m0) = (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed));
+        assert!(
+            is_v1
+                .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("v_t"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+            (h0, m0),
+            "SIEVE view probe must not record hit or miss"
+        );
+        // Warm the view into VersionHotCache via ordinary resident lookup, clear visited, then
+        // re-probe via non-view fast path: must still leave visited=false and hit/miss unchanged.
+        assert!(
+            is_v1
+                .table_by_name_resident(&ci("testdb"), &ci("v_t"))
+                .unwrap()
+                .is_some()
+        );
+        let view_slot = is_v1.hot.by_name[hot_table_name_slot_idx("testdb", "v_t")]
+            .load_full()
+            .expect("view populated in hot slot");
+        view_slot.entry.clear_visited_for_test();
+        let (h1, m1) = (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed));
+        assert!(
+            is_v1
+                .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("v_t"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !view_slot.entry.is_visited(),
+            "hot-slot view probe must not set SIEVE visited"
+        );
+        assert_eq!(
+            (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+            (h1, m1),
+            "hot-slot view probe must not record hit or miss"
+        );
+        drop(view_slot);
+
+        // 4. CachedTableImpl resolves cleanly AND never occupies VersionHotCache.
+        let cached_idx = hot_table_name_slot_idx("testdb", "cached_t");
+        let (cdb_l, ctbl) = is_v1
+            .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("cached_t"))
+            .unwrap()
+            .expect("cached_t resident");
+        assert_eq!(cdb_l.as_ref(), "testdb");
+        assert!(ctbl.as_cached_table().is_some());
+        assert!(
+            is_v1.hot.by_name[cached_idx].load_full().is_none(),
+            "CachedTableImpl must never be stored in VersionHotCache"
+        );
+        drop(ctbl);
+
+        // 5. DDL version bump: v2 immediately sees the new table revision.
+        data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: ci("hot_t"),
+                table_id: 501,
+                schema_version: 2,
+                tomb: false,
+            },
+            make_versioned_table(1, 501, "hot_t", 2),
+        );
+        let is_v2 = s6b_probe_view(&data, 2);
+        let (_, tbl_v2) = is_v2
+            .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("hot_t"))
+            .unwrap()
+            .expect("hot_t v2");
+        assert_eq!(tbl_v2.meta().revision, 2);
+
+        // 6. Eviction returns Ok(None) with ZERO miss increment so the async fallback records the
+        //    exact single miss matching main (#1600 R2).
+        is_v2.evict_table(&db, &ci("hot_t"));
+        let (h2, m2) = (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed));
+        assert!(
+            is_v2
+                .table_by_name_resident_non_view_with_db_lower(&ci("testdb"), &ci("hot_t"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+            (h2, m2),
+            "evicted non-view probe must not record an extra miss"
         );
     }
 }

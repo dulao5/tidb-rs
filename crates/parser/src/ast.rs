@@ -206,6 +206,16 @@ impl Datum {
             }
         }
     }
+
+    /// Owned heap bytes held by this literal datum (excluding `size_of::<Self>()`).
+    // glue: A3 (owned heap size of parser AST literal)
+    pub fn heap_size(&self) -> usize {
+        match self {
+            Datum::Null | Datum::Bool(_) | Datum::Int(_) | Datum::Uint(_) | Datum::Float(_) => 0,
+            Datum::Decimal(s) | Datum::Str(s) => s.capacity(),
+            Datum::RawBytes(b) | Datum::Hex(b) | Datum::Bit(b) => b.capacity(),
+        }
+    }
 }
 
 /// `ast.ValueExpr` (test_driver.ValueExpr): a datum plus the charset/collation of its type.
@@ -497,6 +507,135 @@ pub enum Expr {
     /// `PositionExpr` (ORDER/GROUP BY position).
     Position(Box<PositionExpr>),
     Unported(Box<Node>),
+}
+
+impl Expr {
+    /// Owned heap bytes held by this AST expression tree (excluding `size_of::<Self>()`).
+    // glue: A3 (recursive heap size of parser AST expression for table mem_size accounting)
+    pub fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+
+        #[inline]
+        fn cistr_heap(c: &CIStr) -> usize {
+            c.o.capacity()
+        }
+        #[inline]
+        fn col_name_heap(c: &ColumnName) -> usize {
+            cistr_heap(&c.schema) + cistr_heap(&c.table) + cistr_heap(&c.name)
+        }
+        #[inline]
+        fn field_type_heap(ft: &FieldType) -> usize {
+            ft.charset.capacity() + ft.collate.capacity()
+        }
+
+        match self {
+            Expr::Column(c) | Expr::Values(c) => size_of::<ColumnName>() + col_name_heap(c),
+            Expr::Value(v) => size_of::<ValueExpr>() + v.datum.heap_size(),
+            Expr::ParamMarker(_) => size_of::<ParamMarkerExpr>(),
+            Expr::Binary(b) => size_of::<BinaryOperationExpr>() + b.l.heap_size() + b.r.heap_size(),
+            Expr::Unary(u) => size_of::<UnaryOperationExpr>() + u.v.heap_size(),
+            Expr::FuncCall(f) => {
+                size_of::<FuncCallExpr>()
+                    + cistr_heap(&f.schema)
+                    + cistr_heap(&f.fn_name)
+                    + f.args.capacity() * size_of::<Expr>()
+                    + f.args.iter().map(Expr::heap_size).sum::<usize>()
+            }
+            Expr::FuncCast(c) => {
+                size_of::<FuncCastExpr>()
+                    + c.expr.heap_size()
+                    + size_of::<FieldType>()
+                    + field_type_heap(&c.tp)
+            }
+            Expr::Aggregate(a) => {
+                size_of::<AggregateFuncExpr>()
+                    + a.f.capacity()
+                    + a.args.capacity() * size_of::<Expr>()
+                    + a.args.iter().map(Expr::heap_size).sum::<usize>()
+                    + a.order.as_ref().map_or(0, |o| {
+                        size_of::<OrderByClause>() + o.items.capacity() * size_of::<ByItem>()
+                    })
+            }
+            Expr::Window(w) => {
+                size_of::<WindowFuncExpr>()
+                    + w.name.capacity()
+                    + w.args.capacity() * size_of::<Expr>()
+                    + w.args.iter().map(Expr::heap_size).sum::<usize>()
+                    + cistr_heap(&w.spec.name)
+                    + cistr_heap(&w.spec.ref_)
+            }
+            Expr::Paren(e) => size_of::<Expr>() + e.heap_size(),
+            Expr::PatternIn(p) => {
+                size_of::<PatternInExpr>()
+                    + p.expr.heap_size()
+                    + p.list.capacity() * size_of::<Expr>()
+                    + p.list.iter().map(Expr::heap_size).sum::<usize>()
+                    + p.sel.as_ref().map_or(0, Expr::heap_size)
+            }
+            Expr::PatternLike(p) => {
+                size_of::<PatternLikeOrIlikeExpr>() + p.expr.heap_size() + p.pattern.heap_size()
+            }
+            Expr::PatternRegexp(p) => {
+                size_of::<PatternRegexpExpr>() + p.expr.heap_size() + p.pattern.heap_size()
+            }
+            Expr::Between(b) => {
+                size_of::<BetweenExpr>()
+                    + b.expr.heap_size()
+                    + b.left.heap_size()
+                    + b.right.heap_size()
+            }
+            Expr::IsNull(i) => size_of::<IsNullExpr>() + i.expr.heap_size(),
+            Expr::IsTruth(i) => size_of::<IsTruthExpr>() + i.expr.heap_size(),
+            Expr::Case(c) => {
+                size_of::<CaseExpr>()
+                    + c.value.as_ref().map_or(0, Expr::heap_size)
+                    + c.when_clauses.capacity() * size_of::<WhenClause>()
+                    + c.when_clauses
+                        .iter()
+                        .map(|w| w.expr.heap_size() + w.result.heap_size())
+                        .sum::<usize>()
+                    + c.else_clause.as_ref().map_or(0, Expr::heap_size)
+            }
+            Expr::Subquery(_) => size_of::<SubqueryExpr>(),
+            Expr::Exists(e) => size_of::<ExistsSubqueryExpr>() + e.sel.heap_size(),
+            Expr::CompareSubquery(c) => {
+                size_of::<CompareSubqueryExpr>() + c.l.heap_size() + c.r.heap_size()
+            }
+            Expr::Variable(v) => {
+                size_of::<VariableExpr>()
+                    + v.name.capacity()
+                    + v.value.as_ref().map_or(0, Expr::heap_size)
+            }
+            Expr::Row(r) => {
+                size_of::<RowExpr>()
+                    + r.values.capacity() * size_of::<Expr>()
+                    + r.values.iter().map(Expr::heap_size).sum::<usize>()
+            }
+            Expr::SetCollation(s) => {
+                size_of::<SetCollationExpr>() + s.expr.heap_size() + s.collate.capacity()
+            }
+            Expr::Default(d) => {
+                size_of::<DefaultExpr>()
+                    + d.name
+                        .as_ref()
+                        .map_or(0, |c| size_of::<ColumnName>() + col_name_heap(c))
+            }
+            Expr::MatchAgainst(m) => {
+                size_of::<MatchAgainst>()
+                    + m.column_names.capacity() * size_of::<ColumnName>()
+                    + m.column_names.iter().map(col_name_heap).sum::<usize>()
+                    + m.against.heap_size()
+            }
+            Expr::TableName(t) => {
+                size_of::<TableName>() + cistr_heap(&t.schema) + cistr_heap(&t.name)
+            }
+            Expr::TimeUnit(_) | Expr::GetFormatSelector(_) | Expr::TrimDirection(_) => 0,
+            Expr::Position(p) => {
+                size_of::<PositionExpr>() + p.p.as_ref().map_or(0, Expr::heap_size)
+            }
+            Expr::Unported(_) => size_of::<Node>(),
+        }
+    }
 }
 
 /// GetStmtLabel generates a label for a statement. `None` for a statement the Rust parser

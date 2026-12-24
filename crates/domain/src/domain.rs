@@ -1679,6 +1679,16 @@ impl Domain {
         start_ts: u64,
         is_snapshot: bool,
     ) -> Result<LoadResult, Error> {
+        struct LoadSchemaTotalDurationGuard(Instant);
+        impl Drop for LoadSchemaTotalDurationGuard {
+            fn drop(&mut self) {
+                tidb_infoschema::metrics_vars::metrics_vars()
+                    .load_schema_duration_total
+                    .observe(self.0.elapsed().as_secs_f64());
+            }
+        }
+        let _total_duration_guard = LoadSchemaTotalDurationGuard(Instant::now());
+
         let policy = self.meta_read_policy();
         if !is_snapshot
             && Self::should_run_throttled(&self.last_l1_bootstrap_check, self.schema_lease)
@@ -1860,6 +1870,9 @@ impl Domain {
                     .await
                 {
                     Ok((is, related_changes, diff_types)) => {
+                        tidb_infoschema::metrics_vars::metrics_vars()
+                            .load_schema_duration_load_diff
+                            .observe(start_time.elapsed().as_secs_f64());
                         let is = Arc::new(is);
                         self.info_cache.insert(Arc::clone(&is), schema_ts);
                         let diff_type_strs: Vec<&str> =
@@ -1935,6 +1948,9 @@ impl Domain {
             let l3_entries = std::mem::take(&mut *snap_report.incompatible.lock());
             let policies = self.fetch_policies(&full_m).await?;
             let resource_groups = self.fetch_resource_groups(&full_m).await?;
+            tidb_infoschema::metrics_vars::metrics_vars()
+                .load_schema_duration_load_all
+                .observe(start_time.elapsed().as_secs_f64());
             // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
             let data = new_data();
             let mut builder = new_builder(
@@ -2082,6 +2098,9 @@ impl Domain {
                 return Err(err);
             }
         };
+        tidb_infoschema::metrics_vars::metrics_vars()
+            .load_schema_duration_load_all
+            .observe(start_time.elapsed().as_secs_f64());
 
         let data = Arc::clone(&self.info_cache.data);
         let mut builder = new_builder(
