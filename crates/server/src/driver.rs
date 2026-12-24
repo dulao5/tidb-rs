@@ -298,6 +298,15 @@ pub trait PreparedStatement: Send {
     fn cache_stmt_id(&self) -> Option<u32> {
         Some(self.id())
     }
+
+    /// For a PoC-only fallback statement (`cache_stmt_id().is_none()`) not registered in
+    /// `SessionVars.state.prepared_stmts`, returns its prepare-time default database so
+    /// `TiDBContext::encode_session_states_for` can encode it in Go's `PreparedStmtInfo` format
+    /// instead of failing session migration with `prepared statement <id> not found`.
+    // glue: prepare-time default DB for PoC-only fallback statements during SessionStates encoding
+    fn fallback_stmt_db(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Per-connection execution context used by [`crate::conn::ClientConn`].
@@ -837,6 +846,21 @@ pub trait QueryCtx: Send {
     fn in_restricted_sql(&self) -> bool {
         false
     }
+
+    /// Syncs server-layer binary prepared statement metadata (`param_types`, `bound_params`,
+    /// `cursor_active`) into `SessionVars` before executing `SHOW SESSION_STATES` (including an
+    /// optional currently checked-out statement when `SHOW SESSION_STATES` itself runs via
+    /// `COM_STMT_EXECUTE`).
+    // glue: server-layer binary prepared stmt sync for TiDBContext.EncodeSessionStates
+    fn sync_binary_prepared_stmts_for_session_states(
+        &mut self,
+        _active: Option<&dyn PreparedStatement>,
+    ) {
+    }
+
+    /// Clears transient server-layer binary prepared statement metadata after `SHOW SESSION_STATES`.
+    // glue: clear transient binary prepared stmt sync after SHOW SESSION_STATES
+    fn clear_binary_prepared_stmts_for_session_states(&mut self) {}
 
     /// Downcast hook for driver-specific adapters (such as `PocSessionCtx`).
     // glue: Any downcast hook

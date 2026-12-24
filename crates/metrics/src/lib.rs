@@ -16,6 +16,7 @@ pub mod encode;
 pub mod golden;
 pub mod process;
 pub mod registry;
+pub mod striped;
 pub mod topsql;
 pub mod wrapper;
 
@@ -23,10 +24,12 @@ pub use prometheus::{Gauge, Histogram, IntCounter};
 pub use registry::toggle_simplified_mode;
 pub use wrapper::{SummaryObserver, SummaryVec};
 
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::striped::{FlushingCollector, StripedIntCounter};
 use prometheus::HistogramOpts;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
@@ -61,6 +64,18 @@ fn counter_vec(ns_sub_name: (&str, &str, &str), help: &str, labels: &[&str]) -> 
     register(wrapper::new_counter_vec(
         Opts::new(name, help).namespace(ns).subsystem(sub),
         labels,
+    ))
+}
+
+fn flushing_counter_vec(
+    ns_sub_name: (&str, &str, &str),
+    help: &str,
+    labels: &[&str],
+) -> FlushingCollector<IntCounterVec> {
+    let (ns, sub, name) = ns_sub_name;
+    register(FlushingCollector::new(
+        IntCounterVec::new(Opts::new(name, help).namespace(ns).subsystem(sub), labels)
+            .expect("valid metric"),
     ))
 }
 
@@ -386,19 +401,22 @@ pub(crate) static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(||
     )
 });
 
-pub(crate) static READ_FROM_TABLE_CACHE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(
-        IntCounter::with_opts(
-            Opts::new(
-                "read_from_tablecache_total",
-                "Counter of query read from table cache.",
+pub(crate) static READ_FROM_TABLE_CACHE_COLLECTOR: LazyLock<FlushingCollector<IntCounter>> =
+    LazyLock::new(|| {
+        register(FlushingCollector::new(
+            IntCounter::with_opts(
+                Opts::new(
+                    "read_from_tablecache_total",
+                    "Counter of query read from table cache.",
+                )
+                .namespace("tidb")
+                .subsystem("server"),
             )
-            .namespace("tidb")
-            .subsystem("server"),
-        )
-        .expect("valid metric"),
-    )
-});
+            .expect("valid metric"),
+        ))
+    });
+static READ_FROM_TABLE_CACHE_TOTAL: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| READ_FROM_TABLE_CACHE_COLLECTOR.striped());
 
 /// Go `metrics.LoadTableCacheDurationHistogram` (`pkg/metrics/server.go:373`).
 /// Keeps Go's exact name, Help text, buckets (`ExponentialBuckets(1, 2, 30)`), and seconds
@@ -440,8 +458,9 @@ pub fn ongoing_txn_duration_sample_count(internal: bool) -> u64 {
     }
 }
 
-pub(crate) static PLAN_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    counter_vec(
+pub(crate) static PLAN_CACHE_TOTAL: LazyLock<FlushingCollector<IntCounterVec>> =
+    LazyLock::new(|| {
+        flushing_counter_vec(
         ("tidb", "server", "plan_cache_total"),
         "Counter of query using plan cache.",
         &["type"],
@@ -456,14 +475,14 @@ pub(crate) static PLAN_CACHE_MISS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new
 });
 static PLAN_CACHE_MISS_PREPARED: LazyLock<IntCounter> =
     LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["prepared"]));
-static PLAN_CACHE_HIT_PREPARED: LazyLock<IntCounter> =
-    LazyLock::new(|| PLAN_CACHE_TOTAL.with_label_values(&["prepared"]));
+static PLAN_CACHE_HIT_PREPARED: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| PLAN_CACHE_TOTAL.striped_child(&["prepared"]));
 static PLAN_CACHE_MISS_NON_PREPARED: LazyLock<IntCounter> =
     LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["non-prepared"]));
 static PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED: LazyLock<IntCounter> =
     LazyLock::new(|| PLAN_CACHE_MISS_TOTAL.with_label_values(&["non-prepared-unsupported"]));
-static PLAN_CACHE_HIT_NON_PREPARED: LazyLock<IntCounter> =
-    LazyLock::new(|| PLAN_CACHE_TOTAL.with_label_values(&["non-prepared"]));
+static PLAN_CACHE_HIT_NON_PREPARED: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| PLAN_CACHE_TOTAL.striped_child(&["non-prepared"]));
 pub(crate) static PLAN_CACHE_INSTANCE_MEMORY_USAGE: LazyLock<prometheus::GaugeVec> =
     LazyLock::new(|| {
         register(
@@ -821,13 +840,16 @@ impl Default for InfoSchemaMetrics {
 // ---------------------------------------------------------------------------------------------
 // tidb_domain_infoschema_v2_cache* (Go pkg/metrics/infoschema.go `InitInfoSchemaV2Metrics`).
 
-pub(crate) static INFOSCHEMA_V2_CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    counter_vec(
+pub(crate) static INFOSCHEMA_V2_CACHE: LazyLock<FlushingCollector<IntCounterVec>> =
+    LazyLock::new(|| {
+        flushing_counter_vec(
         ("tidb", "domain", "infoschema_v2_cache"),
         "infoschema cache v2 hit, evict and miss number",
         &["type"],
     )
 });
+static INFOSCHEMA_V2_CACHE_HIT: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| INFOSCHEMA_V2_CACHE.striped_child(&["hit"]));
 pub(crate) static INFOSCHEMA_V2_CACHE_SIZE: LazyLock<Gauge> = LazyLock::new(|| {
     register(
         Gauge::with_opts(
@@ -856,7 +878,7 @@ pub(crate) static INFOSCHEMA_V2_CACHE_LIMIT: LazyLock<Gauge> = LazyLock::new(|| 
 #[derive(Clone)]
 pub struct InfoSchemaV2CacheMetrics {
     evict: IntCounter,
-    hit: IntCounter,
+    hit: Arc<StripedIntCounter>,
     miss: IntCounter,
     mem_usage: Gauge,
     mem_limit: Gauge,
@@ -867,7 +889,7 @@ impl InfoSchemaV2CacheMetrics {
     pub fn new() -> Self {
         InfoSchemaV2CacheMetrics {
             evict: INFOSCHEMA_V2_CACHE.with_label_values(&["evict"]),
-            hit: INFOSCHEMA_V2_CACHE.with_label_values(&["hit"]),
+            hit: Arc::clone(&INFOSCHEMA_V2_CACHE_HIT),
             miss: INFOSCHEMA_V2_CACHE.with_label_values(&["miss"]),
             mem_usage: INFOSCHEMA_V2_CACHE_SIZE.clone(),
             mem_limit: INFOSCHEMA_V2_CACHE_LIMIT.clone(),
@@ -1002,8 +1024,9 @@ static DISTSQL_DAG_PAGING: LazyLock<Histogram> =
     LazyLock::new(|| DISTSQL_QUERY.with_label_values(&["dag", GENERAL, "paging"]));
 static DISTSQL_DAG_COMMON: LazyLock<Histogram> =
     LazyLock::new(|| DISTSQL_QUERY.with_label_values(&["dag", GENERAL, "common"]));
-pub(crate) static DISTSQL_COPR_CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    counter_vec(
+pub(crate) static DISTSQL_COPR_CACHE: LazyLock<FlushingCollector<IntCounterVec>> =
+    LazyLock::new(|| {
+        flushing_counter_vec(
         ("tidb", "distsql", "copr_cache"),
         "coprocessor cache hit, evict and miss number",
         &["type"],
@@ -1011,8 +1034,8 @@ pub(crate) static DISTSQL_COPR_CACHE: LazyLock<IntCounterVec> = LazyLock::new(||
 });
 static COPR_CACHE_EVICT: LazyLock<IntCounter> =
     LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["evict"]));
-static COPR_CACHE_HIT: LazyLock<IntCounter> =
-    LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["hit"]));
+static COPR_CACHE_HIT: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| DISTSQL_COPR_CACHE.striped_child(&["hit"]));
 static COPR_CACHE_MISS: LazyLock<IntCounter> =
     LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["miss"]));
 pub(crate) static DISTSQL_PARTIAL_NUM: LazyLock<Histogram> = LazyLock::new(|| {
@@ -1073,8 +1096,8 @@ static TXN_CMD_CHILDREN: LazyLock<[[Histogram; 2]; 6]> = LazyLock::new(|| {
 // ---------------------------------------------------------------------------------------------
 // Statistics (Go pkg/metrics/stats.go & pkg/statistics/handle/cache/internal/metrics/metrics.go).
 
-static STATS_CACHE_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    counter_vec(
+static STATS_CACHE_COUNTER: LazyLock<FlushingCollector<IntCounterVec>> = LazyLock::new(|| {
+    flushing_counter_vec(
         ("tidb", "statistics", "stats_cache_op"),
         "Counter for statsCache operation",
         &["type"],
@@ -1232,9 +1255,8 @@ pub(crate) fn register_all_eager_children() {
     LazyLock::force(&HANDSHAKE_ERROR_TOTAL);
     LazyLock::force(&READ_FROM_TABLE_CACHE_TOTAL);
     LazyLock::force(&LOAD_TABLE_CACHE_DURATION_SECONDS);
-    for t in ["prepared", "non-prepared"] {
-        PLAN_CACHE_TOTAL.with_label_values(&[t]);
-    }
+    LazyLock::force(&PLAN_CACHE_HIT_PREPARED);
+    LazyLock::force(&PLAN_CACHE_HIT_NON_PREPARED);
     for t in ["prepared", "non-prepared", "non-prepared-unsupported"] {
         PLAN_CACHE_MISS_TOTAL.with_label_values(&[t]);
     }
@@ -2181,8 +2203,8 @@ pub fn update_self_version_sample_count(ok: bool) -> u64 {
         .get_sample_count()
 }
 
-static STATS_CACHE_HIT_COUNTER: LazyLock<IntCounter> =
-    LazyLock::new(|| STATS_CACHE_COUNTER.with_label_values(&["hit"]));
+static STATS_CACHE_HIT_COUNTER: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| STATS_CACHE_COUNTER.striped_child(&["hit"]));
 static STATS_CACHE_MISS_COUNTER: LazyLock<IntCounter> =
     LazyLock::new(|| STATS_CACHE_COUNTER.with_label_values(&["miss"]));
 
@@ -2197,12 +2219,20 @@ pub fn stats_cache_op_inc(typ: &str) {
 
 /// Add `v` to `tidb_statistics_stats_cache_op{type}`.
 pub fn stats_cache_op_add(typ: &str, v: u64) {
-    STATS_CACHE_COUNTER.with_label_values(&[typ]).inc_by(v);
+    if typ == "hit" {
+        STATS_CACHE_HIT_COUNTER.inc_by(v);
+    } else {
+        STATS_CACHE_COUNTER.with_label_values(&[typ]).inc_by(v);
+    }
 }
 
 /// Current value of `tidb_statistics_stats_cache_op{type}` (tests).
 pub fn stats_cache_op_total(typ: &str) -> u64 {
-    STATS_CACHE_COUNTER.with_label_values(&[typ]).get()
+    if typ == "hit" {
+        STATS_CACHE_HIT_COUNTER.get()
+    } else {
+        STATS_CACHE_COUNTER.with_label_values(&[typ]).get()
+    }
 }
 
 /// Set `tidb_statistics_stats_cache_val{type}` (`"track"` or `"capacity"`).

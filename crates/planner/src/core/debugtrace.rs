@@ -3,9 +3,11 @@
 //! Optimizer debug trace helpers for SQL bindings, table statistics snapshots, and access paths
 //! (`TRACE PLAN TARGET = 'debug'`, `D14.3` TR-2).
 //!
-//! Per `specs/D14.3-observability-followup/trace-spec.md` §4.1 & §7.1, the three non-SQL-reachable
-//! functions in Go `pkg/planner/core/debugtrace.go` (`DebugTraceReceivedCommand`,
-//! `binaryParamInfo.MarshalJSON`, and failpoint-only `stabilizeGetStatsTblInfo`) are excluded.
+//! Per `specs/D14.3-observability-followup/trace-spec.md` §4.1 & §7.1, the three non-`TRACE PLAN`
+//! functions in Go `pkg/planner/core/debugtrace.go` are outside `D09.0`:
+//! `DebugTraceReceivedCommand` and `binaryParamInfo.MarshalJSON` belong with `PLAN REPLAYER`
+//! (`D09.17`, alongside `PlanBuilder.buildPlanReplayer`), and failpoint-only test helper
+//! `stabilizeGetStatsTblInfo` is `X`.
 
 use std::collections::BTreeMap;
 

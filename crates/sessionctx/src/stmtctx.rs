@@ -35,7 +35,7 @@ use arc_swap::ArcSwap;
 use tidb_parser::{Digest, normalize_digest};
 
 use tidb_base::contextutil::{
-    PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExt,
+    PlanCacheState, PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExt,
     WarnHandlerExtRef, gen_context_id, new_plan_cache_tracker, new_range_fallback_handler,
     new_static_warn_handler,
 };
@@ -1169,7 +1169,62 @@ impl StatementContext {
     pub fn take_cte_storage_map(&self) -> Option<Box<dyn Any + Send + Sync>> {
         lock(&self.cte_storage_map).take()
     }
+}
 
+/// Snapshot of statement-scoped planner state captured before building an alternative
+/// logical-plan candidate from the same AST (`pkg/sessionctx/stmtctx/stmtctx.go`
+/// `LogicalPlanBuildState`).
+#[derive(Clone, Debug)]
+pub struct LogicalPlanBuildState {
+    warnings: Vec<SQLWarn>,
+    extra_warnings: Vec<SQLWarn>,
+    tables: Vec<TableEntry>,
+    table_stats: HashMap<i64, Arc<dyn Any + Send + Sync>>,
+    lock_table_ids: HashSet<i64>,
+    use_dynamic_prune_mode: bool,
+    view_depth: i32,
+    plan_cache_state: PlanCacheState,
+}
+
+impl StatementContext {
+    /// SaveLogicalPlanBuildState captures the statement-scoped planner state before building
+    /// another logical plan candidate from the same AST (`stmtctx.go:608`).
+    // go: StatementContext.SaveLogicalPlanBuildState L2 (omits write-path tblInfo2UnionScan and colRefFromUpdatePlan)
+    pub fn save_logical_plan_build_state(&self) -> LogicalPlanBuildState {
+        LogicalPlanBuildState {
+            warnings: self.get_warnings(),
+            extra_warnings: self.get_extra_warnings(),
+            tables: self.tables.clone(),
+            table_stats: self.table_stats.clone(),
+            lock_table_ids: self.lock_table_ids.clone(),
+            use_dynamic_prune_mode: self.use_dynamic_prune_mode,
+            view_depth: self.view_depth,
+            plan_cache_state: self.plan_cache_tracker.save(),
+        }
+    }
+
+    /// RestoreLogicalPlanBuildState restores the statement-scoped planner state after a
+    /// discarded logical plan build attempt (`stmtctx.go:630`).
+    // go: StatementContext.RestoreLogicalPlanBuildState L2 (omits write-path tblInfo2UnionScan and colRefFromUpdatePlan)
+    pub fn restore_logical_plan_build_state(&mut self, state: &LogicalPlanBuildState) {
+        self.set_warnings(state.warnings.clone());
+        self.set_extra_warnings(state.extra_warnings.clone());
+        self.tables = state.tables.clone();
+        self.table_stats = state.table_stats.clone();
+        self.lock_table_ids = state.lock_table_ids.clone();
+        self.use_dynamic_prune_mode = state.use_dynamic_prune_mode;
+        self.view_depth = state.view_depth;
+        self.plan_cache_tracker
+            .restore(state.plan_cache_state.clone());
+        self.range_fallback_handler = Arc::new(new_range_fallback_handler(
+            Arc::clone(&self.plan_cache_tracker),
+            self.warn_sink.clone(),
+        ));
+        self.ranger_ctx_cache = OnceLock::new();
+    }
+}
+
+impl StatementContext {
     /// ResetAlternativeLogicalPlanSignals clears the statement-local signals used by the
     /// alternative logical plan feature.
     // go: StatementContext.ResetAlternativeLogicalPlanSignals L1

@@ -189,7 +189,11 @@ fn set_chunk_memory_layout(dag_req: &mut tipb::DagRequest) {
 }
 
 /// GetSystemEndian gets the system endian.
+///
+/// Go's package `init` (distsql.go:268-276) sets `systemEndian` at start-up by reading the first
+/// byte of an `int` through `unsafe.Pointer`; here the same answer is a compile-time constant.
 // go: GetSystemEndian L2 (compile-time cfg(target_endian) instead of runtime unsafe init)
+// go: init L2 (the systemEndian probe of the package init is the cfg(target_endian) branch below)
 pub fn get_system_endian() -> tipb::Endian {
     #[cfg(target_endian = "big")]
     {

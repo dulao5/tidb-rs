@@ -634,7 +634,7 @@ fn check_uidx(rec: &Value) -> Option<String> {
             index_info: Some(Arc::clone(&idx)),
             index_values: vals.clone(),
             partition_names: pnames.clone(),
-            columns: tbl.columns.clone().unwrap_or_default(),
+            columns: tidb_model::ColInfos::from_table(Arc::clone(&tbl)),
             ..PointGetPlan::default()
         };
         plan.set_id(1);

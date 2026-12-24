@@ -2854,25 +2854,27 @@ impl Session {
         r
     }
 
-    /// Raw-bytes entry point for `COM_STMT_PREPARE`, returning `(PreparedInfo, Option<Vec<Info>>)`
-    /// so new-stack `tidb_server::column::Info` metadata (including `raw_name` `#582` and
-    /// `TypeTiDBVectorFloat32` `#1028`) reaches `tidb-server` without lossy downgrade through
-    /// frozen `tidb_mysql_protocol::ColumnDef`.
-    pub(crate) async fn prepare_bytes(
+    /// Raw-bytes entry point for `COM_STMT_PREPARE`, allocating the wire statement ID from the
+    /// single `SessionVars::get_next_prepared_stmt_id()` counter when the new stack router is
+    /// active (falling back to `fallback_id` under `--new-stack=off`), and returning
+    /// `(stmt_id, PreparedInfo, Option<Vec<Info>>)` so new-stack `tidb_server::column::Info`
+    /// metadata (including `raw_name` `#582` and `TypeTiDBVectorFloat32` `#1028`) reaches
+    /// `tidb-server` without lossy downgrade through frozen `tidb_mysql_protocol::ColumnDef`.
+    pub(crate) async fn prepare_bytes_alloc_id(
         &mut self,
-        stmt_id: u32,
+        fallback_id: u32,
         sql: &[u8],
-    ) -> Result<(PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
+    ) -> Result<(u32, PreparedInfo, Option<Vec<tidb_server::column::Info>>), SqlError> {
         self.state.stmt.stmt_type = None;
         self.state.stmt.show_warnings = false;
         self.state.prepare_text_failed = false;
         match RouterGuard::take(&mut self.router) {
             None => self
                 .state
-                .prepare_inner_bytes(stmt_id, sql)
+                .prepare_inner_bytes(fallback_id, sql)
                 .await
-                .map(|info| (info, None)),
-            Some(mut router) => router.prepare_bytes(&mut self.state, stmt_id, sql).await,
+                .map(|info| (fallback_id, info, None)),
+            Some(mut router) => router.prepare_bytes_alloc_id(&mut self.state, sql).await,
         }
     }
 }

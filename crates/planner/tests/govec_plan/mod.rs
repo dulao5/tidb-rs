@@ -333,8 +333,10 @@ pub fn schema_of(v: &Value, keys: &Value, unique_keys: &Value) -> Schema {
         .map(|c| Arc::new(col_of(c["col"].as_array().unwrap())))
         .collect();
     let mut s = new_schema(cols);
-    s.keys = keys_in(keys, &s.columns);
-    s.unique_keys = keys_in(unique_keys, &s.columns);
+    let ks = keys_in(keys, &s.columns);
+    let uks = keys_in(unique_keys, &s.columns);
+    s.set_keys(ks);
+    s.set_unique_keys(uks);
     s
 }
 

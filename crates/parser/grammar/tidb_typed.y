@@ -5539,33 +5539,6 @@ fn bit_lit(s: &str) -> Datum {
     Datum::Bit(bytes)
 }
 
-/// ast.NewCrossJoin: re-associates `a JOIN (b LEFT JOIN c ...)` into `(a JOIN b) LEFT JOIN c`.
-fn new_cross_join(left: ResultSetNode, right: ResultSetNode) -> Box<Join> {
-    let mut rj = match right {
-        ResultSetNode::Join(j) if j.right.is_some() && !j.explicit_parens => j,
-        other => {
-            return Box::new(Join { left: Some(left), right: Some(other), tp: JoinType::CrossJoin, ..Default::default() })
-        }
-    };
-    let mut cur: &mut Join = &mut rj;
-    loop {
-        if cur.tp == JoinType::RightJoin && cur.explicit_parens {
-            std::mem::swap(&mut cur.left, &mut cur.right);
-            cur.tp = JoinType::LeftJoin;
-        }
-        if !matches!(&cur.left, Some(ResultSetNode::Join(j)) if j.right.is_some()) {
-            break;
-        }
-        cur = match cur.left.as_mut() {
-            Some(ResultSetNode::Join(j)) => j,
-            _ => unreachable!(),
-        };
-    }
-    let ll = cur.left.take();
-    cur.left = Some(ResultSetNode::Join(Box::new(Join { left: Some(left), right: ll, tp: JoinType::CrossJoin, ..Default::default() })));
-    rj
-}
-
 /// toInt: int64 if it fits, else uint64, else (out of uint64 range) a decimal.
 fn int_lit_datum(s: &str) -> Datum {
     match s.parse::<i64>() {
