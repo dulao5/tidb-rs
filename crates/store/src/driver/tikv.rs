@@ -793,6 +793,7 @@ struct SnapshotRuntimeStatsGuard {
 }
 
 impl Drop for SnapshotRuntimeStatsGuard {
+    // glue: flushes client-rust's per-call snapshot runtime stats on completion, error or cancellation
     fn drop(&mut self) {
         let snap = self.local.snapshot();
         self.dst.record_time_detail(TimeDetail {
@@ -889,7 +890,18 @@ fn attach_snapshot_rpc_trace_observer(
     }
 }
 
-// go-l3: ADR-0008 pkg/store/driver/tikv_driver.go injectTraceClient (SourceStmt on KV RPCs, #1454)
+/// `injectTraceClient` injects trace info to the tikv request.
+///
+/// Go wraps client-go's RPC client: `SendRequest` and `SendRequestAsync` both set
+/// `req.Context.SourceStmt.{ConnectionId, SessionAlias}` from `tracing.TraceInfoFromContext(ctx)`
+/// before sending (`SendRequestAsync` is the client-go send path of the async batch get,
+/// `performance.enable-async-batch-get`). client-rust replaces client-go (ADR 0008) and has one
+/// async send path for every request: this function reads the trace info of the context, and
+/// client-rust's `set_source_stmt` puts it on each request the snapshot sends (get, batch get,
+/// scan, and the TiKV coprocessor through `CopSender`). The TiDB-endpoint coprocessor RPCs that
+/// bypass client-rust do the same in `copr::client_rust::apply_source_stmt_to_cop_req`.
+// go: pkg/store/driver/tikv_driver.go injectTraceClient.SendRequest L3
+// go: pkg/store/driver/tikv_driver.go injectTraceClient.SendRequestAsync L3
 fn source_stmt_from_ctx(ctx: &Context) -> Option<tikv_client::SourceStmtInfo> {
     ctx.trace_info().map(|info| tikv_client::SourceStmtInfo {
         connection_id: info.connection_id,
