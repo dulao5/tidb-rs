@@ -238,6 +238,45 @@ mod tests {
         assert_eq!(idx_ids, vec![1]);
     }
 
+    /// Go `getPossibleAccessPaths` (planbuilder.go): under EXPLAIN, a hypothetical TiFlash
+    /// replica of the session (`HypoTiFlashReplicas`, db -> tables, lower-case names) adds the
+    /// TiFlash path of a real replica; another table, or a statement that is not EXPLAIN, does
+    /// not get one.
+    #[test]
+    fn hypo_tiflash_replica_adds_a_tiflash_path_only_under_explain() {
+        let tbl = make_table(10, vec![]);
+        let tiflash_paths = |vars: &mut SessionVars, db: &str| {
+            crate::core::planbuilder::get_possible_access_paths(
+                vars,
+                None,
+                &[],
+                &tbl,
+                &CIStr::new(db),
+                &tbl.name,
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .iter()
+            .filter(|p| p.store_type == tidb_base::kv::TiFlash)
+            .count()
+        };
+        let mut vars = SessionVars::new(Box::new(DummyGlobals));
+        vars.hypo_tiflash_replicas = Some(HashMap::from([(
+            "test".to_owned(),
+            std::collections::HashSet::from(["t".to_owned()]),
+        )]));
+        // Not EXPLAIN: the hypothetical replica is ignored.
+        assert_eq!(tiflash_paths(&mut vars, "test"), 0);
+        vars.stmt_ctx_mut().in_explain_stmt = true;
+        assert_eq!(tiflash_paths(&mut vars, "Test"), 1);
+        // Another database has no hypothetical replica of `t`.
+        assert_eq!(tiflash_paths(&mut vars, "other"), 0);
+        vars.hypo_tiflash_replicas = Some(HashMap::new());
+        assert_eq!(tiflash_paths(&mut vars, "test"), 0);
+    }
+
     #[test]
     fn get_latest_index_info_not_resident_returns_typed_sentinel_and_survives_wrapping() {
         let dom = MockDomain {
