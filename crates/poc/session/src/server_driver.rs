@@ -1562,8 +1562,8 @@ impl PocSessionCtx {
             return Ok(None);
         }
         let resp = if self.session.router.is_some() {
-            let sync_session_states = !self.stmts.is_empty()
-                && tidb_server::driver_tidb::stmt_may_encode_session_states(&stmt.node);
+            let sync_session_states =
+                tidb_server::driver_tidb::stmt_may_encode_session_states(&stmt.node);
             if sync_session_states {
                 self.sync_binary_prepared_stmts_for_session_states(None);
             }
@@ -2538,14 +2538,14 @@ impl QueryCtx for PocSessionCtx {
     }
 
     async fn prepare_bytes(&mut self, sql: &[u8]) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
-        let mut stmt_id = self.next_stmt_id;
-        while self.stmts.contains_key(&stmt_id) {
-            stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+        let mut fallback_id = self.next_stmt_id;
+        while self.stmts.contains_key(&fallback_id) {
+            fallback_id = fallback_id.checked_add(1).unwrap_or(1);
         }
-        self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
 
-        let res = self.session.prepare_bytes(stmt_id, sql).await;
-        let (info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
+        let res = self.session.prepare_bytes_alloc_id(fallback_id, sql).await;
+        let (stmt_id, info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
+        self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1).max(self.next_stmt_id);
         let new_id = self
             .session
             .router
@@ -2660,22 +2660,27 @@ impl QueryCtx for PocSessionCtx {
         &mut self,
         active: Option<&dyn PreparedStatement>,
     ) {
-        let mut meta =
-            tidb_server::driver_tidb::snapshot_binary_prepared_stmts(&self.stmts, active, true);
-        if let Some(se) = self.as_tidb_session_mut() {
-            let vars = se.vars_mut();
-            // Keep entries backed by `SessionVars.prepared_stmts`, plus any PoC-only statement
-            // with bound long data or an active cursor so migration still rejects safely.
-            meta.retain(|id, m| {
-                vars.state.prepared_stmts.contains_key(id) || m.has_bound_params || m.cursor_active
-            });
-            vars.state.binary_prepared_stmt_meta = Some(meta);
+        if let Some(se) = self
+            .session
+            .router
+            .as_mut()
+            .map(|r| r.new_stack_mut().session_mut())
+        {
+            let mut states = tidb_sessionctx::sessionstates::SessionStates::default();
+            let res = tidb_server::driver_tidb::TiDBContext::encode_session_states_for(
+                se.vars(),
+                &self.stmts,
+                active,
+                &mut states,
+            );
+            let encoded = res.map(|()| states.prepared_stmts.unwrap_or_default());
+            se.vars_mut().state.server_encoded_prepared_stmts = Some(encoded);
         }
     }
 
     fn clear_binary_prepared_stmts_for_session_states(&mut self) {
         if let Some(se) = self.as_tidb_session_mut() {
-            se.vars_mut().state.binary_prepared_stmt_meta = None;
+            se.vars_mut().state.server_encoded_prepared_stmts = None;
         }
     }
 
@@ -5878,6 +5883,11 @@ mod tests {
             };
             let span_opt = source_bytes.or(owned_span.as_deref());
             let resp = if self.router.is_some() {
+                let sync_session_states =
+                    tidb_server::driver_tidb::stmt_may_encode_session_states(&stmt.node);
+                if sync_session_states {
+                    self.sync_binary_prepared_stmts_for_session_states(None);
+                }
                 let (outcome, engine_is_new) = {
                     let router = self.router.as_mut().expect("checked router.is_some()");
                     let outcome = router
@@ -5892,6 +5902,9 @@ mod tests {
                     let engine_is_new = router.last_stmt().engine == Engine::New;
                     (outcome, engine_is_new)
                 };
+                if sync_session_states {
+                    self.clear_binary_prepared_stmts_for_session_states();
+                }
                 match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
                     StreamingAdapterAction::Return(rs) => return Ok(rs),
                     StreamingAdapterAction::PocResponse(resp) => resp,
@@ -6155,14 +6168,13 @@ mod tests {
             &mut self,
             sql: &[u8],
         ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
-            let mut stmt_id = self.next_stmt_id;
-            while self.stmts.contains_key(&stmt_id) {
-                stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            let mut fallback_id = self.next_stmt_id;
+            while self.stmts.contains_key(&fallback_id) {
+                fallback_id = fallback_id.checked_add(1).unwrap_or(1);
             }
-            self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
             self.poc_prepare_text_failed = false;
             let res = if let Some(router) = self.router.as_mut() {
-                router.prepare_bytes(&mut self.poc, stmt_id, sql).await
+                router.prepare_bytes_alloc_id(&mut self.poc, sql).await
             } else {
                 let opts = tidb_parser::ParseOptions::default();
                 match crate::parse_prepare_bytes(sql, &opts) {
@@ -6173,10 +6185,10 @@ mod tests {
                             tidb_parser::gocharset::encoding::Encoding::UTF8,
                         ) {
                             Ok(lowered) => {
-                                let prep = self.poc.prepare(stmt_id, lowered).await;
+                                let prep = self.poc.prepare(fallback_id, lowered).await;
                                 self.poc.prev_stmt.warning_count = self.poc.warnings.len() as i64;
                                 self.poc.prev_stmt.error_count = 0;
-                                prep.map(|info| (info, None))
+                                prep.map(|info| (fallback_id, info, None))
                             }
                             Err(e) => {
                                 self.poc.warnings.clear();
@@ -6192,7 +6204,8 @@ mod tests {
                     }
                 }
             };
-            let (info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
+            let (stmt_id, info, column_infos) = finish_prepare_bytes_adapter(self, res)?;
+            self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1).max(self.next_stmt_id);
             let new_id = self
                 .router
                 .as_ref()
@@ -6238,6 +6251,31 @@ mod tests {
             self.router
                 .as_mut()
                 .map(|r| r.new_stack_mut().session_mut())
+        }
+        fn sync_binary_prepared_stmts_for_session_states(
+            &mut self,
+            active: Option<&dyn PreparedStatement>,
+        ) {
+            if let Some(se) = self
+                .router
+                .as_mut()
+                .map(|r| r.new_stack_mut().session_mut())
+            {
+                let mut states = tidb_sessionctx::sessionstates::SessionStates::default();
+                let res = tidb_server::driver_tidb::TiDBContext::encode_session_states_for(
+                    se.vars(),
+                    &self.stmts,
+                    active,
+                    &mut states,
+                );
+                let encoded = res.map(|()| states.prepared_stmts.unwrap_or_default());
+                se.vars_mut().state.server_encoded_prepared_stmts = Some(encoded);
+            }
+        }
+        fn clear_binary_prepared_stmts_for_session_states(&mut self) {
+            if let Some(se) = self.as_tidb_session_mut() {
+                se.vars_mut().state.server_encoded_prepared_stmts = None;
+            }
         }
         fn as_any(&self) -> &dyn Any {
             self
@@ -7939,5 +7977,151 @@ mod tests {
         );
         assert!(after.6 - before.6 >= 2.0);
         assert!(after.7 - before.7 >= 2.0);
+    }
+
+    /// Regression test for Lydia's D03.1 review finding on #1573: interleaved text `PREPARE` /
+    /// `DEALLOCATE PREPARE` and binary `COM_STMT_PREPARE` / `COM_STMT_CLOSE` through the routed
+    /// `PocSessionCtx` / `Router::prepare_bytes_alloc_id` path must share the single
+    /// `SessionVars::get_next_prepared_stmt_id()` counter in both `--new-stack=fallback` and
+    /// `--new-stack=strict` so wire stmt IDs equal `SessionVars` IDs and `SHOW SESSION_STATES`
+    /// keys match the client handles.
+    #[tokio::test]
+    async fn interleaved_prepared_stmt_ids_and_session_states_export_in_fallback_and_strict() {
+        // Install an ephemeral self-signed Ed25519 cert/key for SHOW SESSION_STATES token signing.
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["poc-session-states".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let cert_path = dir.join(format!("tidb-rs-poc-ss-{pid}.crt"));
+        let key_path = dir.join(format!("tidb-rs-poc-ss-{pid}.key"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, kp.serialize_pem()).unwrap();
+        tidb_privilege::session_token::GLOBAL_SESSION_TOKEN_CERT
+            .configure_paths(cert_path.to_str().unwrap(), key_path.to_str().unwrap());
+        tidb_privilege::session_token::GLOBAL_SESSION_TOKEN_CERT
+            .reload_from_disk()
+            .unwrap();
+
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+
+            // 1. Text PREPARE s1 -> allocates ID 1 in SessionVars.
+            parity_query(&mut cc, &mut client, "PREPARE s1 FROM 'SELECT ? * 2'")
+                .await
+                .unwrap();
+
+            // 2. Binary COM_STMT_PREPARE -> must get wire ID 2 (not 1!).
+            let id2 = parity_prepare(&mut cc, &mut client, b"SELECT ? + 100")
+                .await
+                .unwrap();
+            assert_eq!(id2, 2, "{mode:?}: binary prepare after text PREPARE s1");
+
+            // 3. Text PREPARE s2 -> ID 3; DEALLOCATE PREPARE s1 removes ID 1.
+            parity_query(&mut cc, &mut client, "PREPARE s2 FROM 'SELECT ? * 3'")
+                .await
+                .unwrap();
+            parity_query(&mut cc, &mut client, "DEALLOCATE PREPARE s1")
+                .await
+                .unwrap();
+
+            // 4. Binary COM_STMT_PREPARE -> ID 4.
+            let id4 = parity_prepare(&mut cc, &mut client, b"SELECT ? + 200")
+                .await
+                .unwrap();
+            assert_eq!(id4, 4, "{mode:?}: binary prepare after DEALLOCATE s1");
+
+            // 5. Binary COM_STMT_PREPARE -> ID 5, then COM_STMT_CLOSE(5) removes it immediately
+            //    outside a txn so it does not leak into SHOW SESSION_STATES.
+            let id5 = parity_prepare(&mut cc, &mut client, b"SELECT ? + 300")
+                .await
+                .unwrap();
+            assert_eq!(id5, 5, "{mode:?}: third binary prepare");
+            let mut close_pkt = vec![mysql::ComStmtClose];
+            close_pkt.extend_from_slice(&id5.to_le_bytes());
+            cc.dispatch(&close_pkt).await.unwrap();
+
+            // 6. Execute IDs 2 and 4 with new_params_bound_flag=1 to record param_types [0x08, 0x00].
+            for (stmt_id, arg, expected) in [(id2, 42i64, 142i64), (id4, 5i64, 205i64)] {
+                let mut exec_pkt = vec![mysql::ComStmtExecute];
+                exec_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+                exec_pkt.push(0x00);
+                exec_pkt.extend_from_slice(&1u32.to_le_bytes());
+                exec_pkt.push(0x00); // null_bitmap
+                exec_pkt.push(0x01); // new_params_bound_flag = 1
+                exec_pkt.extend_from_slice(&[mysql::TypeLonglong, 0x00]);
+                exec_pkt.extend_from_slice(&arg.to_le_bytes());
+                parity_dispatch(&mut cc, &exec_pkt).await;
+                let (_, cnt) = read_packet(&mut client).await;
+                assert_eq!(cnt, vec![1], "{mode:?}: exec stmt {stmt_id} col count");
+                let _ = read_packet(&mut client).await; // col def
+                let (_, row) = read_packet(&mut client).await;
+                assert_eq!(
+                    i64::from_le_bytes(row[2..10].try_into().unwrap()),
+                    expected,
+                    "{mode:?}: exec stmt {stmt_id}"
+                );
+                let (_, eof) = read_packet(&mut client).await;
+                assert_eq!(eof[0], mysql::EOFHeader);
+            }
+
+            // 7. SHOW SESSION_STATES via TiDBContext::encode_session_states_for must export
+            //    exact keys {2, 3, 4} with prepared-stmt-id=5 and types=[0x08, 0x00] on 2 & 4.
+            let rows = parity_query(&mut cc, &mut client, "SHOW SESSION_STATES")
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{mode:?}: SHOW SESSION_STATES rows");
+            let json = rows[0][0].as_deref().unwrap();
+            let mut decoded = tidb_sessionctx::sessionstates::SessionStates::default();
+            decoded
+                .unmarshal_json(json.as_bytes())
+                .expect("SHOW SESSION_STATES JSON must unmarshal");
+            assert_eq!(decoded.prepared_stmt_id, 5, "{mode:?}: prepared-stmt-id");
+            let pstmts = decoded
+                .prepared_stmts
+                .as_ref()
+                .expect("prepared-stmts must be present");
+            let mut keys: Vec<u32> = pstmts.keys().copied().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec![2, 3, 4], "{mode:?}: exported keys {pstmts:?}");
+            assert_eq!(pstmts[&2].param_types, vec![mysql::TypeLonglong, 0x00]);
+            assert_eq!(pstmts[&3].name, "s2");
+            assert_eq!(pstmts[&4].param_types, vec![mysql::TypeLonglong, 0x00]);
+
+            // 8. COM_STMT_SEND_LONG_DATA on ID 4 must reject SHOW SESSION_STATES with 8146.
+            let mut long_pkt = vec![mysql::ComStmtSendLongData];
+            long_pkt.extend_from_slice(&id4.to_le_bytes());
+            long_pkt.extend_from_slice(&0u16.to_le_bytes());
+            long_pkt.extend_from_slice(b"abc");
+            cc.dispatch(&long_pkt).await.unwrap();
+            let err = parity_query(&mut cc, &mut client, "SHOW SESSION_STATES")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.0,
+                tidb_base::errno::ErrCannotMigrateSession,
+                "{mode:?}: {err:?}"
+            );
+            assert!(
+                err.2.contains("prepared statements have bound params"),
+                "{mode:?}: {err:?}"
+            );
+
+            // 9. COM_STMT_RESET(4) clears long data -> SHOW SESSION_STATES succeeds again.
+            let mut rst_pkt = vec![mysql::ComStmtReset];
+            rst_pkt.extend_from_slice(&id4.to_le_bytes());
+            parity_dispatch(&mut cc, &rst_pkt).await;
+            let (_, ok) = read_packet(&mut client).await;
+            assert_eq!(ok[0], mysql::OKHeader);
+            let rows_after = parity_query(&mut cc, &mut client, "SHOW SESSION_STATES")
+                .await
+                .unwrap();
+            assert_eq!(rows_after.len(), 1);
+        }
+
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
     }
 }

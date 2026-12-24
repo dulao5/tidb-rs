@@ -28,9 +28,7 @@ use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
-use tidb_sessionctx::sessionstates::{
-    BinaryPreparedStmtMeta, PreparedStmtInfo, SessionStates, TombstonePreparedStmt,
-};
+use tidb_sessionctx::sessionstates::{PreparedStmtInfo, SessionStates, TombstonePreparedStmt};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessionctx::variable::tidb_defs::DefWaitTimeout;
 use tidb_sessiontxn::sctx::Oracle;
@@ -1061,7 +1059,15 @@ impl TiDBContext {
                 }
             };
         }
-        let sync_session_states = !self.stmts.is_empty() && stmt_may_encode_session_states(&node);
+        // Only sync when an outer wrapper (such as `PocSessionCtx`, which owns the wire `stmts`
+        // map over an embedded `TiDBContext`) has not already populated the snapshot.
+        let sync_session_states = stmt_may_encode_session_states(&node)
+            && self
+                .session
+                .vars()
+                .state
+                .server_encoded_prepared_stmts
+                .is_none();
         if sync_session_states {
             self.sync_binary_prepared_stmts_for_session_states(None);
         }
@@ -1259,7 +1265,19 @@ impl TiDBContext {
     /// `COM_STMT_SEND_LONG_DATA` parameter buffers or an active cursor with unfetched rows.
     // go: TiDBContext.EncodeSessionStates L1
     pub fn encode_session_states(&self, session_states: &mut SessionStates) -> Result<(), Error> {
-        let session_vars = self.session.vars();
+        Self::encode_session_states_for(self.session.vars(), &self.stmts, None, session_states)
+    }
+
+    /// Canonical implementation of `TiDBContext.EncodeSessionStates`, shared by direct
+    /// [`TiDBContext::encode_session_states`], binary-executed `SHOW SESSION_STATES` (where the
+    /// executing statement is temporarily checked out of `stmts`), and `PocSessionCtx`.
+    // glue: shared server-layer implementation for TiDBContext.EncodeSessionStates
+    pub fn encode_session_states_for(
+        session_vars: &tidb_sessionctx::variable::session::SessionVars,
+        stmts: &HashMap<u32, Box<dyn PreparedStatement>>,
+        active: Option<&dyn PreparedStatement>,
+        session_states: &mut SessionStates,
+    ) -> Result<(), Error> {
         let mut prepared_stmts: HashMap<u32, PreparedStmtInfo> =
             HashMap::with_capacity(session_vars.state.prepared_stmts.len());
         for (&prepared_id, prepared_obj) in &session_vars.state.prepared_stmts {
@@ -1295,10 +1313,13 @@ impl TiDBContext {
                 info.name = name.clone();
             }
         }
-        let mut stmt_ids: Vec<u32> = self.stmts.keys().copied().collect();
-        stmt_ids.sort_unstable();
-        for id in stmt_ids {
-            let stmt = &self.stmts[&id];
+        let mut stmt_entries: Vec<(u32, &dyn PreparedStatement)> =
+            stmts.iter().map(|(&id, s)| (id, s.as_ref())).collect();
+        if let Some(stmt) = active {
+            stmt_entries.push((stmt.id(), stmt));
+        }
+        stmt_entries.sort_unstable_by_key(|(id, _)| *id);
+        for (id, stmt) in stmt_entries {
             // Only binary protocol statements have paramTypes.
             let Some(prepared_stmt_info) = prepared_stmts.get_mut(&id) else {
                 return Err(tidb_base::errors::new(format!(
@@ -2083,13 +2104,23 @@ impl QueryCtx for TiDBContext {
         &mut self,
         active: Option<&dyn PreparedStatement>,
     ) {
-        let meta = snapshot_binary_prepared_stmts(&self.stmts, active, false);
-        self.session.vars_mut().state.binary_prepared_stmt_meta = Some(meta);
+        let mut states = SessionStates::default();
+        let res = match active {
+            None => self.encode_session_states(&mut states),
+            Some(stmt) => Self::encode_session_states_for(
+                self.session.vars(),
+                &self.stmts,
+                Some(stmt),
+                &mut states,
+            ),
+        };
+        let encoded = res.map(|()| states.prepared_stmts.unwrap_or_default());
+        self.session.vars_mut().state.server_encoded_prepared_stmts = Some(encoded);
     }
 
     // glue: QueryCtx.clear_binary_prepared_stmts_for_session_states
     fn clear_binary_prepared_stmts_for_session_states(&mut self) {
-        self.session.vars_mut().state.binary_prepared_stmt_meta = None;
+        self.session.vars_mut().state.server_encoded_prepared_stmts = None;
     }
 
     // glue: QueryCtx.as_any
@@ -2110,41 +2141,6 @@ pub fn stmt_may_encode_session_states(stmt: &tidb_parser::ast::Stmt) -> bool {
         stmt,
         tidb_parser::ast::Stmt::Show(s) if s.tp == tidb_parser::ast::ShowStmtType::SessionStates
     ) || matches!(stmt, tidb_parser::ast::Stmt::Execute(_))
-}
-
-/// Captures a snapshot of server-layer binary prepared statement metadata (`param_types`,
-/// `bound_params`, `cursor_active`) for `SHOW SESSION_STATES` (`TiDBContext.EncodeSessionStates`).
-/// When `use_cache_stmt_id` is true (used by `PocSessionCtx`), keys each entry by
-/// `stmt.cache_stmt_id().unwrap_or_else(|| stmt.id())` to match `SessionVars.prepared_stmts`.
-// glue: snapshot server-layer binary prepared statements for SessionVars.binary_prepared_stmt_meta
-pub fn snapshot_binary_prepared_stmts(
-    stmts: &HashMap<u32, Box<dyn PreparedStatement>>,
-    active: Option<&dyn PreparedStatement>,
-    use_cache_stmt_id: bool,
-) -> HashMap<u32, BinaryPreparedStmtMeta> {
-    let mut out = HashMap::with_capacity(stmts.len() + usize::from(active.is_some()));
-    let mut insert_one = |stmt: &dyn PreparedStatement| {
-        let key = if use_cache_stmt_id {
-            stmt.cache_stmt_id().unwrap_or_else(|| stmt.id())
-        } else {
-            stmt.id()
-        };
-        out.insert(
-            key,
-            BinaryPreparedStmtMeta {
-                param_types: stmt.get_params_type().to_vec(),
-                has_bound_params: stmt.bound_params().iter().any(|p| p.is_some()),
-                cursor_active: stmt.get_cursor_active(),
-            },
-        );
-    };
-    for stmt in stmts.values() {
-        insert_one(stmt.as_ref());
-    }
-    if let Some(stmt) = active {
-        insert_one(stmt);
-    }
-    out
 }
 
 #[async_trait]

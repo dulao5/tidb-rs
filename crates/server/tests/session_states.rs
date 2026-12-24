@@ -1614,6 +1614,17 @@ fn read_lenenc_str(buf: &[u8]) -> (String, &[u8]) {
 
 #[tokio::test]
 async fn wire_show_session_states_binary_prepared_roundtrip_and_rejections() {
+    let _cert_guard = GLOBAL_CERT_TEST_LOCK.lock().await;
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["d031-wire-ss".to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let cert_file = TempCert::new("d031-wire-ss.crt", &cert.pem());
+    let key_file = TempCert::new("d031-wire-ss.key", &kp.serialize_pem());
+    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), key_file.path_str());
+    GLOBAL_SESSION_TOKEN_CERT.reload_from_disk().unwrap();
+
     let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
     let is = test_info_schema().await;
     let mut snap = MySQLPrivilege::new();
@@ -1789,6 +1800,207 @@ async fn wire_show_session_states_binary_prepared_roundtrip_and_rejections() {
     assert_eq!(i64::from_le_bytes(row2[2..10].try_into().unwrap()), 107);
     let (_, eof2) = recv_pkt(&mut cli2).await;
     assert_eq!(eof2[0], mysql::EOFHeader);
+
+    send_pkt(&mut cli2, 0, &[mysql::ComQuit]).await;
+    drop(cli2);
+    let _ = task2.await;
+}
+
+/// Verifies interleaved text `PREPARE` / `DEALLOCATE PREPARE` and binary `COM_STMT_PREPARE` /
+/// `COM_STMT_CLOSE` share a single session-level ID counter over the MySQL wire protocol, export
+/// exact keys and `prepared-stmt-id` via `TiDBContext::encode_session_states`, and migrate cleanly
+/// across connections without ID collisions.
+#[tokio::test]
+async fn interleaved_text_and_binary_prepared_stmts_share_id_counter_and_migrate() {
+    let _cert_guard = GLOBAL_CERT_TEST_LOCK.lock().await;
+    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["d031-interleaved-ss".to_owned()])
+        .unwrap()
+        .self_signed(&kp)
+        .unwrap();
+    let cert_file = TempCert::new("d031-interleaved-ss.crt", &cert.pem());
+    let key_file = TempCert::new("d031-interleaved-ss.key", &kp.serialize_pem());
+    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), key_file.path_str());
+    GLOBAL_SESSION_TOKEN_CERT.reload_from_disk().unwrap();
+
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let mut snap = MySQLPrivilege::new();
+    snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
+    let priv_handle = Arc::new(PrivHandle::new(snap));
+
+    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+        .with_info_schema(is)
+        .with_privilege_handle(priv_handle);
+    let srv = Server::new(Arc::new(driver), ServerSessionManager::new_simple(), None);
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+
+    async fn spawn_conn(
+        srv: &Arc<Server>,
+        conn_id: u64,
+        cap: u32,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (server_stream, cli) = tokio::io::duplex(256 * 1024);
+        let mut ctx = srv
+            .driver()
+            .open_ctx(conn_id, cap, mysql::DefaultCollationID as u8, "", None)
+            .await
+            .unwrap();
+        let mut cc = ClientConn::with_server(
+            conn_id,
+            Arc::clone(srv),
+            BufferedReadConn::new(server_stream),
+        );
+        cc.set_capability(cap);
+        cc.set_user("root".to_owned());
+        assert!(
+            ctx.auth_without_verification(&tidb_parser::auth::UserIdentity {
+                username: "root".to_owned(),
+                hostname: "127.0.0.1".to_owned(),
+                auth_username: "root".to_owned(),
+                auth_hostname: "%".to_owned(),
+                ..Default::default()
+            })
+        );
+        cc.set_ctx(Some(ctx));
+        let task = tokio::spawn(async move {
+            cc.run().await;
+        });
+        (cli, task)
+    }
+
+    async fn wire_prepare(cli: &mut tokio::io::DuplexStream, sql: &str) -> u32 {
+        let mut pkt = vec![mysql::ComStmtPrepare];
+        pkt.extend_from_slice(sql.as_bytes());
+        send_pkt(cli, 0, &pkt).await;
+        let (_, ok) = recv_pkt(cli).await;
+        assert_eq!(ok[0], mysql::OKHeader, "prepare {sql} failed: {ok:?}");
+        let id = u32::from_le_bytes(ok[1..5].try_into().unwrap());
+        let num_cols = u16::from_le_bytes(ok[5..7].try_into().unwrap());
+        let num_params = u16::from_le_bytes(ok[7..9].try_into().unwrap());
+        for _ in 0..(num_params + num_cols) {
+            let _ = recv_pkt(cli).await;
+        }
+        id
+    }
+
+    async fn wire_exec_i64(
+        cli: &mut tokio::io::DuplexStream,
+        stmt_id: u32,
+        val: i64,
+        send_types: bool,
+    ) -> i64 {
+        let mut pkt = vec![mysql::ComStmtExecute];
+        pkt.extend_from_slice(&stmt_id.to_le_bytes());
+        pkt.push(0x00);
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.push(0x00); // null_bitmap
+        if send_types {
+            pkt.push(0x01);
+            pkt.extend_from_slice(&[mysql::TypeLonglong, 0x00]);
+        } else {
+            pkt.push(0x00);
+        }
+        pkt.extend_from_slice(&val.to_le_bytes());
+        send_pkt(cli, 0, &pkt).await;
+        let (_, cnt) = recv_pkt(cli).await;
+        assert_eq!(cnt, vec![1], "expected 1 col for stmt {stmt_id}: {cnt:?}");
+        let _ = recv_pkt(cli).await; // col def
+        let (_, row) = recv_pkt(cli).await;
+        let out = i64::from_le_bytes(row[2..10].try_into().unwrap());
+        let (_, eof) = recv_pkt(cli).await;
+        assert_eq!(eof[0], mysql::EOFHeader);
+        out
+    }
+
+    let (mut cli1, task1) = spawn_conn(&srv, 301, cap).await;
+
+    // 1. Text PREPARE s1 -> ID 1
+    send_query(&mut cli1, "PREPARE s1 FROM 'SELECT ? * 2'").await;
+    assert_eq!(recv_pkt(&mut cli1).await.1[0], mysql::OKHeader);
+
+    // 2. Binary COM_STMT_PREPARE -> ID 2
+    let id2 = wire_prepare(&mut cli1, "SELECT ? + 100").await;
+    assert_eq!(id2, 2);
+
+    // 3. Text PREPARE s2 -> ID 3
+    send_query(&mut cli1, "PREPARE s2 FROM 'SELECT ? * 3'").await;
+    assert_eq!(recv_pkt(&mut cli1).await.1[0], mysql::OKHeader);
+
+    // 4. DEALLOCATE PREPARE s1 (removes ID 1)
+    send_query(&mut cli1, "DEALLOCATE PREPARE s1").await;
+    assert_eq!(recv_pkt(&mut cli1).await.1[0], mysql::OKHeader);
+
+    // 5. Binary COM_STMT_PREPARE -> ID 4
+    let id4 = wire_prepare(&mut cli1, "SELECT ? + 200").await;
+    assert_eq!(id4, 4);
+
+    // 6. Binary COM_STMT_PREPARE -> ID 5, then COM_STMT_CLOSE(5)
+    let id5 = wire_prepare(&mut cli1, "SELECT ? + 300").await;
+    assert_eq!(id5, 5);
+    let mut close_pkt = vec![mysql::ComStmtClose];
+    close_pkt.extend_from_slice(&id5.to_le_bytes());
+    send_pkt(&mut cli1, 0, &close_pkt).await;
+
+    // 7. Execute IDs 2 and 4 with send_types=true to record param_types
+    assert_eq!(wire_exec_i64(&mut cli1, id2, 42, true).await, 142);
+    assert_eq!(wire_exec_i64(&mut cli1, id4, 5, true).await, 205);
+
+    // 8. Export via SHOW SESSION_STATES
+    send_query(&mut cli1, "SHOW SESSION_STATES").await;
+    let (_, cnt_ss) = recv_pkt(&mut cli1).await;
+    assert_eq!(cnt_ss, vec![2]);
+    let _ = recv_pkt(&mut cli1).await;
+    let _ = recv_pkt(&mut cli1).await;
+    let (_, row_ss) = recv_pkt(&mut cli1).await;
+    let (exported_json, _) = read_lenenc_str(&row_ss);
+    let (_, eof_ss) = recv_pkt(&mut cli1).await;
+    assert_eq!(eof_ss[0], mysql::EOFHeader);
+
+    let mut decoded = tidb_sessionctx::sessionstates::SessionStates::default();
+    decoded
+        .unmarshal_json(exported_json.as_bytes())
+        .expect("exported JSON must unmarshal");
+    assert_eq!(decoded.prepared_stmt_id, 5);
+    let pstmts = decoded
+        .prepared_stmts
+        .as_ref()
+        .expect("prepared-stmts must be present");
+    let mut keys: Vec<u32> = pstmts.keys().copied().collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec![2, 3, 4], "exported keys mismatch: {pstmts:?}");
+    assert_eq!(pstmts[&2].param_types, vec![mysql::TypeLonglong, 0x00]);
+    assert_eq!(pstmts[&3].name, "s2");
+    assert_eq!(pstmts[&4].param_types, vec![mysql::TypeLonglong, 0x00]);
+
+    send_pkt(&mut cli1, 0, &[mysql::ComQuit]).await;
+    drop(cli1);
+    let _ = task1.await;
+
+    // 9. Migrate onto fresh conn2 and verify both binary stmts (flag=0), text stmt s2, and next ID=6.
+    let (mut cli2, task2) = spawn_conn(&srv, 302, cap).await;
+    let escaped = exported_json.replace('\\', "\\\\").replace('\'', "\\'");
+    send_query(&mut cli2, &format!("SET SESSION_STATES '{escaped}'")).await;
+    assert_eq!(recv_pkt(&mut cli2).await.1[0], mysql::OKHeader);
+
+    assert_eq!(wire_exec_i64(&mut cli2, 2, 23, false).await, 123);
+    assert_eq!(wire_exec_i64(&mut cli2, 4, 9, false).await, 209);
+
+    send_query(&mut cli2, "SET @x = 7").await;
+    assert_eq!(recv_pkt(&mut cli2).await.1[0], mysql::OKHeader);
+    send_query(&mut cli2, "EXECUTE s2 USING @x").await;
+    let (_, s2_cnt) = recv_pkt(&mut cli2).await;
+    assert_eq!(s2_cnt, vec![1]);
+    let _ = recv_pkt(&mut cli2).await;
+    let (_, s2_row) = recv_pkt(&mut cli2).await;
+    let (s2_val, _) = read_lenenc_str(&s2_row);
+    assert_eq!(s2_val, "21");
+    let (_, s2_eof) = recv_pkt(&mut cli2).await;
+    assert_eq!(s2_eof[0], mysql::EOFHeader);
+
+    let id6 = wire_prepare(&mut cli2, "SELECT ? + 400").await;
+    assert_eq!(id6, 6);
+    assert_eq!(wire_exec_i64(&mut cli2, id6, 11, true).await, 411);
 
     send_pkt(&mut cli2, 0, &[mysql::ComQuit]).await;
     drop(cli2);
