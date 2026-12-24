@@ -182,7 +182,7 @@ fn plan(tbl: &Arc<TableInfo>, offs: &[usize], handle: i64) -> PointGetPlan {
         schema,
         tbl_info: Arc::clone(tbl),
         handle: Some(Handle::Int(IntHandle(handle))),
-        columns: cols.to_vec(),
+        columns: cols.to_vec().into(),
         ..PointGetPlan::default()
     };
     p.set_id(7);

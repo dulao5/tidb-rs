@@ -970,7 +970,7 @@ async fn plan_digest_is_computed_before_execution() {
         params: Vec::new(),
         prep_stmt: Arc::new(parking_lot::Mutex::new(PlanCacheStmt::default())),
         plan: Some(Arc::clone(&plan)),
-        output_names: Vec::new(),
+        output_names: tidb_types::field_name::NameSlice::new(),
         stmt_text: String::new(),
     };
     s.vars.stmt_ctx_mut().set_plan(Some(Arc::new(execute)));
