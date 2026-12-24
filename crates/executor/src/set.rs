@@ -40,6 +40,15 @@ fn refused_by_planner(what: &str) -> Error {
     ))
 }
 
+/// Captured `Send` handles for async `TIDB_DECODE_SQL_DIGESTS` prefetch inside `SetExecutor`
+/// without holding `&dyn SessionContext` across `.await` (`#1526`).
+// glue: Send prefetch context for SetExecutor::eval_set_expr (#1526)
+struct SetDigestPrefetch {
+    cache: Option<std::sync::Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>>,
+    exec: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
+    tracker: Option<std::sync::Arc<tidb_memory::tracker::Tracker>>,
+}
+
 impl SetExecutor {
     /// Creates a new [`SetExecutor`].
     // glue: constructor of SetExecutor (used by executorBuilder.buildSet)
@@ -69,12 +78,26 @@ impl SetExecutor {
         r
     }
 
-    // glue: async expression evaluation for SET assignments containing SLEEP (#1270)
+    // glue: async expression evaluation for SET assignments containing SLEEP (#1270) or TIDB_DECODE_SQL_DIGESTS (#1526)
     async fn eval_set_expr(
         eval_ctx: tidb_sessionctx::exprctx::EvalContextRef,
         cancel: tidb_runtime::cancel::KillCancel,
+        digest_prefetch: Option<SetDigestPrefetch>,
         expr: &tidb_expression::expression::ExprRef,
     ) -> Result<tidb_types::datum::Datum, Error> {
+        let _digest_guard = if let Some(dp) = digest_prefetch {
+            crate::decode_sql_digests::prefetch_for_scalar_expr(
+                &eval_ctx,
+                dp.cache.as_ref(),
+                dp.exec.as_ref(),
+                dp.tracker.as_ref(),
+                expr,
+                &cancel,
+            )
+            .await?
+        } else {
+            None
+        };
         if let Some(arg) = tidb_expression::util::sleep_arg(expr)
             && !tidb_expression::util::expr_has_sleep(arg)
         {
@@ -88,6 +111,22 @@ impl SetExecutor {
             .await?;
         }
         expr.eval(&*eval_ctx, &EvalState::default(), Row::default())
+    }
+
+    // glue: captures Send inputs for eval_set_expr without holding &dyn SessionContext across .await (#1526)
+    fn capture_digest_prefetch(
+        sctx: &dyn SessionContext,
+        expr: &tidb_expression::expression::ExprRef,
+    ) -> Option<SetDigestPrefetch> {
+        if tidb_expression::util::expr_has_decode_sql_digests(expr) {
+            Some(SetDigestPrefetch {
+                cache: sctx.prefetched_sql_digests(),
+                exec: sctx.get_restricted_sql_executor(),
+                tracker: sctx.get_session_vars().stmt_ctx().mem_tracker.clone(),
+            })
+        } else {
+            None
+        }
     }
 
     // glue: the loop body of SetExecutor.Next (split out so `self.vars` is borrowed once)
@@ -114,7 +153,8 @@ impl SetExecutor {
                 })?;
                 let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let cancel = sctx.kill_cancel();
-                let dt = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
+                let digest_prefetch = Self::capture_digest_prefetch(sctx, expr);
+                let dt = Self::eval_set_expr(eval_ctx, cancel, digest_prefetch, expr).await?;
                 let cs = String::from_utf8_lossy(dt.get_string()).into_owned();
                 let co = v
                     .extend_value
@@ -132,7 +172,8 @@ impl SetExecutor {
                 })?;
                 let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let cancel = sctx.kill_cancel();
-                let value = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
+                let digest_prefetch = Self::capture_digest_prefetch(sctx, expr);
+                let value = Self::eval_set_expr(eval_ctx, cancel, digest_prefetch, expr).await?;
                 let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
                 let ret_tp = expr.get_type(&*eval_ctx).into_owned();
                 let session_vars = sctx.get_session_vars_mut();
@@ -385,7 +426,8 @@ impl SetExecutor {
         })?;
         let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
         let cancel = sctx.kill_cancel();
-        let native_val = Self::eval_set_expr(eval_ctx, cancel, expr).await?;
+        let digest_prefetch = Self::capture_digest_prefetch(sctx, expr);
+        let native_val = Self::eval_set_expr(eval_ctx, cancel, digest_prefetch, expr).await?;
         if native_val.is_null() {
             return Ok(String::new());
         }

@@ -66,10 +66,10 @@ use tidb_sessionctx::exprctx::{
 };
 use tidb_sessionctx::expropt::{
     AdvisoryLockContext, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
-    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, PrivilegeChecker,
-    PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef, SequenceOperator,
-    SequenceOperatorProvider, SequenceOperatorRef, new_advisory_lock_prop_provider,
-    new_session_vars_provider,
+    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, PrefetchedOnlySqlExecutor,
+    PrefetchedSqlDigests, PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider,
+    SQLExecutorRef, SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef,
+    SqlDigestPrefetchMode, new_advisory_lock_prop_provider, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -187,6 +187,7 @@ pub struct SessionView {
     store: Arc<dyn Storage>,
     info_schema: InfoSchemaRef,
     domain_info_schema: InfoSchemaRef,
+    prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
 }
 
 impl SessionView {
@@ -214,6 +215,7 @@ impl SessionView {
             domain_info_schema,
             killer,
             None,
+            Arc::new(PrefetchedSqlDigests::new()),
         )
     }
 
@@ -229,6 +231,7 @@ impl SessionView {
         domain_info_schema: InfoSchemaRef,
         killer: Arc<SqlKiller>,
         privilege_manager: Option<PrivilegeManagerRef>,
+        prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
     ) -> SessionView {
         let sc = vars.stmt_ctx();
         let timestamp = vars
@@ -303,6 +306,7 @@ impl SessionView {
             store,
             info_schema,
             domain_info_schema,
+            prefetched_sql_digests,
         }
     }
 
@@ -369,6 +373,7 @@ impl SessionView {
             rng: _,
             global_vars_accessor: _,
             store: _,
+            prefetched_sql_digests: _,
         } = self;
 
         let sc = vars.stmt_ctx();
@@ -798,6 +803,7 @@ const ALL_SESSION_PROP_KEYS: OptionalEvalPropKeySet = OptionalEvalPropKeySet(
 pub struct EvalContext {
     sctx: Arc<SessionView>,
     kv_store_prop: OptionalEvalPropProviderRef,
+    lazy_sql_executor: OnceLock<OptionalEvalPropProviderRef>,
     lazy_current_user: OnceLock<OptionalEvalPropProviderRef>,
     lazy_session_vars: OnceLock<OptionalEvalPropProviderRef>,
     lazy_info_schema: OnceLock<OptionalEvalPropProviderRef>,
@@ -824,6 +830,7 @@ fn new_eval_context_with_kv_store_prop(
     Arc::new(EvalContext {
         sctx,
         kv_store_prop,
+        lazy_sql_executor: OnceLock::new(),
         lazy_current_user: OnceLock::new(),
         lazy_session_vars: OnceLock::new(),
         lazy_info_schema: OnceLock::new(),
@@ -876,7 +883,6 @@ impl PrivilegeChecker for SessionPrivilegeChecker {
 /// (always `false` on tidb-rs) are stateless and remain shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
 struct FixedProps {
-    sql_executor: OptionalEvalPropProviderRef,
     advisory_lock: OptionalEvalPropProviderRef,
     ddl_owner: OptionalEvalPropProviderRef,
 }
@@ -919,7 +925,6 @@ impl AdvisoryLockContext for ReadOnlyAdvisoryLockCtx {
 }
 
 static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|| FixedProps {
-    sql_executor: Arc::new(sql_executor_prop()),
     advisory_lock: Arc::new(new_advisory_lock_prop_provider(Arc::new(
         ReadOnlyAdvisoryLockCtx,
     ))),
@@ -1099,7 +1104,11 @@ impl EvalContextTrait for EvalContext {
     ) -> Option<OptionalEvalPropProviderRef> {
         match key {
             OptPropKVStore => Some(Arc::clone(&self.kv_store_prop)),
-            OptPropSQLExecutor => Some(Arc::clone(&FIXED_PROPS.sql_executor)),
+            OptPropSQLExecutor => Some(Arc::clone(self.lazy_sql_executor.get_or_init(|| {
+                Arc::new(sql_executor_prop(Arc::clone(
+                    &self.sctx.prefetched_sql_digests,
+                )))
+            }))),
             OptPropAdvisoryLock => Some(Arc::clone(&FIXED_PROPS.advisory_lock)),
             OptPropDDLOwnerInfo => Some(Arc::clone(&FIXED_PROPS.ddl_owner)),
             OptPropCurrentUser => {
@@ -1254,17 +1263,26 @@ fn info_schema_prop(sctx: Arc<SessionView>) -> InfoSchemaPropProvider {
     }))
 }
 
-/// `sqlExecutorProp`: `sctx.GetRestrictedSQLExecutor()`; the restricted SQL executor
-/// (`util/sqlexec`, D00.3, tracked in `dulao5/tidb-rs#1526`) is not wired into synchronous
-/// expression evaluation (`no-steal` deadlock), so asking for it is a boundary.
-// go: sqlExecutorProp L2 (the restricted SQL executor is blocked-by:D00.3; tracked in dulao5/tidb-rs#1526)
-fn sql_executor_prop() -> SQLExecutorPropProvider {
-    SQLExecutorPropProvider(Arc::new(|| -> Result<SQLExecutorRef, Error> {
-        // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
-        Err(blocked(
-            "D00.3",
-            "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",
-        ))
+/// `sqlExecutorProp`: returns a non-blocking [`PrefetchedOnlySqlExecutor`] when armed by
+/// compile-time constant folding or `ProjectionExec`/`SelectionExec`/`SetExecutor` async
+/// prefetch (`#1526` PR-1), and `blocked("D00.3", ...)` when unarmed (aggregation, sort, join,
+/// window, etc., tracked for `#1526` PR-2) so unsupported operators fail explicitly rather than
+/// silently returning empty results.
+// go: sqlExecutorProp L2 (non-blocking PrefetchedOnlySqlExecutor when armed; remaining operators blocked-by:D00.3 in dulao5/tidb-rs#1526 PR-2)
+fn sql_executor_prop(cache: Arc<PrefetchedSqlDigests>) -> SQLExecutorPropProvider {
+    SQLExecutorPropProvider(Arc::new(move || -> Result<SQLExecutorRef, Error> {
+        match cache.mode() {
+            SqlDigestPrefetchMode::Unarmed => {
+                // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
+                Err(blocked(
+                    "D00.3",
+                    "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",
+                ))
+            }
+            SqlDigestPrefetchMode::CompileFold | SqlDigestPrefetchMode::Armed => {
+                Ok(Arc::new(PrefetchedOnlySqlExecutor(Arc::clone(&cache))) as SQLExecutorRef)
+            }
+        }
     }))
 }
 

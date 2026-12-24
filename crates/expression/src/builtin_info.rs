@@ -1707,6 +1707,9 @@ pub fn tidb_decode_sql_digests_eval(
 
     let exec = SQLExecutorPropReader.get_sql_executor(ctx)?;
     if let Err(err) = retriever.retrieve_global(Some(exec.as_ref())) {
+        if tidb_sessionctx::expropt::is_sql_digests_need_fetch(&err) {
+            return Err(err);
+        }
         let raw_msg = err.error();
         if raw_msg == b"context deadline exceeded" || raw_msg == b"context canceled" {
             return Err(errUnknown.gen_with_stack(

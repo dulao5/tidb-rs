@@ -7209,6 +7209,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
     }
 }
 
+mod decode_sql_digests;
 mod derived_table_results;
 mod join_results;
 mod non_prepared_plan_cache;

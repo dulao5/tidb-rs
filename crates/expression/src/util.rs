@@ -1890,6 +1890,125 @@ pub fn sleep_arg(expr: &Expr) -> Option<&ExprRef> {
     }
 }
 
+/// Returns true if `expr` or any of its descendants (including `Constant.deferred_expr` for
+/// plan-cache prepared statements) calls `TIDB_DECODE_SQL_DIGESTS(...)`.
+// glue: TIDB_DECODE_SQL_DIGESTS detector for async prefetch executor paths (#1526)
+pub fn expr_has_decode_sql_digests(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarFunction(scala_func) => {
+            if scala_func.func_name.l == ast::TiDBDecodeSQLDigests {
+                return true;
+            }
+            scala_func
+                .get_args()
+                .iter()
+                .any(|arg| expr_has_decode_sql_digests(arg))
+        }
+        Expr::Constant(c) => c
+            .deferred_expr
+            .as_deref()
+            .is_some_and(expr_has_decode_sql_digests),
+        _ => false,
+    }
+}
+
+/// Returns true if `expr` or any of its descendants has side effects or is volatile/mutable
+/// (user-variable read/write, sequence ops, random/UUID/clock, SLEEP, advisory locks, nested
+/// `TIDB_DECODE_SQL_DIGESTS`, or subqueries), meaning pre-evaluating it before real expression
+/// evaluation would duplicate side effects or yield different values (#1526).
+// glue: side-effect/volatility classifier for TIDB_DECODE_SQL_DIGESTS arg0 prefetch (#1526)
+pub fn expr_is_unsafe_to_preeval(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarSubQuery(_) => true,
+        Expr::Constant(c) => c
+            .deferred_expr
+            .as_deref()
+            .is_some_and(expr_is_unsafe_to_preeval),
+        Expr::ScalarFunction(sf) => {
+            let name = sf.func_name.l.as_str();
+            if crate::function_traits::in_set(crate::function_traits::unFoldableFunctions, name)
+                || crate::function_traits::in_set(
+                    crate::function_traits::mutableEffectsFunctions,
+                    name,
+                )
+                || matches!(
+                    name,
+                    ast::TiDBDecodeSQLDigests
+                        | ast::GetLock
+                        | ast::ReleaseLock
+                        | ast::ReleaseAllLocks
+                        | ast::IsFreeLock
+                        | ast::IsUsedLock
+                )
+            {
+                return true;
+            }
+            let props = sf.function.required_optional_eval_props();
+            if props.contains(tidb_sessionctx::exprctx::OptPropSQLExecutor)
+                || props.contains(tidb_sessionctx::exprctx::OptPropAdvisoryLock)
+                || props.contains(tidb_sessionctx::exprctx::OptPropSequenceOperator)
+            {
+                return true;
+            }
+            sf.get_args().iter().any(|a| expr_is_unsafe_to_preeval(a))
+        }
+        _ => false,
+    }
+}
+
+/// Walks `expr` recursively (including `Constant.deferred_expr` for plan-cache prepared
+/// statements) and collects every `TIDB_DECODE_SQL_DIGESTS(arg0, ...)` call's first argument:
+/// - Pure/deterministic `arg0` expressions are pushed into `pure_arg0s` for chunk-level
+///   pre-evaluation (including rows skipped by `IF`/`CASE` so the prefetched set covers every
+///   actually needed digest).
+/// - Side-effecting or volatile `arg0` expressions set `*needs_full_snapshot = true` so the
+///   executor performs one full-snapshot prefetch instead of pre-evaluating `arg0` (#1526).
+// glue: TIDB_DECODE_SQL_DIGESTS arg0 collector for async prefetch (#1526)
+pub fn collect_decode_sql_digest_args(
+    expr: &Expr,
+    pure_arg0s: &mut Vec<ExprRef>,
+    needs_full_snapshot: &mut bool,
+) {
+    match expr {
+        Expr::ScalarFunction(sf) => {
+            if sf.func_name.l == ast::TiDBDecodeSQLDigests
+                && let Some(arg0) = sf.get_args().first()
+            {
+                if expr_is_unsafe_to_preeval(arg0) {
+                    *needs_full_snapshot = true;
+                } else {
+                    pure_arg0s.push(Arc::clone(arg0));
+                }
+            }
+            for arg in sf.get_args() {
+                collect_decode_sql_digest_args(arg, pure_arg0s, needs_full_snapshot);
+            }
+        }
+        Expr::Constant(c) => {
+            if let Some(de) = &c.deferred_expr {
+                collect_decode_sql_digest_args(de, pure_arg0s, needs_full_snapshot);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses a `TIDB_DECODE_SQL_DIGESTS` JSON array argument using Go `encoding/json` semantics
+/// and inserts every string element into `out`, silently ignoring SQL/JSON `null`, non-string
+/// elements, and invalid JSON (so real evaluation later emits any `errIncorrectArgs` warning).
+// glue: JSON digest array extractor for async prefetch (#1526)
+pub fn extract_digests_from_json_array(raw: &[u8], out: &mut std::collections::BTreeSet<String>) {
+    if let Ok(tidb_base::gostd::json::Value::Array(ref arr)) =
+        tidb_base::gostd::json::unmarshal(raw)
+    {
+        for item in arr {
+            if let tidb_base::gostd::json::Value::String(digest) = item {
+                out.insert(digest.clone());
+            }
+        }
+    }
+}
+
 /// getValidPrefix gets prefix of string which can be successfully parsed as int.
 ///
 /// Go converts each byte to a rune (`rune(s[i])`): bytes 0x80..0xFF become U+0080..U+00FF,

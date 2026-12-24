@@ -245,6 +245,13 @@ pub struct SessCtx {
     /// Per-command `TraceInfo` (`connection_id`, `session_alias`) snapshotted once at
     /// `ClientConn::dispatch` entry (matching Go `pkg/server/conn.go:1103-1112`, `#1454`).
     pub(crate) command_trace_info: Arc<parking_lot::Mutex<Option<tidb_kv::TraceInfo>>>,
+    /// Statement-scoped SQL digest prefetch cache for `TIDB_DECODE_SQL_DIGESTS` (`#1526`).
+    pub(crate) prefetched_sql_digests: Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>,
+    /// Test-only override for `get_restricted_sql_executor()` (used by `#1526` timeout / KILL /
+    /// error / `no-steal` tests).
+    #[cfg(test)]
+    pub(crate) test_restricted_sql_executor_override:
+        Option<tidb_sessionctx::expropt::SQLExecutorRef>,
 }
 
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
@@ -2304,6 +2311,7 @@ impl SessCtx {
                 domain_info_schema,
                 Arc::clone(&self.killer),
                 self.privilege_manager.clone(),
+                Arc::clone(&self.prefetched_sql_digests),
             ),
             Arc::clone(&self.kv_store_prop),
         );
@@ -4249,6 +4257,7 @@ impl SessionContext for SessionCore {
                     let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
                     let killer = Arc::clone(&self.sctx.killer);
                     let privilege_manager = self.sctx.privilege_manager.clone();
+                    let prefetched_sql_digests = Arc::clone(&self.sctx.prefetched_sql_digests);
                     let info_schema = Arc::clone(&info_schema);
                     let dom_is = Arc::clone(&dom_is);
                     let f: tidb_planner::planctx::RefreshExprCtxFn = Arc::new(
@@ -4263,6 +4272,7 @@ impl SessionContext for SessionCore {
                                     Arc::clone(&dom_is),
                                     Arc::clone(&killer),
                                     privilege_manager.clone(),
+                                    Arc::clone(&prefetched_sql_digests),
                                 ),
                                 Arc::clone(&kv_store_prop),
                             )
@@ -4283,6 +4293,7 @@ impl SessionContext for SessionCore {
                 let kv_store_prop = Arc::clone(&self.sctx.kv_store_prop);
                 let killer = Arc::clone(&self.sctx.killer);
                 let privilege_manager = self.sctx.privilege_manager.clone();
+                let prefetched_sql_digests = Arc::clone(&self.sctx.prefetched_sql_digests);
                 Arc::new(
                     move |vars: &tidb_sessionctx::variable::session::SessionVars| {
                         crate::sessionexpr::new_expr_context_with_kv_store_prop(
@@ -4295,6 +4306,7 @@ impl SessionContext for SessionCore {
                                 Arc::clone(&dom_is),
                                 Arc::clone(&killer),
                                 privilege_manager.clone(),
+                                Arc::clone(&prefetched_sql_digests),
                             ),
                             Arc::clone(&kv_store_prop),
                         ) as tidb_sessionctx::exprctx::ExprContextRef
@@ -4831,6 +4843,10 @@ impl SessionContext for SessionCore {
 
     // glue: interface method sessionctx.Context.GetRestrictedSQLExecutor (D12.15 P0)
     fn get_restricted_sql_executor(&self) -> Option<tidb_sessionctx::expropt::SQLExecutorRef> {
+        #[cfg(test)]
+        if let Some(ov) = &self.sctx.test_restricted_sql_executor_override {
+            return Some(Arc::clone(ov));
+        }
         Some(Arc::new(InternalSessionSqlExecutor {
             global: self.sctx.vars.global_vars_accessor.clone(),
             store: Arc::clone(&self.sctx.store),
@@ -4848,6 +4864,13 @@ impl SessionContext for SessionCore {
             skip_missing_partition_stats: self.sctx.vars.skip_missing_partition_stats,
             caller_stmt_ctx: self.sctx.vars.stmt_ctx_arc(),
         }))
+    }
+
+    // glue: statement-scoped SQL digest prefetch cache accessor (#1526)
+    fn prefetched_sql_digests(
+        &self,
+    ) -> Option<Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>> {
+        Some(Arc::clone(&self.sctx.prefetched_sql_digests))
     }
 }
 
@@ -5707,6 +5730,11 @@ impl Session {
                     stmt_stats: tidb_observe::topsql::stmtstats::create_statement_stats(),
                     active_trace_span: None,
                     command_trace_info: Arc::new(parking_lot::Mutex::new(None)),
+                    prefetched_sql_digests: Arc::new(
+                        tidb_sessionctx::expropt::PrefetchedSqlDigests::new(),
+                    ),
+                    #[cfg(test)]
+                    test_restricted_sql_executor_override: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -6618,6 +6646,7 @@ impl Session {
         if let Some(h) = self.core.sctx.vars.state.session_binding_handle.take() {
             h.close();
         }
+        self.core.sctx.prefetched_sql_digests.clear();
         self.core.sctx.vars.stmt_ctx().detach_mem_disk_tracker();
         let _ = self.core.sctx.vars.mem_root.detach();
         let _ = self.core.sctx.vars.disk_root.detach();
@@ -6997,6 +7026,12 @@ impl Session {
         self.core.sctx.subquery_eval_state = Some(Arc::clone(&subquery_eval_state));
         self.core.sctx.vars.state.stats_load_async_wait = true;
         self.core.sctx.vars.state.stats_load_waited_items = None;
+        self.core.sctx.prefetched_sql_digests.clear();
+        self.core
+            .sctx
+            .prefetched_sql_digests
+            .set_mem_tracker(self.core.sctx.vars.stmt_ctx().mem_tracker.clone());
+        let mut sql_digests_compile_prefetched = false;
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let mut tiflash_replanned = false;
@@ -7015,6 +7050,11 @@ impl Session {
                     self.core.sctx.vars.state.snapshot_infoschema =
                         Some(TxnInfoSchema(Arc::clone(is) as _));
                 }
+                let _digest_fold_guard = self
+                    .core
+                    .sctx
+                    .prefetched_sql_digests
+                    .enter_mode(tidb_sessionctx::expropt::SqlDigestPrefetchMode::CompileFold);
                 let r = compiler.compile_retryable_with_raw_span(
                     &mut self.core,
                     cur_stmt,
@@ -7022,11 +7062,91 @@ impl Session {
                     raw_span_bytes,
                     client_enc,
                 );
+                drop(_digest_fold_guard);
                 self.core.sctx.vars.state.snapshot_infoschema = prev_snapshot_is;
                 r
             };
             match compile_res {
-                Ok(exec_stmt) => {
+                Ok(mut exec_stmt) => {
+                    let (pending_digests, need_full) =
+                        self.core.sctx.prefetched_sql_digests.take_pending();
+                    if !sql_digests_compile_prefetched && (!pending_digests.is_empty() || need_full)
+                    {
+                        sql_digests_compile_prefetched = true;
+                        let eval_ctx = self.core.get_expr_ctx().get_eval_ctx();
+                        let timeout = tidb_executor::decode_sql_digests::decode_sql_digests_timeout(
+                            &*eval_ctx,
+                        );
+                        let cancel = self.core.kill_cancel();
+                        let exec = self
+                            .core
+                            .get_restricted_sql_executor()
+                            .expect("SessionCore always provides a restricted SQL executor");
+                        if let Err(err) =
+                            tidb_executor::decode_sql_digests::fetch_sql_digests_into_cache(
+                                &self.core.sctx.prefetched_sql_digests,
+                                &exec,
+                                &pending_digests,
+                                need_full,
+                                timeout,
+                                &cancel,
+                            )
+                            .await
+                        {
+                            break Err(err);
+                        }
+                        if self.core.sctx.prefetched_sql_digests.has_timeout_error() {
+                            self.core
+                                .sctx
+                                .prefetched_sql_digests
+                                .mark_preserve_compile_error();
+                        } else if let Some(stmt_arc) = exec_stmt.stmt_node.take() {
+                            // Drop `exec_stmt` before unwrapping `stmt_arc` so it has strong_count == 1.
+                            let plan_backup = exec_stmt;
+                            match Arc::try_unwrap(stmt_arc) {
+                                Ok(returned_stmt) => {
+                                    drop(plan_backup);
+                                    mdl_before.rollback(&self.core);
+                                    {
+                                        let sc = self.core.sctx.vars.stmt_ctx();
+                                        let _ = sc.truncate_warnings(warn_count_before);
+                                        let _ = sc
+                                            .extra_warn_handler
+                                            .truncate_warnings(extra_warn_count_before);
+                                    }
+                                    self.core.sctx.vars.preprocess_sub_queries =
+                                        preprocess_sub_queries_before;
+                                    self.core.sctx.vars.duration_preprocess_sub_query =
+                                        duration_preprocess_sub_query_before;
+                                    self.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .user_vars
+                                        .copy_from(&user_vars_before);
+                                    self.core
+                                        .sctx
+                                        .vars
+                                        .state
+                                        .plan_id
+                                        .0
+                                        .store(plan_id_before, std::sync::atomic::Ordering::SeqCst);
+                                    self.core.sctx.vars.state.plan_column_id.0.store(
+                                        plan_column_id_before,
+                                        std::sync::atomic::Ordering::SeqCst,
+                                    );
+                                    self.core.reset_plan_ctx();
+                                    pending_stmt = Some(returned_stmt);
+                                    continue;
+                                }
+                                Err(stmt_arc) => {
+                                    let mut restored = plan_backup;
+                                    restored.stmt_node = Some(stmt_arc);
+                                    exec_stmt = restored;
+                                }
+                            }
+                        }
+                    }
                     let schema_ver =
                         tidb_sessionctx::expropt::MetaOnlyInfoSchema::schema_meta_version(
                             &*self.core.sctx.get_info_schema(),
@@ -7437,6 +7557,7 @@ impl Session {
         let last_err = crate::exec_result::join_errors(&run.last_errs);
         run.stmt
             .close_record_set(&mut self.core, run.txn_start_ts, last_err);
+        self.core.sctx.prefetched_sql_digests.clear();
         self.core
             .sctx
             .vars
@@ -8440,9 +8561,11 @@ impl Drop for OnStmtEnd<'_> {
         match self.detach_mode {
             TrackerDetachMode::Skip => {}
             TrackerDetachMode::Full => {
+                self.se.core.sctx.prefetched_sql_digests.clear();
                 self.se.core.sctx.vars.stmt_ctx().detach_mem_disk_tracker();
             }
             TrackerDetachMode::KeepKiller => {
+                self.se.core.sctx.prefetched_sql_digests.clear();
                 self.se
                     .core
                     .sctx

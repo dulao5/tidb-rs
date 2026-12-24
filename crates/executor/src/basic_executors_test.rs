@@ -844,6 +844,7 @@ async fn selection_un_batched_next_returns_one_row_per_next() {
         ),
         batched: false,
         has_sleep: false,
+        has_decode_sql_digests: false,
         filters: vec![ge].into(),
         selected: Vec::new(),
         input_row: None,

@@ -45,6 +45,7 @@ pub mod cte_table_reader;
 pub mod cteutil;
 pub mod ddl;
 pub mod deadlock_history;
+pub mod decode_sql_digests;
 pub mod detach;
 pub mod distsql;
 pub mod exec;

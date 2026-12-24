@@ -580,6 +580,14 @@ pub trait SessionContext: Send {
     fn get_restricted_sql_executor(&self) -> Option<tidb_sessionctx::expropt::SQLExecutorRef> {
         None
     }
+    /// Returns the statement-scoped [`tidb_sessionctx::expropt::PrefetchedSqlDigests`] cache
+    /// used by `TIDB_DECODE_SQL_DIGESTS` async prefetch (`#1526`).
+    // glue: statement-scoped SQL digest prefetch cache accessor (#1526)
+    fn prefetched_sql_digests(
+        &self,
+    ) -> Option<Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>> {
+        None
+    }
 }
 
 /// One column stats usage row scanned from `mysql.column_stats_usage` (`D12.12 SHOW6b`).

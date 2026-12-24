@@ -3843,6 +3843,7 @@ mod tests {
             ),
             batched: false,
             has_sleep: false,
+            has_decode_sql_digests: false,
             filters: vec![gt_filter].into(),
             selected: Vec::new(),
             input_row: None,

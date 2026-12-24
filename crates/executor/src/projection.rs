@@ -41,6 +41,7 @@ use tidb_expression::expression::EvalState;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::{Tracker, new_tracker};
 use tidb_sessionctx::exprctx::EvalContextRef;
+use tidb_sessionctx::expropt::{PrefetchedSqlDigests, SQLExecutorRef};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -97,6 +98,8 @@ pub struct ProjectionExecutorContext {
     pub(crate) stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
     pub(crate) eval_ctx: EvalContextRef,
     pub(crate) enable_vectorized_expression: bool,
+    pub(crate) restricted_sql_executor: Option<SQLExecutorRef>,
+    pub(crate) prefetched_sql_digests: Option<Arc<PrefetchedSqlDigests>>,
 }
 
 // go: newProjectionExecutorContext L1 [M-CTX]
@@ -110,6 +113,8 @@ pub fn new_projection_executor_context(sctx: &dyn SessionContext) -> ProjectionE
             .clone(),
         eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
         enable_vectorized_expression: sctx.get_session_vars().enable_vectorized_expression,
+        restricted_sql_executor: sctx.get_restricted_sql_executor(),
+        prefetched_sql_digests: sctx.prefetched_sql_digests(),
     }
 }
 
@@ -494,7 +499,9 @@ impl ProjectionExec {
         // force projections containing `SLEEP()` to run serially so top-level sleeps use
         // the pure-async timer path without blocking worker threads (#1270).
         if self.num_workers > 0
-            && (!self.evaluator_suit.vectorizable() || self.evaluator_suit.has_sleep())
+            && (!self.evaluator_suit.vectorizable()
+                || self.evaluator_suit.has_sleep()
+                || self.evaluator_suit.has_decode_sql_digests())
         {
             self.num_workers = 0;
         }
@@ -543,6 +550,26 @@ impl ProjectionExec {
         if child_result.num_rows() == 0 {
             return Ok(());
         }
+        let _digest_guard = if self.evaluator_suit.has_decode_sql_digests() {
+            let exprs = self
+                .evaluator_suit
+                .default_eval_items()
+                .map(|(_, e, _)| e)
+                .unwrap_or(&[]);
+            crate::decode_sql_digests::prefetch_for_chunk(
+                &self.ctx.eval_ctx,
+                &self.eval_state,
+                self.ctx.prefetched_sql_digests.as_ref(),
+                self.ctx.restricted_sql_executor.as_ref(),
+                self.ctx.stmt_mem_tracker.as_ref(),
+                exprs,
+                child_result,
+                &ctx.cancel,
+            )
+            .await?
+        } else {
+            None
+        };
         if self.evaluator_suit.has_sleep() {
             return run_evaluator_suite_with_async_sleep(
                 &self.evaluator_suit,
@@ -1337,6 +1364,8 @@ mod tests {
                 stmt_runtime_stats_coll: None,
                 eval_ctx: tidb_sessionctx::exprstatic::new_expr_context(Vec::new()).get_eval_ctx(),
                 enable_vectorized_expression: true,
+                restricted_sql_executor: None,
+                prefetched_sql_digests: None,
             };
             let mut exe = ProjectionExec::new(
                 proj_ctx,

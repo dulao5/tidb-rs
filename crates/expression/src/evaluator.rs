@@ -18,7 +18,7 @@ use crate::chunk_executor::{eval_one_cell, eval_one_column, eval_one_vec, vector
 use crate::context::EvalContext;
 use crate::eval::{RpnProgram, RpnState};
 use crate::expression::{EvalState, Expr, ExprRef};
-use crate::util::expr_has_sleep;
+use crate::util::{expr_has_decode_sql_digests, expr_has_sleep};
 
 /// defaultEvaluator: the expressions that are not columns, with their output column indexes.
 #[derive(Debug)]
@@ -29,6 +29,7 @@ struct DefaultEvaluator {
     progs: Vec<RpnProgram>,
     vectorizable: bool,
     has_sleep: bool,
+    has_decode_sql_digests: bool,
 }
 
 impl DefaultEvaluator {
@@ -134,9 +135,13 @@ pub fn new_evaluator_suite(exprs: &[ExprRef], avoid_column_evaluator: bool) -> E
             progs: Vec::with_capacity(exprs.len()),
             vectorizable: false,
             has_sleep: false,
+            has_decode_sql_digests: false,
         });
         if !d.has_sleep && expr_has_sleep(expr) {
             d.has_sleep = true;
+        }
+        if !d.has_decode_sql_digests && expr_has_decode_sql_digests(expr) {
+            d.has_decode_sql_digests = true;
         }
         d.exprs.push(std::sync::Arc::clone(expr));
         d.progs.push(RpnProgram::compile(expr));
@@ -162,6 +167,14 @@ impl EvaluatorSuite {
     // glue: SLEEP detector for async ProjectionExec path (#1270)
     pub fn has_sleep(&self) -> bool {
         self.default_evaluator.as_ref().is_some_and(|d| d.has_sleep)
+    }
+
+    /// Returns true if any expression in this suite calls `TIDB_DECODE_SQL_DIGESTS(...)`.
+    // glue: TIDB_DECODE_SQL_DIGESTS detector for async ProjectionExec path (#1526)
+    pub fn has_decode_sql_digests(&self) -> bool {
+        self.default_evaluator
+            .as_ref()
+            .is_some_and(|d| d.has_decode_sql_digests)
     }
 
     /// Exposes the default evaluator's `(output_idxes, exprs, progs)` for async `SLEEP` handling.
