@@ -27,6 +27,26 @@ TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/run.sh \
   --scales 300000 --cache-mb 16384 --mode cliff --warmup-tables 300000 -o /tmp/is-s1-cliff
 ```
 
+## Real `tidb-server` SQL E2E Harness (`e2e_run.sh`)
+
+End-to-end SQL benchmark comparing unmodified Go TiDB `v8.5.8` and `tidb-rs` (`--new-stack=strict --schema-sync=true`) against a shared real 1-PD + 1-TiKV cluster loaded with 700k metadata tables plus populated SQL query tables, measuring point-select and range-scan QPS / p50 / p95 / p99 / p99.9 / max stall under:
+
+1. `steady_point` — point select (`WHERE id = ?`)
+2. `steady_range` — primary-key range scan (`WHERE id BETWEEN ? AND ? ORDER BY id`)
+3. `concurrent_ddl` — 50/50 point + range concurrent with real SQL DDLs (`CREATE` / `ALTER` / `DROP TABLE`) via a separate Go DDL helper node
+4. `concurrent_reload_ddl` — 50/50 point + range concurrent with periodic full InfoSchema reloads (`SchemaDiff{RegenerateSchemaMap: true}` + monotonic etcd CAS on `/tidb/ddl/global_schema_version`) and real SQL DDLs
+
+```bash
+# Fast 1,000-table smoke test (Go v8.5.8 + tidb-rs):
+TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh --smoke -o /tmp/is-e2e-smoke
+
+# Full 700k-table ABBA acceptance run on a quiet dedicated host:
+TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh \
+  --tables 700000 --dbs 100 --cache-mb 512 --readers 8 --duration-s 60 \
+  --reload-interval-s 15 --ddl-interval-ms 500 --order go,rust,rust,go \
+  --reuse-data-dir /tmp/is-e2e-700k-data -o /tmp/is-e2e-700k
+```
+
 ## Measurement Environment Policy (§4.4)
 
 - Development VMs (such as `diana-on-leon-vm`) are suitable for functional verification, RSS / allocator memory comparisons, and microbenchmark trend checks.
