@@ -235,8 +235,9 @@ impl<'s> PlanCtx<'s> {
     // glue: N2 (util.GetPushDownCtx over the PlanCtx; the fields are the BuildPBContext's)
     pub fn push_down_ctx(&self) -> Result<PushDownContext<'static>, Error> {
         let Some(client) = &self.client else {
+            // Unwired stand-in store (tests / no TiKV client); D09.13 itself is closed (#1539).
             return Err(blocked(
-                "D09.13",
+                "X",
                 "the store client of the planning context (GetPushDownCtx)",
             ));
         };

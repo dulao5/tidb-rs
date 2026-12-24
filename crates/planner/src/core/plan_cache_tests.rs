@@ -333,7 +333,7 @@ fn miss_path_checks_the_new_plan() {
         &mut |v, _, _| {
             calls += 1;
             assert!(v.stmt_ctx().in_prepared_plan_building);
-            Ok((dual(), Vec::new()))
+            Ok((dual(), tidb_types::field_name::NameSlice::new()))
         },
     )
     .unwrap();
@@ -361,7 +361,7 @@ fn miss_path_checks_the_new_plan() {
         None,
         &mut s,
         &[],
-        &mut |_, _, _| Ok((dual(), Vec::new())),
+        &mut |_, _, _| Ok((dual(), tidb_types::field_name::NameSlice::new())),
     )
     .unwrap();
     assert!(!v.stmt_ctx().plan_cache_tracker.use_cache());

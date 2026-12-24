@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use tidb_model::ExtraHandleID;
+use tidb_types::CowVec;
 
 use crate::column::Column;
 use crate::context::EvalContext;
@@ -32,16 +33,20 @@ pub fn key_info_string(ki: &KeyInfo) -> Vec<u8> {
 }
 
 /// Schema stands for the row schema and unique key information get from input.
+///
+/// `columns`, `keys`, and `unique_keys` use [`CowVec`] so cloning a `Schema` across cached
+/// plan hits and operator copies is O(1) without per-column `Arc<Column>` refcount contention
+/// (`rs-native-opt`).
 #[derive(Clone, Debug, Default)]
 pub struct Schema {
     /// Columns.
-    pub columns: Vec<Arc<Column>>,
+    pub columns: CowVec<Arc<Column>>,
     /// Keys.
-    pub keys: Vec<KeyInfo>,
+    pub keys: CowVec<KeyInfo>,
     /// UniqueKeys stores those unique indexes that allow null values, but Keys does not
     /// allow null values. since equivalence conditions can filter out null values, in this
     /// case a unique index with null values can be a Key.
-    pub unique_keys: Vec<KeyInfo>,
+    pub unique_keys: CowVec<KeyInfo>,
 }
 
 impl Schema {
@@ -68,7 +73,7 @@ impl Schema {
         Schema {
             columns: self.columns.clone(),
             keys: self.keys.clone(),
-            unique_keys: Vec::new(),
+            unique_keys: CowVec::new(),
         }
     }
 
@@ -175,13 +180,13 @@ impl Schema {
     /// SetKeys sets the keys of the schema.
     // go: Schema.SetKeys L1
     pub fn set_keys(&mut self, keys: Vec<KeyInfo>) {
-        self.keys = keys;
+        self.keys = CowVec::from(keys);
     }
 
     /// SetUniqueKeys sets the unique keys of the schema.
     // go: Schema.SetUniqueKeys L1
     pub fn set_unique_keys(&mut self, keys: Vec<KeyInfo>) {
-        self.unique_keys = keys;
+        self.unique_keys = CowVec::from(keys);
     }
 
     /// ColumnsIndices will return a slice which contains the position of each column in
@@ -320,7 +325,11 @@ pub fn merge_schema(l_schema: Option<&Schema>, r_schema: Option<&Schema>) -> Opt
             let tmp_r = r.clone_schema();
             let mut cols = tmp_l.columns;
             cols.extend(tmp_r.columns);
-            Some(new_schema(cols))
+            Some(Schema {
+                columns: cols,
+                keys: CowVec::new(),
+                unique_keys: CowVec::new(),
+            })
         }
     }
 }
@@ -329,9 +338,9 @@ pub fn merge_schema(l_schema: Option<&Schema>, r_schema: Option<&Schema>) -> Opt
 // go: NewSchema L1
 pub fn new_schema(cols: Vec<Arc<Column>>) -> Schema {
     Schema {
-        columns: cols,
-        keys: Vec::new(),
-        unique_keys: Vec::new(),
+        columns: CowVec::from(cols),
+        keys: CowVec::new(),
+        unique_keys: CowVec::new(),
     }
 }
 

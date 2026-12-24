@@ -1,4 +1,5 @@
 //! go-file: pkg/planner/optimize.go
+//! go-file: pkg/parser/ast/util.go
 //!
 //! Go package `pkg/planner`: `Optimize`, the entry point the compiler calls, and the
 //! optimizer driver around it (block D09.13): the statement hints (D13.3), the fast plan
@@ -74,7 +75,7 @@ pub enum OptimizedPlan {
 }
 
 /// IsReadOnly check whether the ast.Node is a read only statement.
-// go: IsReadOnly L1
+// go: pkg/planner/optimize.go IsReadOnly L1
 pub fn is_read_only(node: &Stmt, vars: &SessionVars) -> Result<bool, Error> {
     if let Stmt::Execute(exec_stmt) = node {
         let prepare_stmt = match get_prepared_stmt(exec_stmt, vars) {
