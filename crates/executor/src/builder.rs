@@ -6021,21 +6021,10 @@ pub fn get_physical_table_id(t: &dyn tidb_infoschema::table::Table) -> i64 {
 }
 
 impl ExecutorBuilder {
-    /// buildHashJoin builds hash join v1 (`join.HashJoinV1Exec`, D12.6, spec
-    /// `specs/D12.6-hash-join/spec.md` §3) from a `PhysicalHashJoin`.
-    ///
-    /// With `tidb_hash_join_version=optimized` (`UseHashJoinV2`) Go builds hash join v2 when
-    /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()` (an inner, left or right
-    /// outer join with at least one equal key, no null-aware key and no `<=>`); every other
-    /// hash join runs on v1, as here. During Slices S3–S4 (`v2-spec.md` §9.1), a temporary
-    /// spill gate routes to `build_hash_join_v2` only when Go v2 itself cannot spill
-    /// (`!EnableTmpStorageOnOOM || partition_number <= 1`), falling back to v1 otherwise until
-    /// S5 lands full v2 spill/restore. The session values the executor reads are taken here (N2);
-    /// Go's `ChunkAllocPool = e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
-    /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
-    /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
-    /// planner never sets an empty non-nil slice), as for the merge join.
-    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    /// Builds a hash join executor, routing eligible plans to `HashJoinV2Exec` when
+    /// `tidb_hash_join_version = optimized` (`use_hash_join_v2`) and falling back to
+    /// `HashJoinV1Exec` otherwise (Go `executorBuilder.buildHashJoin`).
+    // go: executorBuilder.buildHashJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
     pub async fn build_hash_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6046,14 +6035,7 @@ impl ExecutorBuilder {
             && crate::join::hash_join_v2_core::is_hash_join_v2_supported()
             && v.can_use_hash_join_v2()
         {
-            let part_num =
-                crate::join::hash_join_v2_core::gen_hash_join_partition_number(v.concurrency);
-            let spill_enabled = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
-                .load(std::sync::atomic::Ordering::SeqCst);
-            // glue: blocked-by:D12.6 (temporary S3/S4 spill gate per v2-spec §9.1: route to v2 only when Go v2 cannot spill, i.e. !EnableTmpStorageOnOOM || partition_number <= 1; removed in S5)
-            if !spill_enabled || part_num <= 1 {
-                return Box::pin(self.build_hash_join_v2(sctx, v)).await;
-            }
+            return Box::pin(self.build_hash_join_v2(sctx, v)).await;
         }
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
         if self.err.is_some() {

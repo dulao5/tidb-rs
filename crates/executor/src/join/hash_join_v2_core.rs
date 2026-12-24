@@ -160,6 +160,17 @@ impl HashTableContext {
         let _ = self.memory_tracker.detach();
     }
 
+    /// Clears all row-table segments and hash-table buckets between restore rounds while keeping
+    /// `memory_tracker` attached and partition slots ready for the next round
+    /// (Go `HashJoinCtxV2.resetHashTableContextForRestore`).
+    // go: HashJoinCtxV2.resetHashTableContextForRestore L2 (A1 TrackedAlloc releases exact bytes on drop/flush without manual Consume(-mem))
+    pub fn reset_for_restore(&mut self) {
+        self.clear_all_segments_in_row_table();
+        self.clear_hash_table();
+        self.tag_helper = TagPtrHelper::default();
+        self.base_alloc.flush();
+    }
+
     /// Sum of memory usage across all partitions of `hash_table`.
     // go: hashTableContext.getAllMemoryUsageInHashTable L1
     pub fn get_all_memory_usage_in_hash_table(&self) -> i64 {
@@ -378,6 +389,147 @@ impl HashTableContext {
         self.clear_all_segments_in_row_table();
         Ok(total_segment_cnt)
     }
+
+    /// Pre-consumes estimated bucket-array memory to trigger spill before allocating hash tables,
+    /// spills selected partitions from `self.row_tables` if needed, and reverses the pre-consume
+    /// once so A1 `TrackedAlloc` accounts real bucket allocations with zero double-subtraction
+    /// (Go `hashTableContext.tryToSpill`, spec §4.7).
+    // go: hashTableContext.tryToSpill L2 (A1 TrackedAlloc accounts real SubTables for all P partitions; reverses pre-consume once to prevent double subtraction; async BlockingPool disk I/O)
+    pub(crate) async fn try_to_spill(
+        &mut self,
+        ctx: &crate::exec::ExecCtx,
+        partition_number: usize,
+        spill_helper: &Arc<super::hash_join_spill_helper::HashJoinSpillHelper>,
+        killer: &tidb_memory::sqlkiller::SqlKiller,
+        final_detach: Option<Arc<crate::final_detach::FinalDetach>>,
+    ) -> Result<(), Error> {
+        let mut total_memory_usage = 0i64;
+        let mut hash_table_memory_usage = vec![0i64; partition_number];
+        for (part_id, mem_slot) in hash_table_memory_usage.iter_mut().enumerate() {
+            let mut valid_keys = 0usize;
+            for worker_tables in &self.row_tables {
+                if let Some(Some(rt)) = worker_tables.get(part_id) {
+                    for seg in &rt.segments {
+                        valid_keys += seg.valid_join_key_pos.len();
+                    }
+                }
+            }
+            let ht_len = super::hash_table_v2::get_hash_table_length_for_valid_keys(valid_keys);
+            let mem = get_hash_table_memory_usage(ht_len);
+            *mem_slot = mem;
+            total_memory_usage += mem;
+        }
+
+        // Pre-consume estimated bucket memory to trigger OOM/spill action before allocation.
+        if let Err(err) = self.memory_tracker.consume(total_memory_usage) {
+            let _ = self.memory_tracker.consume(-total_memory_usage);
+            self.clear_all_segments_in_row_table();
+            return Err(err);
+        }
+
+        let spill_res = if spill_helper.is_spill_needed() {
+            spill_helper.mark_spill_triggered_before_building_hash_table_for_test();
+            spill_helper
+                .spill_row_table_from_tables(
+                    ctx,
+                    &mut self.row_tables,
+                    &hash_table_memory_usage,
+                    killer,
+                    final_detach,
+                )
+                .await
+        } else {
+            Ok(())
+        };
+
+        // Always reverse the pre-consume exactly once (§4.7); spilled segments were already
+        // released by TrackedAlloc on drop, and all P SubTables will be tracked via TrackedAlloc.
+        let _ = self.memory_tracker.consume(-total_memory_usage);
+        if let Err(err) = spill_res {
+            self.clear_all_segments_in_row_table();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Spill-aware merge of per-worker row tables into `SubTable`s for all `P` partitions
+    /// (called by `HashJoinV2Exec` in S4–S5). Runs [`Self::try_to_spill`], disables further
+    /// spilling (`set_can_spill_flag(false)`), merges unspilled segments, allocates `SubTable`s
+    /// for every partition `0..P` (32-slot minimal tables for empty/spilled partitions), and
+    /// checkpoints `memory_tracker` (escalating post-merge OOM to 8175).
+    // go-part: hashTableContext.mergeRowTablesToHashTable L2 (S4 spill-enabled path with try_to_spill and post-merge setCanSpillFlag(false))
+    pub(crate) async fn merge_row_tables_to_hash_table_with_spill(
+        &mut self,
+        ctx: &crate::exec::ExecCtx,
+        partition_number: usize,
+        spill_helper: Option<&Arc<super::hash_join_spill_helper::HashJoinSpillHelper>>,
+        killer: &tidb_memory::sqlkiller::SqlKiller,
+        final_detach: Option<Arc<crate::final_detach::FinalDetach>>,
+    ) -> Result<usize, Error> {
+        if let Some(helper) = spill_helper {
+            self.try_to_spill(ctx, partition_number, helper, killer, final_detach)
+                .await?;
+            helper.set_can_spill_flag(false);
+        }
+
+        let spilled_snapshot = spill_helper
+            .map(|h| h.spilled_partitions_snapshot())
+            .unwrap_or_default();
+
+        let mut row_tables: Vec<RowTable> =
+            (0..partition_number).map(|_| new_row_table()).collect();
+        let mut total_segment_cnt = 0usize;
+
+        for worker_tables in &mut self.row_tables {
+            for (part_idx, rt_opt) in worker_tables.iter_mut().enumerate() {
+                if let Some(rt) = rt_opt.as_mut() {
+                    if spilled_snapshot.get(part_idx).copied().unwrap_or(false) {
+                        rt.clear_segments();
+                    } else {
+                        total_segment_cnt += rt.segments.len();
+                        row_tables[part_idx].merge(rt);
+                    }
+                }
+            }
+        }
+
+        let mut tagged_bits = super::tagged_ptr::MAX_TAGGED_BITS;
+        for (i, rt) in row_tables.into_iter().enumerate() {
+            for seg in &rt.segments {
+                tagged_bits = tagged_bits.min(seg.tagged_bits);
+            }
+            self.hash_table.tables[i] = Some(new_sub_table(rt, self.base_alloc.clone()));
+        }
+
+        if let Err(err) = self.memory_tracker.checkpoint() {
+            self.clear_hash_table();
+            self.clear_all_segments_in_row_table();
+            return Err(err);
+        }
+
+        self.tag_helper = TagPtrHelper::default();
+        self.tag_helper.init(tagged_bits);
+        self.clear_all_segments_in_row_table();
+        Ok(total_segment_cnt)
+    }
+}
+
+/// Returns the field types for a probe-side spill chunk (`[0: UINT64 hash, 1: TypeBit serialized
+/// key, 2..: probe_field_types]`, Go `getProbeSpillChunkFieldTypes`).
+// go: getProbeSpillChunkFieldTypes L1
+pub fn get_probe_spill_chunk_field_types(
+    probe_field_types: &[tidb_parser::types::FieldType],
+) -> Vec<tidb_parser::types::FieldType> {
+    let mut ret = Vec::with_capacity(probe_field_types.len() + 2);
+    let mut hash_value_field =
+        tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLonglong);
+    hash_value_field.add_flag(tidb_base::mysql::UnsignedFlag);
+    ret.push(hash_value_field);
+    ret.push(tidb_types::field_type::new_field_type(
+        tidb_base::mysql::TypeBit,
+    ));
+    ret.extend(probe_field_types.iter().cloned());
+    ret
 }
 
 /// Computes the power-of-two partition count (`1..=16`) for `partition_hint` (concurrency).
@@ -419,6 +571,17 @@ pub const fn generate_partition_index(hash_value: u64, partition_mask_offset: u3
     } else {
         (hash_value >> partition_mask_offset) as usize
     }
+}
+
+/// Re-hashes `old_hash_value` with FNV-1 64-bit over its native-endian 8-byte representation so
+/// spilled partitions re-distribute across `P` partitions in restore rounds (Go `rehash`).
+// go: rehash L2 (uses old_hash_value.to_ne_bytes() instead of unsafe.Pointer cast)
+#[inline]
+pub fn rehash(old_hash_value: u64) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = tidb_base::gostd::fnv::new64();
+    h.write(&old_hash_value.to_ne_bytes());
+    h.sum64()
 }
 
 /// Checks whether segment counts across partitions are balanced enough for 1 task per partition.

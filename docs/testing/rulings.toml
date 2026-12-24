@@ -1654,3 +1654,35 @@ rationale = "Reproducible data-correctness bug in Go TiDB v8.5.8 (Constitution A
 approver = "maintainer-9.3"
 approved = "2026-12-23"
 reopen = "Upstream fixes `fallbackOldSnapshotTS` (or validates before mutating session state) and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- HashJoinV2Exec Round-0 all-spilled NULL-key outer probe preservation (D12.6 S5, #1564, go-bug-fixed) ----
+
+[[ruling]]
+id = "R114"
+name = "hash-join-v2-round0-all-spilled-preserves-null-outer-rows"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/join/hash_join_v2_s5_tests.rs::test_s5_outer_join_spill_restore_all_four_variants_and_all_spilled_null_probe"
+source = "#1564 (upstream-pitfall, go-bug-fixed); PR #1565 (D12.6 Slice S5); Constitution Art. 9.3 (maintainer confirmation 2026-12-24 on #1564)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), `baseJoinProbe.SetChunkForProbe` (`pkg/executor/join/base_join_probe.go:175-181` defer) sets `j.currentProbeRow = j.chunkRows` whenever `areAllPartitionsSpilled()` is true, and `ProbeWorkerV2.probeAndSendResult` (`pkg/executor/join/hash_join_v2.go:935-941`) returns early unconditionally whenever `areAllPartitionsSpilled()` is true, even in Round 0 (`!inRestore`). Meanwhile `SetChunkForProbe` only spills probe rows with valid (non-NULL, non-filtered) join keys, leaving NULL-key and probe-filtered outer rows to be emitted once in Round 0 by `outerJoinProbe.Probe`. When all partitions spill in Round 0 during an inner-build `LEFT JOIN` (or inner-build `RIGHT JOIN`), Go v8.5.8 skips `Probe()` in Round 0 and permanently drops every NULL-key / probe-filtered outer row. Reproduced live on Go TiDB v8.5.8 (`tiup playground v8.5.8`, `spill_build_t` 160k rows / `spill_probe_t` 24k rows with 600 NULL `p.k` rows, `tidb_hash_join_version='optimized'`, `tidb_hash_join_concurrency=2`, `tidb_mem_quota_query=10485760`): 1 GiB no-spill oracle returns `COUNT(*)=217050, NULL_pk=600, SUM=89228850`; Go v8.5.8 under 10 MiB tight quota returns `COUNT(*)=216450, NULL_pk=0, SUM=89128650` (all 600 NULL-key outer rows silently lost); `tidb-rs --new-stack strict` returns `COUNT(*)=217050, NULL_pk=600, SUM=89228850` (exact match to oracle). `tidb-rs` (`crates/executor/src/join/outer_join_probe.rs::OuterJoinProbe::set_chunk_for_probe` and `crates/executor/src/join/hash_join_v2.rs::ProbeWorkerV2::probe_and_send_result`) resets `current_probe_row = 0` when unspilled outer rows remain and gates the early return on `if in_restore && all_spilled`."
+rationale = "Reproducible silent wrong-rows bug in Go TiDB v8.5.8 whenever all Hash Join v2 partitions spill in Round 0 of an inner-build outer join (Constitution Art. 1.2 & Art. 9.3, `go-bug-fixed`, maintainer confirmation 2026-12-24)."
+approver = "maintainer-9.3"
+approved = "2026-12-24"
+reopen = "Upstream fixes both `pkg/executor/join/base_join_probe.go:175-181` and `pkg/executor/join/hash_join_v2.go:935-941` so Round 0 emits NULL/filtered outer rows before skipping spilled partitions, and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."
+
+# ---- HashJoinV2Exec restore-round build error propagation (D12.6 S5, #1566, go-bug-fixed) ----
+
+[[ruling]]
+id = "R115"
+name = "hash-join-v2-restore-build-error-propagates"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/executor/src/join/hash_join_v2_s5_tests.rs::test_s5_restore_build_error_propagates_to_client_no_silent_row_loss"
+source = "#1566 (upstream-pitfall, go-bug-fixed); PR #1565 (D12.6 Slice S5); Constitution Art. 9.3 (maintainer confirmation 2026-12-24 on #1566)"
+evidence = "In Go TiDB v8.5.8 (8b857efa2), during a spill restore round (`inRestore == true`), `HashJoinV2Exec.startProbeFetcher` does not run, so `HashJoinV2Exec.startProbeJoinWorkers` (`pkg/executor/join/hash_join_v2.go:821-828`) is the sole reader of `e.buildFinished`. When `err := <-e.buildFinished` is non-nil (e.g., disk read error, OOM, cancellation, or build panic), Go returns immediately without forwarding `err` to `e.joinResultCh` or setting `e.finished`, so `startBuildAndProbe` (`pkg/executor/join/hash_join_v2.go:1068-1086`) moves on to the next spilled partition or terminates with `nil`, silently dropping every row of the failed partition and returning an incomplete result with no error. `tidb-rs` (`crates/executor/src/join/hash_join_v2.rs::start_restore_probe_join_workers`, `wait_join_workers`, and `start_build_and_probe`) sets `base.finished = true`, forwards `err` to `join_result_ch`, skips `scan_row_table_after_probe_done`, and stops the restore loop cleanly with zero leaked temp files."
+rationale = "Prevents silent data loss and false-success query completion when a Hash Join v2 restore-round build fails (Constitution Art. 1.2 & Art. 9.3, `go-bug-fixed`, maintainer confirmation 2026-12-24)."
+approver = "maintainer-9.3"
+approved = "2026-12-24"
+reopen = "Upstream forwards `err := <-e.buildFinished` to `e.joinResultCh` and stops `startBuildAndProbe` in `pkg/executor/join/hash_join_v2.go:821-828` and the baseline upgrades to include the fix (divergence disappears, delete this ruling), or the owner overrides Art. 9.3."

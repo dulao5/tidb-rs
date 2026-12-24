@@ -885,14 +885,14 @@ async fn test_builder_extract_used_cols_and_v2_spill_gate() {
         assert_eq!(exec.go_type_name(), "*join.HashJoinV1Exec");
     }
 
-    // Case B: optimized + EnableTmpStorageOnOOM=ON + concurrency=4 (P=4 > 1) -> V1 (S3/S4 gate)
+    // Case B: optimized + EnableTmpStorageOnOOM=ON + concurrency=4 (P=4 > 1) -> V2 (S5 gate removed)
     {
         let _read = SpillGlobalsFixture::acquire().await;
         sctx.vars.use_hash_join_v2 = true;
         let hj = make_hj(4);
         let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
         let exec = b.build_hash_join(&mut sctx, &hj).await.unwrap();
-        assert_eq!(exec.go_type_name(), "*join.HashJoinV1Exec");
+        assert_eq!(exec.go_type_name(), "*join.HashJoinV2Exec");
     }
 
     // Case C: optimized + EnableTmpStorageOnOOM=ON + concurrency=1 (P=1) -> V2
