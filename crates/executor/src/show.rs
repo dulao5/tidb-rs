@@ -54,7 +54,7 @@ use tidb_privilege::privileges::get_dynamic_privileges;
 use tidb_sessionctx::context::SqlBindingEntry;
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::session_mgr::SessionManager;
-use tidb_sessionctx::sessionstates::{PreparedStmtInfo, SessionStates, TombstonePreparedStmt};
+use tidb_sessionctx::sessionstates::SessionStates;
 use tidb_statistics::handle::Handle as StatsHandle;
 use tidb_store::driver::helper::{
     PdDistributionJob, PdHttpHelperClient, PdRegionDistribution, PlacementScheduleState,
@@ -1773,44 +1773,11 @@ pub(crate) fn collect_show_session_states(
 
     let vars = sctx.get_session_vars_mut();
 
-    // Encode prepared statements (Go TiDBContext.EncodeSessionStates, driver_tidb.go:440-458).
-    // `param_types` stays empty because `tidb-session`'s `prepared_stmts` only stores SQL-text
-    // `PREPARE` statements; binary `COM_STMT_PREPARE` protocol parameter metadata lives in the
-    // server layer (`D03.1`) / PoC server rather than `SessionVars`.
-    if !vars.state.prepared_stmts.is_empty() {
-        let mut pstmts: HashMap<u32, PreparedStmtInfo> =
-            HashMap::with_capacity(vars.state.prepared_stmts.len());
-        for (&id, obj) in &vars.state.prepared_stmts {
-            if let Some(ps_mutex) =
-                obj.downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
-            {
-                let ps = ps_mutex.lock();
-                pstmts.insert(
-                    id,
-                    PreparedStmtInfo {
-                        name: String::new(),
-                        stmt_text: ps.stmt_text.clone(),
-                        stmt_db: ps.stmt_db.clone(),
-                        param_types: Vec::new(),
-                    },
-                );
-            } else if let Some(tomb) = obj.downcast_ref::<TombstonePreparedStmt>() {
-                pstmts.insert(
-                    id,
-                    PreparedStmtInfo {
-                        name: String::new(),
-                        stmt_text: tomb.sql.clone(),
-                        stmt_db: String::new(),
-                        param_types: Vec::new(),
-                    },
-                );
-            }
-        }
-        for (name, &id) in &vars.state.prepared_stmt_name_to_id {
-            if let Some(info) = pstmts.get_mut(&id) {
-                info.name = name.clone();
-            }
-        }
+    // Prepared statements (text `PREPARE` and binary `COM_STMT_PREPARE`) are encoded by the
+    // server layer (`TiDBContext::encode_session_states`, `pkg/server/driver_tidb.go:440-476`)
+    // before executing `SHOW SESSION_STATES` and handed across the rank boundary here.
+    if let Some(res) = vars.state.server_encoded_prepared_stmts.take() {
+        let pstmts = res?;
         if !pstmts.is_empty() {
             states.prepared_stmts = Some(pstmts);
         }
