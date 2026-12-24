@@ -2224,26 +2224,36 @@ pub fn new_plan_cache_key(
     Ok((binding, true, String::new()))
 }
 
-/// parseParamTypes get parameters' types in PREPARE statement
-/// (`pkg/planner/core/plan_cache_utils.go:778`).
-///
-/// `out` is the caller's buffer (A3 spec §3.4).
-// go: parseParamTypes L1
+/// Convenience `Vec<FieldType>` wrapper over [`parse_param_types_into`].
+// glue: Vec<FieldType> wrapper over parse_param_types_into
 pub fn parse_param_types(
     vars: &SessionVars,
     eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
     params: &[tidb_expression::ExprRef],
     out: &mut Vec<FieldType>,
 ) {
-    use tidb_sessionctx::exprctx::UserVarsReader as _;
     out.clear();
+    parse_param_types_into(vars, eval_ctx, params, out);
+}
+
+/// parseParamTypes gets parameters' types in PREPARE statement
+/// (`pkg/planner/core/plan_cache_utils.go:778`), appending into any `Extend<FieldType>` buffer
+/// (such as a stack `SmallVec<[FieldType; 8]>` on the plan-cache hit hot path, `rs-native-opt`).
+// go: parseParamTypes L2 (appends into caller-provided Extend<FieldType> buffer, rs-native-opt)
+pub fn parse_param_types_into(
+    vars: &SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    params: &[tidb_expression::ExprRef],
+    out: &mut impl Extend<FieldType>,
+) {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
     for param in params {
         if let tidb_expression::Expr::Constant(c) = param.as_ref() {
             // from binary protocol
-            out.push(
+            out.extend(std::iter::once(
                 c.get_type(eval_ctx)
                     .map_or_else(|| c.ret_type.clone(), std::borrow::Cow::into_owned),
-            );
+            ));
             continue;
         }
         // from text protocol, there must be a GetVar function
@@ -2260,7 +2270,7 @@ pub fn parse_param_types(
             .user_vars
             .get_user_var_type(&name)
             .unwrap_or_else(|| tidb_types::field_type::new_field_type(tidb_base::mysql::TypeNull));
-        out.push(tp);
+        out.extend(std::iter::once(tp));
     }
 }
 

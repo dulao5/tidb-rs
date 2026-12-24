@@ -991,8 +991,9 @@ impl Server {
     /// Runs the MySQL protocol server: emits `server-start`, reports config metrics, binds TCP
     /// and/or Unix listeners, spawns accept loops, flips `health = true`, and runs until closed
     /// or a fatal listener error occurs.
-    // go: Server.Run L2 (status HTTP/gRPC server startup belongs to D03.2 / poc-server)
+    // go: Server.Run L2 (status HTTP/gRPC server startup belongs to D03.2 / poc-server; invokes tidb_executor::select::start matching Go cmd/tidb-server/main.go:321)
     pub async fn run(self: &Arc<Self>) -> Result<(), Error> {
+        tidb_executor::select::start();
         tidb_metrics::server_event_start();
         self.report_config();
 
@@ -1276,7 +1277,7 @@ impl Server {
 
     /// Gracefully stops accepting new connections: runs [`Self::start_shutdown`], sets
     /// `in_shutdown_mode = true` under `shutdown_lock`, and runs [`Self::close_listener`].
-    // go: Server.Close L1
+    // go: Server.Close L2 (invokes tidb_executor::select::stop matching Go cmd/tidb-server/main.go:332)
     pub async fn close(&self) {
         self.start_shutdown().await;
         {
@@ -1284,6 +1285,7 @@ impl Server {
             self.in_shutdown_mode.store(true, Ordering::SeqCst);
         }
         self.close_listener().await;
+        tidb_executor::select::stop();
     }
 
     /// Registers an authenticated connection in the active client map, or closes it immediately
@@ -1413,6 +1415,7 @@ impl Server {
 
     /// Returns the active `instance.max-connections` limit: a per-server test override if set,
     /// otherwise the live global config updated by startup config and `SET GLOBAL max_connections`.
+    // glue: live instance.max-connections lookup with per-server test override
     fn effective_max_connections(&self) -> u32 {
         let local = self.max_connections_override.load(Ordering::SeqCst);
         if local != NO_MAX_CONNECTIONS_OVERRIDE {

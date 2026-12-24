@@ -722,6 +722,24 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn schema(&self) -> &Schema {
         self.base_physical().schema()
     }
+    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated once when this plan is
+    /// finalized after optimization (`rs-native-opt`).
+    // glue: immutable post-planning RetFieldTypes accessor (rs-native-opt)
+    fn sealed_ret_field_types(&self) -> Option<&Arc<[Arc<tidb_parser::types::FieldType>]>> {
+        self.base_physical().sealed_ret_field_types()
+    }
+    /// Freezes read-only execution metadata (`sealed_ret_field_types`, and `ChunkDecoderMeta`
+    /// on point-get plans) once after planning completes (`rs-native-opt`).
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        self.base_physical().seal_ret_field_types(self.schema());
+    }
+    /// Seals this node into the instance plan cache, consolidating immutable metadata (including
+    /// `PhysicalSchemaProducer`'s schema when present) into one `Arc` (`rs-native-opt`).
+    // glue: consolidated plan-cache node sealer (rs-native-opt)
+    fn seal_node(&self) {
+        self.base_physical().seal();
+    }
     /// `SetSchema()` of the operators that own a schema (`physicalSchemaProducer`).
     /// `BasePhysicalPlan` has none: Go has no such method on it.
     // glue: dispatch (Go physicalSchemaProducer.SetSchema, VS1-10)
@@ -762,7 +780,7 @@ pub trait PhysicalPlan: Any + Send + Sync {
     /// `StatsInfo()`.
     // glue: dispatch (Go baseimpl.Plan.StatsInfo)
     fn stats_info(&self) -> Option<&Arc<StatsInfo>> {
-        self.base_physical().plan.stats_info()
+        self.base_physical().stats_info()
     }
     /// `OutputNames()`.
     // glue: dispatch (Go baseimpl.Plan.OutputNames)

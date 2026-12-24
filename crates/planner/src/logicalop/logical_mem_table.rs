@@ -1,9 +1,8 @@
 //! go-file: pkg/planner/core/operator/logicalop/logical_mem_table.go
 //!
-//! `LogicalMemTable`: a memory table of `INFORMATION_SCHEMA` (the statements summary tables
-//! for now, D14.2 spec §3.3; the plan builder stops the others, D10.11). `QueryTimeRange`
-//! (the `time_range` hint of the metrics and inspection tables) is not carried: those tables
-//! stop in the plan builder.
+//! `LogicalMemTable`: a memory table of `INFORMATION_SCHEMA`, `PERFORMANCE_SCHEMA`, or
+//! `METRICS_SCHEMA` (block D10.11), carrying its predicate extractor and optional
+//! `QueryTimeRange` (from the `TIME_RANGE(...)` hint of summary/inspection tables).
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -42,7 +42,7 @@ use crate::core::physical_plans::{
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::planctx::PlanCtx;
 use crate::ranger::detacher::{DetachRangeResult, detach_cond_and_build_range_for_index};
-use crate::ranger::ranger::build_table_range;
+use crate::ranger::ranger::build_table_range_ref;
 use crate::util::fixcontrol;
 use crate::{PhysicalKind, PhysicalPlanRef, make_mut_plan, map_children};
 
@@ -62,25 +62,178 @@ pub fn rebuild_plan4_cached_plan(
     }
 
     ctx.vars.stmt_ctx_mut().in_prepared_plan_building = true;
-    let mut p = Arc::clone(cached);
-    let res = rebuild_range(ctx, &mut p);
+    let res = rebuild_range_ref(ctx, cached);
     ctx.vars.stmt_ctx_mut().in_prepared_plan_building = false;
-    if let Err(err) = res {
-        if blocked_by(&err).is_some() {
-            return Err(err);
+    let p = match res {
+        Ok(Some(rebuilt)) => rebuilt,
+        Ok(None) => Arc::clone(cached),
+        Err(err) => {
+            if blocked_by(&err).is_some() {
+                return Err(err);
+            }
+            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                "skip plan-cache: plan rebuild failed, {}",
+                String::from_utf8_lossy(&err.error())
+            )));
+            return Ok(None); // fail to rebuild ranges
         }
-        ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
-            "skip plan-cache: plan rebuild failed, {}",
-            String::from_utf8_lossy(&err.error())
-        )));
-        return Ok(None); // fail to rebuild ranges
-    }
+    };
     if !ctx.vars.stmt_ctx().plan_cache_tracker.use_cache() {
         // in this case, the UseCache flag changes from `true` to `false`, then there must be some
         // over-optimized operations were triggered, return `false` for safety here.
         return Ok(None);
     }
     Ok(Some(p))
+}
+
+/// Borrowed path-copy entry point for [`rebuild_range`]: returns `Ok(None)` when the subtree is
+/// unchanged and `Ok(Some(new_node))` when a descendant changed, avoiding bumping refcounts on
+/// cached parent/child `Arc`s that are about to be replaced (`rs-native-opt`).
+// glue: zero-Arc-bump borrowed path-copy helper for plan_cache_rebuild (rs-native-opt)
+fn rebuild_range_ref(
+    ctx: &mut PlanCtx<'_>,
+    p: &PhysicalPlanRef,
+) -> Result<Option<PhysicalPlanRef>, Error> {
+    match p.kind() {
+        PhysicalKind::TableScan => {
+            let ts = p
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .expect("PhysicalTableScan");
+            Ok(
+                build_range_for_table_scan(ctx, ts)?.map(|(ranges, grouped)| {
+                    crate::physicalop::count_clone_node();
+                    Arc::new(ts.clone_with_ranges(ranges, grouped)) as _
+                }),
+            )
+        }
+        PhysicalKind::IndexScan => {
+            let is = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexScan>()
+                .expect("PhysicalIndexScan");
+            Ok(
+                build_range_for_index_scan(ctx, is)?.map(|(ranges, grouped)| {
+                    crate::physicalop::count_clone_node();
+                    Arc::new(is.clone_with_ranges(ranges, grouped)) as _
+                }),
+            )
+        }
+        PhysicalKind::TableReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<PhysicalTableReader>()
+                .expect("PhysicalTableReader");
+            let Some(chain) = &x.table_plan else {
+                return Ok(None);
+            };
+            let Some(new_chain) = rebuild_chain_bottom_ref(ctx, chain)? else {
+                return Ok(None);
+            };
+            let table_plans = flatten_list_push_down_plan(&new_chain);
+            crate::physicalop::count_clone_node();
+            Ok(Some(Arc::new(
+                x.clone_with_table_plan(new_chain, table_plans),
+            )))
+        }
+        PhysicalKind::IndexReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexReader>()
+                .expect("PhysicalIndexReader");
+            let Some(chain) = &x.index_plan else {
+                return Ok(None);
+            };
+            let Some(new_chain) = rebuild_chain_bottom_ref(ctx, chain)? else {
+                return Ok(None);
+            };
+            let index_plans = flatten_list_push_down_plan(&new_chain);
+            crate::physicalop::count_clone_node();
+            Ok(Some(Arc::new(
+                x.clone_with_index_plan(new_chain, index_plans),
+            )))
+        }
+        PhysicalKind::IndexLookUpReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalIndexLookUpReader>()
+                .expect("PhysicalIndexLookUpReader");
+            let Some(chain) = &x.index_plan else {
+                return Ok(None);
+            };
+            let Some(new_chain) = rebuild_chain_bottom_ref(ctx, chain)? else {
+                return Ok(None);
+            };
+            let (flat, uno) = crate::core::initialize::flatten_tree_push_down_plan(&new_chain);
+            let uno = uno.unwrap_or_default();
+            crate::physicalop::count_clone_node();
+            Ok(Some(Arc::new(
+                x.clone_with_index_plan(new_chain, flat, uno),
+            )))
+        }
+        PhysicalKind::Selection if p.children().len() == 1 => {
+            let Some(new_child) = rebuild_range_ref(ctx, &p.children()[0])? else {
+                return Ok(None);
+            };
+            let sel = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalSelection>()
+                .expect("PhysicalSelection");
+            crate::physicalop::count_clone_node();
+            Ok(Some(Arc::new(sel.clone_with_children(vec![new_child]))))
+        }
+        PhysicalKind::Projection if p.children().len() == 1 => {
+            let Some(new_child) = rebuild_range_ref(ctx, &p.children()[0])? else {
+                return Ok(None);
+            };
+            let proj = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalProjection>()
+                .expect("PhysicalProjection");
+            crate::physicalop::count_clone_node();
+            Ok(Some(Arc::new(proj.clone_with_children(vec![new_child]))))
+        }
+        PhysicalKind::PointGet => rebuild_point_get_ref(ctx, p),
+        _ => {
+            let mut copy = Arc::clone(p);
+            rebuild_range(ctx, &mut copy)?;
+            if Arc::ptr_eq(&copy, p) {
+                Ok(None)
+            } else {
+                Ok(Some(copy))
+            }
+        }
+    }
+}
+
+/// Borrowed variant of [`rebuild_chain_bottom`] avoiding redundant child `Arc` clones
+/// (`rs-native-opt`).
+// glue: zero-Arc-bump chain-bottom rebuild (rs-native-opt)
+fn rebuild_chain_bottom_ref(
+    ctx: &mut PlanCtx<'_>,
+    p: &PhysicalPlanRef,
+) -> Result<Option<PhysicalPlanRef>, Error> {
+    if p.children().is_empty() {
+        return rebuild_range_ref(ctx, p);
+    }
+    if p.kind() == PhysicalKind::Selection && p.children().len() == 1 {
+        let Some(new_child) = rebuild_chain_bottom_ref(ctx, &p.children()[0])? else {
+            return Ok(None);
+        };
+        let sel = p
+            .as_any()
+            .downcast_ref::<crate::core::physical_plans::PhysicalSelection>()
+            .expect("PhysicalSelection");
+        crate::physicalop::count_clone_node();
+        return Ok(Some(Arc::new(sel.clone_with_children(vec![new_child]))));
+    }
+    let mut copy = Arc::clone(p);
+    rebuild_chain_bottom(ctx, &mut copy)?;
+    if Arc::ptr_eq(&copy, p) {
+        Ok(None)
+    } else {
+        Ok(Some(copy))
+    }
 }
 
 /// `errors.New(msg)` of the rebuild.
@@ -291,14 +444,16 @@ fn rebuild_chain_bottom(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Resul
     err.map_or(Ok(()), Err)
 }
 
-/// The `*PointGetPlan` arm of `rebuildRange`: computes the handle and the index values for
-/// the current parameters, and writes them only if they differ from the cached ones.
-// go-part: rebuildRange (case *PointGetPlan)
-fn rebuild_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(), Error> {
-    let x = p
-        .as_any()
-        .downcast_ref::<PointGetPlan>()
-        .expect("PointGetPlan");
+/// New `(handle, index_values)` computed for a cached `PointGetPlan` when parameters change.
+type PointGetRebuildUpdate = (Option<Handle>, Option<Vec<Datum>>);
+
+/// Computes updated `(handle, index_values)` for `PointGetPlan` without cloning `p`.
+/// Returns `Ok(None)` when the current parameters yield the cached values unchanged.
+// glue: shared helper for rebuild_point_get and rebuild_point_get_ref (rs-native-opt)
+fn compute_point_get_rebuild(
+    ctx: &mut PlanCtx<'_>,
+    x: &PointGetPlan,
+) -> Result<Option<PointGetRebuildUpdate>, Error> {
     if x.tbl_info.get_partition_info().is_some()
         && fixcontrol::get_bool_with_default(
             ctx.vars.get_optimizer_fix_control_map(),
@@ -345,20 +500,20 @@ fn rebuild_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 }
             }
             if let Some(pk_col) = pk_col {
-                let (ranges, access_conds, remaining_conds) =
-                    build_table_range(x.access_conditions.to_vec(), &rctx, &pk_col.ret_type, 0)?;
-                let res = DetachRangeResult {
-                    ranges,
-                    access_conds,
-                    remained_conds: remaining_conds,
-                    ..Default::default()
-                };
-                if res.ranges.len() != 1
-                    || !is_safe_range(&x.access_conditions, &res, unsigned_int_handle, None)
+                let (ranges, range_fallback) =
+                    build_table_range_ref(&x.access_conditions, &rctx, &pk_col.ret_type, 0)?;
+                if ranges.len() != 1
+                    || !is_safe_table_range_ref(
+                        &x.access_conditions,
+                        range_fallback,
+                        &ranges,
+                        unsigned_int_handle,
+                        None,
+                    )
                 {
                     return Err(rebuild_err("rebuild to get an unsafe range"));
                 }
-                handle = Some(Handle::Int(IntHandle(res.ranges[0].low_val[0].get_int64())));
+                handle = Some(Handle::Int(IntHandle(ranges[0].low_val[0].get_int64())));
             }
         }
     }
@@ -392,14 +547,57 @@ fn rebuild_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 .any(|(a, b)| !a.equals(Some(b)))
     });
     if handle_changed || values_changed {
+        Ok(Some((
+            handle_changed.then_some(handle).flatten(),
+            values_changed.then_some(index_values).flatten(),
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Borrowed variant of [`rebuild_point_get`] avoiding bumping `p`'s `Arc` refcount when
+/// replacing the cached `PointGetPlan` (`rs-native-opt`).
+// glue: zero-Arc-bump PointGetPlan rebuild (rs-native-opt)
+fn rebuild_point_get_ref(
+    ctx: &mut PlanCtx<'_>,
+    p: &PhysicalPlanRef,
+) -> Result<Option<PhysicalPlanRef>, Error> {
+    let x = p
+        .as_any()
+        .downcast_ref::<PointGetPlan>()
+        .expect("PointGetPlan");
+    let Some((new_handle, new_values)) = compute_point_get_rebuild(ctx, x)? else {
+        return Ok(None);
+    };
+    crate::physicalop::count_clone_node();
+    let mut cloned = x.clone();
+    if let Some(h) = new_handle {
+        cloned.handle = Some(h);
+    }
+    if let Some(v) = new_values {
+        cloned.index_values = v;
+    }
+    Ok(Some(Arc::new(cloned)))
+}
+
+/// The `*PointGetPlan` arm of `rebuildRange`: computes the handle and the index values for
+/// the current parameters, and writes them only if they differ from the cached ones.
+// go-part: rebuildRange (case *PointGetPlan)
+fn rebuild_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(), Error> {
+    let x = p
+        .as_any()
+        .downcast_ref::<PointGetPlan>()
+        .expect("PointGetPlan");
+    if let Some((new_handle, new_values)) = compute_point_get_rebuild(ctx, x)? {
         let x = make_mut_plan(p)
             .as_any_mut()
             .downcast_mut::<PointGetPlan>()
             .expect("PointGetPlan");
-        if handle_changed {
-            x.handle = handle;
+        if let Some(h) = new_handle {
+            x.handle = Some(h);
         }
-        if values_changed && let Some(v) = index_values {
+        if let Some(v) = new_values {
             x.index_values = v;
         }
     }
@@ -462,20 +660,20 @@ fn rebuild_batch_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Re
                 }
             }
             if let Some(pk_col) = pk_col {
-                let (ranges, access_conds, remaining_conds) =
-                    build_table_range(x.access_conditions.to_vec(), &rctx, &pk_col.ret_type, 0)?;
-                let res = DetachRangeResult {
-                    ranges,
-                    access_conds,
-                    remained_conds: remaining_conds,
-                    ..Default::default()
-                };
-                if res.ranges.len() != handles.len()
-                    || !is_safe_range(&x.access_conditions, &res, unsigned_int_handle, None)
+                let (ranges, range_fallback) =
+                    build_table_range_ref(&x.access_conditions, &rctx, &pk_col.ret_type, 0)?;
+                if ranges.len() != handles.len()
+                    || !is_safe_table_range_ref(
+                        &x.access_conditions,
+                        range_fallback,
+                        &ranges,
+                        unsigned_int_handle,
+                        None,
+                    )
                 {
                     return Err(rebuild_err("rebuild to get an unsafe range"));
                 }
-                for (i, ran) in res.ranges.iter().enumerate() {
+                for (i, ran) in ranges.iter().enumerate() {
                     handles[i] = Handle::Int(IntHandle(ran.low_val[0].get_int64()));
                 }
             }
@@ -648,16 +846,16 @@ pub fn build_range_for_table_scan(
             pk_col = col_info_to_col(&ts.schema().columns, pk_col_info);
         }
         if let Some(pk_col) = pk_col {
-            let (new_ranges, access_conds, remaining_conds) =
-                build_table_range(ts.access_condition.to_vec(), &rctx, &pk_col.ret_type, 0)?;
+            let (new_ranges, range_fallback) =
+                build_table_range_ref(&ts.access_condition, &rctx, &pk_col.ret_type, 0)?;
             // Go checks the cached ranges here (`Ranges: ts.Ranges`), not the new ones.
-            let check = DetachRangeResult {
-                ranges: ts.ranges.clone(),
-                access_conds,
-                remained_conds: remaining_conds,
-                ..Default::default()
-            };
-            if !is_safe_range(&ts.access_condition, &check, true, Some(&ts.ranges)) {
+            if !is_safe_table_range_ref(
+                &ts.access_condition,
+                range_fallback,
+                &ts.ranges,
+                true,
+                Some(&ts.ranges),
+            ) {
                 return Err(rebuild_err("rebuild to get an unsafe range"));
             }
             ranges = new_ranges;
@@ -915,6 +1113,28 @@ fn rebuild_index_join_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> R
         index_join_mut(make_mut_plan(p)).inner_plan = Some(inner);
     }
     Ok(())
+}
+
+/// Zero-clone equivalent of [`is_safe_range`] for [`build_table_range_ref`] where `range_fallback`
+/// determines whether `remained_conds` is non-empty and `access_conds` was shortened (`rs-native-opt`).
+// glue: zero-clone isSafeRange for build_table_range_ref (rs-native-opt)
+fn is_safe_table_range_ref(
+    access_conds: &[ExprRef],
+    range_fallback: bool,
+    rebuilt_ranges: &[Range],
+    unsigned_int_handle: bool,
+    original_range: Option<&[Range]>,
+) -> bool {
+    if (range_fallback && !access_conds.is_empty()) || rebuilt_ranges.is_empty() {
+        return false;
+    }
+    if !access_conds.is_empty()
+        && has_full_range(rebuilt_ranges, unsigned_int_handle)
+        && original_range.is_some_and(|o| !has_full_range(o, unsigned_int_handle))
+    {
+        return false;
+    }
+    true
 }
 
 /// checkRebuiltRange checks whether the re-built range is safe.

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use tidb_base::config::TikvCoprocessorCache;
@@ -30,10 +31,7 @@ use tikv_client::proto::coprocessor;
 /// of the process.
 // go-part: coprCache (the ristretto cache is a sharded map, A3 spec §3.2)
 pub struct CoprCache {
-    shards: Box<[RwLock<Shard>]>,
-    /// The entry count of each shard, readable without its lock (uniform sampling, A3
-    /// spec §3.3); written under the shard's write lock.
-    shard_lens: Box<[AtomicUsize]>,
+    shards: Box<[CacheShard]>,
     shard_mask: u64,
     hasher: std::collections::hash_map::RandomState,
     /// ristretto's `MaxCost`.
@@ -71,7 +69,9 @@ pub struct CoprCacheValue {
     pub page_end: Option<Vec<u8>>,
 }
 
-/// One cached response and its eviction metadata.
+/// One cached response and its eviction metadata, shared between the authoritative [`Shard`]
+/// and its wait-free [`ShardReadSnap`] so throttled `last_used` updates on lock-free reads
+/// remain visible to eviction sampling (`rs-native-opt`, #658).
 // glue: A3 spec §3.2 (a slot of a shard)
 struct Slot {
     value: Arc<CoprCacheValue>,
@@ -81,16 +81,54 @@ struct Slot {
     last_used: AtomicU64,
 }
 
+/// Immutable per-shard read snapshot published lazily under `CacheShard::lock.read()` and
+/// cleared in O(1) under `CacheShard::lock.write()` on every mutation (`rs-native-opt`, #658).
+///
+/// Snapshot publication allocates and populates `index` in `O(shard_len)` while holding
+/// `CacheShard::lock.read()`, so a concurrent writer to the same shard waits for an in-progress
+/// rebuild (the write-side latency trade-off for mutual exclusion between publish and clear).
+struct ShardReadSnap {
+    index: HashMap<Bytes, Arc<Slot>>,
+}
+
 /// One shard: key -> slot index, and the slots in an array for uniform sampling.
 // glue: A3 spec §3.2
 #[derive(Default)]
 struct Shard {
     index: HashMap<Bytes, usize>,
-    slots: Vec<Slot>,
+    slots: Vec<Arc<Slot>>,
+}
+
+/// Cache-line padded shard container (`#[repr(align(128))]` covers ARM64/Apple Silicon and x86_64)
+/// so adjacent shards never false-share on `lock`, `read_snap`, `reads_since_write`, or `len`.
+#[repr(align(128))]
+struct CacheShard {
+    lock: RwLock<Shard>,
+    read_snap: ArcSwapOption<ShardReadSnap>,
+    reads_since_write: AtomicUsize,
+    /// Entry count readable without `lock` for uniform eviction sampling (A3 spec §3.3);
+    /// written under `lock.write()`.
+    len: AtomicUsize,
+}
+
+impl Default for CacheShard {
+    fn default() -> Self {
+        Self {
+            lock: RwLock::new(Shard::default()),
+            read_snap: ArcSwapOption::from(None),
+            reads_since_write: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// `last_used` is written only when it moves by more than this (A3 spec §3.2).
 const LAST_USED_GRANULARITY_NANOS: u64 = 1_000_000;
+
+/// Minimum slow-path reads on a shard after a write before publishing a wait-free
+/// [`ShardReadSnap`]. The effective threshold is `SNAP_BUILD_MIN_READS.max(shard_len)` so
+/// amortized rebuild work per read is strictly O(1) even under continuous write churn (#658).
+const SNAP_BUILD_MIN_READS: usize = 8;
 
 /// The number of entries sampled for one eviction (ristretto's `lfuSample`).
 const EVICTION_SAMPLES: usize = 5;
@@ -99,9 +137,13 @@ const EVICTION_SAMPLES: usize = 5;
 const SAMPLE_DRAWS: usize = 8;
 
 /// The bytes an entry holds besides its key, data and paging keys: the value, the `Arc`
-/// header (two counters), the slot and the index entry (A3 spec §3.4).
+/// headers (`CoprCacheValue` + `Slot`), the slot and the index entry (A3 spec §3.4).
+///
+/// Note: the transient per-shard [`ShardReadSnap`] `HashMap` (~40–50 B per entry when
+/// published) is not counted in `tot_cost`; it is small relative to cached coprocessor
+/// payloads and is dropped on the next mutation to the shard.
 const ENTRY_FIXED_BYTES: usize = std::mem::size_of::<CoprCacheValue>()
-    + 2 * std::mem::size_of::<usize>()
+    + 4 * std::mem::size_of::<usize>()
     + std::mem::size_of::<Slot>()
     + std::mem::size_of::<(Bytes, usize)>();
 
@@ -172,8 +214,7 @@ pub fn new_copr_cache(config: Option<&TikvCoprocessorCache>) -> Result<Option<Co
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     Ok(Some(CoprCache {
-        shards: (0..n).map(|_| RwLock::new(Shard::default())).collect(),
-        shard_lens: (0..n).map(|_| AtomicUsize::new(0)).collect(),
+        shards: (0..n).map(|_| CacheShard::default()).collect(),
         rng: AtomicU64::new(seed),
         shard_mask: (n - 1) as u64,
         hasher: std::collections::hash_map::RandomState::new(),
@@ -275,7 +316,7 @@ impl CoprCache {
     }
 
     // glue: A3 spec §3.2
-    fn shard_of(&self, key: &[u8]) -> &RwLock<Shard> {
+    fn shard_of(&self, key: &[u8]) -> &CacheShard {
         &self.shards[self.shard_idx(key)]
     }
 
@@ -284,26 +325,75 @@ impl CoprCache {
         self.epoch.elapsed().as_nanos() as u64
     }
 
+    #[inline]
+    fn touch_slot(&self, slot: &Slot) {
+        let now = self.now_nanos();
+        if now.saturating_sub(slot.last_used.load(Ordering::Relaxed)) > LAST_USED_GRANULARITY_NANOS
+        {
+            slot.last_used.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Invalidates the shard's wait-free read snapshot in O(1) while the caller holds
+    /// `shard.lock.write()`, returning any displaced snapshot to be dropped outside the lock.
+    #[inline]
+    fn invalidate_shard_snap_locked(shard: &CacheShard) -> Option<Arc<ShardReadSnap>> {
+        shard.reads_since_write.store(0, Ordering::Relaxed);
+        shard.read_snap.swap(None)
+    }
+
     /// Get gets a cache item according to cache key.
     // go: coprCache.Get L2 (a shard lookup by the whole key, A3 spec §3.2)
     pub fn get(&self, key: &[u8]) -> Option<Arc<CoprCacheValue>> {
         if self.closed.load(Ordering::Relaxed) {
             return None;
         }
-        let shard = self.shard_of(key).read();
-        let slot = &shard.slots[*shard.index.get(key)?];
-        let now = self.now_nanos();
-        if now.saturating_sub(slot.last_used.load(Ordering::Relaxed)) > LAST_USED_GRANULARITY_NANOS
+        let shard = self.shard_of(key);
+
+        // Wait-free fast path (`rs-native-opt`, #658): borrow the per-shard snapshot via
+        // `ArcSwap::load()` guard (zero lock, zero refcount write on the snapshot). Because
+        // every mutation clears `read_snap` under `shard.lock.write()`, both hits and misses
+        // against a published snapshot are authoritative; `HashMap<Bytes, _>` already enforces
+        // full byte-slice equality so no post-lookup key comparison is needed.
         {
-            slot.last_used.store(now, Ordering::Relaxed);
+            let snap_guard = shard.read_snap.load();
+            if let Some(snap) = snap_guard.as_deref() {
+                let slot = snap.index.get(key)?;
+                self.touch_slot(slot);
+                return Some(Arc::clone(&slot.value));
+            }
         }
-        let typed_value = Arc::clone(&slot.value);
-        drop(shard);
-        // ristretto does not handle hash collision, so check the key equality after getting a value.
-        if typed_value.key.as_ref() != key {
-            return None;
-        }
-        Some(typed_value)
+
+        // Slow path: acquire the shard read lock and lazily publish a snapshot once read
+        // traffic exceeds the O(shard_len) write-churn threshold.
+        let mut discarded_snap: Option<Arc<ShardReadSnap>> = None;
+        let result = {
+            let guard = shard.lock.read();
+            let res = guard.index.get(key).map(|&idx| {
+                let slot = &guard.slots[idx];
+                self.touch_slot(slot);
+                Arc::clone(&slot.value)
+            });
+
+            let threshold = SNAP_BUILD_MIN_READS.max(guard.slots.len());
+            let reads = shard.reads_since_write.fetch_add(1, Ordering::Relaxed) + 1;
+            if reads >= threshold && shard.read_snap.load().is_none() {
+                let mut index = HashMap::with_capacity(guard.slots.len());
+                for slot in &guard.slots {
+                    index.insert(slot.value.key.clone(), Arc::clone(slot));
+                }
+                let candidate = Arc::new(ShardReadSnap { index });
+                let prev = shard
+                    .read_snap
+                    .compare_and_swap(&None::<Arc<ShardReadSnap>>, Some(Arc::clone(&candidate)));
+                if prev.is_some() {
+                    discarded_snap = Some(candidate);
+                }
+            }
+            res
+        };
+        drop(discarded_snap);
+        result
     }
 
     /// CheckRequestAdmission checks whether a response item is worth caching.
@@ -357,32 +447,36 @@ impl CoprCache {
             return false;
         }
         let value = Arc::new(value);
-        let mut dropped: Vec<Arc<CoprCacheValue>> = Vec::new();
-        {
+        let mut dropped: Vec<Arc<Slot>> = Vec::new();
+        let old_snap = {
             let shard_idx = self.shard_idx(&key);
-            let mut shard = self.shards[shard_idx].write();
+            let cache_shard = &self.shards[shard_idx];
+            let mut shard = cache_shard.lock.write();
             // `close` sets `closed` before it clears each shard under its write lock, so a
             // set that takes the lock after the clearing sees it here and stores nothing.
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
-            let slot = Slot {
+            let old_snap = Self::invalidate_shard_snap_locked(cache_shard);
+            let slot = Arc::new(Slot {
                 value,
                 cost,
                 last_used: AtomicU64::new(self.now_nanos()),
-            };
+            });
             if let Some(&i) = shard.index.get(key.as_ref()) {
                 let old = std::mem::replace(&mut shard.slots[i], slot);
                 self.tot_cost.fetch_add(cost - old.cost, Ordering::Relaxed);
-                dropped.push(old.value);
+                dropped.push(old);
             } else {
                 let i = shard.slots.len();
                 shard.slots.push(slot);
                 shard.index.insert(key.clone(), i);
-                self.shard_lens[shard_idx].store(i + 1, Ordering::Relaxed);
+                cache_shard.len.store(i + 1, Ordering::Relaxed);
                 self.tot_cost.fetch_add(cost, Ordering::Relaxed);
             }
-        }
+            old_snap
+        };
+        drop(old_snap);
         let evicted = self.evict(&key, &mut dropped);
         if evicted > 0 {
             tidb_metrics::copr_cache_evict(evicted);
@@ -397,7 +491,7 @@ impl CoprCache {
     /// put) and removes the least recently used one. One shard lock is held at a time.
     /// Returns the number of evicted entries.
     // glue: A3 spec §3.3 (sampled eviction, replaces ristretto's policy)
-    fn evict(&self, keep: &[u8], dropped: &mut Vec<Arc<CoprCacheValue>>) -> u64 {
+    fn evict(&self, keep: &[u8], dropped: &mut Vec<Arc<Slot>>) -> u64 {
         let mut evicted = 0;
         while self.tot_cost.load(Ordering::Relaxed) > self.capacity {
             let mut victim: Option<(usize, Bytes, u64)> = None;
@@ -413,22 +507,30 @@ impl CoprCache {
             let Some((shard_idx, key, _)) = victim else {
                 break;
             };
-            let mut shard = self.shards[shard_idx].write();
-            // Another thread may have removed or replaced it meanwhile: then sample again.
-            if let Some(i) = shard.index.get(key.as_ref()).copied() {
-                let removed = shard.slots.swap_remove(i);
-                shard.index.remove(key.as_ref());
-                self.shard_lens[shard_idx].store(shard.slots.len(), Ordering::Relaxed);
-                if i < shard.slots.len() {
-                    let moved_key = shard.slots[i].value.key.clone();
-                    if let Some(idx) = shard.index.get_mut(moved_key.as_ref()) {
-                        *idx = i;
+            let cache_shard = &self.shards[shard_idx];
+            let old_snap = {
+                let mut shard = cache_shard.lock.write();
+                // Another thread may have removed or replaced it meanwhile: then sample again.
+                if let Some(i) = shard.index.get(key.as_ref()).copied() {
+                    let old_snap = Self::invalidate_shard_snap_locked(cache_shard);
+                    let removed = shard.slots.swap_remove(i);
+                    shard.index.remove(key.as_ref());
+                    cache_shard.len.store(shard.slots.len(), Ordering::Relaxed);
+                    if i < shard.slots.len() {
+                        let moved_key = shard.slots[i].value.key.clone();
+                        if let Some(idx) = shard.index.get_mut(moved_key.as_ref()) {
+                            *idx = i;
+                        }
                     }
+                    self.tot_cost.fetch_sub(removed.cost, Ordering::Relaxed);
+                    dropped.push(removed);
+                    evicted += 1;
+                    old_snap
+                } else {
+                    None
                 }
-                self.tot_cost.fetch_sub(removed.cost, Ordering::Relaxed);
-                dropped.push(removed.value);
-                evicted += 1;
-            }
+            };
+            drop(old_snap);
         }
         evicted
     }
@@ -449,16 +551,16 @@ impl CoprCache {
         };
         for _ in 0..SAMPLE_DRAWS {
             let total: usize = self
-                .shard_lens
+                .shards
                 .iter()
-                .map(|l| l.load(Ordering::Relaxed))
+                .map(|s| s.len.load(Ordering::Relaxed))
                 .sum();
             if total == 0 {
                 break;
             }
             let mut target = (self.next_random() % total as u64) as usize;
-            let Some(shard_idx) = self.shard_lens.iter().position(|l| {
-                let len = l.load(Ordering::Relaxed);
+            let Some(shard_idx) = self.shards.iter().position(|s| {
+                let len = s.len.load(Ordering::Relaxed);
                 if target < len {
                     return true;
                 }
@@ -467,7 +569,7 @@ impl CoprCache {
             }) else {
                 continue;
             };
-            let shard = self.shards[shard_idx].read();
+            let shard = self.shards[shard_idx].lock.read();
             if target >= shard.slots.len() || shard.slots[target].value.key.as_ref() == keep {
                 continue;
             }
@@ -478,7 +580,7 @@ impl CoprCache {
         let start = (r as usize) & (n - 1);
         for k in 0..n {
             let shard_idx = (start + k) & (n - 1);
-            let shard = self.shards[shard_idx].read();
+            let shard = self.shards[shard_idx].lock.read();
             let len = shard.slots.len();
             if len == 0 {
                 continue;
@@ -511,11 +613,15 @@ impl CoprCache {
     // go-dep: github.com/dgraph-io/ristretto Cache.Close
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        for (shard, len) in self.shards.iter().zip(self.shard_lens.iter()) {
-            let mut guard = shard.write();
-            let taken = std::mem::take(&mut *guard);
-            len.store(0, Ordering::Relaxed);
-            drop(guard);
+        for cache_shard in self.shards.iter() {
+            let (taken, old_snap) = {
+                let mut guard = cache_shard.lock.write();
+                let old_snap = Self::invalidate_shard_snap_locked(cache_shard);
+                let taken = std::mem::take(&mut *guard);
+                cache_shard.len.store(0, Ordering::Relaxed);
+                (taken, old_snap)
+            };
+            drop(old_snap);
             let cost: i64 = taken.slots.iter().map(|s| s.cost).sum();
             self.tot_cost.fetch_sub(cost, Ordering::Relaxed);
             drop(taken);
@@ -531,7 +637,7 @@ impl CoprCache {
     /// The number of entries (tests and diagnostics).
     // glue: A3 spec §3.2
     pub fn entry_count(&self) -> usize {
-        self.shards.iter().map(|s| s.read().slots.len()).sum()
+        self.shards.iter().map(|s| s.lock.read().slots.len()).sum()
     }
 }
 
@@ -784,14 +890,21 @@ mod tests {
         let sum: i64 = cache
             .shards
             .iter()
-            .flat_map(|s| s.read().slots.iter().map(|x| x.cost).collect::<Vec<_>>())
+            .flat_map(|s| {
+                s.lock
+                    .read()
+                    .slots
+                    .iter()
+                    .map(|x| x.cost)
+                    .collect::<Vec<_>>()
+            })
             .sum();
         assert_eq!(sum, cache.total_cost());
         // The index, the slots and the lock-free counts agree.
-        for (s, len) in cache.shards.iter().zip(cache.shard_lens.iter()) {
-            let s = s.read();
+        for cs in cache.shards.iter() {
+            let s = cs.lock.read();
             assert_eq!(s.index.len(), s.slots.len());
-            assert_eq!(len.load(Ordering::Relaxed), s.slots.len());
+            assert_eq!(cs.len.load(Ordering::Relaxed), s.slots.len());
             for (i, slot) in s.slots.iter().enumerate() {
                 assert_eq!(s.index[slot.value.key.as_ref()], i);
             }
@@ -827,7 +940,14 @@ mod tests {
         let sum: i64 = cache
             .shards
             .iter()
-            .flat_map(|s| s.read().slots.iter().map(|x| x.cost).collect::<Vec<_>>())
+            .flat_map(|s| {
+                s.lock
+                    .read()
+                    .slots
+                    .iter()
+                    .map(|x| x.cost)
+                    .collect::<Vec<_>>()
+            })
             .sum();
         assert_eq!(sum, cache.total_cost());
     }
@@ -895,13 +1015,191 @@ mod tests {
             assert_eq!(cache.total_cost(), 0);
             assert!(
                 cache
-                    .shard_lens
+                    .shards
                     .iter()
-                    .all(|l| l.load(Ordering::Relaxed) == 0)
+                    .all(|s| s.len.load(Ordering::Relaxed) == 0 && s.read_snap.load().is_none())
             );
             assert!(!cache.set(Bytes::from_static(b"after"), value(b"data")));
             assert!(cache.get(b"after").is_none());
         }
+    }
+
+    #[test]
+    fn waitfree_snapshot_publishes_updates_last_used_and_invalidates_immediately() {
+        let cache = new_copr_cache(Some(&cfg(1.0, 1.0, 5, 0))).unwrap().unwrap();
+        let key = Bytes::from_static(b"hot-copr-key");
+        assert!(cache.set(key.clone(), value(b"v1")));
+        let shard = cache.shard_of(&key);
+        assert!(
+            shard.read_snap.load().is_none(),
+            "fresh write must leave read_snap empty"
+        );
+
+        // First SNAP_BUILD_MIN_READS reads populate the wait-free snapshot.
+        for _ in 0..SNAP_BUILD_MIN_READS {
+            assert_eq!(cache.get(&key).unwrap().data.as_ref(), b"v1");
+        }
+        assert!(
+            shard.read_snap.load().is_some(),
+            "read_snap must publish once reads reach threshold"
+        );
+        // Misses against a published snapshot return None without clearing it.
+        assert!(cache.get(b"missing-key-same-or-other-shard").is_none());
+        assert!(shard.read_snap.load().is_some());
+
+        // Wait-free hit updates shared Slot::last_used past the 1ms throttle.
+        let before_lu = shard.lock.read().slots[0].last_used.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        assert_eq!(cache.get(&key).unwrap().data.as_ref(), b"v1");
+        let after_lu = shard.lock.read().slots[0].last_used.load(Ordering::Relaxed);
+        assert!(
+            after_lu > before_lu,
+            "wait-free read hit must advance shared Slot::last_used ({before_lu} -> {after_lu})"
+        );
+
+        // Overwriting the key immediately invalidates read_snap and serves the new value.
+        assert!(cache.set(key.clone(), value(b"v2")));
+        assert!(shard.read_snap.load().is_none());
+        assert_eq!(cache.get(&key).unwrap().data.as_ref(), b"v2");
+
+        // Re-warm snapshot, then close(): every shard's read_snap must be dropped.
+        for _ in 0..SNAP_BUILD_MIN_READS {
+            assert_eq!(cache.get(&key).unwrap().data.as_ref(), b"v2");
+        }
+        assert!(shard.read_snap.load().is_some());
+        cache.close();
+        assert!(cache.shards.iter().all(|s| s.read_snap.load().is_none()));
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn evict_invalidates_victim_shard_read_snap() {
+        // Capacity fits roughly ~2 entries of 1 KiB payload each (~2.6 KiB total).
+        let cache = new_copr_cache(Some(&cfg(0.0025, 1.0, 5, 0)))
+            .unwrap()
+            .unwrap();
+        let victim_key = Bytes::from_static(b"victim-shard-key");
+        let victim_shard_idx = cache.shard_idx(&victim_key);
+        let victim_shard = &cache.shards[victim_shard_idx];
+
+        assert!(cache.set(victim_key.clone(), value(&[0x11; 1024])));
+        // Warm victim_shard's snapshot past SNAP_BUILD_MIN_READS.
+        for _ in 0..SNAP_BUILD_MIN_READS {
+            assert!(cache.get(&victim_key).is_some());
+        }
+        assert!(
+            victim_shard.read_snap.load().is_some(),
+            "victim shard read_snap must be published before eviction"
+        );
+
+        // Sleep past LAST_USED_GRANULARITY_NANOS so subsequent inserts on OTHER shards have a
+        // strictly newer `last_used` and sampled eviction deterministically picks `victim_key`.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+
+        let mut evicted_via_other_shards = false;
+        for i in 0..256u32 {
+            let k = Bytes::from(format!("other-shard-key-{i}"));
+            if cache.shard_idx(&k) == victim_shard_idx {
+                continue;
+            }
+            assert!(cache.set(k, value(&[0x22; 1024])));
+            if !victim_shard
+                .lock
+                .read()
+                .index
+                .contains_key(victim_key.as_ref())
+            {
+                evicted_via_other_shards = true;
+                break;
+            }
+        }
+        assert!(
+            evicted_via_other_shards,
+            "victim key must be evicted by sets on other shards"
+        );
+        assert!(
+            cache.get(&victim_key).is_none(),
+            "evicted key must miss after eviction (must not be served from stale read_snap)"
+        );
+        assert!(
+            victim_shard.read_snap.load().is_none(),
+            "evict must invalidate the victim shard's read_snap"
+        );
+        assert!(
+            cache.total_cost() <= cache.capacity,
+            "total_cost ({}) must remain <= capacity ({})",
+            cache.total_cost(),
+            cache.capacity
+        );
+    }
+
+    #[test]
+    fn concurrent_reads_are_monotonic_across_updates_and_evictions() {
+        // Small capacity (~12 KiB) so filler writes continuously force evictions while the
+        // hot keys receive strictly increasing versions and concurrent readers warm/use snapshots.
+        let cache = Arc::new(
+            new_copr_cache(Some(&cfg(0.012, 1.0, 5, 0)))
+                .unwrap()
+                .unwrap(),
+        );
+        let hot_keys: Arc<Vec<Bytes>> = Arc::new(
+            (0..4usize)
+                .map(|i| Bytes::from(format!("mono-hot-{i}")))
+                .collect(),
+        );
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let hot_keys = Arc::clone(&hot_keys);
+                let start = Arc::clone(&start);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut max_seen = vec![0u64; hot_keys.len()];
+                    let mut hits = 0u64;
+                    start.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        for (idx, key) in hot_keys.iter().enumerate() {
+                            if let Some(v) = cache.get(key) {
+                                let ver = v.time_stamp;
+                                assert!(
+                                    ver >= max_seen[idx],
+                                    "reader observed non-monotonic version for key {idx}: {} < {}",
+                                    ver,
+                                    max_seen[idx]
+                                );
+                                max_seen[idx] = ver;
+                                hits += 1;
+                            }
+                        }
+                    }
+                    hits
+                })
+            })
+            .collect();
+
+        start.wait();
+        for step in 1..=600u64 {
+            let key_idx = (step as usize) % hot_keys.len();
+            let mut v = value(&[0x55; 512]);
+            v.time_stamp = step;
+            assert!(cache.set(hot_keys[key_idx].clone(), v));
+            // Periodically insert distinct filler keys to trigger sampled evictions across shards.
+            if step % 3 == 0 {
+                let filler = Bytes::from(format!("mono-filler-{step}"));
+                assert!(cache.set(filler, value(&[0xAA; 1024])));
+            }
+            // Give readers brief bursts to cross SNAP_BUILD_MIN_READS and publish snapshots.
+            if step % 16 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let total_hits: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total_hits > 0, "readers must observe cache hits");
+        assert!(cache.total_cost() <= cache.capacity);
     }
 
     #[test]
@@ -911,5 +1209,208 @@ mod tests {
         let b = process_copr_cache().unwrap().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(a.capacity, 1000 * 1024 * 1024);
+    }
+
+    /// Release microbenchmark for #658 P3: measures `CoprCache::get` scaling on 1 hot key,
+    /// 1,024 distinct keys (`t = 1, 4, 8`, 3-run median), and 10k-entry churn (`8` readers +
+    /// `1` writer at `100/s` and `1,000/s` with reader/writer p99).
+    #[test]
+    #[ignore]
+    fn bench_658_p3_copr_cache_hit_and_churn_scaling() {
+        use std::sync::Barrier;
+        use std::time::Duration as StdDuration;
+
+        const THREADS: [usize; 3] = [1, 4, 8];
+        const RUNS: usize = 3;
+        const SECS: f64 = 1.5;
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let p99_ns = |v: &mut [u64]| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_unstable();
+            v[(v.len() * 99) / 100] as f64 / 1000.0
+        };
+
+        let make_key = |i: usize| -> Bytes {
+            let mut k = vec![0x67u8; 64];
+            k[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            Bytes::from(k)
+        };
+
+        // 1. Single hot key & 1,024 distinct keys (t=1, 4, 8)
+        for (label, n_keys) in [
+            ("CoprCache::get (1 hot key)", 1usize),
+            ("CoprCache::get (1,024 distinct keys)", 1024usize),
+        ] {
+            let cache = Arc::new(
+                new_copr_cache(Some(&cfg(64.0, 1.0, 5, 0)))
+                    .unwrap()
+                    .unwrap(),
+            );
+            let keys: Arc<Vec<Bytes>> = Arc::new((0..n_keys).map(make_key).collect());
+            for k in keys.iter() {
+                assert!(cache.set(k.clone(), value(&[0xAB; 256])));
+            }
+            // Warm read snapshots on every populated shard.
+            for _ in 0..(SNAP_BUILD_MIN_READS + 1) {
+                for k in keys.iter() {
+                    let _ = cache.get(k);
+                }
+            }
+
+            println!("\n--- {label} ---");
+            let mut meds = Vec::new();
+            for &t in &THREADS {
+                let mut runs = Vec::with_capacity(RUNS);
+                for _ in 0..RUNS {
+                    let barrier = Arc::new(Barrier::new(t + 1));
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let mut hs = Vec::with_capacity(t);
+                    for tid in 0..t {
+                        let b = Arc::clone(&barrier);
+                        let st = Arc::clone(&stop);
+                        let c = Arc::clone(&cache);
+                        let ks = Arc::clone(&keys);
+                        hs.push(std::thread::spawn(move || {
+                            b.wait();
+                            let mut ops = 0u64;
+                            let mut idx = tid * 13;
+                            while !st.load(Ordering::Relaxed) {
+                                for _ in 0..128 {
+                                    let k = &ks[idx % ks.len()];
+                                    std::hint::black_box(c.get(k));
+                                    idx = idx.wrapping_add(1);
+                                    ops += 1;
+                                }
+                            }
+                            ops
+                        }));
+                    }
+                    barrier.wait();
+                    let t0 = Instant::now();
+                    std::thread::sleep(StdDuration::from_secs_f64(SECS));
+                    stop.store(true, Ordering::Relaxed);
+                    let total: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+                    runs.push(total as f64 / t0.elapsed().as_secs_f64());
+                }
+                let med = median(runs.clone());
+                meds.push(med);
+                println!(
+                    "  t={t}: {:>9.1} kops/s (runs: {:.1}/{:.1}/{:.1})",
+                    med / 1e3,
+                    runs[0] / 1e3,
+                    runs[1] / 1e3,
+                    runs[2] / 1e3
+                );
+            }
+            println!("  summary: t8/t1 = {:.2}x", meds[2] / meds[0]);
+        }
+
+        // 2. Churn benchmark: 10,000 keys, 8 readers + 1 writer at 0/s, 100/s, 1,000/s (3s each).
+        println!("\n--- CoprCache churn (10,000 keys, 8 readers + 1 writer, 3s/rate) ---");
+        let n_churn = 10_000usize;
+        let cache = Arc::new(
+            new_copr_cache(Some(&cfg(64.0, 1.0, 5, 0)))
+                .unwrap()
+                .unwrap(),
+        );
+        let keys: Arc<Vec<Bytes>> = Arc::new((0..n_churn).map(make_key).collect());
+        for k in keys.iter() {
+            assert!(cache.set(k.clone(), value(&[0xCD; 256])));
+        }
+        for _ in 0..200 {
+            for k in keys.iter() {
+                let _ = cache.get(k);
+            }
+        }
+        for rate in [0u64, 100, 1_000] {
+            let barrier = Arc::new(Barrier::new(10));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut readers = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                let b = Arc::clone(&barrier);
+                let st = Arc::clone(&stop);
+                let c = Arc::clone(&cache);
+                let ks = Arc::clone(&keys);
+                readers.push(std::thread::spawn(move || {
+                    b.wait();
+                    let mut ops = 0u64;
+                    let mut lats = Vec::with_capacity(65_536);
+                    let mut state = ((tid as u64 + 1) * 0x9E37_79B9_7F4A_7C15) | 1;
+                    while !st.load(Ordering::Relaxed) {
+                        for i in 0..64u32 {
+                            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let k = &ks[((state >> 33) as usize) % ks.len()];
+                            if i == 0 && lats.len() < 65_536 {
+                                let t0 = Instant::now();
+                                std::hint::black_box(c.get(k));
+                                lats.push(t0.elapsed().as_nanos() as u64);
+                            } else {
+                                std::hint::black_box(c.get(k));
+                            }
+                            ops += 1;
+                        }
+                    }
+                    (ops, lats)
+                }));
+            }
+            let writer = {
+                let b = Arc::clone(&barrier);
+                let st = Arc::clone(&stop);
+                let c = Arc::clone(&cache);
+                let ks = Arc::clone(&keys);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let mut writes = 0u64;
+                    let mut lats = Vec::new();
+                    if rate == 0 {
+                        while !st.load(Ordering::Relaxed) {
+                            std::thread::sleep(StdDuration::from_millis(10));
+                        }
+                        return (writes, lats);
+                    }
+                    let interval = StdDuration::from_nanos(1_000_000_000 / rate);
+                    let start = Instant::now();
+                    while !st.load(Ordering::Relaxed) {
+                        let k = ks[(writes as usize * 31) % ks.len()].clone();
+                        let t0 = Instant::now();
+                        c.set(k, value(&[0xEF; 256]));
+                        lats.push(t0.elapsed().as_nanos() as u64);
+                        writes += 1;
+                        let target = start + interval.saturating_mul(writes as u32);
+                        let now = Instant::now();
+                        if target > now {
+                            std::thread::sleep(target - now);
+                        }
+                    }
+                    (writes, lats)
+                })
+            };
+            barrier.wait();
+            let t0 = Instant::now();
+            std::thread::sleep(StdDuration::from_secs(3));
+            stop.store(true, Ordering::Relaxed);
+            let elapsed = t0.elapsed().as_secs_f64();
+            let mut total_reads = 0u64;
+            let mut all_r_lats = Vec::new();
+            for h in readers {
+                let (ops, lats) = h.join().unwrap();
+                total_reads += ops;
+                all_r_lats.extend(lats);
+            }
+            let (writes, mut w_lats) = writer.join().unwrap();
+            println!(
+                "  rate={rate:>4}/s: read={:>8.1} kops/s  read_p99={:>5.2} us  writes={:.1}/s  write_p99={:>6.2} us",
+                total_reads as f64 / elapsed / 1e3,
+                p99_ns(&mut all_r_lats),
+                writes as f64 / elapsed,
+                p99_ns(&mut w_lats),
+            );
+        }
     }
 }

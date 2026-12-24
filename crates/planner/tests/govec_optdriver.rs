@@ -783,7 +783,7 @@ fn build_plan(ctx: &PlanCtx<'_>, s: &Value) -> PhysicalPlanRef {
         }
         "sel" => Arc::new(
             PhysicalSelection {
-                conditions: exprs("exprs"),
+                conditions: exprs("exprs").into(),
                 ..Default::default()
             }
             .init(ctx, stats(rows), 0, prop()),

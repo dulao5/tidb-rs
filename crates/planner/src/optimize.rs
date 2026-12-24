@@ -414,6 +414,18 @@ fn optimize_stmt_with_binding(
                 }
                 return Err(err);
             }
+            // Freeze immutable post-planning execution metadata (RetFieldTypes, ChunkDecoderMeta)
+            // once the finalized plan leaves the optimizer (rs-native-opt).
+            match &ok.0 {
+                OptimizedPlan::Physical(p) => {
+                    crate::core::plan_cache_heap_size::seal_exec_meta_tree(p.as_ref());
+                }
+                OptimizedPlan::Execute(exec) => {
+                    if let Some(p) = &exec.plan {
+                        crate::core::plan_cache_heap_size::seal_exec_meta_tree(p.as_ref());
+                    }
+                }
+            }
             Ok(ok)
         }
         Err(err) => {

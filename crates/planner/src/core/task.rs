@@ -473,7 +473,7 @@ impl CopTask {
             };
             let plan = Arc::clone(deref(new_task.get_plan()));
             let mut sel = PhysicalSelection {
-                conditions: self.root_task_conds.clone(),
+                conditions: self.root_task_conds.clone().into(),
                 ..Default::default()
             }
             .init(
