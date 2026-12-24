@@ -16650,3 +16650,296 @@ fn mid_statement_ddl_keeps_txn_and_planner_on_statement_start_schema_version() {
         "prepare_stmt must still record InfoCache.GetLatest counter"
     );
 }
+
+#[tokio::test]
+async fn pr_c_lazy_optional_props_and_invalidation_matrix() {
+    use tidb_base::mysql::{PrivilegeType, SelectPriv};
+    use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_privilege::{
+        Handle as PrivHandle, MySQLPrivilege, TablesPrivRecord, UserPrivileges, UserRecord,
+    };
+    use tidb_sessionctx::exprctx::{
+        BuildContext as _, OptPropAdvisoryLock, OptPropCurrentUser, OptPropDDLOwnerInfo,
+        OptPropInfoSchema, OptPropKVStore, OptPropPrivilegeChecker, OptPropSQLExecutor,
+        OptPropSequenceOperator, OptPropSessionVars,
+    };
+
+    async fn query_first_str(s: &mut Session, sql: &str) -> Result<String, tidb_base::Error> {
+        let opts = s.vars().parse_options(true);
+        let stmt = tidb_parser::parse(sql, &opts).unwrap().stmts.remove(0);
+        let mut out = String::new();
+        if let Some(mut rs) = s.execute_stmt(stmt, sql).await? {
+            let mut chk = rs.new_chunk()?;
+            rs.next(s, &mut chk).await?;
+            if chk.num_rows() > 0 {
+                let row = chk.get_row(0);
+                let fields = rs.fields(s)?;
+                let col_ft = &fields[0].column_type;
+                let d = row.get_datum(0, col_ft);
+                out = String::from_utf8_lossy(&d.to_string().unwrap_or_default()).into_owned();
+            }
+            rs.close(s).await?;
+        }
+        Ok(out)
+    }
+
+    let mut mp = MySQLPrivilege::new();
+    mp.add_user(UserRecord::new("%", "u1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "u2", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r1", PrivilegeType(0)));
+    mp.add_user(UserRecord::new("%", "r2", PrivilegeType(0)));
+    mp.add_table_priv(TablesPrivRecord::new(
+        "r1", "%", "test", "sbtest1", SelectPriv,
+    ));
+    mp.add_table_priv(TablesPrivRecord::new("r2", "%", "test", "t2", SelectPriv));
+    mp.add_role_edge("r1", "%", "u1", "%");
+    mp.add_role_edge("r2", "%", "u1", "%");
+    mp.add_role_edge("r2", "%", "u2", "%");
+    mp.add_default_role("u1", "%", "r1", "%");
+    mp.add_default_role("u2", "%", "r2", "%");
+    mp.sort_all();
+
+    let priv_handle = Arc::new(PrivHandle::new(mp));
+    let pm_u1 = Arc::new(UserPrivileges::new("u1", "%", Arc::clone(&priv_handle)));
+
+    let store = MockStore::new(100);
+    let mut s = session(&store);
+    s.set_domain_info_schema(join_info_schema());
+    s.set_privilege_manager(Some(pm_u1));
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().user = Some(UserIdentity {
+        username: "u1".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        current_user: false,
+        auth_username: "u1".to_owned(),
+        auth_hostname: "%".to_owned(),
+        auth_plugin: String::new(),
+    });
+    s.vars_mut().active_roles = vec![RoleIdentity {
+        username: "r1".to_owned(),
+        hostname: "%".to_owned(),
+    }];
+
+    // 1. Lazy optional eval prop providers expose the exact full 9-key set and cache each
+    // session-dependent provider on first access.
+    let ectx = s.sctx().expr_ctx();
+    let eval = ectx.get_eval_ctx();
+    let prop_set = eval.get_optional_prop_set();
+    assert!(prop_set.is_full(), "expected all 9 optional props in set");
+    for key in [
+        OptPropCurrentUser,
+        OptPropSessionVars,
+        OptPropInfoSchema,
+        OptPropKVStore,
+        OptPropSQLExecutor,
+        OptPropSequenceOperator,
+        OptPropAdvisoryLock,
+        OptPropDDLOwnerInfo,
+        OptPropPrivilegeChecker,
+    ] {
+        assert!(prop_set.contains(key), "missing key {key:?}");
+        let p1 = eval
+            .get_optional_prop_provider(key)
+            .unwrap_or_else(|| panic!("provider missing for {key:?}"));
+        assert_eq!(p1.desc().key(), key);
+        let p2 = eval.get_optional_prop_provider(key).unwrap();
+        assert!(
+            Arc::ptr_eq(&p1, &p2),
+            "provider for {key:?} must be cached after lazy init"
+        );
+    }
+
+    // 2. SET invalidation for the 5 hot expression sysvars.
+    let e0 = s.sctx().expr_ctx();
+    assert!(Arc::ptr_eq(&e0, &s.sctx().expr_ctx()));
+
+    query_first_str(&mut s, "SET @@timestamp = 1700000000")
+        .await
+        .unwrap();
+    let e1 = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e0, &e1));
+    assert_eq!(
+        query_first_str(&mut s, "SELECT UNIX_TIMESTAMP()")
+            .await
+            .unwrap(),
+        "1700000000"
+    );
+
+    query_first_str(&mut s, "SET @@default_week_format = 3")
+        .await
+        .unwrap();
+    let e2 = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e1, &e2));
+    assert_eq!(e2.get_eval_ctx().get_default_week_format_mode(), "3");
+
+    query_first_str(&mut s, "SET @@block_encryption_mode = 'aes-256-ecb'")
+        .await
+        .unwrap();
+    let e3 = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e2, &e3));
+    assert_eq!(e3.get_block_encryption_mode(), "aes-256-ecb");
+
+    // 3. SET NAMES invalidation (updates character_set_connection & collation_connection).
+    query_first_str(&mut s, "SET NAMES latin1").await.unwrap();
+    let e4 = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e3, &e4));
+    assert_eq!(e4.get_charset_info().0, "latin1");
+    assert_eq!(
+        query_first_str(&mut s, "SELECT COLLATION('a')")
+            .await
+            .unwrap(),
+        "latin1_bin"
+    );
+
+    query_first_str(&mut s, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
+        .await
+        .unwrap();
+    let e5 = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e4, &e5));
+    assert_eq!(
+        e5.get_charset_info(),
+        ("utf8mb4".to_owned(), "utf8mb4_general_ci".to_owned())
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT COLLATION('a')")
+            .await
+            .unwrap(),
+        "utf8mb4_general_ci"
+    );
+
+    // 4. SET_VAR hint override & restore on the following statement.
+    query_first_str(&mut s, "SET @@default_week_format = 0")
+        .await
+        .unwrap();
+    let week_default = query_first_str(&mut s, "SELECT WEEK('2026-01-01')")
+        .await
+        .unwrap();
+    let week_hint = query_first_str(
+        &mut s,
+        "SELECT /*+ SET_VAR(default_week_format=3) */ WEEK('2026-01-01')",
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        week_default, week_hint,
+        "SET_VAR(default_week_format=3) must change WEEK('2026-01-01')"
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT WEEK('2026-01-01')")
+            .await
+            .unwrap(),
+        week_default
+    );
+    assert_eq!(
+        s.sctx()
+            .expr_ctx()
+            .get_eval_ctx()
+            .get_default_week_format_mode(),
+        "0",
+        "default_week_format must restore in expr_ctx after SET_VAR statement completes"
+    );
+
+    let ts_hint = query_first_str(
+        &mut s,
+        "SELECT /*+ SET_VAR(timestamp=1600000000) */ UNIX_TIMESTAMP()",
+    )
+    .await
+    .unwrap();
+    assert_eq!(ts_hint, "1600000000");
+    assert_eq!(
+        query_first_str(&mut s, "SELECT UNIX_TIMESTAMP()")
+            .await
+            .unwrap(),
+        "1700000000",
+        "timestamp must restore to session value after SET_VAR statement completes"
+    );
+
+    // 5. SET ROLE invalidation (updates lazy OptPropCurrentUser & OptPropPrivilegeChecker).
+    assert_eq!(
+        query_first_str(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        "`r1`@`%`"
+    );
+    assert!(
+        query_first_str(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT 1 FROM test.t2")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+
+    let e_before_role = s.sctx().expr_ctx();
+    query_first_str(&mut s, "SET ROLE r2").await.unwrap();
+    let e_after_role = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e_before_role, &e_after_role));
+    assert_eq!(
+        query_first_str(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        "`r2`@`%`"
+    );
+    assert!(
+        query_first_str(&mut s, "SELECT 1 FROM test.t2")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+
+    query_first_str(&mut s, "SET ROLE NONE").await.unwrap();
+    assert_eq!(
+        query_first_str(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        "NONE"
+    );
+
+    // 6. CHANGE USER (`auth_without_verification`) invalidation.
+    let e_before_cu = s.sctx().expr_ctx();
+    let u2 = UserIdentity {
+        username: "u2".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        current_user: false,
+        auth_username: "u2".to_owned(),
+        auth_hostname: "%".to_owned(),
+        auth_plugin: String::new(),
+    };
+    assert!(s.auth_without_verification(Some(&priv_handle), &u2));
+    let e_after_cu = s.sctx().expr_ctx();
+    assert!(!Arc::ptr_eq(&e_before_cu, &e_after_cu));
+    assert_eq!(
+        query_first_str(&mut s, "SELECT CURRENT_USER()")
+            .await
+            .unwrap(),
+        "u2@%"
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT CURRENT_ROLE()")
+            .await
+            .unwrap(),
+        "`r2`@`%`"
+    );
+    assert!(
+        query_first_str(&mut s, "SELECT 1 FROM test.t2")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        query_first_str(&mut s, "SELECT 1 FROM test.sbtest1")
+            .await
+            .unwrap_err()
+            .code(),
+        1142
+    );
+}
