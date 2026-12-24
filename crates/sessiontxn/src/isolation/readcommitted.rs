@@ -210,7 +210,7 @@ impl BaseTxnContextProvider {
         self.rc_prepare_stmt_ts(sctx);
         let start = Instant::now();
         let ts = match self.rc().stmt_ts_future.take() {
-            Some(StmtTsFuture::UseStartTs) => self.get_txn_start_ts(sctx).await?,
+            Some(StmtTsFuture::UseStartTs) => self.wait_func_future(sctx).await?,
             Some(StmtTsFuture::Constant(ts)) => {
                 if self.pinned_external_ts(sctx).is_some() {
                     sctx.get_session_vars_mut()

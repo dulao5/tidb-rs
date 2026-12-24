@@ -533,10 +533,6 @@ impl SimpleExec {
                 ));
             }
         }
-        if s.has_as_of {
-            // START TRANSACTION [READ ONLY] AS OF stale read (D05.4).
-            return Err(blocked("D05.4", "START TRANSACTION ... AS OF"));
-        }
 
         sctx.enter_new_txn_with_begin_stmt(
             s.mode.to_owned(),

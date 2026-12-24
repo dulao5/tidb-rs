@@ -857,7 +857,9 @@ pub fn allow_in_read_only_mode(ctx: &PlanCtx<'_>, node: &Stmt) -> Result<bool, E
         | Stmt::Rollback(_)
         | Stmt::CreateBinding(_)
         | Stmt::DropBinding(_) => return Ok(true),
-        // glue: CommitStmt write-txn rollback branch in allowInReadOnlyMode (optimize.go:459-466), blocked-by:D05.4 (write txns not yet on new stack; must reject & rollback non-read-only txn on COMMIT once D05.4 lands)
+        // Write transactions are permanently rejected before execution on the read-only node
+        // (write fence + N11 D8 1792), so `txn.IsReadOnly()` is always true and the write-txn
+        // rollback branch of `allowInReadOnlyMode` (`optimize.go:459-466`) is unreachable (X).
         Stmt::Commit(_) => return Ok(true),
         Stmt::Unported(n) => {
             let kind = n.kind.split('#').next().unwrap_or("");
