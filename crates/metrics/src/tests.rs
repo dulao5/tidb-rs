@@ -1,5 +1,14 @@
 use super::*;
 
+/// Serializes tests that assert exact deltas on process-global cache-hit counters.
+static SHARED_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parse_u64_sample(text: &str, prefix: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix)?.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn facts() -> ServerFacts {
     ServerFacts {
         version: "v8.5.8-tidb-rs-test".to_owned(),
@@ -114,7 +123,14 @@ fn command_labels_follow_go() {
 /// `pkg/metrics/infoschema.go:38-58`.
 #[test]
 fn infoschema_v2_cache_metrics_match_go() {
+    let _guard = SHARED_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let m = InfoSchemaV2CacheMetrics::new();
+    let hit_before = parse_u64_sample(
+        &gather_text(),
+        r#"tidb_domain_infoschema_v2_cache{type="hit"} "#,
+    );
     m.hit();
     m.hit();
     m.miss();
@@ -122,11 +138,15 @@ fn infoschema_v2_cache_metrics_match_go() {
     m.set_limit(1 << 40);
 
     let text = gather_text();
+    let expected_hit = format!(
+        r#"tidb_domain_infoschema_v2_cache{{type="hit"}} {}"#,
+        hit_before + 2
+    );
     for want in [
         "# HELP tidb_domain_infoschema_v2_cache infoschema cache v2 hit, evict and miss number",
         "# TYPE tidb_domain_infoschema_v2_cache counter",
         r#"tidb_domain_infoschema_v2_cache{type="evict"} 0"#,
-        r#"tidb_domain_infoschema_v2_cache{type="hit"} 2"#,
+        expected_hit.as_str(),
         r#"tidb_domain_infoschema_v2_cache{type="miss"} 1"#,
         "# HELP tidb_domain_infoschema_v2_cache_size infoschema cache v2 size",
         "# TYPE tidb_domain_infoschema_v2_cache_size gauge",
@@ -276,6 +296,9 @@ fn shadow_metrics_have_expected_names_and_labels() {
 
 #[test]
 fn table_cache_metrics_match_go_names_and_increment() {
+    let _guard = SHARED_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let before_reads = read_from_table_cache_total();
     let before_loads = load_table_cache_duration_count();
     read_from_table_cache_inc();
@@ -354,4 +377,105 @@ fn bindinfo_cache_metrics_match_go_names_and_values() {
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
+}
+
+#[test]
+fn striped_cache_hit_counters_flush_to_gather_text_and_prometheus_gather() {
+    let _guard = SHARED_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Force registration and materialize children before taking baseline snapshot.
+    copr_cache_init_metrics();
+    init_stats_metrics();
+    let is_m1 = InfoSchemaV2CacheMetrics::new();
+    let is_m2 = InfoSchemaV2CacheMetrics::new();
+    let before_text = gather_text();
+
+    let table_cache_before = read_from_table_cache_total();
+    let plan_non_prep_before = plan_cache_hit_non_prepared_total();
+    let plan_prep_before = parse_u64_sample(
+        &before_text,
+        r#"tidb_server_plan_cache_total{type="prepared"} "#,
+    );
+    let is_hit_before = parse_u64_sample(
+        &before_text,
+        r#"tidb_domain_infoschema_v2_cache{type="hit"} "#,
+    );
+    let copr_hit_before = parse_u64_sample(&before_text, r#"tidb_distsql_copr_cache{type="hit"} "#);
+    let stats_hit_before = stats_cache_op_total("hit");
+
+    // Increment from 4 worker threads so multiple per-thread stripes are populated.
+    const THREADS: u64 = 4;
+    const ITERS: u64 = 250;
+    let delta = THREADS * ITERS;
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            let m1 = is_m1.clone();
+            let m2 = is_m2.clone();
+            s.spawn(move || {
+                for i in 0..ITERS {
+                    read_from_table_cache_inc();
+                    plan_cache_hit_prepared();
+                    plan_cache_hit_non_prepared();
+                    // Alternate between two InfoSchemaV2CacheMetrics instances to verify they
+                    // share the same registered striped hit counter.
+                    if i % 2 == 0 {
+                        m1.hit();
+                    } else {
+                        m2.hit();
+                    }
+                    copr_cache_hit();
+                    stats_cache_op_inc("hit");
+                }
+            });
+        }
+    });
+
+    // Direct getters must flush and reflect the exact total immediately.
+    assert_eq!(read_from_table_cache_total(), table_cache_before + delta);
+    assert_eq!(
+        plan_cache_hit_non_prepared_total(),
+        plan_non_prep_before + delta
+    );
+    assert_eq!(stats_cache_op_total("hit"), stats_hit_before + delta);
+
+    // Direct `prometheus::gather()` + `gather_text()` must flush all 6 counters with exact names/labels.
+    let after_text = encode::encode_text(&prometheus::gather());
+    assert_eq!(
+        parse_u64_sample(&after_text, "tidb_server_read_from_tablecache_total "),
+        table_cache_before + delta
+    );
+    assert_eq!(
+        parse_u64_sample(
+            &after_text,
+            r#"tidb_server_plan_cache_total{type="prepared"} "#
+        ),
+        plan_prep_before + delta
+    );
+    assert_eq!(
+        parse_u64_sample(
+            &after_text,
+            r#"tidb_server_plan_cache_total{type="non-prepared"} "#,
+        ),
+        plan_non_prep_before + delta
+    );
+    assert_eq!(
+        parse_u64_sample(
+            &after_text,
+            r#"tidb_domain_infoschema_v2_cache{type="hit"} "#,
+        ),
+        is_hit_before + delta
+    );
+    assert_eq!(
+        parse_u64_sample(&after_text, r#"tidb_distsql_copr_cache{type="hit"} "#),
+        copr_hit_before + delta
+    );
+    assert_eq!(
+        parse_u64_sample(
+            &after_text,
+            r#"tidb_statistics_stats_cache_op{type="hit"} "#
+        ),
+        stats_hit_before + delta
+    );
 }
