@@ -678,6 +678,10 @@ struct StmtMetrics {
     prepared: bool,
     took_ts: bool,
     failed: bool,
+    /// True when the new stack owns `tidb_session_compile_duration_seconds` for this command
+    /// (either it already observed `compile_duration_scoped` or it failed before compile), so
+    /// `StmtMetrics::finish` must not observe `compile_duration` a second time.
+    skip_poc_compile_metric: bool,
 }
 
 impl StmtMetrics {
@@ -685,8 +689,8 @@ impl StmtMetrics {
     /// `COM_STMT_EXECUTE`: decoding parameters, which Go does not count as parsing).
     fn start(&mut self, t: StmtType, parse: Duration) {
         if self.active {
-            // Started already in this command: the VS1 router started it for the new stack
-            // and the statement fell back to the PoC. Never the case with `--new-stack=off`.
+            // Started already in this command: the VS1 router started it for a new-stack
+            // fallback that already counted `statement_total`. Never the case with `--new-stack=off`.
             return;
         }
         *self = StmtMetrics {
@@ -697,6 +701,43 @@ impl StmtMetrics {
             ..StmtMetrics::default()
         };
         tidb_metrics::statement(t);
+    }
+
+    /// Records statement metadata for a command handled on the new stack without double-counting
+    /// `tidb_executor_statement_total` or `tidb_session_compile_duration_seconds` (which the new
+    /// stack observes directly via `Compiler::compile` -> `count_stmt_node` and
+    /// `Session::execute_stmt` -> `compile_duration_scoped`).
+    fn start_new_stack(&mut self, t: StmtType, parse: Duration) {
+        *self = StmtMetrics {
+            active: true,
+            stmt_type: Some(t),
+            last_sql_type: Some(t),
+            parse,
+            skip_poc_compile_metric: true,
+            ..StmtMetrics::default()
+        };
+    }
+
+    /// Records statement metadata when a new-stack attempt fell back to the PoC after already
+    /// emitting one or both of `statement_total` / `compile_duration_seconds`.
+    fn start_fallback(
+        &mut self,
+        t: StmtType,
+        parse: Duration,
+        stmt_already_counted: bool,
+        compile_already_recorded: bool,
+    ) {
+        *self = StmtMetrics {
+            active: true,
+            stmt_type: Some(t),
+            last_sql_type: Some(t),
+            parse,
+            skip_poc_compile_metric: compile_already_recorded,
+            ..StmtMetrics::default()
+        };
+        if !stmt_already_counted {
+            tidb_metrics::statement(t);
+        }
     }
 
     /// Starts a prepared `COM_STMT_EXECUTE` statement of type `t`.
@@ -725,7 +766,9 @@ impl StmtMetrics {
             return;
         }
         let compile = self.compile.get();
-        tidb_metrics::compile_duration(compile);
+        if !self.skip_poc_compile_metric {
+            tidb_metrics::compile_duration(compile);
+        }
         tidb_metrics::execute_duration(total.saturating_sub(self.parse + compile));
         if self.took_ts && !self.failed {
             tidb_metrics::transaction(total.saturating_sub(self.parse), true);
@@ -3933,6 +3976,23 @@ impl router::PocEngine for PocState {
 
     fn start_statement(&mut self, kind: StmtType, parse: Duration) {
         self.stmt.start(kind, parse);
+        self.timer.mark(Phase::Parse);
+    }
+
+    fn start_new_stack_statement(&mut self, kind: StmtType, parse: Duration) {
+        self.stmt.start_new_stack(kind, parse);
+        self.timer.mark(Phase::Parse);
+    }
+
+    fn start_fallback_statement(
+        &mut self,
+        kind: StmtType,
+        parse: Duration,
+        stmt_already_counted: bool,
+        compile_already_recorded: bool,
+    ) {
+        self.stmt
+            .start_fallback(kind, parse, stmt_already_counted, compile_already_recorded);
         self.timer.mark(Phase::Parse);
     }
 
@@ -7181,6 +7241,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 _: &'a Lowered,
@@ -8192,6 +8254,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -8454,6 +8518,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -8710,6 +8776,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -8988,6 +9056,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9218,6 +9288,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9524,6 +9596,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(
                 &'a mut self,
                 lowered: &'a Lowered,
@@ -9824,6 +9898,9 @@ mod kill_and_guard_tests {
                 }
                 fn begin_command(&mut self) {}
                 fn start_statement(&mut self, _: StmtType, _: Duration) {}
+                fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+                fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {
+                }
                 fn run<'a>(
                     &'a mut self,
                     lowered: &'a Lowered,
@@ -10124,6 +10201,8 @@ mod kill_and_guard_tests {
             }
             fn begin_command(&mut self) {}
             fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_new_stack_statement(&mut self, _: StmtType, _: Duration) {}
+            fn start_fallback_statement(&mut self, _: StmtType, _: Duration, _: bool, _: bool) {}
             fn run<'a>(&'a mut self, l: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
                 self.set_applied = 0;
                 let res = match &l.stmt {

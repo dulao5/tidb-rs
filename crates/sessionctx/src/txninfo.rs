@@ -51,6 +51,57 @@ pub const TxnRunning: i32 = 1;
 pub const TxnLockAcquiring: i32 = 2;
 pub const TxnCommitting: i32 = 3;
 pub const TxnRollingBack: i32 = 4;
+/// Marker for the number of transaction running states (`pkg/session/txninfo/txn_info.go:47`).
+pub const TxnStateCounter: usize = 5;
+
+pub struct TxnMetricsVars {
+    duration_histogram_for_state: [[tidb_metrics::Histogram; 2]; TxnStateCounter],
+    status_entering_counter_for_state: [tidb_metrics::IntCounter; TxnStateCounter],
+}
+
+static TXN_METRICS: LazyLock<TxnMetricsVars> = LazyLock::new(init);
+
+// go: pkg/session/txninfo/txn_info.go init L1
+fn init() -> TxnMetricsVars {
+    init_metrics_vars()
+}
+
+/// Initializes transaction state duration histograms and entering counters (`pkg/session/txninfo/txn_info.go:60`).
+// go: pkg/session/txninfo/txn_info.go InitMetricsVars L1
+pub fn init_metrics_vars() -> TxnMetricsVars {
+    let states = [
+        "idle",
+        "executing_sql",
+        "acquiring_lock",
+        "committing",
+        "rolling_back",
+    ];
+    let duration_histogram_for_state = states.map(|s| {
+        [
+            tidb_metrics::txn_duration_histogram(s, false),
+            tidb_metrics::txn_duration_histogram(s, true),
+        ]
+    });
+    let status_entering_counter_for_state = states.map(tidb_metrics::txn_status_entering_counter);
+    TxnMetricsVars {
+        duration_histogram_for_state,
+        status_entering_counter_for_state,
+    }
+}
+
+/// Returns the observer for the given state and `has_lock` flag (`pkg/session/txninfo/txn_info.go:101`).
+// go: pkg/session/txninfo/txn_info.go TxnDurationHistogram L1
+pub fn txn_duration_histogram(state: i32, has_lock: bool) -> &'static tidb_metrics::Histogram {
+    let idx = usize::try_from(state).expect("valid TxnRunningState");
+    &TXN_METRICS.duration_histogram_for_state[idx][usize::from(has_lock)]
+}
+
+/// Returns the counter for the given state (`pkg/session/txninfo/txn_info.go:110`).
+// go: pkg/session/txninfo/txn_info.go TxnStatusEnteringCounter L1
+pub fn txn_status_entering_counter(state: i32) -> &'static tidb_metrics::IntCounter {
+    let idx = usize::try_from(state).expect("valid TxnRunningState");
+    &TXN_METRICS.status_entering_counter_for_state[idx]
+}
 
 /// `txninfo.TxnRunningStateStrs` — enum element strings for `TIDB_TRX.STATE`.
 pub const TxnRunningStateStrs: &[&str] = &[

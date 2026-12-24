@@ -1,15 +1,14 @@
 //! go-file: pkg/executor/metrics/metrics.go
 //!
-//! The executor's metric observers. Go binds them to the metric vectors of `pkg/metrics`
-//! (`ExecPhaseDuration`, `SessionExecuteRunDuration`, ...), which `tidb-metrics` (D14.1) does
-//! not have yet: the observers exist (the phase map and the callers are ported) and record
-//! nothing until D14.1 provides the vectors.
+//! The executor's Prometheus metric observers (`ExecPhaseDuration`, `SessionExecuteRunDuration`).
 
 // Go identifiers for the constants and observers (M-GONAME).
 #![allow(non_upper_case_globals)]
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+use tidb_metrics::{Histogram, SummaryObserver};
 
 pub const PhaseBuildLocking: &str = "build:locking";
 pub const PhaseOpenLocking: &str = "open:locking";
@@ -27,28 +26,62 @@ pub const PhaseCommitWaitLatch: &str = "commit:wait:local-latch";
 pub const PhaseCommitWaitBinlog: &str = "commit:wait:prewrite-binlog";
 pub const PhaseWriteResponse: &str = "write-response";
 
-/// A `prometheus.Observer` of one labelled series: `(metric, labels)`. Observing is a no-op
-/// until `tidb-metrics` has the vector (D14.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+enum ObserverBackend {
+    Histogram(Histogram),
+    Summary(SummaryObserver),
+}
+
+/// A `prometheus.Observer` of one labelled series: `(metric, labels)`, backed by the real
+/// Prometheus histogram or summary collector in `tidb-metrics`.
+#[derive(Clone, Debug)]
 pub struct Observer {
     pub metric: &'static str,
     pub labels: Vec<&'static str>,
+    backend: ObserverBackend,
 }
 
 impl Observer {
-    /// `vec.WithLabelValues(labels...)`.
-    // glue: the series of a metric vector (prometheus WithLabelValues)
-    fn with_label_values(metric: &'static str, labels: &[&'static str]) -> Observer {
+    /// `SessionExecuteRunDuration.WithLabelValues(scope)`.
+    // glue: SessionExecuteRunDuration child observer
+    fn session_execute_run_duration(internal: bool) -> Observer {
+        let label = if internal { "internal" } else { "general" };
         Observer {
-            metric,
-            labels: labels.to_vec(),
+            metric: "SessionExecuteRunDuration",
+            labels: vec![label],
+            backend: ObserverBackend::Histogram(tidb_metrics::execute_duration_observer(internal)),
+        }
+    }
+
+    /// `ExecPhaseDuration.WithLabelValues(phase, internal)`.
+    // glue: ExecPhaseDuration child observer
+    fn exec_phase_duration(phase: &'static str, internal: bool) -> Observer {
+        let int_lbl = if internal { "1" } else { "0" };
+        Observer {
+            metric: "ExecPhaseDuration",
+            labels: vec![phase, int_lbl],
+            backend: ObserverBackend::Summary(tidb_metrics::exec_phase_duration_observer(
+                phase, internal,
+            )),
         }
     }
 
     /// `Observe(v)`.
-    // glue: stub, blocked-by:D14.1 (the metric vectors of pkg/metrics)
+    // glue: prometheus.Observer.Observe dispatch
     pub fn observe(&self, v: f64) {
-        let _ = v;
+        match &self.backend {
+            ObserverBackend::Histogram(h) => h.observe(v),
+            ObserverBackend::Summary(s) => s.observe(v),
+        }
+    }
+
+    /// Sample count observed on this series (tests).
+    #[cfg(test)]
+    pub(crate) fn sample_count(&self) -> u64 {
+        match &self.backend {
+            ObserverBackend::Histogram(h) => h.get_sample_count(),
+            ObserverBackend::Summary(s) => s.get_sample_count(),
+        }
     }
 }
 
@@ -72,22 +105,15 @@ fn init() -> (MetricsVars, PhaseDurationObserverMaps) {
 
 /// InitMetricsVars init executor metrics vars.
 ///
-/// Only the observers the ported code calls are bound; the others (cop process / wait time,
-/// pessimistic DML, fair locking, executor counters, MPP coordinator, index lookup push-down)
-/// come with their callers.
-// go: InitMetricsVars L2 (binds the observers the ported code calls; the vectors are D14.1)
+/// Binds the observers called by ported executor code (`SessionExecuteRunDuration`,
+/// `ExecPhaseDuration`).
+// go: InitMetricsVars L2 (binds ported executor observers; IndexLookUp observers follow in D14.1 PR 2)
 fn init_metrics_vars() -> MetricsVars {
     MetricsVars {
-        session_execute_run_duration_internal: Observer::with_label_values(
-            "SessionExecuteRunDuration",
-            &["internal"],
-        ),
-        session_execute_run_duration_general: Observer::with_label_values(
-            "SessionExecuteRunDuration",
-            &["general"],
-        ),
-        exec_unknown: Observer::with_label_values("ExecPhaseDuration", &["unknown", "0"]),
-        exec_unknown_internal: Observer::with_label_values("ExecPhaseDuration", &["unknown", "1"]),
+        session_execute_run_duration_internal: Observer::session_execute_run_duration(true),
+        session_execute_run_duration_general: Observer::session_execute_run_duration(false),
+        exec_unknown: Observer::exec_phase_duration("unknown", false),
+        exec_unknown_internal: Observer::exec_phase_duration("unknown", true),
     }
 }
 
@@ -119,21 +145,11 @@ fn init_phase_duration_observer_map() -> PhaseDurationObserverMaps {
     ];
     let general = phases
         .iter()
-        .map(|p| {
-            (
-                *p,
-                Observer::with_label_values("ExecPhaseDuration", &[p, "0"]),
-            )
-        })
+        .map(|p| (*p, Observer::exec_phase_duration(p, false)))
         .collect();
     let internal = phases
         .iter()
-        .map(|p| {
-            (
-                *p,
-                Observer::with_label_values("ExecPhaseDuration", &[p, "1"]),
-            )
-        })
+        .map(|p| (*p, Observer::exec_phase_duration(p, true)))
         .collect();
     PhaseDurationObserverMaps { general, internal }
 }
@@ -143,7 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase_maps() {
+    fn phase_maps_and_observe_record_metrics() {
         let (vars, maps) = &*METRICS;
         assert_eq!(maps.general.len(), 15);
         assert_eq!(
@@ -151,5 +167,31 @@ mod tests {
             vec!["open:final", "1"]
         );
         assert_eq!(vars.exec_unknown.labels, vec!["unknown", "0"]);
+
+        let run_before = vars.session_execute_run_duration_general.sample_count();
+        vars.session_execute_run_duration_general.observe(0.012);
+        assert_eq!(
+            vars.session_execute_run_duration_general.sample_count(),
+            run_before + 1
+        );
+
+        let phase_before = maps.general[PhaseBuildFinal].sample_count();
+        maps.general[PhaseBuildFinal].observe(0.005);
+        assert_eq!(
+            maps.general[PhaseBuildFinal].sample_count(),
+            phase_before + 1
+        );
+
+        let text = tidb_metrics::gather_text();
+        assert!(
+            text.contains("# TYPE tidb_executor_phase_duration_seconds summary"),
+            "missing summary type in /metrics"
+        );
+        assert!(
+            text.contains(
+                "tidb_executor_phase_duration_seconds_count{internal=\"0\",phase=\"build:final\"}"
+            ),
+            "missing phase count series in /metrics"
+        );
     }
 }

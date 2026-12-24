@@ -176,6 +176,15 @@ impl PocEngine for BenchPoc {
     }
     fn begin_command(&mut self) {}
     fn start_statement(&mut self, _kind: StmtType, _parse: Duration) {}
+    fn start_new_stack_statement(&mut self, _kind: StmtType, _parse: Duration) {}
+    fn start_fallback_statement(
+        &mut self,
+        _kind: StmtType,
+        _parse: Duration,
+        _stmt_already_counted: bool,
+        _compile_already_recorded: bool,
+    ) {
+    }
     fn run<'a>(&'a mut self, _lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
         Box::pin(async move {
             Ok(Response::Ok(OkInfo {

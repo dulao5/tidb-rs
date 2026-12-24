@@ -423,7 +423,7 @@ impl Compiler {
         sctx.get_session_vars_mut().stmt_ctx_mut().is_read_only = is_read_only;
 
         // Do preprocess and validate.
-        let (is, is_lookup, prepared_obj, final_plan, names) = {
+        let (is, is_lookup, prepared_obj, final_plan, names, resolve_ctx) = {
             let domain_lookup = sctx.get_domain_info_schema_lookup();
             let mut node_w = new_node_w(&mut stmt_node);
             node_w.set_raw_sql(raw_span_bytes, client_enc);
@@ -462,7 +462,8 @@ impl Compiler {
                     return Err((Some(stmt_node), e));
                 }
             };
-            (is, is_lookup, prepared_obj, final_plan, names)
+            let resolve_ctx = node_w.get_resolve_context();
+            (is, is_lookup, prepared_obj, final_plan, names, resolve_ctx)
         };
         // The planner is done writing: from here on the statement is shared (ExecStmt, the
         // transaction manager), D05.3 spec §9.2.
@@ -476,13 +477,20 @@ impl Compiler {
             )
         };
         if let Some(prepared_obj) = &prepared_obj {
+            let guard = prepared_obj.lock();
+            let prep_resolve_ctx = guard.resolve_ctx.lock();
             count_stmt_node(
-                &prepared_obj.lock().prepared_ast.stmt,
+                &guard.prepared_ast.stmt,
+                &prep_resolve_ctx,
                 in_restricted_sql,
                 &resource_group,
             );
         } else {
-            count_stmt_node(&stmt_node, in_restricted_sql, &resource_group);
+            let rctx = resolve_ctx.lock();
+            count_stmt_node(&stmt_node, &rctx, in_restricted_sql, &resource_group);
+        }
+        if !in_restricted_sql {
+            sctx.get_session_vars_mut().last_stmt_node_counted = true;
         }
         let mut lower_priority = false;
         if sctx.get_session_vars().stmt_ctx().priority == NoPriority {
@@ -598,16 +606,172 @@ fn is_physical_plan_need_lower_priority(p: &Plan) -> bool {
 }
 
 /// CountStmtNode records the number of statements with the same type.
-///
-/// The counter (`metrics.StmtNodeCounter`) is D14.1's and the statement label
-/// (`stmtctx.GetStmtLabel`) D00.1's: nothing is counted yet.
-// go: CountStmtNode L2 (the counter is D14.1)
-pub fn count_stmt_node(stmt_node: &ast::Stmt, in_restricted_sql: bool, resource_group: &str) {
+// go: CountStmtNode L1
+pub fn count_stmt_node(
+    stmt_node: &ast::Stmt,
+    resolve_ctx: &tidb_planner::core::resolve::Context,
+    in_restricted_sql: bool,
+    resource_group: &str,
+) {
     if in_restricted_sql {
         return;
     }
-    let _ = (stmt_node, resource_group);
-    // glue: stub, blocked-by:D14.1 (metrics.StmtNodeCounter)
+
+    let type_label =
+        tidb_sessionctx::stmtctx::get_stmt_label(stmt_node).unwrap_or_else(|_| "other".to_owned());
+    let cfg = tidb_base::config::get_global_config();
+    if cfg.status.record_qps_by_db || cfg.status.record_db_label {
+        let db_labels = get_stmt_db_label(stmt_node, resolve_ctx);
+        if cfg.status.record_qps_by_db {
+            for db_label in db_labels {
+                tidb_metrics::db_stmt_node_inc(&db_label, &type_label);
+            }
+        } else if cfg.status.record_db_label {
+            for db_label in db_labels {
+                tidb_metrics::stmt_node_inc(&type_label, &db_label, resource_group);
+            }
+        }
+    } else {
+        tidb_metrics::stmt_node_inc(&type_label, "", resource_group);
+    }
+}
+
+/// Extracts the distinct database labels referenced by `stmt_node` (`pkg/executor/compiler.go:216`).
+// go: getStmtDbLabel L2 (covers ported AST statement variants; unported write/DDL variants fall through to default "")
+pub(crate) fn get_stmt_db_label(
+    stmt_node: &ast::Stmt,
+    resolve_ctx: &tidb_planner::core::resolve::Context,
+) -> std::collections::BTreeSet<String> {
+    let mut db_label_set = std::collections::BTreeSet::new();
+
+    match stmt_node {
+        ast::Stmt::CreateIndex(x) => {
+            db_label_set.insert(x.table.schema.o.clone());
+        }
+        ast::Stmt::DropIndex(x) => {
+            db_label_set.insert(x.table.schema.o.clone());
+        }
+        ast::Stmt::Select(x) => {
+            if let Some(from) = &x.from {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+        }
+        ast::Stmt::Show(x) => {
+            db_label_set.insert(x.db_name.clone());
+            if let Some(t) = &x.table {
+                db_label_set.insert(t.schema.o.clone());
+            }
+        }
+        ast::Stmt::Use(x) => {
+            db_label_set.insert(x.db_name.clone());
+        }
+        ast::Stmt::CreateBinding(x) => {
+            if let Some(ast::Stmt::Select(sel)) = x.origin_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+            if db_label_set.is_empty()
+                && let Some(ast::Stmt::Select(sel)) = x.hinted_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+        }
+        ast::Stmt::DropBinding(x) => {
+            if let Some(ast::Stmt::Select(sel)) = x.origin_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+            if db_label_set.is_empty()
+                && let Some(ast::Stmt::Select(sel)) = x.hinted_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+        }
+        ast::Stmt::SetBinding(x) => {
+            if let Some(ast::Stmt::Select(sel)) = x.origin_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+            if db_label_set.is_empty()
+                && let Some(ast::Stmt::Select(sel)) = x.hinted_node.as_deref()
+                && let Some(from) = &sel.from
+            {
+                for db in get_db_from_join(&from.table_refs, resolve_ctx) {
+                    db_label_set.insert(db);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if db_label_set.is_empty() {
+        db_label_set.insert(String::new());
+    }
+    db_label_set
+}
+
+/// Extracts database names from a `Join` without cloning (preserving `TableName` pointer keys).
+// glue: borrowed Join traversal for getDbFromResultNode so TableName pointer keys match resolve_ctx
+fn get_db_from_join(
+    join: &ast::Join,
+    resolve_ctx: &tidb_planner::core::resolve::Context,
+) -> Vec<String> {
+    let mut db_labels = Vec::new();
+    if let Some(left) = &join.left {
+        db_labels.extend(get_db_from_result_node(left, resolve_ctx));
+    }
+    if let Some(right) = &join.right {
+        db_labels.extend(get_db_from_result_node(right, resolve_ctx));
+    }
+    db_labels
+}
+
+/// Extracts database names referenced inside a `ResultSetNode` (`pkg/executor/compiler.go:542`).
+// go: getDbFromResultNode L1
+pub(crate) fn get_db_from_result_node(
+    result_node: &ast::ResultSetNode,
+    resolve_ctx: &tidb_planner::core::resolve::Context,
+) -> Vec<String> {
+    let mut db_labels = Vec::new();
+    match result_node {
+        ast::ResultSetNode::TableSource(x) => {
+            return get_db_from_result_node(&x.source, resolve_ctx);
+        }
+        ast::ResultSetNode::Select(x) => {
+            if let Some(from) = &x.from {
+                return get_db_from_join(&from.table_refs, resolve_ctx);
+            }
+        }
+        ast::ResultSetNode::TableName(x) => {
+            if let Some(x_w) = resolve_ctx.get_table_name(x)
+                && let Some(db_info) = &x_w.db_info
+            {
+                db_labels.push(db_info.name.o.clone());
+            }
+        }
+        ast::ResultSetNode::Join(x) => {
+            return get_db_from_join(x, resolve_ctx);
+        }
+        _ => {}
+    }
+    db_labels
 }
 
 #[cfg(test)]
@@ -781,5 +945,52 @@ mod tests {
         parent.set_children(vec![over_thresh]);
         let parent_ref: Plan = Arc::new(parent);
         assert!(is_physical_plan_need_lower_priority(&parent_ref));
+    }
+
+    #[test]
+    fn count_stmt_node_and_db_labels() {
+        use tidb_model::{DBInfo, TableInfo};
+        use tidb_parser::ast::ResultSetNode;
+        use tidb_planner::core::resolve::{TableNameW, new_context, table_name_key};
+
+        let mut stmt = tidb_parser::parse("SELECT * FROM mydb.t1", &Default::default())
+            .expect("parse")
+            .stmts
+            .remove(0);
+        let mut rctx = new_context();
+        if let ast::Stmt::Select(sel) = &mut stmt
+            && let Some(from) = &sel.from
+            && let Some(ResultSetNode::TableSource(ts)) = from.table_refs.left.as_ref()
+            && let ResultSetNode::TableName(tn) = &ts.source
+        {
+            rctx.add_table_name(TableNameW {
+                table_name: table_name_key(tn),
+                db_info: Some(Arc::new(DBInfo {
+                    name: tidb_parser::model::CIStr::new("mydb"),
+                    ..Default::default()
+                })),
+                table_info: Arc::new(TableInfo::default()),
+            });
+        }
+
+        let dbs = get_stmt_db_label(&stmt, &rctx);
+        assert_eq!(dbs.into_iter().collect::<Vec<_>>(), vec!["mydb"]);
+
+        let rg = "rg_count_stmt_test";
+        let before = tidb_metrics::stmt_node_total("Select", "", rg);
+        // Restricted SQL is ignored.
+        count_stmt_node(&stmt, &rctx, true, rg);
+        assert_eq!(tidb_metrics::stmt_node_total("Select", "", rg), before);
+        // Normal SQL increments tidb_executor_statement_total.
+        count_stmt_node(&stmt, &rctx, false, rg);
+        assert_eq!(tidb_metrics::stmt_node_total("Select", "", rg), before + 1);
+
+        // USE statement extracts its target db name.
+        let use_stmt = tidb_parser::parse("USE analytics", &Default::default())
+            .expect("parse")
+            .stmts
+            .remove(0);
+        let use_dbs = get_stmt_db_label(&use_stmt, &rctx);
+        assert_eq!(use_dbs.into_iter().collect::<Vec<_>>(), vec!["analytics"]);
     }
 }
