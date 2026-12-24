@@ -3814,7 +3814,7 @@ mod tests {
             ),
             batched: false,
             has_sleep: false,
-            filters: vec![gt_filter],
+            filters: vec![gt_filter].into(),
             selected: Vec::new(),
             input_row: None,
             child_result: None,

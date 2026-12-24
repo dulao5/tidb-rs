@@ -77,6 +77,21 @@ pub struct PlanCostCache {
     pub plan_cost_ver2: CostVer2,
 }
 
+/// Frozen read-only metadata shared across path-copied clones of a sealed cached plan node
+/// (`rs-native-opt`). Consolidates `cost`, `stats`, `children_req_props`, `ret_field_types`,
+/// and `row_decoder_meta` behind a single `Arc` so `plan_cache_rebuild` bounces 1 refcount
+/// instead of 3–4 per path-copied node.
+// glue: consolidated immutable sealed node metadata for plan_cache_rebuild (rs-native-opt)
+#[derive(Debug)]
+pub(crate) struct SealedNodeMeta {
+    pub(crate) cost: PlanCostCache,
+    pub(crate) stats: Option<Arc<crate::property::StatsInfo>>,
+    pub(crate) children_req_props: CowVec<Option<Arc<PhysicalProperty>>>,
+    pub(crate) schema: Option<Arc<Schema>>,
+    pub(crate) ret_field_types: Option<Arc<[Arc<tidb_parser::types::FieldType>]>>,
+    pub(crate) row_decoder_meta: Option<Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>>,
+}
+
 /// BasePhysicalPlan is the common structure that used in physical plan.
 #[derive(Debug, Default)]
 pub struct BasePhysicalPlan {
@@ -92,25 +107,20 @@ pub struct BasePhysicalPlan {
     // interior: (c) the cost memo (A3 spec §3.6: not written once the node is sealed)
     pub cost: Mutex<PlanCostCache>,
 
-    /// Frozen snapshot of `cost` populated by [`Self::seal`] before the node is published into
-    /// the instance plan cache. Cloning or reading the cost of a sealed cached plan reads this
-    /// lock-free (`OnceLock::get`) instead of contending on `self.cost` across cores
-    /// (`rs-native-opt`).
+    /// Consolidated immutable snapshot populated by [`Self::seal`] before publication into the
+    /// instance plan cache; clones of a sealed node share this single `Arc` (`rs-native-opt`).
     // interior: (a) written once in seal() before publication, read lock-free afterwards
-    sealed_cost: OnceLock<PlanCostCache>,
+    sealed_node_meta: OnceLock<Arc<SealedNodeMeta>>,
 
-    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated once when the finalized
-    /// physical plan is sealed after optimization (`seal_exec_meta_tree` / `seal_plan`). Cloned
-    /// in O(1) across `plan_cache_rebuild` path copies (which never mutate any operator's schema)
-    /// so `ExecutorBuilder` (`new_executor_meta`) clones 1 `Arc` instead of N `Arc<FieldType>`s
-    /// (`rs-native-opt`).
+    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated on non-cached finalized
+    /// plans via `seal_exec_meta_tree` (`rs-native-opt`). For cached sealed plans, consolidated
+    /// inside `sealed_node_meta`.
     // interior: (a) written once after planning completes, immutable afterwards
     sealed_ret_field_types: OnceLock<Arc<[Arc<tidb_parser::types::FieldType>]>>,
 
-    /// Frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] populated once on
-    /// `PointGetPlan` / `BatchPointGetPlan` when finalized so `PointGetExecutor::init` and
-    /// `BatchPointGetExec::new` share column/handle metadata without per-column `Arc<FieldType>`
-    /// cloning (`rs-native-opt`).
+    /// Frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] populated on non-cached
+    /// finalized `PointGetPlan` / `BatchPointGetPlan` (`rs-native-opt`). For cached sealed plans,
+    /// consolidated inside `sealed_node_meta`.
     // interior: (a) written once after planning completes, immutable afterwards
     sealed_row_decoder_meta: OnceLock<Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>>,
 
@@ -151,10 +161,31 @@ impl Clone for BasePhysicalPlan {
     /// Go's struct copy: the cost memo is copied with the other fields.
     // glue: Clone of a struct with a lock (Go copies the fields; lock-free on sealed nodes)
     fn clone(&self) -> BasePhysicalPlan {
-        let cost = match self.sealed_cost.get() {
-            Some(c) => c.clone(),
-            None => self.cost.lock().clone(),
-        };
+        self.clone_with_children(self.children.clone())
+    }
+}
+
+impl BasePhysicalPlan {
+    /// Structural path-copy clone replacing `children` directly, avoiding cloning and immediately
+    /// dropping the old child `Arc`s during plan-cache rebuild (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper replacing children without cloning old children (rs-native-opt)
+    pub(crate) fn clone_with_children(&self, children: Vec<PhysicalPlanRef>) -> BasePhysicalPlan {
+        if let Some(meta) = self.sealed_node_meta.get() {
+            return BasePhysicalPlan {
+                plan: self.plan.clone_without_stats(),
+                children_req_props: CowVec::new(),
+                children,
+                cost: Mutex::new(meta.cost.clone()),
+                sealed_node_meta: OnceLock::from(Arc::clone(meta)),
+                sealed_ret_field_types: OnceLock::new(),
+                sealed_row_decoder_meta: OnceLock::new(),
+                sealed: std::sync::atomic::AtomicBool::new(false),
+                probe_parents: self.probe_parents.clone(),
+                tiflash_fine_grained_shuffle_stream_count: self
+                    .tiflash_fine_grained_shuffle_stream_count,
+            };
+        }
+        let cost = self.cost.lock().clone();
         let sealed_ret_field_types = match self.sealed_ret_field_types.get() {
             Some(fts) => OnceLock::from(Arc::clone(fts)),
             None => OnceLock::new(),
@@ -166,9 +197,9 @@ impl Clone for BasePhysicalPlan {
         BasePhysicalPlan {
             plan: self.plan.clone(),
             children_req_props: self.children_req_props.clone(),
-            children: self.children.clone(),
+            children,
             cost: Mutex::new(cost),
-            sealed_cost: OnceLock::new(),
+            sealed_node_meta: OnceLock::new(),
             sealed_ret_field_types,
             sealed_row_decoder_meta,
             sealed: std::sync::atomic::AtomicBool::new(false),
@@ -196,15 +227,74 @@ impl BasePhysicalPlan {
     /// (`rs-native-opt`).
     // glue: A3 spec §3.6
     pub fn seal(&self) {
-        let _ = self.sealed_cost.get_or_init(|| self.cost.lock().clone());
+        self.seal_with_schema(None);
+    }
+
+    /// Seals the node along with an optional `PhysicalSchemaProducer` `Arc<Schema>` so path-copied
+    /// clones share `schema` inside the same `SealedNodeMeta` `Arc` (`rs-native-opt`).
+    // glue: consolidated seal including PhysicalSchemaProducer schema (rs-native-opt)
+    pub fn seal_with_schema(&self, schema: Option<Arc<Schema>>) {
+        let _ = self.sealed_node_meta.get_or_init(|| {
+            Arc::new(SealedNodeMeta {
+                cost: self.cost.lock().clone(),
+                stats: self.stats_info().cloned(),
+                children_req_props: self.effective_children_req_props().clone(),
+                schema,
+                ret_field_types: self.sealed_ret_field_types().cloned(),
+                row_decoder_meta: self.sealed_row_decoder_meta().cloned(),
+            })
+        });
         self.sealed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns the consolidated sealed metadata snapshot if present (`rs-native-opt`).
+    // glue: heap-size accounting accessor for SealedNodeMeta (rs-native-opt)
+    #[inline]
+    pub(crate) fn sealed_node_meta(&self) -> Option<&Arc<SealedNodeMeta>> {
+        self.sealed_node_meta.get()
+    }
+
+    /// Returns the frozen `PhysicalSchemaProducer` schema if consolidated inside `sealed_node_meta`
+    /// (`rs-native-opt`).
+    // glue: lock-free sealed schema accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_schema(&self) -> Option<&Arc<Schema>> {
+        self.sealed_node_meta.get().and_then(|m| m.schema.as_ref())
+    }
+
+    /// Returns the node's `StatsInfo`, falling back to `sealed_node_meta` on path-copied clones
+    /// of sealed plans (`rs-native-opt`).
+    // glue: stats_info accessor supporting SealedNodeMeta (rs-native-opt)
+    #[inline]
+    pub fn stats_info(&self) -> Option<&Arc<crate::property::StatsInfo>> {
+        self.plan
+            .stats_info()
+            .or_else(|| self.sealed_node_meta.get().and_then(|m| m.stats.as_ref()))
+    }
+
+    #[inline]
+    fn effective_children_req_props(&self) -> &CowVec<Option<Arc<PhysicalProperty>>> {
+        if !self.children_req_props.is_empty() {
+            &self.children_req_props
+        } else if let Some(m) = self.sealed_node_meta.get() {
+            &m.children_req_props
+        } else {
+            &self.children_req_props
+        }
     }
 
     /// Freezes this node's output `RetFieldTypes` once after planning is complete
     /// (`rs-native-opt`).
     // glue: immutable post-planning RetFieldTypes snapshot (rs-native-opt)
     pub fn seal_ret_field_types(&self, schema: &Schema) {
+        if self
+            .sealed_node_meta
+            .get()
+            .is_some_and(|m| m.ret_field_types.is_some())
+        {
+            return;
+        }
         let _ = self.sealed_ret_field_types.get_or_init(|| {
             schema
                 .columns
@@ -218,7 +308,11 @@ impl BasePhysicalPlan {
     // glue: lock-free post-planning RetFieldTypes accessor (rs-native-opt)
     #[inline]
     pub fn sealed_ret_field_types(&self) -> Option<&Arc<[Arc<tidb_parser::types::FieldType>]>> {
-        self.sealed_ret_field_types.get()
+        self.sealed_ret_field_types.get().or_else(|| {
+            self.sealed_node_meta
+                .get()
+                .and_then(|m| m.ret_field_types.as_ref())
+        })
     }
 
     /// Freezes [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] once after planning is
@@ -228,6 +322,13 @@ impl BasePhysicalPlan {
         &self,
         build: impl FnOnce() -> tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta,
     ) {
+        if self
+            .sealed_node_meta
+            .get()
+            .is_some_and(|m| m.row_decoder_meta.is_some())
+        {
+            return;
+        }
         let _ = self
             .sealed_row_decoder_meta
             .get_or_init(|| Arc::new(build()));
@@ -240,15 +341,19 @@ impl BasePhysicalPlan {
     pub fn sealed_row_decoder_meta(
         &self,
     ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
-        self.sealed_row_decoder_meta.get()
+        self.sealed_row_decoder_meta.get().or_else(|| {
+            self.sealed_node_meta
+                .get()
+                .and_then(|m| m.row_decoder_meta.as_ref())
+        })
     }
 
     /// Reads the cost memo lock-free when sealed, or via `self.cost.lock()` otherwise.
     // glue: lock-free sealed cost memo accessor (rs-native-opt)
     #[inline]
     pub fn with_cost<R>(&self, f: impl FnOnce(&PlanCostCache) -> R) -> R {
-        if let Some(c) = self.sealed_cost.get() {
-            f(c)
+        if let Some(m) = self.sealed_node_meta.get() {
+            f(&m.cost)
         } else {
             f(&self.cost.lock())
         }
@@ -397,7 +502,7 @@ impl BasePhysicalPlan {
     /// GetChildReqProps implements the base.PhysicalPlan.<4th> interface.
     // go: BasePhysicalPlan.GetChildReqProps L1
     pub fn get_child_req_props(&self, idx: isize) -> Option<&Arc<PhysicalProperty>> {
-        self.children_req_props[idx as usize].as_ref()
+        self.effective_children_req_props()[idx as usize].as_ref()
     }
 
     /// StatsCount implements the base.PhysicalPlan.<5th> interface.
@@ -405,8 +510,7 @@ impl BasePhysicalPlan {
     /// Panics without stats, as Go dereferences the nil pointer.
     // go: BasePhysicalPlan.StatsCount L1
     pub fn stats_count(&self) -> f64 {
-        self.plan
-            .stats_info()
+        self.stats_info()
             .expect("runtime error: invalid memory address or nil pointer dereference")
             .row_count
     }
@@ -506,16 +610,17 @@ impl BasePhysicalPlan {
     /// MemoryUsage implements the base.PhysicalPlan.<16th> interface.
     // go: BasePhysicalPlan.MemoryUsage L1
     pub fn memory_usage(&self) -> i64 {
+        let req_props = self.effective_children_req_props();
         let mut sum = self.plan.memory_usage()
             + SIZE_OF_SLICE
-            + self.children_req_props.capacity() as i64 * SIZE_OF_POINTER
+            + req_props.capacity() as i64 * SIZE_OF_POINTER
             + SIZE_OF_SLICE
             + (self.children.capacity() as i64 + 1) * SIZE_OF_INTERFACE
             + SIZE_OF_FLOAT64
             + SIZE_OF_UINT64
             + SIZE_OF_BOOL;
 
-        for prop in self.children_req_props.iter().flatten() {
+        for prop in req_props.iter().flatten() {
             sum += prop.memory_usage();
         }
         for plan in &self.children {

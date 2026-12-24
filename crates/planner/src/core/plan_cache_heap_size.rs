@@ -116,8 +116,8 @@ pub fn seal_exec_meta_tree(p: &dyn PhysicalPlan) {
 /// reader's pushed-down plan(s).
 // glue: A3 spec §3.6
 pub fn seal_plan(p: &dyn PhysicalPlan) {
-    p.base_physical().seal();
     p.seal_exec_meta();
+    p.seal_node();
     for c in p.children() {
         seal_plan(c.as_ref());
     }
@@ -207,6 +207,32 @@ impl HeapSizer {
             && self.first(stats)
         {
             self.bytes += std::mem::size_of_val(stats.as_ref()) as i64 + ARC_HEADER;
+        }
+        if let Some(meta) = base.sealed_node_meta()
+            && self.first(meta)
+        {
+            self.bytes += size_of::<crate::physicalop::base_physical_plan::SealedNodeMeta>() as i64
+                + ARC_HEADER;
+        }
+        if let Some(fts) = base.sealed_ret_field_types()
+            && self.first(fts)
+        {
+            self.bytes += (fts.len() * size_of::<Arc<FieldType>>()) as i64 + ARC_HEADER;
+            for ft in fts.iter() {
+                self.field_type(ft);
+            }
+        }
+        if let Some(dec) = base.sealed_row_decoder_meta()
+            && self.first(dec)
+        {
+            self.bytes += size_of::<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>() as i64
+                + ARC_HEADER
+                + (dec.columns.len() * size_of::<tidb_tablecodec::rowcodec::decoder::ColInfo>())
+                    as i64
+                + (dec.handle_col_ids.len() * size_of::<i64>()) as i64;
+            for col in dec.columns.iter() {
+                self.field_type(&col.ft);
+            }
         }
         let any = p.as_any();
         match p.kind() {

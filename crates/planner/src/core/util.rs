@@ -105,11 +105,26 @@ const SIZE_OF_SLICE: i64 = 24;
 /// The lazily initialized schema is wrapped in `Arc<Schema>` (`rs-native-opt`) so cloning a
 /// physical operator on plan-cache path-copying bumps a single `Arc` instead of cloning each
 /// `Schema` field separately; [`Self::schema_mut`] copies on write via `Arc::make_mut`.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct PhysicalSchemaProducer {
     schema: OnceLock<Arc<Schema>>,
     /// The embedded `physicalop.BasePhysicalPlan`.
     pub base: BasePhysicalPlan,
+}
+
+impl Clone for PhysicalSchemaProducer {
+    // glue: omit schema Arc clone when schema is already consolidated in base.sealed_node_meta (rs-native-opt)
+    fn clone(&self) -> Self {
+        let schema = if self.base.sealed_schema().is_some() {
+            OnceLock::new()
+        } else {
+            self.schema.clone()
+        };
+        Self {
+            schema,
+            base: self.base.clone(),
+        }
+    }
 }
 
 impl PhysicalSchemaProducer {
@@ -119,6 +134,39 @@ impl PhysicalSchemaProducer {
         PhysicalSchemaProducer {
             schema: OnceLock::new(),
             base,
+        }
+    }
+
+    /// Seals `self.base` with `self`'s schema consolidated inside `SealedNodeMeta` so path-copied
+    /// clones skip cloning `self.schema` separately (`rs-native-opt`).
+    // glue: consolidated schema seal for PhysicalSchemaProducer (rs-native-opt)
+    pub fn seal(&self) {
+        let schema = self
+            .schema
+            .get()
+            .cloned()
+            .or_else(|| self.base.sealed_schema().cloned());
+        self.base.seal_with_schema(schema);
+    }
+
+    /// Structural path-copy clone replacing `base.children` directly without cloning old child
+    /// `Arc`s (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper replacing children (rs-native-opt)
+    pub(crate) fn clone_with_children(
+        &self,
+        children: Vec<PhysicalPlanRef>,
+    ) -> PhysicalSchemaProducer {
+        let schema = if self.base.sealed_schema().is_some() {
+            OnceLock::new()
+        } else {
+            match self.schema.get() {
+                Some(s) => OnceLock::from(Arc::clone(s)),
+                None => OnceLock::new(),
+            }
+        };
+        PhysicalSchemaProducer {
+            schema,
+            base: self.base.clone_with_children(children),
         }
     }
 
@@ -144,6 +192,12 @@ impl PhysicalSchemaProducer {
     /// Schema implements the Plan.Schema interface.
     // go: physicalSchemaProducer.Schema L1
     pub fn schema(&self) -> &Schema {
+        if let Some(s) = self.schema.get() {
+            return s.as_ref();
+        }
+        if let Some(s) = self.base.sealed_schema() {
+            return s.as_ref();
+        }
         self.schema
             .get_or_init(|| {
                 if self.base.children().len() == 1 {
@@ -161,6 +215,11 @@ impl PhysicalSchemaProducer {
     /// the schema for writing, initialized as [`PhysicalSchemaProducer::schema`] first.
     // glue: M-SELF (the mutable side of the lazily initialized schema)
     pub fn schema_mut(&mut self) -> &mut Schema {
+        if self.schema.get().is_none()
+            && let Some(s) = self.base.sealed_schema()
+        {
+            let _ = self.schema.set(Arc::clone(s));
+        }
         self.schema();
         Arc::make_mut(self.schema.get_mut().expect("initialized by schema()"))
     }

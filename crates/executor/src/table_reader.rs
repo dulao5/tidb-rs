@@ -1887,7 +1887,7 @@ mod tests {
         })
         .into_ref();
         let sel: Plan = Arc::new(PhysicalSelection {
-            conditions: vec![Arc::clone(&cor_expr)],
+            conditions: vec![Arc::clone(&cor_expr)].into(),
             ..Default::default()
         });
         assert!(b.cor_col_in_dist_plan(&[sel]));
@@ -1905,7 +1905,7 @@ mod tests {
         });
         assert!(b.cor_col_in_dist_plan(&[topn]));
         let scan_lm = PhysicalTableScan {
-            late_materialization_filter_condition: vec![cor_expr],
+            late_materialization_filter_condition: vec![cor_expr].into(),
             ..Default::default()
         };
         assert!(b.cor_col_in_dist_plan(&[Arc::new(scan_lm)]));

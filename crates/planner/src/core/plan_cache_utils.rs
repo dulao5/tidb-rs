@@ -2235,15 +2235,27 @@ pub fn parse_param_types(
     params: &[tidb_expression::ExprRef],
     out: &mut Vec<FieldType>,
 ) {
-    use tidb_sessionctx::exprctx::UserVarsReader as _;
     out.clear();
+    parse_param_types_into(vars, eval_ctx, params, out);
+}
+
+/// Appends parsed parameter [`FieldType`]s into any `Extend<FieldType>` buffer (such as a stack
+/// `SmallVec<[FieldType; 8]>` on the plan-cache hit hot path, `rs-native-opt`).
+// glue: allocation-free parseParamTypes buffer helper (rs-native-opt)
+pub fn parse_param_types_into(
+    vars: &SessionVars,
+    eval_ctx: &dyn tidb_sessionctx::exprctx::EvalContext,
+    params: &[tidb_expression::ExprRef],
+    out: &mut impl Extend<FieldType>,
+) {
+    use tidb_sessionctx::exprctx::UserVarsReader as _;
     for param in params {
         if let tidb_expression::Expr::Constant(c) = param.as_ref() {
             // from binary protocol
-            out.push(
+            out.extend(std::iter::once(
                 c.get_type(eval_ctx)
                     .map_or_else(|| c.ret_type.clone(), std::borrow::Cow::into_owned),
-            );
+            ));
             continue;
         }
         // from text protocol, there must be a GetVar function
@@ -2260,7 +2272,7 @@ pub fn parse_param_types(
             .user_vars
             .get_user_var_type(&name)
             .unwrap_or_else(|| tidb_types::field_type::new_field_type(tidb_base::mysql::TypeNull));
-        out.push(tp);
+        out.extend(std::iter::once(tp));
     }
 }
 

@@ -4861,6 +4861,7 @@ dependencies = [
 name = "tidb-planner"
 version = "0.0.0"
 dependencies = [
+ "arc-swap 1.9.3",
  "crossbeam-utils",
  "flate2",
  "foldhash",

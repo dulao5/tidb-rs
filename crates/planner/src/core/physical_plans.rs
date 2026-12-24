@@ -1603,11 +1603,11 @@ pub struct PhysicalTableScan {
     /// AccessCondition is used to calculate range.
     pub access_condition: CowVec<ExprRef>,
     /// filterCondition.
-    pub filter_condition: Vec<ExprRef>,
+    pub filter_condition: CowVec<ExprRef>,
     /// LateMaterializationFilterCondition is used to record the filter conditions
     /// that are pushed down to table scan from selection by late materialization.
     /// TODO: remove this field after we support pushing down selection to coprocessor.
-    pub late_materialization_filter_condition: Vec<ExprRef>,
+    pub late_materialization_filter_condition: CowVec<ExprRef>,
 
     /// Table.
     pub table: Arc<TableInfo>,
@@ -1857,9 +1857,9 @@ impl PhysicalPlan for PhysicalTableScan {
         let prod = self.sp.clone_with_self()?;
         cloned_scan.sp = prod;
         cloned_scan.access_condition = CowVec::from(clone_exprs(&self.access_condition));
-        cloned_scan.filter_condition = clone_exprs(&self.filter_condition);
+        cloned_scan.filter_condition = clone_exprs(&self.filter_condition).into();
         cloned_scan.late_materialization_filter_condition =
-            clone_exprs(&self.late_materialization_filter_condition);
+            clone_exprs(&self.late_materialization_filter_condition).into();
         cloned_scan.table = Arc::new((*self.table).clone());
         cloned_scan.columns = self.columns.clone();
         cloned_scan.ranges = clone_ranges(&self.ranges);
@@ -2031,6 +2031,20 @@ pub struct PhysicalProjection {
     /// for the expressions of Projection which is child of Union operator.
     /// Related issue: TiDB#8141 (upstream `8141`)
     pub avoid_column_evaluator: bool,
+}
+
+impl PhysicalProjection {
+    /// Structural path-copy clone replacing `children` directly without cloning old child `Arc`s
+    /// (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_children(&self, children: Vec<PhysicalPlanRef>) -> Self {
+        Self {
+            sp: self.sp.clone_with_children(children),
+            exprs: self.exprs.clone(),
+            calculate_no_delay: self.calculate_no_delay,
+            avoid_column_evaluator: self.avoid_column_evaluator,
+        }
+    }
 }
 
 impl PhysicalPlan for PhysicalProjection {
@@ -4047,7 +4061,7 @@ pub struct PhysicalSelection {
     pub base: BasePhysicalPlan,
 
     /// Conditions.
-    pub conditions: Vec<ExprRef>,
+    pub conditions: CowVec<ExprRef>,
 
     /// The flag indicates whether this Selection is from a DataSource.
     /// The flag is only used by cost model for compatibility and will be removed later.
@@ -4059,6 +4073,19 @@ pub struct PhysicalSelection {
     // True: Used for RuntimeFilter
     // False: Only for normal conditions
     // hasRFConditions bool
+}
+
+impl PhysicalSelection {
+    /// Structural path-copy clone replacing `children` directly without cloning old child `Arc`s
+    /// (`rs-native-opt`).
+    // glue: copy-on-write path-copy helper for plan_cache_rebuild (rs-native-opt)
+    pub(crate) fn clone_with_children(&self, children: Vec<PhysicalPlanRef>) -> Self {
+        Self {
+            base: self.base.clone_with_children(children),
+            conditions: self.conditions.clone(),
+            from_data_source: self.from_data_source,
+        }
+    }
 }
 
 impl PhysicalPlan for PhysicalSelection {
@@ -4102,7 +4129,7 @@ impl PhysicalPlan for PhysicalSelection {
         let base = self.base.clone_with_self()?;
         let cloned = PhysicalSelection {
             base,
-            conditions: clone_exprs(&self.conditions),
+            conditions: clone_exprs(&self.conditions).into(),
             from_data_source: false,
         };
         Ok(Arc::new(cloned))

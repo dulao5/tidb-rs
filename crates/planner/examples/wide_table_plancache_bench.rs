@@ -30,9 +30,9 @@ use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
-use tidb_planner::core::plan_cache_instance::new_instance_plan_cache;
+use tidb_planner::core::plan_cache_instance::{InstancePlanCacheImpl, new_instance_plan_cache};
 use tidb_planner::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
-use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
+use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, PlanCacheKey};
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
 use tidb_planner::{PhysicalKind, PhysicalPlanRef, PlanCtx};
@@ -58,16 +58,23 @@ enum Shape {
     PointGet,
     IndexLookup,
     ProjRange,
+    SelProjRange,
 }
 
 impl Shape {
-    const ALL: [Shape; 3] = [Shape::PointGet, Shape::IndexLookup, Shape::ProjRange];
+    const ALL: [Shape; 4] = [
+        Shape::PointGet,
+        Shape::IndexLookup,
+        Shape::ProjRange,
+        Shape::SelProjRange,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             Shape::PointGet => "point_get (H2)",
             Shape::IndexLookup => "index_lookup (H1)",
             Shape::ProjRange => "proj_range (H1+H3)",
+            Shape::SelProjRange => "sel_proj_range (H4)",
         }
     }
 
@@ -82,6 +89,20 @@ impl Shape {
                 "SELECT itemId + 1, WideT.* FROM WideT WHERE itemId >= {v} AND itemId < {}",
                 v + 10
             ),
+            Shape::SelProjRange => format!(
+                "SELECT itemId + 1, col_002 + 2, col_005 + 3, WideT.* FROM WideT \
+                 WHERE itemId >= {v} AND itemId < {} \
+                 AND col_002 > {v} AND col_004 > {} AND col_005 > {} AND col_007 > {} \
+                 AND col_008 > {} AND col_010 > {} AND col_011 > {} AND col_013 > {}",
+                v + 10,
+                v + 1,
+                v + 2,
+                v + 3,
+                v + 4,
+                v + 5,
+                v + 6,
+                v + 7
+            ),
         }
     }
 
@@ -90,6 +111,21 @@ impl Shape {
         match self {
             Shape::PointGet | Shape::IndexLookup => vec![new_int_datum(v)],
             Shape::ProjRange => vec![new_int_datum(1), new_int_datum(v), new_int_datum(v + 10)],
+            Shape::SelProjRange => vec![
+                new_int_datum(1),
+                new_int_datum(2),
+                new_int_datum(3),
+                new_int_datum(v),
+                new_int_datum(v + 10),
+                new_int_datum(v),
+                new_int_datum(v + 1),
+                new_int_datum(v + 2),
+                new_int_datum(v + 3),
+                new_int_datum(v + 4),
+                new_int_datum(v + 5),
+                new_int_datum(v + 6),
+                new_int_datum(v + 7),
+            ],
         }
     }
 }
@@ -644,6 +680,79 @@ fn bench_rebuild_only(
     (total_qps, total_qps / threads as f64)
 }
 
+fn bench_cache_get_only(
+    shared_pc: Option<&Arc<InstancePlanCacheImpl>>,
+    param_types: &[tidb_parser::types::FieldType],
+    use_borrowed: bool,
+    with_metric: bool,
+    threads: usize,
+    duration: Duration,
+) -> (f64, f64) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(threads + 1));
+    let mut handles = Vec::with_capacity(threads);
+
+    let key = PlanCacheKey::default();
+    let param_types = param_types.to_vec();
+
+    for _tid in 0..threads {
+        let pc = match shared_pc {
+            Some(c) => Arc::clone(c),
+            None => {
+                let p_is = WideTableIS::new(make_wide_table());
+                let p_pc_dyn = new_cache();
+                let _ = warm_cached_plan(Shape::PointGet, &p_is, &p_pc_dyn);
+                let raw = p_pc_dyn
+                    .as_any()
+                    .downcast_ref::<InstancePlanCacheImpl>()
+                    .expect("InstancePlanCacheImpl");
+                let val = Arc::clone(&raw.values()[0]);
+                let p_pc = Arc::new(new_instance_plan_cache(64 * 1024 * 1024, 128 * 1024 * 1024));
+                let g = p_pc.flush_generation();
+                assert!(p_pc.put(&key, val, &param_types, g));
+                p_pc
+            }
+        };
+        let key = key.clone();
+        let param_types = param_types.clone();
+        let stop = Arc::clone(&stop);
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            assert!(pc.get(&key, &param_types).is_some());
+            barrier.wait();
+            let mut count: u64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                if use_borrowed {
+                    let id = pc.with_cached_value(&key, &param_types, |v| v.plan.id());
+                    debug_assert!(id.is_some());
+                    if with_metric {
+                        tidb_metrics::plan_cache_hit_non_prepared();
+                    }
+                    std::hint::black_box(id);
+                } else {
+                    let v = pc.get(&key, &param_types);
+                    debug_assert!(v.is_some());
+                    if with_metric {
+                        tidb_metrics::plan_cache_hit_non_prepared();
+                    }
+                    std::hint::black_box(v);
+                }
+                count += 1;
+            }
+            count
+        }));
+    }
+
+    start_barrier.wait();
+    let t0 = Instant::now();
+    std::thread::sleep(duration);
+    stop.store(true, Ordering::Relaxed);
+    let total: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let elapsed = t0.elapsed().as_secs_f64();
+    let total_qps = total as f64 / elapsed;
+    (total_qps, total_qps / threads as f64)
+}
+
 fn main() {
     let mut secs: u64 = 3;
     let mut threads_list: Vec<usize> = vec![1, 2, 4, 8];
@@ -689,6 +798,76 @@ fn main() {
         secs, threads_list, mode
     );
 
+    if mode == "cache-get" || mode == "all" {
+        let tmp_pc = new_cache();
+        let _ = warm_cached_plan(Shape::PointGet, &shared_is, &tmp_pc);
+        let raw_pc = tmp_pc
+            .as_any()
+            .downcast_ref::<InstancePlanCacheImpl>()
+            .expect("InstancePlanCacheImpl");
+        let sample_val = Arc::clone(&raw_pc.values()[0]);
+        let key = PlanCacheKey::default();
+        let single_pc = Arc::new(new_instance_plan_cache(64 * 1024 * 1024, 128 * 1024 * 1024));
+        let g = single_pc.flush_generation();
+        assert!(single_pc.put(&key, Arc::clone(&sample_val), &sample_val.param_types, g));
+
+        for (label, use_borrowed, with_metric) in [
+            (
+                "cache_get_only (with_cached_value: ArcSwap, 0 Arc bump)",
+                true,
+                false,
+            ),
+            (
+                "cache_get_only (get: ArcSwap + Arc<PlanCacheValue>)",
+                false,
+                false,
+            ),
+            (
+                "cache_get_plus_metric (with_cached_value + plan_cache_hit_non_prepared)",
+                true,
+                true,
+            ),
+        ] {
+            println!("\n--- {label} ---");
+            let mut base_shared = 0.0;
+            for &t in &threads_list {
+                let (s_qps, s_per) = bench_cache_get_only(
+                    Some(&single_pc),
+                    &sample_val.param_types,
+                    use_borrowed,
+                    with_metric,
+                    t,
+                    duration,
+                );
+                if t == threads_list[0] {
+                    base_shared = s_per;
+                }
+                let s_eff = 100.0 * s_per / base_shared;
+                if compare_private && t > 1 {
+                    let (p_qps, p_per) = bench_cache_get_only(
+                        None,
+                        &sample_val.param_types,
+                        use_borrowed,
+                        with_metric,
+                        t,
+                        duration,
+                    );
+                    let gap = 100.0 * (s_qps - p_qps) / p_qps;
+                    println!(
+                        "    t={t}: SHARED {s_qps:11.1} qps ({s_per:10.1}/t, {s_eff:5.1}% eff) | PRIVATE {p_qps:11.1} qps ({p_per:10.1}/t) | gap={gap:+5.1}%"
+                    );
+                } else {
+                    println!(
+                        "    t={t}: SHARED {s_qps:11.1} qps ({s_per:10.1}/t, {s_eff:5.1}% eff)"
+                    );
+                }
+            }
+        }
+        if mode == "cache-get" {
+            return;
+        }
+    }
+
     for shape in Shape::ALL {
         let cached = warm_cached_plan(shape, &shared_is, &shared_pc);
         let mut ops = Vec::new();
@@ -699,7 +878,7 @@ fn main() {
             ops.join(" -> ")
         );
 
-        if mode == "both" || mode == "e2e" {
+        if mode == "both" || mode == "e2e" || mode == "all" {
             println!("  [E2E non-prepared plan-cache HIT: parse + optimize_stmt + rebuild]");
             let mut base_shared = 0.0;
             for &t in &threads_list {
@@ -720,7 +899,7 @@ fn main() {
             }
         }
 
-        if mode == "both" || mode == "rebuild" {
+        if mode == "both" || mode == "rebuild" || mode == "all" {
             println!("  [REBUILD-ONLY: rebuild_plan4_cached_plan + drop(rebuilt)]");
             let mut base_shared = 0.0;
             for &t in &threads_list {
