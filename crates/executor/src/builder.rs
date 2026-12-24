@@ -9501,7 +9501,7 @@ mod tests {
         let scan_ref: Plan = Arc::new(scan);
 
         let mut sel = PhysicalSelection {
-            conditions: vec![gt_cond],
+            conditions: vec![gt_cond].into(),
             ..Default::default()
         };
         sel.set_id(72);
