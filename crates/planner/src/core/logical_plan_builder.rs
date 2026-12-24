@@ -9379,9 +9379,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         if db_name.l.is_empty() {
             // Try CTE.
-            if self.is_cte(tn)
-                && let Some(p) = self.try_build_cte(ctx, tn, as_name)?
-            {
+            if let Some(p) = self.try_build_cte(ctx, tn, as_name)? {
                 return Ok(p);
             }
             db_name = CIStr::new(&ctx.vars.current_db);
@@ -10379,20 +10377,6 @@ impl<'ast> PlanBuilder<'ast> {
         ctx.arena
             .set_output_names(p, cloned_names.into_iter().map(Arc::new).collect());
         Ok(p)
-    }
-
-    /// Checks whether `tn` refers to an active CTE in scope
-    /// (`pkg/planner/core/logical_plan_builder.go:6380-6382`).
-    // go: isCTE L2 (Rust checks active CTE scope directly without separate resolve.TableNameW)
-    fn is_cte(&self, tn: &ast::TableName) -> bool {
-        if !tn.schema.l().is_empty() {
-            return false;
-        }
-        let tn_name_l = tn.name.l();
-        self.outer_ctes
-            .iter()
-            .rev()
-            .any(|c| c.def.name.l() == tn_name_l && !(c.is_building && c.non_recursive))
     }
 
     /// `tryBuildCTE` considers `tn` as a reference to a CTE and builds a `LogicalCTE` (or inlines it),
