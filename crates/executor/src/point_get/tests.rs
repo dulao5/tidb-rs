@@ -864,3 +864,74 @@ async fn explain_analyze_and_explain_for_connection_render_point_get_snapshot_st
         exec_info
     );
 }
+
+#[test]
+fn sealed_point_get_concurrent_build_and_decode_matches_unsealed() {
+    use tidb_planner::core::plan_cache_heap_size::seal_plan;
+
+    let tbl = table();
+    // Columns [0=id(PK), 1=c(stored), 2=d(origin default via def_val), 3=v(virtual)].
+    let unsealed_plan = plan(&tbl, &[0, 1, 2, 3], 7);
+    assert!(unsealed_plan.sealed_ret_field_types().is_none());
+    assert!(unsealed_plan.sealed_row_decoder_meta().is_none());
+
+    let sealed_plan = Arc::new(plan(&tbl, &[0, 1, 2, 3], 7));
+    seal_plan(sealed_plan.as_ref());
+    let expected_ret = Arc::clone(sealed_plan.sealed_ret_field_types().unwrap());
+    assert!(sealed_plan.sealed_row_decoder_meta().is_some());
+
+    // Reference result from unsealed plan.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ref_row = rt.block_on(async {
+        let mut s = MockSession::new(10);
+        s.snapshot = Some(Arc::new(snapshot_with_row(tbl.id, 7, "hello-wide")));
+        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        let mut e = b.build_point_get(&mut s, &unsealed_plan).await.unwrap();
+        assert_eq!(e.init_cap(), 1);
+        assert_eq!(e.max_chunk_size(), 1);
+        let out = rows(e.as_mut(), &s).await;
+        assert_eq!(out.len(), 1);
+        ints(&out[0])
+    });
+    assert_eq!(ref_row, vec!["7", "hello-wide", "7", "7"]);
+
+    // 8 concurrent threads build & decode from the same sealed PointGetPlan.
+    let handles: Vec<_> = (0..8)
+        .map(|tid| {
+            let sealed_plan = Arc::clone(&sealed_plan);
+            let expected_ret = Arc::clone(&expected_ret);
+            let expected_row = ref_row.clone();
+            let tbl_id = tbl.id;
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let mut s = MockSession::new(20 + tid);
+                    s.snapshot = Some(Arc::new(snapshot_with_row(tbl_id, 7, "hello-wide")));
+                    for _ in 0..32 {
+                        let mut b =
+                            new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+                        let mut e = b.build_point_get(&mut s, &sealed_plan).await.unwrap();
+                        assert_eq!(e.init_cap(), 1);
+                        assert_eq!(e.max_chunk_size(), 1);
+                        assert_eq!(e.ret_field_types().len(), expected_ret.len());
+                        for (a, b) in e.ret_field_types().iter().zip(expected_ret.iter()) {
+                            assert!(Arc::ptr_eq(a, b));
+                        }
+                        let out = rows(e.as_mut(), &s).await;
+                        assert_eq!(out.len(), 1);
+                        assert_eq!(ints(&out[0]), expected_row);
+                    }
+                });
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+}

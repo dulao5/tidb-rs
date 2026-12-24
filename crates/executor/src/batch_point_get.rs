@@ -55,13 +55,14 @@ use tidb_tablecodec::tablecodec;
 use tidb_types::datum::Datum;
 
 use crate::builder::{
-    ExecutorBuilder, is_common_handle_read, new_replica_read_adjuster, new_row_decoder,
+    ExecutorBuilder, is_common_handle_read, new_replica_read_adjuster, new_row_decoder_with_meta,
 };
 use crate::consistency::Reporter;
 use crate::exec::ExecCtx;
 use crate::glue::{SessionContext, SnapshotRuntimeStats};
 use crate::internal::exec::executor::{
-    BaseExecutor, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
+    BaseExecutor, BaseExecutorV2, Executor, new_base_executor_v2_with_ret_types,
+    new_base_executor_with_ret_types,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
 use crate::point_get::{
@@ -175,10 +176,11 @@ impl ExecutorBuilder {
         if is_table_dual {
             // No matching partitions
             return Some(Box::new(TableDualExec {
-                base: new_base_executor_v2(
+                base: new_base_executor_v2_with_ret_types(
                     sctx.get_session_vars(),
                     &sctx.sql_killer(),
                     Some(plan.schema().clone()),
+                    plan.sealed_ret_field_types().cloned(),
                     plan.id() as isize,
                     Vec::new(),
                 ),
@@ -457,18 +459,20 @@ impl BatchPointGetExec {
         index_usage_reporter: Option<IndexUsageReporter>,
     ) -> BatchPointGetExec {
         let sess = SessionState::of(sctx);
-        let decoder = new_row_decoder(
+        let decoder = new_row_decoder_with_meta(
             &sess.expr_ctx,
             Arc::clone(&sess.location),
             &plan.schema,
             &plan.tbl_info,
+            plan.sealed_row_decoder_meta().cloned(),
         );
         let killer = sctx.sql_killer();
         BatchPointGetExec {
-            base: new_base_executor(
+            base: new_base_executor_with_ret_types(
                 sctx.get_session_vars(),
                 &killer,
                 Some(plan.schema.clone()),
+                plan.sealed_ret_field_types().cloned(),
                 plan.id() as isize,
                 Vec::new(),
             ),
@@ -505,8 +509,13 @@ impl BatchPointGetExec {
     /// buildVirtualColumnInfo saves virtual column indices and sort them in definition order
     // go: BatchPointGetExec.buildVirtualColumnInfo L1 [M-SHARE]
     fn build_virtual_column_info(&mut self) {
-        let schema = self.base.base.meta.schema();
-        self.virtual_column_index = build_virtual_column_index(&schema, &self.columns);
+        let Some(schema) = self.base.base.meta.get_schema() else {
+            self.virtual_column_index.clear();
+            self.virtual_column_ret_field_types.clear();
+            return;
+        };
+        self.virtual_column_index = build_virtual_column_index(schema, &self.columns);
+        self.virtual_column_ret_field_types.clear();
         if !self.virtual_column_index.is_empty() {
             self.virtual_column_ret_field_types = self
                 .virtual_column_index
