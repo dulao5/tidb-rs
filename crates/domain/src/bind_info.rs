@@ -2309,7 +2309,7 @@ pub async fn count_enabled_bindings_in_storage(
 pub(crate) async fn resolve_bind_info_table_checked(
     info_cache: &InfoCache,
 ) -> Result<Option<(Arc<InfoSchemaV2>, Arc<TableInfo>)>, Error> {
-    let Some(is) = info_cache.get_latest() else {
+    let Some(is) = info_cache.get_latest_uncounted() else {
         return Ok(None);
     };
     match is

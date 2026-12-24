@@ -14044,6 +14044,13 @@ async fn d1329_planner_load_validation_dropped_table_subquery_and_1000_bindings_
     ));
     domain.set_require_binding_validator(true);
     domain.info_cache().insert(Arc::clone(&is_initial), 0);
+    // Pin the bind_info time zone to UTC so the assertions do not depend on the host time zone.
+    domain
+        .sys_var_cache()
+        .rebuild(None, &mut || {
+            Ok(HashMap::from([("time_zone".to_owned(), "UTC".to_owned())]))
+        })
+        .unwrap();
 
     let row_keep = make_row(
         "SELECT /*+ USE_INDEX(t_keep, idx_a) */ * FROM `db1`.`t_keep` WHERE `a` = 1",

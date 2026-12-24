@@ -3641,7 +3641,7 @@ impl Domain {
     ) -> Option<String> {
         let current_schema_ver = self
             .info_cache
-            .get_latest()
+            .get_latest_uncounted()
             .map(|is| is.schema_meta_version());
         let (cache_gen, target_cache) = self.bind_info_cache.fuzzy_cache_with_gen();
         let missing =
