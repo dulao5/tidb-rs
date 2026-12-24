@@ -1557,7 +1557,10 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
         },
         full_load: true,
     };
-    // Prime long-lived in-flight groups (5s) so shorter (15ms) statements hit statement timeout.
+    // Prime in-flight groups that outlive the whole test, so the shorter (15ms) statements below
+    // always join them and hit the statement timeout. Logging the first timeout resolves a full
+    // debug backtrace, which took more than 5s on a CI runner: a 5s group had expired by then, and
+    // the next statement became the leader of a new group and returned Ok (as in 2a).
     {
         let mut leader_vars = new_vars();
         let mut leader_pctx = PlanCtx::new(&mut leader_vars, es::new_expr_context(Vec::new()));
@@ -1565,7 +1568,7 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
         request_load_stats(
             &mut leader_pctx,
             &[item_col.clone(), item_idx.clone()],
-            5_000,
+            600_000,
         )
         .unwrap();
     }

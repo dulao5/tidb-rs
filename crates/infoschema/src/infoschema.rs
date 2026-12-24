@@ -415,6 +415,7 @@ impl InfoSchema for InfoSchemaV2 {
 #[derive(Clone)]
 enum PinnedSchema {
     Db(Arc<DBInfo>),
+    Shared(Arc<str>),
     Owned(String),
 }
 
@@ -424,6 +425,7 @@ impl PinnedSchema {
     fn as_lower(&self) -> &str {
         match self {
             Self::Db(db) => db.name.l.as_str(),
+            Self::Shared(s) => s.as_ref(),
             Self::Owned(s) => s.as_str(),
         }
     }
@@ -433,6 +435,7 @@ impl PinnedSchema {
     fn into_lower(self) -> String {
         match self {
             Self::Db(db) => db.name.l.clone(),
+            Self::Shared(s) => s.as_ref().to_owned(),
             Self::Owned(s) => s,
         }
     }
@@ -509,6 +512,13 @@ impl PinnedTables {
     // glue: zero-allocation single-table pinned insertion (D06.3 spec §2.3)
     pub fn insert_with_db(&mut self, db: Arc<DBInfo>, tbl: TableRef) {
         self.insert_entry(Some(PinnedSchema::Db(db)), tbl);
+    }
+
+    /// Pins `tbl` using a shared lowercased schema name (`Arc<str>`) from `InfoSchemaV2` without
+    /// querying `schema_by_id` or allocating any `String` / `HashMap` on the single-table path.
+    // glue: zero-allocation single-table pinned insertion with shared db_lower (rs-native-opt)
+    pub fn insert_shared_lower(&mut self, schema_lower: Arc<str>, tbl: TableRef) {
+        self.insert_entry(Some(PinnedSchema::Shared(schema_lower)), tbl);
     }
 
     /// Pins `tbl` taking ownership of an already-lowercased schema name.

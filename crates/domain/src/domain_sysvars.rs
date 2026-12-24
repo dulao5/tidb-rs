@@ -238,6 +238,14 @@ impl Domain {
                 stats_handle.stats_cache().set_stats_cache_capacity(cap);
             }
         }));
+        // Reconcile an already-attached stats handle with `StatsCacheMemQuota` in case
+        // `SysVarSync` applied a persisted `tidb_stats_cache_mem_quota` before this hook ran.
+        if let Some(stats_handle) = self.stats_handle() {
+            let current_quota = tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst);
+            stats_handle
+                .stats_cache()
+                .set_stats_cache_capacity(current_quota);
+        }
 
         let weak_store_pd = Arc::downgrade(&store);
         *hook_state::SetPDClientDynamicOption.write() =
@@ -280,6 +288,20 @@ impl Domain {
             self.info_cache
                 .data
                 .set_cache_capacity(current_schema_cache_size);
+        }
+
+        let weak_info_cache_ver = Arc::downgrade(&self.info_cache);
+        *hook_state::ResizeSchemaVersionCache.write() = Some(Arc::new(move |cap: usize| {
+            let Some(info_cache) = weak_info_cache_ver.upgrade() else {
+                return;
+            };
+            info_cache.re_size(cap);
+        }));
+        let current_ver_cache_cap = tidb_vars::SchemaVersionCacheLimit
+            .load(Ordering::SeqCst)
+            .max(0) as usize;
+        if self.info_cache.capacity() != current_ver_cache_cap {
+            self.info_cache.re_size(current_ver_cache_cap);
         }
 
         *hook_state::ChangePDMetadataCircuitBreakerErrorRateThresholdRatio.write() = Some(
@@ -460,11 +482,109 @@ mod tests {
             "Prometheus cache_limit gauge must reflect 64 MiB after sync"
         );
 
-        // 4. Value 0 maps to unbounded (`u64::MAX`) without writing TiKV meta.
+        // 4. Value 0 maps to unbounded (`u64::MAX`) without writing TiKV meta, and the
+        //    Prometheus limit gauge reports 0 (matching Go, not u64::MAX).
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             (name == "tidb_schema_cache_size").then(|| "0".to_owned())
         });
         assert_eq!(dom.info_cache().data.cache_capacity(), u64::MAX);
+        let limit_val_zero: f64 = tidb_metrics::gather_text()
+            .lines()
+            .find_map(|l| l.strip_prefix("tidb_domain_infoschema_v2_cache_limit "))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .expect("tidb_domain_infoschema_v2_cache_limit gauge present");
+        assert_eq!(
+            limit_val_zero, 0.0,
+            "Prometheus cache_limit gauge must report 0 (not u64::MAX) when cache is unbounded"
+        );
+    }
+
+    #[test]
+    fn sync_readonly_globals_updates_schema_version_cache_stats_quota_and_alarms() {
+        let _hook_guard = super::DOMAIN_SYSVAR_HOOK_LOCK.lock();
+        type ResizeHook = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
+        type StatsCapHook = std::sync::Arc<dyn Fn(i64) + Send + Sync>;
+        struct Restore {
+            ver_limit: i64,
+            stats_quota: i64,
+            alarm_ratio: f64,
+            alarm_keep: i64,
+            resize_hook: Option<ResizeHook>,
+            stats_hook: Option<StatsCapHook>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                tidb_vars::SchemaVersionCacheLimit.store(self.ver_limit, Ordering::SeqCst);
+                tidb_vars::StatsCacheMemQuota.store(self.stats_quota, Ordering::SeqCst);
+                tidb_vars::MemoryUsageAlarmRatio.store(self.alarm_ratio);
+                tidb_vars::MemoryUsageAlarmKeepRecordNum.store(self.alarm_keep, Ordering::SeqCst);
+                *hook_state::ResizeSchemaVersionCache.write() = self.resize_hook.take();
+                *hook_state::SetStatsCacheCapacity.write() = self.stats_hook.take();
+            }
+        }
+        let _restore = Restore {
+            ver_limit: tidb_vars::SchemaVersionCacheLimit.load(Ordering::SeqCst),
+            stats_quota: tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst),
+            alarm_ratio: tidb_vars::MemoryUsageAlarmRatio.load(),
+            alarm_keep: tidb_vars::MemoryUsageAlarmKeepRecordNum.load(Ordering::SeqCst),
+            resize_hook: hook_state::ResizeSchemaVersionCache.read().clone(),
+            stats_hook: hook_state::SetStatsCacheCapacity.read().clone(),
+        };
+
+        // 1. Pre-Domain sync updates atomics without panicking when hooks are unregistered.
+        *hook_state::ResizeSchemaVersionCache.write() = None;
+        *hook_state::SetStatsCacheCapacity.write() = None;
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
+            "tidb_schema_version_cache_limit" => Some("24".to_owned()),
+            "tidb_stats_cache_mem_quota" => Some("67108864".to_owned()),
+            "tidb_memory_usage_alarm_ratio" => Some("0.75".to_owned()),
+            "tidb_memory_usage_alarm_keep_record_num" => Some("12".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            tidb_vars::SchemaVersionCacheLimit.load(Ordering::SeqCst),
+            24
+        );
+        assert_eq!(
+            tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst),
+            67_108_864
+        );
+        assert!((tidb_vars::MemoryUsageAlarmRatio.load() - 0.75).abs() < 1e-9);
+        assert_eq!(
+            tidb_vars::MemoryUsageAlarmKeepRecordNum.load(Ordering::SeqCst),
+            12
+        );
+
+        // 2. Domain creation reconciles InfoCache schema-version capacity and hooks runtime updates.
+        let dom = mock_test_domain();
+        assert_eq!(dom.info_cache().capacity(), 24);
+        // Unchanged capacity stays a no-op; shrinking trims capacity dynamically.
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
+            "tidb_schema_version_cache_limit" => Some("24".to_owned()),
+            _ => None,
+        });
+        assert_eq!(dom.info_cache().capacity(), 24);
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
+            "tidb_schema_version_cache_limit" => Some("8".to_owned()),
+            _ => None,
+        });
+        assert_eq!(dom.info_cache().capacity(), 8);
+
+        // 3. Stats cache capacity callback fires on runtime quota change and reconciles on attach.
+        let seen_quota = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(-1));
+        let seen_quota_cb = std::sync::Arc::clone(&seen_quota);
+        *hook_state::SetStatsCacheCapacity.write() = Some(std::sync::Arc::new(move |cap| {
+            seen_quota_cb.store(cap, Ordering::SeqCst);
+        }));
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
+            "tidb_stats_cache_mem_quota" => Some("134217728".to_owned()),
+            _ => None,
+        });
+        assert_eq!(seen_quota.load(Ordering::SeqCst), 134_217_728);
+        assert_eq!(
+            tidb_vars::StatsCacheMemQuota.load(Ordering::SeqCst),
+            134_217_728
+        );
     }
 
     #[tokio::test]

@@ -160,6 +160,12 @@ impl InfoCache {
         self.mu.read().cache.len()
     }
 
+    /// Returns the configured maximum number of schema versions retained in the cache.
+    // glue: read-only capacity inspection for runtime tidb_schema_version_cache_limit sync
+    pub fn capacity(&self) -> usize {
+        self.mu.read().capacity
+    }
+
     /// Reset resets the cache.
     // go: InfoCache.Reset L1
     pub fn reset(&self, capacity: usize) {

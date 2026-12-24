@@ -495,6 +495,7 @@ impl CompareExec {
     }
 }
 
+// glue: compares one column between two Row views for UnionScan merge-sort
 #[inline]
 fn compare_row_col(
     a: Row<'_>,
