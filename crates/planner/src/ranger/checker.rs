@@ -48,7 +48,7 @@ impl ConditionChecker<'_> {
                 return self.check_column(condition);
             }
             Expr::Constant(_) => return (true, false),
-            Expr::CorrelatedColumn(_) => {}
+            Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {}
         }
         (false, true)
     }
