@@ -78,15 +78,20 @@ impl RowTableSegment {
         }
     }
 
-    /// Approximate capacity-based byte footprint matching Go's `rowTableSegment.totalUsedBytes`.
-    // go: rowTableSegment.totalUsedBytes L1
+    /// Approximate capacity-based byte footprint of this segment.
+    ///
+    /// Unlike Go (which stores the `used` bit inside `rawData`'s `nullMap`), Rust stores `used`
+    /// in a separate per-segment `AllocVec<AtomicU64, TrackedAlloc>` (`<= 128` bytes per 1024-row
+    /// segment). Counting `used.capacity() * size_of::<AtomicU64>()` matches the actual
+    /// `TrackedAlloc` bytes reclaimed when S4 spills a partition via `clear_segments()`.
+    // go: rowTableSegment.totalUsedBytes L2 (includes independent per-segment AtomicU64 used bitmap capacity, matching actual TrackedAlloc bytes freed on spill)
     pub fn total_used_bytes(&self) -> i64 {
         let mut ret = self.raw_data.capacity() as i64;
         ret += (self.hash_values.capacity() * std::mem::size_of::<u64>()) as i64;
         ret += (self.row_start_offset.capacity() * std::mem::size_of::<u64>()) as i64;
         ret += (self.valid_join_key_pos.capacity() * std::mem::size_of::<usize>()) as i64;
         if let Some(ref used) = self.used {
-            ret += (used.len() * std::mem::size_of::<AtomicU64>()) as i64;
+            ret += (used.capacity() * std::mem::size_of::<AtomicU64>()) as i64;
         }
         ret
     }
