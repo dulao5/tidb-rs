@@ -1987,6 +1987,7 @@ pub struct TableName {
     pub index_hints: Vec<IndexHint>,
     pub as_of: Option<Box<AsOfClause>>,
     pub table_sample: Option<Box<TableSample>>,
+    pub is_alias: bool,
 }
 impl FromNode for TableName {
     fn from_node(_: Node) -> Self {
