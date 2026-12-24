@@ -298,6 +298,15 @@ pub trait PreparedStatement: Send {
     fn cache_stmt_id(&self) -> Option<u32> {
         Some(self.id())
     }
+
+    /// For a PoC-only fallback statement (`cache_stmt_id().is_none()`) not registered in
+    /// `SessionVars.state.prepared_stmts`, returns its prepare-time default database so
+    /// `TiDBContext::encode_session_states_for` can encode it in Go's `PreparedStmtInfo` format
+    /// instead of failing session migration with `prepared statement <id> not found`.
+    // glue: prepare-time default DB for PoC-only fallback statements during SessionStates encoding
+    fn fallback_stmt_db(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Per-connection execution context used by [`crate::conn::ClientConn`].

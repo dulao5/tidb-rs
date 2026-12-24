@@ -1321,10 +1321,24 @@ impl TiDBContext {
         stmt_entries.sort_unstable_by_key(|(id, _)| *id);
         for (id, stmt) in stmt_entries {
             // Only binary protocol statements have paramTypes.
-            let Some(prepared_stmt_info) = prepared_stmts.get_mut(&id) else {
-                return Err(tidb_base::errors::new(format!(
-                    "prepared statement {id} not found"
-                )));
+            let prepared_stmt_info = match prepared_stmts.get_mut(&id) {
+                Some(info) => info,
+                None => {
+                    if let Some(stmt_db) = stmt.fallback_stmt_db() {
+                        prepared_stmts
+                            .entry(id)
+                            .or_insert_with(|| PreparedStmtInfo {
+                                name: String::new(),
+                                stmt_text: stmt.sql().to_owned(),
+                                stmt_db: stmt_db.to_owned(),
+                                param_types: Vec::new(),
+                            })
+                    } else {
+                        return Err(tidb_base::errors::new(format!(
+                            "prepared statement {id} not found"
+                        )));
+                    }
+                }
             };
             // Bound params are sent by COM_STMT_SEND_LONG_DATA, the proxy can wait for COM_STMT_EXECUTE.
             if stmt.bound_params().iter().any(|p| p.is_some()) {

@@ -1181,13 +1181,15 @@ pub(crate) fn datums_to_params(datums: &[Datum]) -> Result<Vec<Param>, SqlError>
 /// state to [`PreparedStmtCore`] and executing through the single underlying [`Session`].
 struct PocPreparedStatement {
     core: PreparedStmtCore,
+    stmt_db: String,
     new_id: Option<u32>,
 }
 
 impl PocPreparedStatement {
-    fn new(id: u32, num_params: usize, sql: String, new_id: Option<u32>) -> Self {
+    fn new(id: u32, num_params: usize, sql: String, stmt_db: String, new_id: Option<u32>) -> Self {
         Self {
             core: PreparedStmtCore::new(id, num_params, sql),
+            stmt_db,
             new_id,
         }
     }
@@ -1311,6 +1313,10 @@ impl PreparedStatement for PocPreparedStatement {
 
     fn cache_stmt_id(&self) -> Option<u32> {
         self.new_id
+    }
+
+    fn fallback_stmt_db(&self) -> Option<&str> {
+        self.new_id.is_none().then_some(self.stmt_db.as_str())
     }
 }
 
@@ -1513,6 +1519,7 @@ impl PocSessionCtx {
                 id: u32,
                 num_params: usize,
                 sql: String,
+                stmt_db: String,
                 param_types: Vec<u8>,
                 tombstone_err: Option<Error>,
             }
@@ -1521,10 +1528,17 @@ impl PocSessionCtx {
                 .into_iter()
                 .filter_map(|id| {
                     let s = tidb_ctx.get_statement(id)?;
+                    let stmt_db = states
+                        .prepared_stmts
+                        .as_ref()
+                        .and_then(|m| m.get(&id))
+                        .map(|info| info.stmt_db.clone())
+                        .unwrap_or_default();
                     Some(RestoredStmt {
                         id,
                         num_params: s.num_params(),
                         sql: s.sql().to_owned(),
+                        stmt_db,
                         param_types: s.get_params_type().to_vec(),
                         tombstone_err: tidb_ctx.tombstone_error(id),
                     })
@@ -1551,8 +1565,13 @@ impl PocSessionCtx {
                     );
                 } else {
                     router.register_restored_new_stmt(rs.id);
-                    let mut ps =
-                        PocPreparedStatement::new(rs.id, rs.num_params, rs.sql, Some(rs.id));
+                    let mut ps = PocPreparedStatement::new(
+                        rs.id,
+                        rs.num_params,
+                        rs.sql,
+                        rs.stmt_db,
+                        Some(rs.id),
+                    );
                     ps.set_params_type(rs.param_types);
                     self.stmts.insert(rs.id, Box::new(ps));
                 }
@@ -2561,12 +2580,17 @@ impl QueryCtx for PocSessionCtx {
             })
             .collect();
         let decoded_sql = tidb_parser::go_utf8_replace_per_byte(sql);
+        let stmt_db = self
+            .as_tidb_session()
+            .map(|se| se.vars().current_db.clone())
+            .unwrap_or_else(|| self.session.state.current_db.clone().unwrap_or_default());
         self.stmts.insert(
             stmt_id,
             Box::new(PocPreparedStatement::new(
                 stmt_id,
                 param_count,
                 decoded_sql,
+                stmt_db,
                 new_id,
             )),
         );
@@ -4321,7 +4345,8 @@ mod tests {
         session.load_common_global_variables_if_needed().unwrap();
         session.vars_mut().max_allowed_packet = 1024;
         let mut tidb_ctx = TiDBContext::from_session(session);
-        let mut poc_stmt = PocPreparedStatement::new(1, 1, "SELECT ?".to_owned(), Some(1));
+        let mut poc_stmt =
+            PocPreparedStatement::new(1, 1, "SELECT ?".to_owned(), String::new(), Some(1));
 
         assert!(!poc_stmt.core.needs_reset());
         poc_stmt.append_param(&tidb_ctx, 0, &[b'x'; 1200]).unwrap();
@@ -5650,6 +5675,7 @@ mod tests {
 
     struct ParityPreparedStmt {
         core: PreparedStmtCore,
+        stmt_db: String,
         new_id: Option<u32>,
     }
 
@@ -5736,6 +5762,9 @@ mod tests {
         }
         fn cache_stmt_id(&self) -> Option<u32> {
             self.new_id
+        }
+        fn fallback_stmt_db(&self) -> Option<&str> {
+            self.new_id.is_none().then_some(self.stmt_db.as_str())
         }
     }
 
@@ -5876,6 +5905,59 @@ mod tests {
             stmt: QueryStmt,
             source_bytes: Option<&[u8]>,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            if let tidb_parser::ast::Stmt::SetSessionStates(set_states) = &*stmt.node
+                && let Some(router) = self.router.as_mut()
+            {
+                let raw_json = set_states.session_states.clone();
+                let Some(tidb_ctx) = router.tidb_ctx_mut_refreshed() else {
+                    return Err(tidb_base::errors::new("missing tidb_ctx"));
+                };
+                tidb_ctx.execute_stmt(stmt).await?;
+                let mut states = tidb_sessionctx::sessionstates::SessionStates::default();
+                states.unmarshal_json(raw_json.as_bytes())?;
+                let restored_next_id = tidb_ctx
+                    .session()
+                    .vars()
+                    .prepared_stmt_id
+                    .saturating_add(1)
+                    .max(1);
+                let restored_stmts: Vec<(u32, usize, String, String, Vec<u8>)> = tidb_ctx
+                    .prepared_stmt_ids()
+                    .into_iter()
+                    .filter_map(|id| {
+                        let s = tidb_ctx.get_statement(id)?;
+                        let stmt_db = states
+                            .prepared_stmts
+                            .as_ref()
+                            .and_then(|m| m.get(&id))
+                            .map(|info| info.stmt_db.clone())
+                            .unwrap_or_default();
+                        Some((
+                            id,
+                            s.num_params(),
+                            s.sql().to_owned(),
+                            stmt_db,
+                            s.get_params_type().to_vec(),
+                        ))
+                    })
+                    .collect();
+                router.reset_after_set_session_states(&mut self.poc);
+                self.stmts.clear();
+                self.next_stmt_id = restored_next_id;
+                for (id, num_params, sql, stmt_db, param_types) in restored_stmts {
+                    router.register_restored_new_stmt(id);
+                    let mut ps = ParityPreparedStmt {
+                        core: PreparedStmtCore::new(id, num_params, sql),
+                        stmt_db,
+                        new_id: Some(id),
+                    };
+                    ps.set_params_type(param_types);
+                    self.stmts.insert(id, Box::new(ps));
+                }
+                self.last_was_new_stack = true;
+                self.last_ok = OkInfo::default();
+                return Ok(None);
+            }
             let owned_span = if source_bytes.is_none() {
                 self.last_parsed_sql_bytes.as_ref().map(Arc::clone)
             } else {
@@ -6218,6 +6300,10 @@ mod tests {
                     ..Info::default()
                 })
                 .collect();
+            let stmt_db = self
+                .as_tidb_session()
+                .map(|se| se.vars().current_db.clone())
+                .unwrap_or_else(|| self.poc.values.current_db.clone().unwrap_or_default());
             self.stmts.insert(
                 stmt_id,
                 Box::new(ParityPreparedStmt {
@@ -6226,6 +6312,7 @@ mod tests {
                         param_count,
                         String::from_utf8_lossy(sql).into_owned(),
                     ),
+                    stmt_db,
                     new_id,
                 }),
             );
@@ -8120,6 +8207,227 @@ mod tests {
                 .unwrap();
             assert_eq!(rows_after.len(), 1);
         }
+
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+    }
+
+    /// Regression test for Lydia's second review finding on #1573: in `--new-stack=fallback` mode,
+    /// binary prepared statements prepared only by the prototype engine (`Owner::Poc`, such as
+    /// `SHOW WARNINGS` and `SHOW VARIABLES LIKE ?`) allocate their ID from `SessionVars` but are
+    /// not registered in `SessionVars.state.prepared_stmts`. `SHOW SESSION_STATES` must encode
+    /// them with their SQL text, prepare-time `db`, and recorded `param_types` alongside new-stack
+    /// prepared statements (while still enforcing 8146 bound-params checks) instead of failing
+    /// with `1105 prepared statement <id> not found`, and migrating the snapshot onto a fresh
+    /// connection must allow executing every restored statement under its original ID.
+    #[tokio::test]
+    async fn fallback_poc_only_prepared_stmts_encode_and_migrate_with_new_stack_stmts() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["poc-fallback-ss".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let cert_path = dir.join(format!("tidb-rs-poc-fb-ss-{pid}.crt"));
+        let key_path = dir.join(format!("tidb-rs-poc-fb-ss-{pid}.key"));
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, kp.serialize_pem()).unwrap();
+        tidb_privilege::session_token::GLOBAL_SESSION_TOKEN_CERT
+            .configure_paths(cert_path.to_str().unwrap(), key_path.to_str().unwrap());
+        tidb_privilege::session_token::GLOBAL_SESSION_TOKEN_CERT
+            .reload_from_disk()
+            .unwrap();
+
+        let (mut cc, mut client) = new_parity_conn(NewStackMode::Fallback).await;
+        parity_query(&mut cc, &mut client, "USE test")
+            .await
+            .unwrap();
+
+        // 1. PoC-only binary prepare ("SHOW WARNINGS") -> Owner::Poc, ID 1.
+        let id1 = parity_prepare(&mut cc, &mut client, b"SHOW WARNINGS")
+            .await
+            .unwrap();
+        assert_eq!(id1, 1);
+
+        // 2. New-stack binary prepare ("SELECT ? + 100") -> Owner::Both, ID 2.
+        let id2 = parity_prepare(&mut cc, &mut client, b"SELECT ? + 100")
+            .await
+            .unwrap();
+        assert_eq!(id2, 2);
+
+        // 3. PoC-only binary prepare with parameter ("SHOW VARIABLES LIKE ?") -> Owner::Poc, ID 3.
+        let id3 = parity_prepare(&mut cc, &mut client, b"SHOW VARIABLES LIKE ?")
+            .await
+            .unwrap();
+        assert_eq!(id3, 3);
+
+        // 4. Execute ID 2 (BIGINT 42 => 142) and ID 3 (VAR_STRING "autocommit") to record param_types.
+        let mut exec2 = vec![mysql::ComStmtExecute];
+        exec2.extend_from_slice(&id2.to_le_bytes());
+        exec2.push(0x00);
+        exec2.extend_from_slice(&1u32.to_le_bytes());
+        exec2.push(0x00); // null_bitmap
+        exec2.push(0x01); // new_params_bound_flag = 1
+        exec2.extend_from_slice(&[mysql::TypeLonglong, 0x00]);
+        exec2.extend_from_slice(&42i64.to_le_bytes());
+        parity_dispatch(&mut cc, &exec2).await;
+        let (_, cnt2) = read_packet(&mut client).await;
+        assert_eq!(cnt2, vec![1]);
+        let _ = read_packet(&mut client).await;
+        let (_, row2) = read_packet(&mut client).await;
+        assert_eq!(i64::from_le_bytes(row2[2..10].try_into().unwrap()), 142);
+        assert_eq!(read_packet(&mut client).await.1[0], mysql::EOFHeader);
+
+        let mut exec3 = vec![mysql::ComStmtExecute];
+        exec3.extend_from_slice(&id3.to_le_bytes());
+        exec3.push(0x00);
+        exec3.extend_from_slice(&1u32.to_le_bytes());
+        exec3.push(0x00); // null_bitmap
+        exec3.push(0x01); // new_params_bound_flag = 1
+        exec3.extend_from_slice(&[mysql::TypeVarString, 0x00]);
+        exec3.push(10); // lenenc "autocommit"
+        exec3.extend_from_slice(b"autocommit");
+        parity_dispatch(&mut cc, &exec3).await;
+        let (_, first3) = read_packet(&mut client).await;
+        assert_ne!(
+            first3[0],
+            mysql::ErrHeader,
+            "exec SHOW VARIABLES LIKE ? failed: {first3:?}"
+        );
+        if first3[0] != mysql::OKHeader {
+            let (cols3, _, _) = tidb_server::util::parse_length_encoded_int(&first3);
+            for _ in 0..cols3 {
+                let _ = read_packet(&mut client).await;
+            }
+            loop {
+                let (_, pkt) = read_packet(&mut client).await;
+                if pkt[0] == mysql::EOFHeader && pkt.len() < 9 {
+                    break;
+                }
+            }
+        }
+
+        // 5. SHOW SESSION_STATES must encode all 3 statements (1 & 3 from PoC fallback, 2 from new stack).
+        let rows = parity_query(&mut cc, &mut client, "SHOW SESSION_STATES")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let exported_json = rows[0][0].as_deref().unwrap().to_owned();
+        let mut decoded = tidb_sessionctx::sessionstates::SessionStates::default();
+        decoded
+            .unmarshal_json(exported_json.as_bytes())
+            .expect("SHOW SESSION_STATES JSON must unmarshal");
+        assert_eq!(decoded.prepared_stmt_id, 3);
+        let pstmts = decoded
+            .prepared_stmts
+            .as_ref()
+            .expect("prepared-stmts must be present");
+        let mut keys: Vec<u32> = pstmts.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![1, 2, 3], "exported keys mismatch: {pstmts:?}");
+        assert_eq!(pstmts[&1].stmt_text, "SHOW WARNINGS");
+        assert_eq!(pstmts[&1].stmt_db, "test");
+        assert!(pstmts[&1].param_types.is_empty());
+        assert_eq!(pstmts[&2].stmt_text, "SELECT ? + 100");
+        assert_eq!(pstmts[&2].stmt_db, "test");
+        assert_eq!(pstmts[&2].param_types, vec![mysql::TypeLonglong, 0x00]);
+        assert_eq!(pstmts[&3].stmt_text, "SHOW VARIABLES LIKE ?");
+        assert_eq!(pstmts[&3].stmt_db, "test");
+        assert_eq!(pstmts[&3].param_types, vec![mysql::TypeVarString, 0x00]);
+
+        // 6. Bound long data on PoC-only ID 3 must still reject SHOW SESSION_STATES with 8146.
+        let mut long_pkt = vec![mysql::ComStmtSendLongData];
+        long_pkt.extend_from_slice(&id3.to_le_bytes());
+        long_pkt.extend_from_slice(&0u16.to_le_bytes());
+        long_pkt.extend_from_slice(b"auto");
+        cc.dispatch(&long_pkt).await.unwrap();
+        let err = parity_query(&mut cc, &mut client, "SHOW SESSION_STATES")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, tidb_base::errno::ErrCannotMigrateSession);
+        assert!(err.2.contains("prepared statements have bound params"));
+
+        // 7. Migrate onto a fresh connection and execute all 3 restored statements with their IDs
+        //    (using new_params_bound_flag=0 for parameterized statements 2 and 3).
+        let (mut cc2, mut client2) = new_parity_conn(NewStackMode::Fallback).await;
+        let escaped = exported_json.replace('\\', "\\\\").replace('\'', "\\'");
+        parity_query(
+            &mut cc2,
+            &mut client2,
+            &format!("SET SESSION_STATES '{escaped}'"),
+        )
+        .await
+        .unwrap();
+
+        // Execute migrated ID 1 ("SHOW WARNINGS")
+        let mut m_exec1 = vec![mysql::ComStmtExecute];
+        m_exec1.extend_from_slice(&1u32.to_le_bytes());
+        m_exec1.push(0x00);
+        m_exec1.extend_from_slice(&1u32.to_le_bytes());
+        parity_dispatch(&mut cc2, &m_exec1).await;
+        let (_, m_first1) = read_packet(&mut client2).await;
+        assert_ne!(
+            m_first1[0],
+            mysql::ErrHeader,
+            "migrated SHOW WARNINGS failed: {m_first1:?}"
+        );
+        let (m_cols1, _, _) = tidb_server::util::parse_length_encoded_int(&m_first1);
+        for _ in 0..m_cols1 {
+            let _ = read_packet(&mut client2).await;
+        }
+        loop {
+            let (_, pkt) = read_packet(&mut client2).await;
+            if pkt[0] == mysql::EOFHeader && pkt.len() < 9 {
+                break;
+            }
+        }
+
+        // Execute migrated ID 2 ("SELECT ? + 100", new_params_bound_flag=0, arg=23 => 123)
+        let mut m_exec2 = vec![mysql::ComStmtExecute];
+        m_exec2.extend_from_slice(&2u32.to_le_bytes());
+        m_exec2.push(0x00);
+        m_exec2.extend_from_slice(&1u32.to_le_bytes());
+        m_exec2.push(0x00); // null_bitmap
+        m_exec2.push(0x00); // new_params_bound_flag = 0
+        m_exec2.extend_from_slice(&23i64.to_le_bytes());
+        parity_dispatch(&mut cc2, &m_exec2).await;
+        let (_, m_cnt2) = read_packet(&mut client2).await;
+        assert_eq!(m_cnt2, vec![1]);
+        let _ = read_packet(&mut client2).await;
+        let (_, m_row2) = read_packet(&mut client2).await;
+        assert_eq!(i64::from_le_bytes(m_row2[2..10].try_into().unwrap()), 123);
+        assert_eq!(read_packet(&mut client2).await.1[0], mysql::EOFHeader);
+
+        // Execute migrated ID 3 ("SHOW VARIABLES LIKE ?", new_params_bound_flag=0, arg="autocommit")
+        let mut m_exec3 = vec![mysql::ComStmtExecute];
+        m_exec3.extend_from_slice(&3u32.to_le_bytes());
+        m_exec3.push(0x00);
+        m_exec3.extend_from_slice(&1u32.to_le_bytes());
+        m_exec3.push(0x00); // null_bitmap
+        m_exec3.push(0x00); // new_params_bound_flag = 0
+        m_exec3.push(10);
+        m_exec3.extend_from_slice(b"autocommit");
+        parity_dispatch(&mut cc2, &m_exec3).await;
+        let (_, m_first3) = read_packet(&mut client2).await;
+        assert_ne!(
+            m_first3[0],
+            mysql::ErrHeader,
+            "migrated SHOW VARIABLES LIKE ? failed: {m_first3:?}"
+        );
+        let (m_cols3, _, _) = tidb_server::util::parse_length_encoded_int(&m_first3);
+        for _ in 0..m_cols3 {
+            let _ = read_packet(&mut client2).await;
+        }
+        let mut m_rows3 = 0usize;
+        loop {
+            let (_, pkt) = read_packet(&mut client2).await;
+            if pkt[0] == mysql::EOFHeader && pkt.len() < 9 {
+                break;
+            }
+            m_rows3 += 1;
+        }
+        assert_eq!(m_rows3, 1, "expected 1 autocommit row after migration");
 
         let _ = std::fs::remove_file(&cert_path);
         let _ = std::fs::remove_file(&key_path);
