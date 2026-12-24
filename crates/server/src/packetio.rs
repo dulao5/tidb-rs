@@ -642,6 +642,61 @@ impl PacketIO {
         Ok(())
     }
 
+    /// Writes `packet_count` pre-framed MySQL packets concatenated in `raw_frames` in a single
+    /// buffered write, updating `tidb_metrics::packet_out` and `self.sequence` identically to
+    /// calling [`Self::write_packet`] `packet_count` times (`rs-native-opt`, #658).
+    ///
+    /// Callers must guarantee every packet in `raw_frames` has a valid 4-byte MySQL header with
+    /// payload length `< MaxPayloadLen` and contiguous sequence numbers starting at
+    /// `self.sequence()`.
+    // glue: batched raw write for pre-framed ColumnDefinition41 packets (#658)
+    pub async fn write_raw_packets(
+        &mut self,
+        raw_frames: &[u8],
+        packet_count: usize,
+    ) -> Result<(), Error> {
+        tidb_metrics::packet_out(raw_frames.len());
+
+        let compressed = self.compression_algorithm != mysql::CompressionNone;
+        let shutdown = self.conn_shutdown.as_ref();
+        let seq_delta = (packet_count & 0xff) as u8;
+
+        if compressed {
+            let Some(cw) = self.compressed_writer.as_mut() else {
+                return Err(mysql::ErrBadConn.clone());
+            };
+            match cw.write(raw_frames, shutdown).await {
+                Ok(n) if n == raw_frames.len() => {}
+                Ok(_) => return Err(mysql::ErrBadConn.clone()),
+                Err(err) => {
+                    terror::log(Some(&err));
+                    return Err(mysql::ErrBadConn.clone());
+                }
+            }
+            self.sequence.fetch_add(seq_delta, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        if shutdown.is_some_and(ChildToken::is_cancelled) {
+            return Err(mysql::ErrBadConn.clone());
+        }
+        let Some(writer) = self.buf_writer.as_mut() else {
+            return Err(mysql::ErrBadConn.clone());
+        };
+        let write_res = if writer.buffer().len() + raw_frames.len() < self.buf_writer_cap {
+            writer.write_all(raw_frames).await
+        } else {
+            io_with_shutdown(shutdown, writer.write_all(raw_frames)).await
+        };
+        if let Err(io_err) = write_res {
+            let err = io_err_to_tidb(io_err);
+            terror::log(Some(&err));
+            return Err(mysql::ErrBadConn.clone());
+        }
+        self.sequence.fetch_add(seq_delta, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Flushes buffered outgoing packets to the underlying network transport.
     ///
     /// When compression is active, synchronizes `sequence = compressed_sequence` after a
