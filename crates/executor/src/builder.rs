@@ -5970,7 +5970,7 @@ impl ExecutorBuilder {
                 .load(std::sync::atomic::Ordering::SeqCst);
             // glue: blocked-by:D12.6 (temporary S3/S4 spill gate per v2-spec §9.1: route to v2 only when Go v2 cannot spill, i.e. !EnableTmpStorageOnOOM || partition_number <= 1; removed in S5)
             if !spill_enabled || part_num <= 1 {
-                return Box::pin(self.build_hash_join_v2(sctx, v)).await;
+                return Box::pin(self.build_hash_join_v2(sctx, v, spill_enabled)).await;
             }
         }
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
@@ -6881,6 +6881,7 @@ impl ExecutorBuilder {
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &PhysicalHashJoin,
+        enable_tmp_storage_on_oom: bool,
     ) -> Option<Box<dyn Executor>> {
         use tidb_planner::PhysicalPlan as _;
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
@@ -6893,8 +6894,14 @@ impl ExecutorBuilder {
             return None;
         }
         let right_exec = right_exec?;
-        self.build_hash_join_v2_from_child_execs(sctx, v, left_exec, right_exec)
-            .map(|e| Box::new(e) as Box<dyn Executor>)
+        self.build_hash_join_v2_from_child_execs(
+            sctx,
+            v,
+            left_exec,
+            right_exec,
+            enable_tmp_storage_on_oom,
+        )
+        .map(|e| Box::new(e) as Box<dyn Executor>)
     }
 
     /// The part of `buildHashJoinV2` after children are built (callable directly in unit tests).
@@ -6905,6 +6912,7 @@ impl ExecutorBuilder {
         v: &PhysicalHashJoin,
         left_exec: Box<dyn Executor>,
         right_exec: Box<dyn Executor>,
+        enable_tmp_storage_on_oom: bool,
     ) -> Option<crate::join::hash_join_v2::HashJoinV2Exec> {
         use tidb_planner::PhysicalPlan as _;
         let right_as_build_side = !((v.inner_child_idx == 1 && v.use_outer_to_build)
@@ -7051,6 +7059,7 @@ impl ExecutorBuilder {
         let cfg = crate::join::hash_join_v2::HashJoinV2Config {
             eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
             enable_vectorized_expression: vars.enable_vectorized_expression,
+            enable_tmp_storage_on_oom,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
             join_type: v.join_type,

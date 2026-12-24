@@ -300,7 +300,13 @@ impl RowTableBuilder {
         need_used_flag: bool,
     ) -> Result<(), Error> {
         for part_id in 0..worker_tables.len() {
-            if self.row_number_in_current_row_table_seg[part_id] > 0 {
+            let has_open_seg = worker_tables[part_id]
+                .as_ref()
+                .and_then(|rt| rt.segments.last())
+                .is_some_and(|seg| !seg.finalized);
+            if !has_open_seg {
+                self.row_number_in_current_row_table_seg[part_id] = 0;
+            } else if self.row_number_in_current_row_table_seg[part_id] > 0 {
                 finalize_current_seg_in(worker_tables, part_id, self, need_used_flag)?;
             }
         }
@@ -394,6 +400,13 @@ impl RowTableBuilder {
             let row = chk.get_row(logical_row_index);
             let part_idx = self.part_idx_vector[logical_row_index];
             let first_hint = self.first_seg_row_size_hint;
+            if worker_tables[part_idx]
+                .as_ref()
+                .and_then(|rt| rt.segments.last())
+                .is_none_or(|seg| seg.finalized)
+            {
+                self.row_number_in_current_row_table_seg[part_idx] = 0;
+            }
 
             let need_seal = {
                 let seg = get_current_row_segment_in(
