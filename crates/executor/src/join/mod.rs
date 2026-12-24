@@ -6,7 +6,7 @@
 //! Hash join v2 (spec `specs/D12.6-hash-join/v2-spec.md`) is ported in slices: S1 provides
 //! `tagged_ptr`, `join_table_meta`, `join_row_table`, `row_table_builder`, `hash_table_v2`,
 //! and `hash_join_v2_core`; S2 adds `base_join_probe`, `inner_join_probe`, and
-//! `outer_join_probe`.
+//! `outer_join_probe`; S3 adds `hash_join_v2`.
 
 pub mod apply_join;
 pub mod apply_join_core;
@@ -15,6 +15,7 @@ pub mod concurrent_map;
 pub mod hash_join_base;
 pub mod hash_join_v1;
 pub mod hash_join_v1_core;
+pub mod hash_join_v2;
 pub mod hash_join_v2_core;
 pub mod hash_table_v1;
 pub mod hash_table_v2;
@@ -40,6 +41,8 @@ mod apply_join_tests;
 mod hash_join_v2_s1_tests;
 #[cfg(test)]
 mod hash_join_v2_s2_tests;
+#[cfg(test)]
+mod hash_join_v2_s3_tests;
 #[cfg(test)]
 mod index_join_tests;
 #[cfg(test)]

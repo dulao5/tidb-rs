@@ -2328,11 +2328,18 @@ fn optimized_hash_join_version_runs_go_v1_joins_on_v1() {
         let hinted = optimized(sql);
         assert_eq!(&run_sorted(&mut s, &hinted), want, "{hinted}");
     }
-    for sql in v2 {
+    for (sql, want) in v2.iter().zip(&v2_legacy) {
         let hinted = optimized(sql);
-        let e = run_text(&mut s, &hinted).unwrap_err();
-        assert_eq!(blocked(&e), Some("D12.6"), "{hinted}: {e:?}");
+        assert_eq!(&run_sorted(&mut s, &hinted), want, "{hinted}");
         assert!(s.is_idle(), "{hinted}");
+        // Concurrency=1 bypasses the S3/S4 spill gate and runs directly on HashJoinV2Exec.
+        let hinted_c1 = sql.replacen(
+            "SELECT ",
+            "SELECT /*+ SET_VAR(tidb_hash_join_version=optimized) SET_VAR(tidb_executor_concurrency=1) */ ",
+            1,
+        );
+        assert_eq!(&run_sorted(&mut s, &hinted_c1), want, "{hinted_c1}");
+        assert!(s.is_idle(), "{hinted_c1}");
     }
     // The hint lasts one statement: the same joins run on v1 again.
     for (sql, want) in v2.iter().zip(&v2_legacy) {
