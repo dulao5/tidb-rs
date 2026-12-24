@@ -1042,11 +1042,13 @@ impl SessionVars {
 /// `tidb_top_sql_sample_rate`), `tidb_simplified_metrics` (whose hook toggles the ported
 /// `unusedMetricsByGrafana` collectors in the default Prometheus registry), and
 /// `tidb_schema_cache_size` (whose hook updates `SchemaCacheSize`, `SchemaCacheSizeOriginText`,
-/// and the local read-only `InfoCache` SIEVE capacity without writing TiKV meta).
+/// and the local read-only `InfoCache` SIEVE capacity without writing TiKV meta), and
+/// `tidb_store_limit` (whose hook updates `hook_state::StoreLimit` and fans out via
+/// `hook_state::SetStoreLimit` to every live `client-rust` `TransactionClient`).
 /// `tidb_enable_top_sql` is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal`
 /// hook for it: `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer`
 /// (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 39] = [
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 40] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1092,6 +1094,8 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 39] = [
     "tidb_simplified_metrics",
     // InfoSchema v2 SIEVE table cache capacity (local InfoCache only; never writes TiKV meta).
     super::names::TiDBSchemaCacheSize,
+    // Per-store in-flight request limit (local client-rust StoreLimiter fan-out, #1602).
+    "tidb_store_limit",
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1721,5 +1725,62 @@ pub(super) mod readonly_global_sync_tests {
                 "invalid value {bad:?} must not invoke ChangeSchemaCacheSize"
             );
         }
+    }
+
+    #[test]
+    fn sync_readonly_memory_globals_syncs_tidb_store_limit() {
+        use crate::variable::hook_state;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+        struct Restore {
+            prev_val: i64,
+            prev_hook: Option<Arc<dyn Fn(i64) + Send + Sync>>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                hook_state::StoreLimit.store(self.prev_val, Ordering::SeqCst);
+                *hook_state::SetStoreLimit.write() = self.prev_hook.take();
+            }
+        }
+        let _restore = Restore {
+            prev_val: hook_state::StoreLimit.load(Ordering::SeqCst),
+            prev_hook: hook_state::SetStoreLimit.read().clone(),
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_arg = Arc::new(AtomicI64::new(-1));
+        {
+            let calls = Arc::clone(&calls);
+            let last_arg = Arc::clone(&last_arg);
+            *hook_state::SetStoreLimit.write() = Some(Arc::new(move |limit: i64| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                last_arg.store(limit, Ordering::SeqCst);
+            }));
+        }
+
+        // 0 -> N
+        sync_readonly_memory_globals(|name| (name == "tidb_store_limit").then(|| "16".to_owned()));
+        assert_eq!(hook_state::StoreLimit.load(Ordering::SeqCst), 16);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 16);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // N -> M
+        sync_readonly_memory_globals(|name| (name == "tidb_store_limit").then(|| "4".to_owned()));
+        assert_eq!(hook_state::StoreLimit.load(Ordering::SeqCst), 4);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 4);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // M -> 0 (unlimited)
+        sync_readonly_memory_globals(|name| (name == "tidb_store_limit").then(|| "0".to_owned()));
+        assert_eq!(hook_state::StoreLimit.load(Ordering::SeqCst), 0);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Negative values clamp to 0 under relaxed validation.
+        sync_readonly_memory_globals(|name| (name == "tidb_store_limit").then(|| "-5".to_owned()));
+        assert_eq!(hook_state::StoreLimit.load(Ordering::SeqCst), 0);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 }

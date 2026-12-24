@@ -11,8 +11,11 @@ pub mod error;
 pub mod helper;
 pub mod options;
 pub mod safepoint;
+pub mod store_limit;
 pub mod tikv;
 pub mod txn;
+
+pub use store_limit::{install_store_limit_hook, register_store_limit_client};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -295,6 +298,7 @@ impl TiKVDriver {
         });
         let (keepalive_time, keepalive_timeout) = resolve_grpc_keepalive(&self.tikv_config);
         cfg = cfg.with_grpc_keepalive(keepalive_time, keepalive_timeout);
+        cfg = cfg.with_store_limit(self.tikv_config.store_limit.max(0));
 
         let ca_empty = self.security.cluster_ssl_ca.is_empty();
         let cert_empty = self.security.cluster_ssl_cert.is_empty();
@@ -362,8 +366,10 @@ impl TiKVDriver {
         let safe_point = d
             .shared_safe_point
             .unwrap_or_else(|| Arc::new(SafePointCache::new()));
+        let client = Arc::new(client);
+        register_store_limit_client(&client);
         let store = Arc::new(TikvStore::build_internal(
-            Arc::new(client),
+            client,
             d.exec_pool,
             safe_point,
             Some(etcd_addrs),
@@ -644,6 +650,7 @@ impl TikvStore {
         tls_config: Option<TlsConfig>,
         enable_gc: bool,
     ) -> Result<TikvStore, Error> {
+        register_store_limit_client(&client);
         let copr = ClientRustStore::with_safe_point(client.clone(), safe_point.clone())?;
         // Go `copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)`: the
         // process-wide cache, whose config error fails the open as in Go.

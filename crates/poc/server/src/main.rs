@@ -2035,8 +2035,16 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
         tidb_sessionctx::variable::tidb_vars::ExpensiveTxnTimeThreshold
             .store(cfg.instance.expensive_txn_time_threshold, SeqCst);
     }
-    // Initialize the whitelisted global atomics (memory/OOM/log, binary plan) from defaults (and config
-    // query_log_max_len if set) so ServerMemoryLimit is active even when `--schema-sync=false`.
+    // Install `tidb_store_limit` fan-out hook before `sync_readonly_memory_globals` so startup
+    // config `[tikv-client] store-limit` and subsequent `SysVarSync` updates reach every live
+    // `TransactionClient` (both data-plane and control-plane, #1602).
+    tidb_store::driver::install_store_limit_hook();
+    if cfg.tikv_client.store_limit > 0 {
+        set_sys_var("tidb_store_limit", &cfg.tikv_client.store_limit.to_string());
+    }
+    // Initialize the whitelisted global atomics (memory/OOM/log, binary plan, store limit) from
+    // defaults (and config overrides if set) so ServerMemoryLimit and StoreLimit are active even
+    // when `--schema-sync=false`.
     let cfg_query_log_max_len =
         (cfg.log.query_log_max_len > 0).then(|| cfg.log.query_log_max_len.to_string());
     tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
