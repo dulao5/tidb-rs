@@ -23,8 +23,8 @@
 //! - Go's candidates share the logical operator's expression slices and schema object
 //!   (`Exprs: p.Exprs`, `proj.SetSchema(p.Schema())`); here the expression `Arc`s are
 //!   shared and the schema is copied (spec §5, schema sharing).
-//! - The push-down checks read the push-down context, which is a boundary until the
-//!   planning context has a store client (D09.13): an `Err` is that boundary stub.
+//! - The push-down checks read the push-down context, which returns `blocked-by:X` when a
+//!   test planning context has no store client wired.
 //! - `Offset + Count` wraps like Go's `uint64` addition.
 
 use std::collections::{HashMap, HashSet};
