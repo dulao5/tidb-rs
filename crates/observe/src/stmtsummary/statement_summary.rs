@@ -990,7 +990,9 @@ impl StmtSummaryByDigestElement {
         e.plan_in_binding = sei.plan_in_binding;
 
         // other
-        e.sum_affected_rows += sei.stmt_ctx.affected_rows();
+        e.sum_affected_rows = e
+            .sum_affected_rows
+            .wrapping_add(sei.stmt_ctx.affected_rows());
         e.sum_mem += sei.mem_max;
         if sei.mem_max > e.max_mem {
             e.max_mem = sei.mem_max;
