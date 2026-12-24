@@ -1525,13 +1525,42 @@ async fn sort_inline_fast_path_boundaries_1_chunk_cross_chunk_and_spill() {
         assert_eq!(stmt_disk.bytes_consumed(), 0);
     }
 
-    // 3. Crossing chunk boundary (1 chunk of 32 rows + 1-row 2nd chunk, and 3 full chunks)
-    //    -> promotes to parallel sort with prefetched chunks intact, zero lost/duplicated rows.
-    for (num_chunks, trim_last) in [(2usize, true), (3usize, false)] {
-        let (mut chunks, mut expected) = gen_chunks_and_expected(&fts, num_chunks, 32, 64);
+    // 2b. Multi-chunk input totaling <= max_chunk_size (64): e.g. 5 chunks x 12 rows = 60 rows
+    //     and 2 chunks x 32 rows = 64 rows (mirrors partitioned HashAgg -> Sort on <= 1024 rows)
+    //     must stay on the inline fast path with exact sorted output.
+    for (num_chunks, rows_per_chunk) in [(5usize, 12usize), (2usize, 32usize)] {
+        let (chunks, expected) = gen_chunks_and_expected(&fts, num_chunks, rows_per_chunk, 64);
+        assert_eq!(chunks.len(), num_chunks);
+        assert!(expected.len() <= 64);
+        let (mut exe, ctx, sess_root, stmt_mem, stmt_disk, _spill) =
+            build_sort_with_quota(chunks, &schema, 4, 1 << 30, false, None).await;
+        exe.open(&ctx).await.unwrap();
+        assert!(!exe.is_unparallel);
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(got, expected);
+        assert!(
+            exe.used_inline_fast_path_for_test(),
+            "{num_chunks} chunks x {rows_per_chunk} rows (<= max_chunk_size 64) must stay inline"
+        );
+        assert!(!exe.is_spill_triggered_in_parallel_sort_for_test());
+        exe.close().await.unwrap();
+        assert_eq!(exe.parallel_state_for_test(), (0, 0, 1));
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // 3. Crossing max_chunk_size boundary (64 + 1 = 65 rows across 2 chunks, and 96 rows across
+    //    3 chunks) -> promotes to parallel sort with prefetched chunks intact, zero lost/duplicated
+    //    rows.
+    for (num_chunks, rows_per_chunk, trim_last) in
+        [(2usize, 64usize, true), (3usize, 32usize, false)]
+    {
+        let (mut chunks, mut expected) =
+            gen_chunks_and_expected(&fts, num_chunks, rows_per_chunk, 64);
         if trim_last {
-            // Shrink 2nd chunk to exactly 1 row so total is 32 + 1 = 33 rows across 2 chunks.
-            let mut single = tidb_chunk::chunk::new(&fts, 1, 32);
+            // Shrink 2nd chunk to exactly 1 row so total is 64 + 1 = 65 rows (> max_chunk_size 64).
+            let mut single = tidb_chunk::chunk::new(&fts, 1, 64);
             single.append_row(chunks[1].get_row(0));
             chunks[1] = single;
             expected.clear();
@@ -1558,7 +1587,7 @@ async fn sort_inline_fast_path_boundaries_1_chunk_cross_chunk_and_spill() {
         );
         assert!(
             !exe.used_inline_fast_path_for_test(),
-            "input > 1 chunk must promote to parallel sort"
+            "input > max_chunk_size must promote to parallel sort"
         );
         assert!(!exe.is_spill_triggered_in_parallel_sort_for_test());
         exe.close().await.unwrap();
@@ -1583,6 +1612,298 @@ async fn sort_inline_fast_path_boundaries_1_chunk_cross_chunk_and_spill() {
             exe.get_spilled_row_num_in_parallel_sort_for_test(),
             expected.len() as i64
         );
+        assert!(stmt_disk.max_consumed() > 0);
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+}
+
+/// Regression test for #1586 review item 1 (Go `sortexec/sort.go:181-183` spill-action
+/// registration order): `SortExec::open` must register its spill action slot **before**
+/// opening its child so `reArrangeFallback` keeps equal-priority (`DefSpillPriority`) child
+/// spill actions (e.g. `HashJoin`) ahead of `Sort`.
+///
+/// Verifies on both the `<= 1 chunk` inline path and the `> 1 chunk` parallel promotion path
+/// that:
+/// 1. When memory exceeds quota while both child and `Sort` hold memory, the child's spill
+///    action fires first and releases memory so `Sort` does NOT spill (`sort_disk == 0`).
+/// 2. When the child has already spilled and falls back, `SortSpillSlot` handles the fallback
+///    and spills `Sort` cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sort_open_registers_spill_action_before_child_preserving_child_spill_priority() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tidb_memory::action::{ActionOnExceed, ActionRef, BaseOOMAction, DefSpillPriority};
+
+    struct ChildSpillAction {
+        base: BaseOOMAction,
+        child_tracker: Arc<Tracker>,
+        fired: Arc<AtomicUsize>,
+        allow_spill: Arc<AtomicBool>,
+    }
+
+    impl ActionOnExceed for ChildSpillAction {
+        fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+            if self.allow_spill.swap(false, Ordering::SeqCst) {
+                self.fired.fetch_add(1, Ordering::SeqCst);
+                let _ = self.child_tracker.replace_bytes_used(0);
+                return Ok(());
+            }
+            if let Some(fb) = self.get_fallback() {
+                return fb.action(t);
+            }
+            Ok(())
+        }
+        fn set_fallback(&self, a: Option<ActionRef>) {
+            self.base.set_fallback(a);
+        }
+        fn get_fallback(&self) -> Option<ActionRef> {
+            self.base.get_fallback()
+        }
+        fn get_priority(&self) -> i64 {
+            DefSpillPriority
+        }
+        fn set_finished(&self) {
+            self.base.set_finished();
+        }
+        fn is_finished(&self) -> bool {
+            self.base.is_finished()
+        }
+    }
+
+    struct ChildWithSpillActionExec {
+        base: BaseExecutorV2,
+        chunks: Vec<Chunk>,
+        idx: usize,
+        child_tracker: Arc<Tracker>,
+        hold_bytes: i64,
+        fired: Arc<AtomicUsize>,
+        allow_spill: Arc<AtomicBool>,
+        action: Option<Arc<ChildSpillAction>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Executor for ChildWithSpillActionExec {
+        fn go_type_name(&self) -> &'static str {
+            "*test.ChildWithSpillActionExec"
+        }
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.base
+        }
+        fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+            &mut self.base
+        }
+        async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+            self.idx = 0;
+            if let Some(stmt_mem) = &ctx.stmt.mem_tracker {
+                self.child_tracker.attach_to(stmt_mem)?;
+            }
+            // Mirrors HashJoin::open: register a DefSpillPriority action AFTER parent Sort::open.
+            if let Some(sess) = ctx.session_mem_tracker() {
+                let act = Arc::new(ChildSpillAction {
+                    base: BaseOOMAction::default(),
+                    child_tracker: Arc::clone(&self.child_tracker),
+                    fired: Arc::clone(&self.fired),
+                    allow_spill: Arc::clone(&self.allow_spill),
+                });
+                sess.fallback_old_and_set_new_action(Some(Arc::clone(&act) as ActionRef));
+                self.action = Some(act);
+            }
+            self.child_tracker.consume(self.hold_bytes)?;
+            Ok(())
+        }
+        async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+            req.reset();
+            if self.idx >= self.chunks.len() {
+                return Ok(());
+            }
+            let src = &self.chunks[self.idx];
+            self.idx += 1;
+            req.append(src, 0, src.num_rows());
+            Ok(())
+        }
+        async fn close(&mut self) -> Result<(), Error> {
+            if let Some(act) = self.action.take() {
+                act.set_finished();
+            }
+            let _ = self.child_tracker.replace_bytes_used(0);
+            let _ = self.child_tracker.detach();
+            Ok(())
+        }
+    }
+
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let (fts, schema) = two_col_schema();
+
+    // Case A & B: child (e.g. HashJoin) holds 160 KiB under a 200 KiB quota and can spill.
+    // Both 1-chunk inline and multi-chunk parallel paths must spill the child FIRST (Sort disk == 0).
+    for (num_chunks, expect_inline) in [(1usize, true), (6usize, false)] {
+        let (chunks, expected) = gen_chunks_and_expected(&fts, num_chunks, 32, 256);
+        let child_fired = Arc::new(AtomicUsize::new(0));
+        let allow_spill = Arc::new(AtomicBool::new(true));
+        let child_tracker = new_tracker(9001, -1);
+
+        let quota = 200 << 10;
+        let sess_root = new_tracker(LabelForSession, quota);
+        sess_root
+            .is_root_tracker_of_sess
+            .store(true, Ordering::SeqCst);
+        let stmt_mem = new_tracker(LabelForSQLText, -1);
+        stmt_mem.attach_to(&sess_root).unwrap();
+        let stmt_disk = new_tracker(LabelForSQLText, -1);
+
+        let mut vars = SessionVars::new(Box::new(NoGlobals));
+        vars.init_chunk_size = 32;
+        vars.max_chunk_size = 32;
+        let killer = SqlKiller::new();
+        killer.conn_id.store(107, Ordering::SeqCst);
+        sess_root.set_killer(Some(Arc::clone(&killer)));
+        sess_root.set_action_on_exceed(Some(PanicOnExceed::new(Some(Arc::clone(&killer)), 107)));
+
+        let mut stmt_ctx = new_stmt_ctx();
+        stmt_ctx.mem_tracker = Some(Arc::clone(&stmt_mem));
+        stmt_ctx.disk_tracker = Some(Arc::clone(&stmt_disk));
+        let cancel = tidb_runtime::cancel::KillCancel::with_conn_id(
+            killer.signal_handle(),
+            killer.conn_id_handle(),
+        );
+        let ctx = ExecCtx::with_killer(Arc::new(stmt_ctx), Arc::clone(&killer), cancel);
+
+        let child = ChildWithSpillActionExec {
+            base: new_base_executor_v2(&vars, &killer, Some(schema.clone()), 101, Vec::new()),
+            chunks,
+            idx: 0,
+            child_tracker: Arc::clone(&child_tracker),
+            hold_bytes: 198 << 10,
+            fired: Arc::clone(&child_fired),
+            allow_spill: Arc::clone(&allow_spill),
+            action: None,
+        };
+
+        let by_items = vec![
+            ByItems {
+                expr: Arc::new(Expr::Column(schema.columns[0].as_ref().clone())),
+                desc: false,
+            },
+            ByItems {
+                expr: Arc::new(Expr::Column(schema.columns[1].as_ref().clone())),
+                desc: true,
+            },
+        ];
+        let base = new_base_executor(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            102,
+            vec![Box::new(child)],
+        );
+        let mut exe = new_sort_exec(
+            base,
+            by_items,
+            schema.clone(),
+            tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+            quota,
+            4,
+        );
+        exe.session_mem_tracker = Some(Arc::clone(&sess_root));
+
+        exe.open(&ctx).await.unwrap();
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(exe.used_inline_fast_path_for_test(), expect_inline);
+        assert_eq!(
+            child_fired.load(Ordering::SeqCst),
+            1,
+            "child spill action registered after Sort::open must fire before Sort (num_chunks={num_chunks})"
+        );
+        assert_eq!(
+            stmt_disk.max_consumed(),
+            0,
+            "Sort must not spill when child spill frees enough memory (num_chunks={num_chunks})"
+        );
+        exe.close().await.unwrap();
+        stmt_mem.detach().unwrap();
+        assert_eq!(sess_root.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+
+    // Case C: child already spilled (allow_spill == false) -> fallback reaches SortSpillSlot
+    // and Sort spills cleanly to disk.
+    {
+        let (chunks, expected) = gen_chunks_and_expected(&fts, 16, 32, 256);
+        let child_fired = Arc::new(AtomicUsize::new(0));
+        let allow_spill = Arc::new(AtomicBool::new(false));
+        let child_tracker = new_tracker(9002, -1);
+
+        let quota = 64 << 10;
+        let sess_root = new_tracker(LabelForSession, quota);
+        sess_root
+            .is_root_tracker_of_sess
+            .store(true, Ordering::SeqCst);
+        let stmt_mem = new_tracker(LabelForSQLText, -1);
+        stmt_mem.attach_to(&sess_root).unwrap();
+        let stmt_disk = new_tracker(LabelForSQLText, -1);
+
+        let mut vars = SessionVars::new(Box::new(NoGlobals));
+        vars.init_chunk_size = 32;
+        vars.max_chunk_size = 32;
+        let killer = SqlKiller::new();
+        killer.conn_id.store(108, Ordering::SeqCst);
+        sess_root.set_killer(Some(Arc::clone(&killer)));
+        sess_root.set_action_on_exceed(Some(PanicOnExceed::new(Some(Arc::clone(&killer)), 108)));
+
+        let mut stmt_ctx = new_stmt_ctx();
+        stmt_ctx.mem_tracker = Some(Arc::clone(&stmt_mem));
+        stmt_ctx.disk_tracker = Some(Arc::clone(&stmt_disk));
+        let cancel = tidb_runtime::cancel::KillCancel::with_conn_id(
+            killer.signal_handle(),
+            killer.conn_id_handle(),
+        );
+        let ctx = ExecCtx::with_killer(Arc::new(stmt_ctx), Arc::clone(&killer), cancel);
+
+        let child = ChildWithSpillActionExec {
+            base: new_base_executor_v2(&vars, &killer, Some(schema.clone()), 201, Vec::new()),
+            chunks,
+            idx: 0,
+            child_tracker: Arc::clone(&child_tracker),
+            hold_bytes: 0,
+            fired: Arc::clone(&child_fired),
+            allow_spill: Arc::clone(&allow_spill),
+            action: None,
+        };
+        let by_items = vec![
+            ByItems {
+                expr: Arc::new(Expr::Column(schema.columns[0].as_ref().clone())),
+                desc: false,
+            },
+            ByItems {
+                expr: Arc::new(Expr::Column(schema.columns[1].as_ref().clone())),
+                desc: true,
+            },
+        ];
+        let base = new_base_executor(
+            &vars,
+            &killer,
+            Some(schema.clone()),
+            202,
+            vec![Box::new(child)],
+        );
+        let mut exe = new_sort_exec(
+            base,
+            by_items,
+            schema.clone(),
+            tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+            quota,
+            4,
+        );
+        exe.session_mem_tracker = Some(Arc::clone(&sess_root));
+
+        exe.open(&ctx).await.unwrap();
+        let got = drain_two_col_rows(&mut exe, &ctx).await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(child_fired.load(Ordering::SeqCst), 0);
+        assert!(exe.is_spill_triggered_in_parallel_sort_for_test());
         assert!(stmt_disk.max_consumed() > 0);
         exe.close().await.unwrap();
         stmt_mem.detach().unwrap();

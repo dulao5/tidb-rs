@@ -4200,6 +4200,7 @@ async fn issue_1422_drop_mid_restore_waits_for_blocking_restore_before_final_det
     let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
     let mut gone_rx = e.on_final_detach_for_test();
     e.open(&ectx).await.unwrap();
+    e.init_for_parallel_exec_for_test(&ectx).unwrap();
 
     let mem_tracker = Arc::clone(&e.mem_tracker);
     let disk_tracker = Arc::clone(e.disk_tracker.as_ref().expect("disk_tracker"));
@@ -4275,6 +4276,7 @@ async fn issue_1422_drop_mid_spill_waits_for_blocking_spill_before_final_detach(
     let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
     let mut gone_rx = e.on_final_detach_for_test();
     e.open(&ectx).await.unwrap();
+    e.init_for_parallel_exec_for_test(&ectx).unwrap();
 
     let mem_tracker = Arc::clone(&e.mem_tracker);
     let disk_tracker = Arc::clone(e.disk_tracker.as_ref().expect("disk_tracker"));
@@ -4561,6 +4563,375 @@ async fn hash_agg_inline_fast_path_boundaries_1_chunk_cross_chunk_spill_and_stat
         assert_eq!(out.len(), 2000);
         e.close().await.unwrap();
         assert!(closed.load(Ordering::SeqCst));
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        assert_eq!(sess_tracker.bytes_consumed(), 0);
+        assert_eq!(stmt_disk.bytes_consumed(), 0);
+    }
+}
+
+/// Regression test for #1586 review item 2 (Option 4 partitioned inline fast path):
+/// verifies that group counts `1 / 3 / 100` and row counts `1023 / 1024 / 1025` (plus empty
+/// input with and without GROUP BY) produce identical `loops`, `partial_worker` (`concurrency`,
+/// `task_num`), and `final_worker` (`concurrency`, `task_num`) to parallel `HashAggExec` even
+/// when callers start with `init_chunk_size = 32` (`max_chunk_size = 1024`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_agg_inline_partitioned_parity_loops_and_runtime_stats() {
+    let tps = child_types();
+
+    // Helper: run parallel-configured HashAggExec with partial=4, final=5, init=32, max=1024.
+    let run_case = |input: Vec<Chunk>, with_group_by: bool, force_parallel: bool| {
+        let tps = tps.clone();
+        async move {
+            let mut sctx = parallel_ctx(4, 5);
+            sctx.vars.init_chunk_size = 32;
+            sctx.vars.max_chunk_size = 1024;
+            let coll = tidb_execdetails::execdetails::RuntimeStatsColl::new(None);
+            let sess_tracker = new_tracker(1, 1 << 30);
+            let stmt_tracker = new_tracker(2, -1);
+            let stmt_disk = new_tracker(3, -1);
+            stmt_tracker.attach_to(&sess_tracker).unwrap();
+            sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+            sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+            sctx.vars.stmt_ctx_mut().runtime_stats_coll = Some(Arc::clone(&coll));
+            let ectx = exec_ctx(&sctx);
+            let aggs = if with_group_by {
+                vec![
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+                    desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                ]
+            } else {
+                vec![
+                    desc(&sctx, ast::AggFuncCount, col(&tps[0], 0), false),
+                    desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                ]
+            };
+            let gby = if with_group_by {
+                vec![col(&tps[0], 0)]
+            } else {
+                vec![]
+            };
+            let (mut e, _, _) = build_hash_agg(&sctx, input, None, gby, &aggs);
+            e.open(&ectx).await.unwrap();
+            if force_parallel {
+                e.init_for_parallel_exec_for_test(&ectx).unwrap();
+            }
+            let mut rows = Vec::new();
+            let mut loops = 0usize;
+            let mut req = exec::new_first_chunk(&e);
+            loop {
+                exec::next(&ectx, &mut e, &mut req).await.unwrap();
+                loops += 1;
+                if req.num_rows() == 0 {
+                    break;
+                }
+                for i in 0..req.num_rows() {
+                    let r = req.get_row(i);
+                    let c0 = if r.is_null(0) {
+                        None
+                    } else {
+                        Some(r.get_int64(0))
+                    };
+                    let c1 = if r.is_null(1) {
+                        None
+                    } else {
+                        Some(r.get_float64(1))
+                    };
+                    rows.push((c0, c1));
+                }
+            }
+            let used_inline = e.used_inline_fast_path_for_test();
+            let id = e.base().meta.id() as i64;
+            e.close().await.unwrap();
+            assert_eq!(stmt_tracker.bytes_consumed(), 0);
+            assert_eq!(sess_tracker.bytes_consumed(), 0);
+            assert_eq!(stmt_disk.bytes_consumed(), 0);
+            rows.sort_by_key(|a| a.0);
+            let stats_str = coll.get_root_stats(id).string();
+            (used_inline, loops, rows, stats_str)
+        }
+    };
+
+    // 1. Empty input (with GROUP BY -> loops=1, without GROUP BY + default_val -> loops=2).
+    {
+        let (inl_u, inl_loops, inl_rows, inl_stats) = run_case(vec![], true, false).await;
+        let (par_u, par_loops, par_rows, par_stats) = run_case(vec![], true, true).await;
+        assert!(inl_u && !par_u);
+        assert_eq!(inl_rows, par_rows);
+        assert_eq!(inl_loops, par_loops);
+        assert_eq!(inl_loops, 1);
+        assert!(
+            inl_stats.contains("partial_worker:{")
+                && inl_stats.contains("concurrency:4, task_num:0")
+        );
+        assert!(
+            inl_stats.contains("final_worker:{") && inl_stats.contains("concurrency:5, task_num:5")
+        );
+        assert!(par_stats.contains("concurrency:4, task_num:0"));
+        assert!(par_stats.contains("concurrency:5, task_num:5"));
+    }
+    {
+        let (inl_u, inl_loops, inl_rows, inl_stats) = run_case(vec![], false, false).await;
+        let (par_u, par_loops, par_rows, _) = run_case(vec![], false, true).await;
+        assert!(inl_u && !par_u);
+        assert_eq!(inl_rows, par_rows);
+        assert_eq!(inl_loops, par_loops);
+        assert_eq!(inl_loops, 2);
+        assert!(inl_stats.contains("concurrency:4, task_num:0"));
+        assert!(inl_stats.contains("concurrency:5, task_num:5"));
+    }
+
+    // 2. Group counts 1, 3, 100 in 1 chunk; row counts 1023, 1024 (1 chunk inline) and 1025
+    //    (2 chunks promoted to parallel). Pin test hash seed so partition occupancy for 3 groups
+    //    is deterministic across inline and parallel runs.
+    let _seed_guard = {
+        super::core::kernel::set_test_seed(Some(0x1234_5678_9abc_def0));
+        struct ResetSeed;
+        impl Drop for ResetSeed {
+            fn drop(&mut self) {
+                super::core::kernel::set_test_seed(None);
+            }
+        }
+        ResetSeed
+    };
+
+    for (label, chunks_spec, expect_inline, expect_loops) in [
+        ("1-group", &[(0i64, 1i64)][..], true, Some(2usize)),
+        ("3-groups", &[(0i64, 3i64)][..], true, None),
+        ("100-groups", &[(0i64, 100i64)][..], true, Some(6usize)),
+        ("1023-rows", &[(0i64, 1023i64)][..], true, Some(6usize)),
+        ("1024-rows", &[(0i64, 1024i64)][..], true, Some(6usize)),
+        (
+            "1025-rows",
+            &[(0i64, 1024i64), (1024i64, 1025i64)][..],
+            false,
+            Some(6usize),
+        ),
+    ] {
+        let make_input = || {
+            let mut input = Vec::new();
+            for &(start, end) in chunks_spec {
+                let rows: Vec<(i64, f64)> = (start..end).map(|i| (i, i as f64)).collect();
+                input.extend(batches(&[&rows]));
+            }
+            input
+        };
+        let (inl_u, inl_loops, inl_rows, inl_stats) = run_case(make_input(), true, false).await;
+        let (par_u, par_loops, par_rows, par_stats) = run_case(make_input(), true, true).await;
+        assert_eq!(inl_u, expect_inline, "{label}: inline fast path mismatch");
+        assert!(!par_u, "{label}: forced parallel baseline must be parallel");
+        assert_eq!(inl_rows, par_rows, "{label}: row mismatch");
+        assert_eq!(
+            inl_loops, par_loops,
+            "{label}: loops mismatch (inline={inl_loops} vs parallel={par_loops}; inl_stats={inl_stats}, par_stats={par_stats})"
+        );
+        if let Some(exp) = expect_loops {
+            assert_eq!(
+                inl_loops, exp,
+                "{label}: expected loops={exp}, got {inl_loops}"
+            );
+        }
+        if expect_inline {
+            assert!(
+                inl_stats.contains("concurrency:4, task_num:1"),
+                "{label}: expected partial task_num:1, got {inl_stats}"
+            );
+            assert!(
+                inl_stats.contains("concurrency:5, task_num:5"),
+                "{label}: expected final task_num:5, got {inl_stats}"
+            );
+            assert!(
+                par_stats.contains("concurrency:4, task_num:1"),
+                "{label}: parallel baseline partial stats: {par_stats}"
+            );
+            assert!(
+                par_stats.contains("concurrency:5, task_num:5"),
+                "{label}: parallel baseline final stats: {par_stats}"
+            );
+        } else {
+            assert!(
+                inl_stats.contains("concurrency:4, task_num:2"),
+                "{label}: expected promoted partial task_num:2, got {inl_stats}"
+            );
+        }
+    }
+}
+
+/// Regression test for #1586 review Nit: panics inside `AggFunc::update_partial_result` or
+/// `AggFunc::append_final_result2_chunk` on the inline fast path are caught via `catch_unwind`
+/// and returned as `Error` (matching parallel workers' `recovery_hash_agg`), leaving memory
+/// trackers zeroed on `close()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hash_agg_inline_panic_recovered_as_error() {
+    use crate::aggfuncs::{AggFunc, PartialResult};
+
+    struct PanicAggFunc {
+        panic_on_update: bool,
+        panic_on_emit: bool,
+    }
+
+    impl AggFunc for PanicAggFunc {
+        fn alloc_partial_result(&self) -> PartialResult {
+            Box::new(0i64)
+        }
+        fn reset_partial_result(&self, _pr: &mut PartialResult) {}
+        fn update_partial_result(
+            &self,
+            _sctx: &dyn tidb_expression::context::EvalContext,
+            _eval_state: &tidb_expression::expression::EvalState,
+            _rows_in_group: &[tidb_chunk::Row<'_>],
+            _pr: &mut PartialResult,
+        ) -> Result<(), Error> {
+            if self.panic_on_update {
+                panic!("injected inline update panic");
+            }
+            Ok(())
+        }
+        fn merge_partial_result(
+            &self,
+            _sctx: &dyn tidb_expression::context::EvalContext,
+            _src: &mut PartialResult,
+            _dst: &mut PartialResult,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn append_final_result2_chunk(
+            &self,
+            _sctx: &dyn tidb_expression::context::EvalContext,
+            _pr: &mut PartialResult,
+            chk: &mut Chunk,
+        ) -> Result<(), Error> {
+            if self.panic_on_emit {
+                panic!("injected inline emit panic");
+            }
+            chk.append_int64(0, 1);
+            Ok(())
+        }
+    }
+
+    let tps = child_types();
+    for (panic_on_update, panic_on_emit, expected_msg) in [
+        (true, false, "injected inline update panic"),
+        (false, true, "injected inline emit panic"),
+    ] {
+        let mut sctx = parallel_ctx(2, 2);
+        let sess_tracker = new_tracker(1, 1 << 30);
+        let stmt_tracker = new_tracker(2, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false)];
+        let (mut e, _, _) = build_hash_agg(
+            &sctx,
+            batches(&[&[(1, 1.0), (2, 2.0)]]),
+            None,
+            vec![col(&tps[0], 0)],
+            &aggs,
+        );
+        e.partial_agg_funcs = vec![Some(Arc::new(PanicAggFunc {
+            panic_on_update,
+            panic_on_emit: false,
+        }))];
+        e.final_agg_funcs = vec![Some(Arc::new(PanicAggFunc {
+            panic_on_update: false,
+            panic_on_emit,
+        }))];
+        e.open(&ectx).await.unwrap();
+        let mut req = exec::new_first_chunk(&e);
+        let err = exec::next(&ectx, &mut e, &mut req)
+            .await
+            .expect_err("injected panic must be recovered as Error");
+        assert!(
+            err.to_string().contains(expected_msg),
+            "expected {expected_msg:?} in error, got: {err}"
+        );
+        e.close().await.unwrap();
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        assert_eq!(sess_tracker.bytes_consumed(), 0);
+    }
+}
+
+/// Regression test for #1586 review item 1 (`HashAggSpillSlot` open-time registration without
+/// 4 MiB / `near_spill` heuristics): verifies that `open_self()` registers the soft-limit spill
+/// slot even under a large quota, and that hitting the soft limit mid-chunk on a 1-chunk input
+/// promotes cleanly to the parallel spill path with `chk1` intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_agg_open_registers_soft_limit_slot_and_promotes_mid_chunk_spill() {
+    use tidb_memory::action::ActionOnExceed;
+
+    let _spill = crate::testutil::SpillGlobalsFixture::acquire().await;
+    let tps = child_types();
+
+    // 1. Large quota (1 GiB): soft-limit action is registered immediately at `open()`.
+    {
+        let mut sctx = parallel_ctx(2, 2);
+        let sess_tracker = new_tracker(1, 1 << 30);
+        let stmt_tracker = new_tracker(2, -1);
+        let stmt_disk = new_tracker(3, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let (mut e, _, _) = build_hash_agg(
+            &sctx,
+            batches(&[&[(1, 1.0)]]),
+            None,
+            vec![col(&tps[0], 0)],
+            &aggs,
+        );
+        e.open(&ectx).await.unwrap();
+        assert!(
+            e.parallel_agg_spill_action.is_some(),
+            "HashAggSpillSlot must be registered at Open even under 1 GiB quota"
+        );
+        // Close without Next must retire the slot cleanly.
+        let slot = Arc::clone(e.parallel_agg_spill_action.as_ref().unwrap());
+        e.close().await.unwrap();
+        assert!(
+            slot.is_finished(),
+            "Close without Next must finish HashAggSpillSlot"
+        );
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        assert_eq!(sess_tracker.bytes_consumed(), 0);
+    }
+
+    // 2. Tight quota on a 1-chunk input (512 distinct groups in 1 chunk, 16 KiB quota):
+    //    inline partial aggregation hits the soft-limit slot mid-chunk, drops inline tables,
+    //    promotes to parallel spill with `chk1` intact, and returns all 512 groups.
+    {
+        let mut sctx = parallel_ctx(2, 2);
+        sctx.vars.init_chunk_size = 512;
+        sctx.vars.max_chunk_size = 512;
+        let sess_tracker = new_tracker(1, 16 << 10);
+        let stmt_tracker = new_tracker(2, -1);
+        let stmt_disk = new_tracker(3, -1);
+        stmt_tracker.attach_to(&sess_tracker).unwrap();
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        sctx.vars.stmt_ctx_mut().disk_tracker = Some(Arc::clone(&stmt_disk));
+        let ectx = exec_ctx(&sctx);
+        let aggs = [
+            desc(&sctx, ast::AggFuncFirstRow, col(&tps[0], 0), false),
+            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+        ];
+        let rows: Vec<(i64, f64)> = (0..512i64).map(|i| (i, i as f64)).collect();
+        let (mut e, _, _) =
+            build_hash_agg(&sctx, batches(&[&rows]), None, vec![col(&tps[0], 0)], &aggs);
+        e.open(&ectx).await.unwrap();
+        let (out, err) = run_exec(&ectx, &mut e).await;
+        assert!(err.is_none(), "mid-chunk soft-limit promotion err: {err:?}");
+        assert!(
+            !e.used_inline_fast_path_for_test(),
+            "1-chunk input exceeding soft limit must promote to parallel spill"
+        );
+        assert!(
+            e.is_spill_triggered_for_test(),
+            "promoted parallel HashAgg must trigger spill"
+        );
+        assert_eq!(out.len(), 512);
+        e.close().await.unwrap();
         assert_eq!(stmt_tracker.bytes_consumed(), 0);
         assert_eq!(sess_tracker.bytes_consumed(), 0);
         assert_eq!(stmt_disk.bytes_consumed(), 0);

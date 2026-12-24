@@ -542,12 +542,11 @@ impl AggSpillDiskAction {
             spill_times: Mutex::new(0),
         }
     }
-}
 
-impl ActionOnExceed for AggSpillDiskAction {
-    /// Action sets HashAggExec spill mode.
-    // go: AggSpillDiskAction.Action L1
-    fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+    /// Runs the unparallel spill trigger check without invoking `self.get_fallback()`, returning
+    /// `true` if spill mode was activated and `false` if the caller should trigger fallback.
+    // go-part: AggSpillDiskAction.Action
+    pub(crate) fn try_action_without_fallback(&self, t: &Arc<Tracker>) -> bool {
         let mut spill_times = self.spill_times.lock();
         if self.in_spill_mode.load(Ordering::SeqCst) == 0
             && has_enough_data_to_spill(&self.mem_tracker, t)
@@ -562,9 +561,19 @@ impl ActionOnExceed for AggSpillDiskAction {
             );
             self.in_spill_mode.store(1, Ordering::SeqCst);
             QueryForceDisk.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+}
+
+impl ActionOnExceed for AggSpillDiskAction {
+    /// Action sets HashAggExec spill mode.
+    // go: AggSpillDiskAction.Action L1
+    fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+        if self.try_action_without_fallback(t) {
             return Ok(());
         }
-        drop(spill_times);
         if let Some(fallback) = self.get_fallback() {
             fallback.action(t)?;
         }
@@ -660,6 +669,129 @@ impl ActionOnExceed for ParallelAggSpillDiskAction {
     }
 
     // glue: Go embeds BaseOOMAction; forwarded to its IsFinished
+    fn is_finished(&self) -> bool {
+        self.base.is_finished()
+    }
+}
+
+#[derive(Clone)]
+enum HashAggSpillTarget {
+    InlinePromote {
+        mem_tracker: Arc<Tracker>,
+        need_promote: Arc<AtomicBool>,
+    },
+    Parallel(Arc<ParallelAggSpillDiskAction>),
+}
+
+/// Lightweight soft-limit `ActionOnExceed` slot registered in `HashAggExec::open_self` at the
+/// exact Go timing and priority (`DefSpillPriority`), while allowing channels, workers, and
+/// `ParallelHashAggSpillHelper` to stay deferred until `next()` decides between the inline
+/// fast path and parallel execution (`rs-native-opt`, #658).
+// glue: open-time soft-limit ActionOnExceed slot preserving Go fallback-chain registration order
+pub(crate) struct HashAggSpillSlot {
+    base: BaseOOMAction,
+    target: Mutex<Option<HashAggSpillTarget>>,
+}
+
+impl HashAggSpillSlot {
+    // glue: constructor
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: BaseOOMAction::default(),
+            target: Mutex::new(None),
+        })
+    }
+
+    /// Binds an inline soft-limit promotion flag so a mid-chunk soft-limit hit during inline
+    /// `HashAggPartialCore` processing cleanly promotes to the full parallel spill pipeline
+    /// without re-registering on the session tracker.
+    // glue: bind inline promotion trigger into Open-registered slot
+    pub(crate) fn bind_inline_promote(
+        &self,
+        mem_tracker: Arc<Tracker>,
+        need_promote: Arc<AtomicBool>,
+    ) {
+        if self.is_finished() {
+            return;
+        }
+        *self.target.lock() = Some(HashAggSpillTarget::InlinePromote {
+            mem_tracker,
+            need_promote,
+        });
+    }
+
+    /// Clears a temporary inline target once inline partial aggregation finishes.
+    // glue: unbind inline promotion trigger from Open-registered slot
+    pub(crate) fn clear_target(&self) {
+        *self.target.lock() = None;
+    }
+
+    /// Binds a `ParallelAggSpillDiskAction` without re-registering on the session tracker.
+    // glue: bind parallel HashAgg spill action into Open-registered slot
+    pub(crate) fn bind_parallel(&self, action: Arc<ParallelAggSpillDiskAction>) {
+        if self.is_finished() {
+            action.set_finished();
+            return;
+        }
+        *self.target.lock() = Some(HashAggSpillTarget::Parallel(action));
+    }
+}
+
+impl ActionOnExceed for HashAggSpillSlot {
+    // glue: delegates to bound inline/parallel HashAgg spill action or forwards fallback when HashAgg has 0 buffered bytes
+    fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+        if self.is_finished() {
+            return self.base.trigger_fall_back_action(t);
+        }
+        let target = self.target.lock().clone();
+        match target {
+            None => self.base.trigger_fall_back_action(t),
+            Some(HashAggSpillTarget::InlinePromote {
+                mem_tracker,
+                need_promote,
+            }) => {
+                if need_promote.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                if mem_tracker.bytes_consumed() > 0 && has_enough_data_to_spill(&mem_tracker, t) {
+                    need_promote.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                self.base.trigger_fall_back_action(t)
+            }
+            Some(HashAggSpillTarget::Parallel(act)) => {
+                if act.action_impl(t) {
+                    return Ok(());
+                }
+                self.base.trigger_fall_back_action(t)
+            }
+        }
+    }
+
+    // glue: forwards SetFallback to BaseOOMAction
+    fn set_fallback(&self, a: Option<ActionRef>) {
+        self.base.set_fallback(a)
+    }
+
+    // glue: forwards GetFallback to BaseOOMAction
+    fn get_fallback(&self) -> Option<ActionRef> {
+        self.base.get_fallback()
+    }
+
+    // glue: matches ParallelAggSpillDiskAction / AggSpillDiskAction priority (DefSpillPriority)
+    fn get_priority(&self) -> i64 {
+        DefSpillPriority
+    }
+
+    // glue: marks slot and any bound inner action finished
+    fn set_finished(&self) {
+        self.base.set_finished();
+        if let Some(HashAggSpillTarget::Parallel(a)) = self.target.lock().as_ref() {
+            a.set_finished();
+        }
+    }
+
+    // glue: forwards IsFinished to BaseOOMAction
     fn is_finished(&self) -> bool {
         self.base.is_finished()
     }

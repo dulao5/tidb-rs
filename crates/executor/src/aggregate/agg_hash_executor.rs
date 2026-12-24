@@ -30,9 +30,10 @@
 //! - `prepared` and `executed` are plain `bool` (accessed only by `&mut self`, spec §4.1).
 //! - Failpoints and test-only hook methods (spec §2.4, §6 item 14) are not ported.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -70,12 +71,13 @@ use super::agg_hash_base_worker::{new_base_hash_agg_worker, wait_finish};
 use super::agg_hash_final_worker::{AfFinalResult, HashAggFinalWorker};
 use super::agg_hash_partial_worker::{HashAggPartialWorker, PartialSpillHandle, PartialSpillState};
 use super::agg_spill::{
-    AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper, new_spill_helper,
+    AggSpillDiskAction, HashAggSpillSlot, ParallelHashAggSpillHelper, new_spill_helper,
 };
 use super::agg_util::{AggWorkerStat, HashAggRuntimeStats, get_buffer, recovery_hash_agg};
+use super::core::final_::EmitSrc;
 use super::core::{
-    AggCtx, HashAggFinalCore, HashAggPartialCore, HashAggUnparallelCore, KernelCtx, KernelTable,
-    Partitions,
+    AggCtx, CoreErr, HashAggFinalCore, HashAggPartialCore, HashAggUnparallelCore, KernelCtx,
+    KernelTable, Partitions,
 };
 
 /// `HashAggInput` indicates the input chunk recycled between the data fetcher and a specific
@@ -150,6 +152,21 @@ impl TaskSpawner {
     }
 }
 
+/// Partitioned inline emit cursor for the `<= 1 chunk` fast path of parallel-configured
+/// `HashAggExec` (`rs-native-opt`, #658).
+///
+/// Holds the `C = final_concurrency` [`KernelTable`] partitions produced by
+/// [`HashAggPartialCore`] and drains them one partition at a time through [`HashAggFinalCore`]
+/// (`final_agg_funcs`), preserving Go's per-partition chunk boundaries (`loops`) and
+/// `HashAggRuntimeStats` (`partial_worker` / `final_worker` `concurrency` and `task_num`)
+/// without spawning Tokio tasks or channels.
+struct InlinePartitionState {
+    partitions: VecDeque<KernelTable>,
+    cur_core: HashAggFinalCore,
+    cur_emit: Option<EmitSrc>,
+    next_partition_idx: usize,
+}
+
 /// HashAggExec deals with all the aggregate functions.
 /// It is built from the Aggregate Plan. When Next() is called, it reads all the data from Src
 /// and updates all the items in PartialAggFuncs.
@@ -186,10 +203,12 @@ pub struct HashAggExec {
     /// Whether this executor runs single-threaded instead of in parallel.
     pub is_unparallel_exec: bool,
     /// Set when a parallel-configured `HashAggExec` took the `<= 1 chunk` inline fast path
-    /// (reusing [`HashAggUnparallelCore`], `rs-native-opt`, #658) instead of spawning parallel
-    /// fetcher/partial/final tasks. Kept separate from `is_unparallel_exec` so external callers
-    /// observe unchanged mode and `emit` uses `final_agg_funcs`.
+    /// (reusing [`HashAggPartialCore`] + [`HashAggFinalCore`] across `C = final_concurrency`
+    /// partitions, `rs-native-opt`, #658) instead of spawning parallel fetcher/partial/final
+    /// tasks. Kept separate from `is_unparallel_exec` so external callers observe unchanged mode
+    /// and `emit` uses `final_agg_funcs`.
     inline_fast_path: bool,
+    inline_partitions: Option<InlinePartitionState>,
     parallel_exec_valid: bool,
     prepared: bool,
     executed: bool,
@@ -208,7 +227,7 @@ pub struct HashAggExec {
     tmp_chk_for_spill: Option<Chunk>,
     inflight_chunk_sync: Option<Arc<WaitGroup>>,
     pub(crate) spill_action: Option<Arc<AggSpillDiskAction>>,
-    pub(crate) parallel_agg_spill_action: Option<Arc<ParallelAggSpillDiskAction>>,
+    pub(crate) parallel_agg_spill_action: Option<Arc<HashAggSpillSlot>>,
     pub(crate) spill_helper: Option<Arc<ParallelHashAggSpillHelper>>,
     is_child_drained: bool,
 
@@ -323,6 +342,7 @@ pub fn new_hash_agg_exec(
         is_child_return_empty: false,
         is_unparallel_exec: false,
         inline_fast_path: false,
+        inline_partitions: None,
         parallel_exec_valid: false,
         prepared: false,
         executed: false,
@@ -452,6 +472,9 @@ impl Executor for HashAggExec {
         }
 
         if self.inline_fast_path {
+            if let Some(action) = self.parallel_agg_spill_action.take() {
+                action.set_finished();
+            }
             self.drop_unparallel_tracked_state();
             let _ = self.mem_tracker.replace_bytes_used(0);
             if let Some(dt) = &self.disk_tracker {
@@ -603,10 +626,13 @@ impl Executor for HashAggExec {
             }
         } else {
             // `Open` followed by `Close` without `Next` (deferred parallel init).
+            if let Some(action) = self.parallel_agg_spill_action.take() {
+                action.set_finished();
+            }
+            self.drop_unparallel_tracked_state();
             if let Some(dt) = &self.disk_tracker {
                 let _ = Tracker::zero_and_detach_keeping_max(dt);
             }
-            self.alloc.flush();
             let _ = self.mem_tracker.replace_bytes_used(0);
             if let Some(fd) = self.final_detach.take() {
                 fd.leave_attached();
@@ -697,26 +723,6 @@ impl HashAggExec {
         if self.is_unparallel_exec {
             return self.init_for_unparallel_exec(ctx);
         }
-        // Under a tight session memory quota (<= 4 MiB) with parallel spill enabled, initialize
-        // parallel spill actions and helpers eagerly in `Open` so tight-quota spill paths observe
-        // identical registration timing. Normal queries (default 1 GiB quota or unlimited) defer
-        // parallel allocation and take the <= 1 chunk inline fast path in `Next`.
-        const TIGHT_QUOTA_EAGER_PARALLEL_BYTES: i64 = 4 * 1024 * 1024;
-        let tight_spill_quota = self.track_aggregate_memory_usage
-            && EnableTmpStorageOnOOM.load(Ordering::SeqCst)
-            && self.enable_parallel_hashagg_spill
-            && self
-                .session_mem_tracker
-                .as_ref()
-                .cloned()
-                .or_else(|| ctx.session_mem_tracker())
-                .is_some_and(|st| {
-                    let limit = st.get_bytes_limit();
-                    limit > 0 && limit <= TIGHT_QUOTA_EAGER_PARALLEL_BYTES
-                });
-        if tight_spill_quota {
-            return self.init_for_parallel_exec(ctx);
-        }
         self.init_for_deferred_parallel_exec(ctx)
     }
 
@@ -726,11 +732,13 @@ impl HashAggExec {
         ColAlloc::Tracked(self.alloc.clone())
     }
 
-    /// Drops unparallel `TrackedAlloc`-backed containers and flushes the pending counter so
-    /// every released byte is recorded in `mem_tracker` before reset/close.
-    // glue: A1 release of unparallel tracked containers
+    /// Drops unparallel and inline-partitioned `TrackedAlloc`-backed containers and flushes
+    /// the pending counter so every released byte is recorded in `mem_tracker` before
+    /// reset/close.
+    // glue: A1 release of unparallel/inline tracked containers
     fn drop_unparallel_tracked_state(&mut self) {
         self.unparallel_core.drop_tracked_state();
+        self.inline_partitions = None;
         self.alloc.flush();
     }
 
@@ -1021,9 +1029,10 @@ impl HashAggExec {
     }
 
     /// Lightweight `Open` initialization for parallel-configured `HashAggExec`: validates
-    /// concurrency, retires any stale state from reopen-without-Close, sets up `disk_tracker`
-    /// and `FinalDetach` once, and defers channel/worker/spill-helper allocation until
-    /// `next()` sees >1 chunk or tight memory quota (`rs-native-opt`, #658).
+    /// concurrency, retires any stale state from reopen-without-Close, sets up `disk_tracker`,
+    /// registers `HashAggSpillSlot` on the session soft-limit action chain at exact Go timing
+    /// and priority, sets up `FinalDetach`, and defers channel/worker/spill-helper allocation
+    /// until `next()` sees >1 chunk or a mid-chunk soft-limit spill (`rs-native-opt`, #658).
     // glue: deferred parallel setup for <=1-chunk inline fast path
     fn init_for_deferred_parallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if self.partial_concurrency == 0 || self.final_concurrency == 0 {
@@ -1062,6 +1071,14 @@ impl HashAggExec {
             if let Some(stmt_disk) = &ctx.stmt.disk_tracker {
                 disk_tracker.attach_to(stmt_disk)?;
             }
+            let session_tracker = self
+                .session_mem_tracker
+                .clone()
+                .or_else(|| ctx.session_mem_tracker());
+            if let Some(session_tracker) = session_tracker {
+                let action = self.action_spill();
+                session_tracker.fallback_old_and_set_new_action_for_soft_limit(Some(action));
+            }
         }
 
         self.init_runtime_stats();
@@ -1076,7 +1093,7 @@ impl HashAggExec {
         Ok(())
     }
 
-    // go: HashAggExec.initForParallelExec L2 (N2 session values; watch finishCh + mpsc; session tracker optional per spec §8.2 decision 6)
+    // go: HashAggExec.initForParallelExec L2 (N2 session values; watch finishCh + mpsc; reuses Open-registered HashAggSpillSlot without re-registering; session tracker optional per spec §8.2 decision 6)
     fn init_for_parallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let partial_concurrency = self.partial_concurrency;
         let final_concurrency = self.final_concurrency;
@@ -1084,10 +1101,16 @@ impl HashAggExec {
             return Err(Error::plain("partialConcurrency or finalConcurrency is 0"));
         }
 
-        // Retire any leftover parallel state if reopened without a prior Close.
+        // Retire any leftover parallel tasks/helpers if reopened without a prior Close, while
+        // keeping a live Open-registered `HashAggSpillSlot` in place so fallback-chain order
+        // stays identical to Go.
         self.tasks = ParallelTasks::default();
-        if let Some(old_action) = self.parallel_agg_spill_action.take() {
-            old_action.set_finished();
+        if self
+            .parallel_agg_spill_action
+            .as_ref()
+            .is_some_and(|slot| slot.is_finished())
+        {
+            self.parallel_agg_spill_action = None;
         }
         for handle in self.partial_spill_handles.drain(..) {
             handle.mark_closed_remaining_spilled_chunks_io(None);
@@ -1170,13 +1193,16 @@ impl HashAggExec {
                 disk_tracker.attach_to(stmt_disk)?;
             }
             spill_helper.set_disk_tracker(disk_tracker);
-            let session_tracker = self
-                .session_mem_tracker
-                .clone()
-                .or_else(|| ctx.session_mem_tracker());
-            if let Some(session_tracker) = session_tracker {
-                let action = self.action_spill();
-                session_tracker.fallback_old_and_set_new_action_for_soft_limit(Some(action));
+            let already_registered = self.parallel_agg_spill_action.is_some();
+            let action = self.action_spill();
+            if !already_registered {
+                let session_tracker = self
+                    .session_mem_tracker
+                    .clone()
+                    .or_else(|| ctx.session_mem_tracker());
+                if let Some(session_tracker) = session_tracker {
+                    session_tracker.fallback_old_and_set_new_action_for_soft_limit(Some(action));
+                }
             }
         }
 
@@ -1644,16 +1670,38 @@ impl HashAggExec {
         ));
     }
 
+    /// Converts a caught inline panic into an `Error` and emits the same warning log as
+    /// `recovery_hash_agg` (matching Go `agg_util.go:93`).
+    // glue: inline panic recovery matching parallel recovery_hash_agg (M-PANIC)
+    fn recover_inline_panic(payload: Box<dyn Any + Send>, bt: Option<String>) -> Error {
+        let err = crate::sortexec::sort_util::get_recover_error(payload);
+        let stack = bt.unwrap_or_else(|| {
+            tidb_base::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture())
+        });
+        tidb_base::log_warn!(
+            "parallel hash aggregation panicked",
+            "error" => &err,
+            "stack" => &stack,
+        );
+        err
+    }
+
     /// Adaptive shell-level dispatch for parallel-configured `HashAggExec` (`rs-native-opt`,
-    /// #658; Rule 14: all aggregation state stays in [`HashAggUnparallelCore`]):
-    /// probes up to 2 chunks from `child` before allocating parallel channels/workers.
-    /// - 0 chunks: emits `default_val` (if any) with zero tasks/channels.
-    /// - 1 chunk (and comfortably within memory quota): aggregates inline via
-    ///   [`HashAggUnparallelCore`] (`partial_agg_funcs` for `update_chunk`, `final_agg_funcs`
-    ///   for `emit`, matching `HashAggFinalCore`'s single-input direct-move semantics).
-    /// - Two or more chunks or tight memory quota: initializes and starts the full parallel
-    ///   pipeline with the prefetched chunks fed into `fetch_child_data`.
-    // glue: <=1-chunk inline fast path shell dispatch (Rule 14)
+    /// #658; Rule 14: all aggregation state stays in [`HashAggPartialCore`] and
+    /// [`HashAggFinalCore`]): probes up to 2 chunks from `child` before allocating parallel
+    /// channels/workers.
+    /// - 0 chunks: emits `default_val` (if any) with zero tasks/channels and records `P` partial
+    ///   (`task_num = 0`) and `C` final (`task_num = 1` each) worker stats matching Go.
+    /// - 1 chunk: aggregates inline via [`HashAggPartialCore`] into `C = final_concurrency`
+    ///   partitions (using the exact same hash/partition kernel as parallel workers) and drains
+    ///   each partition lazily through [`HashAggFinalCore`] (`final_agg_funcs`), preserving Go's
+    ///   exact per-partition chunk boundaries (`loops`) and `HashAggRuntimeStats`. If the
+    ///   Open-registered `HashAggSpillSlot` signals a soft-limit spill mid-chunk, drops the
+    ///   inline tables and promotes cleanly to the full parallel spill pipeline with `chk1`
+    ///   intact.
+    /// - Two or more chunks: initializes and starts the full parallel pipeline with the
+    ///   prefetched chunks fed into `fetch_child_data`.
+    // glue: <=1-chunk partitioned inline fast path shell dispatch (Rule 14)
     async fn try_inline_or_promote_parallel(
         &mut self,
         ctx: &ExecCtx,
@@ -1670,20 +1718,7 @@ impl HashAggExec {
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
-            Err((payload, bt)) => {
-                let err = crate::sortexec::sort_util::get_recover_error(payload);
-                let stack = bt.unwrap_or_else(|| {
-                    tidb_base::errors::format_backtrace_string(
-                        &std::backtrace::Backtrace::force_capture(),
-                    )
-                });
-                tidb_base::log_warn!(
-                    "parallel hash aggregation panicked",
-                    "error" => &err,
-                    "stack" => &stack,
-                );
-                return Err(err);
-            }
+            Err((payload, bt)) => return Err(Self::recover_inline_panic(payload, bt)),
         }
 
         if chk1.num_rows() == 0 {
@@ -1696,41 +1731,16 @@ impl HashAggExec {
                 req.append(default_val, 0, 1);
             }
             if let Some(stats) = self.stats.as_mut().and_then(Arc::get_mut) {
-                stats.partial_stats = vec![Arc::new(AggWorkerStat::default())];
-                stats.final_stats = vec![Arc::new(AggWorkerStat::default())];
+                stats.partial_stats = (0..self.partial_concurrency)
+                    .map(|_| Arc::new(AggWorkerStat::default()))
+                    .collect();
+                // Each final worker calls `update_exec_time` once in `send_final_result` even
+                // when all partitions are empty, yielding `final_worker.task_num = C`.
+                stats.final_stats = (0..self.final_concurrency)
+                    .map(|_| Arc::new(AggWorkerStat::new(1, 0, 0, 0)))
+                    .collect();
             }
             return Ok(());
-        }
-
-        let is_spill_enabled = self.track_aggregate_memory_usage
-            && EnableTmpStorageOnOOM.load(Ordering::SeqCst)
-            && self.enable_parallel_hashagg_spill;
-        let near_spill = if is_spill_enabled {
-            let session_tracker = self
-                .session_mem_tracker
-                .as_ref()
-                .cloned()
-                .or_else(|| ctx.session_mem_tracker());
-            match session_tracker {
-                Some(st) => {
-                    let limit = st.get_bytes_limit();
-                    if limit > 0 {
-                        let needed = chk1.memory_usage().saturating_mul(8).max(512 * 1024);
-                        st.bytes_consumed().saturating_add(needed) >= limit
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
-        if near_spill {
-            self.init_for_parallel_exec(ctx)?;
-            self.prepared = true;
-            self.prepare4_parallel_exec(ctx, VecDeque::from([chk1]));
-            return self.parallel_exec(ctx, req).await;
         }
 
         ctx.checkpoint().await?;
@@ -1744,20 +1754,7 @@ impl HashAggExec {
         {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
-            Err((payload, bt)) => {
-                let err = crate::sortexec::sort_util::get_recover_error(payload);
-                let stack = bt.unwrap_or_else(|| {
-                    tidb_base::errors::format_backtrace_string(
-                        &std::backtrace::Backtrace::force_capture(),
-                    )
-                });
-                tidb_base::log_warn!(
-                    "parallel hash aggregation panicked",
-                    "error" => &err,
-                    "stack" => &stack,
-                );
-                return Err(err);
-            }
+            Err((payload, bt)) => return Err(Self::recover_inline_panic(payload, bt)),
         }
         if chk2.num_rows() > 0 {
             self.init_for_parallel_exec(ctx)?;
@@ -1766,93 +1763,263 @@ impl HashAggExec {
             return self.parallel_exec(ctx, req).await;
         }
 
-        // Exact 1 chunk: execute inline reusing HashAggUnparallelCore.
-        self.inline_fast_path = true;
-        self.is_child_return_empty = false;
-        self.is_child_drained = true;
-        self.in_spill_mode.store(0, Ordering::SeqCst);
+        // Exact 1 chunk: aggregate inline via HashAggPartialCore across `C = final_concurrency`
+        // partitions, promoting cleanly to parallel spill if the Open-registered soft-limit slot
+        // fires mid-chunk.
+        let need_promote = Arc::new(AtomicBool::new(false));
+        if let Some(slot) = &self.parallel_agg_spill_action {
+            slot.bind_inline_promote(Arc::clone(&self.mem_tracker), Arc::clone(&need_promote));
+        }
 
         let chk1_mem = chk1.memory_usage();
-        self.mem_tracker.consume(chk1_mem)?;
-        let alloc = self.col_alloc();
-        self.unparallel_core.reset(alloc, &self.kernel);
+        if let Err(err) = self.mem_tracker.consume(chk1_mem) {
+            if let Some(slot) = &self.parallel_agg_spill_action {
+                slot.clear_target();
+            }
+            return Err(err);
+        }
+        if need_promote.load(Ordering::SeqCst) {
+            let _ = self.mem_tracker.consume(-chk1_mem);
+            if let Some(slot) = &self.parallel_agg_spill_action {
+                slot.clear_target();
+            }
+            self.init_for_parallel_exec(ctx)?;
+            self.prepared = true;
+            self.prepare4_parallel_exec(ctx, VecDeque::from([chk1]));
+            return self.parallel_exec(ctx, req).await;
+        }
 
         let partial_start = self.stats.is_some().then(Instant::now);
-        let mut sel = Vec::new();
-        let update_res = {
-            let agg_partial = AggCtx {
-                agg_funcs: &self.partial_agg_funcs,
-                alloc: &self.alloc,
-                mem_tracker: &self.mem_tracker,
-            };
-            self.unparallel_core.update_chunk(
-                ctx,
-                &chk1,
-                &self.group_by_items,
-                self.enable_vectorized_expression,
-                &mut self.rpn,
-                &self.in_spill_mode,
-                &agg_partial,
-                &*self.eval_ctx,
-                &self.eval_state,
-                &mut sel,
-            )
+        let partial_result_num_in_row = {
+            let length = self.partial_agg_funcs.len();
+            if length == 1 {
+                1
+            } else {
+                length + (length & 1)
+            }
         };
+        let mut partial_core = HashAggPartialCore {
+            eval_ctx: Arc::clone(&self.eval_ctx),
+            enable_vectorized_expression: self.enable_vectorized_expression,
+            partial_results_buffer: Vec::with_capacity(chk1.num_rows()),
+            partial_result_num_in_row,
+            partial_results_map: Partitions::new_in(
+                &self.kernel,
+                self.final_concurrency,
+                self.col_alloc(),
+            ),
+            group_by_items: self.group_by_items.clone(),
+            group_key_buf: Vec::new(),
+            eval_state: self.eval_state.clone(),
+            rpn: std::mem::take(&mut self.rpn),
+        };
+
+        let final_concurrency = self.final_concurrency;
+        let agg_partial = AggCtx {
+            agg_funcs: &self.partial_agg_funcs,
+            alloc: &self.alloc,
+            mem_tracker: &self.mem_tracker,
+        };
+        let update_res =
+            tidb_base::panic_guard::catch_unwind_capture(std::panic::AssertUnwindSafe(|| {
+                partial_core.update_partial_result(ctx, &chk1, &agg_partial, final_concurrency)
+            }));
+        self.rpn = std::mem::take(&mut partial_core.rpn);
+
+        let update_err = match update_res {
+            Ok(Ok(())) => None,
+            Ok(Err(CoreErr::Regular(err) | CoreErr::MemQuota(err))) => Some(err),
+            Err((payload, bt)) => Some(Self::recover_inline_panic(payload, bt)),
+        };
+
+        if let Some(slot) = &self.parallel_agg_spill_action {
+            slot.clear_target();
+        }
+
+        if let Some(err) = update_err {
+            drop(partial_core);
+            self.alloc.flush();
+            let _ = self.mem_tracker.consume(-chk1_mem);
+            return Err(err);
+        }
+
+        if need_promote.load(Ordering::SeqCst) {
+            drop(partial_core);
+            self.alloc.flush();
+            let _ = self.mem_tracker.consume(-chk1_mem);
+            self.init_for_parallel_exec(ctx)?;
+            self.prepared = true;
+            self.prepare4_parallel_exec(ctx, VecDeque::from([chk1]));
+            return self.parallel_exec(ctx, req).await;
+        }
+
+        let partitions = VecDeque::from(partial_core.take_partitions());
+        drop(partial_core);
         drop(chk1);
         let _ = self.mem_tracker.consume(-chk1_mem);
-        update_res?;
-        self.checkpoint_mem()?;
 
         if let Some(t0) = partial_start {
             let elapsed = t0.elapsed().as_nanos() as i64;
             if let Some(stats) = self.stats.as_mut().and_then(Arc::get_mut) {
-                let st = Arc::new(AggWorkerStat::default());
-                st.task_num.store(1, Ordering::Relaxed);
-                st.exec_time.store(elapsed, Ordering::Relaxed);
-                st.worker_time.store(elapsed, Ordering::Relaxed);
+                let mut partial_stats = Vec::with_capacity(self.partial_concurrency);
+                for i in 0..self.partial_concurrency {
+                    let st = Arc::new(AggWorkerStat::default());
+                    if i == 0 {
+                        st.task_num.store(1, Ordering::Relaxed);
+                        st.exec_time.store(elapsed, Ordering::Relaxed);
+                        st.worker_time.store(elapsed, Ordering::Relaxed);
+                    }
+                    partial_stats.push(st);
+                }
                 stats.partial_wall_time.store(elapsed, Ordering::SeqCst);
-                stats.partial_stats = vec![st];
-                stats.final_stats = vec![Arc::new(AggWorkerStat::default())];
+                stats.partial_stats = partial_stats;
+                stats.final_stats = (0..self.final_concurrency)
+                    .map(|_| Arc::new(AggWorkerStat::default()))
+                    .collect();
             }
         }
 
+        let cur_core = HashAggFinalCore::new_in(self.col_alloc(), &self.kernel);
+        if let KernelCtx::Compare(c) = &self.kernel {
+            // `HashAggFinalCore::new_in` registered 1 final worker; register the remaining
+            // `C - 1` partitions so compare-mode statement group-count checking triggers on the
+            // final partition identically to parallel final workers.
+            for _ in 1..self.final_concurrency {
+                c.register_final_worker();
+            }
+        }
+        self.inline_partitions = Some(InlinePartitionState {
+            partitions,
+            cur_core,
+            cur_emit: None,
+            next_partition_idx: 0,
+        });
+        self.inline_fast_path = true;
+        self.is_child_return_empty = false;
+        self.is_child_drained = true;
         self.prepared = true;
         self.inline_fast_path_next(req)
     }
 
-    /// Emits rows from [`HashAggUnparallelCore`] using `final_agg_funcs` for the `<= 1 chunk`
-    /// inline fast path of a parallel-configured `HashAggExec` (`rs-native-opt`, #658).
-    // glue: emit step of <=1-chunk inline fast path (Rule 14)
+    /// Emits the next non-empty partition chunk from [`InlinePartitionState`] using
+    /// [`HashAggFinalCore`] and `final_agg_funcs` for the `<= 1 chunk` inline fast path of a
+    /// parallel-configured `HashAggExec` (`rs-native-opt`, #658).
+    // glue: partitioned emit step of <=1-chunk inline fast path (Rule 14)
     fn inline_fast_path_next(&mut self, req: &mut Chunk) -> Result<(), Error> {
         if self.executed {
             return Ok(());
         }
-        let final_start = self.stats.is_some().then(Instant::now);
-        let agg_final = AggCtx {
-            agg_funcs: &self.final_agg_funcs,
-            alloc: &self.alloc,
-            mem_tracker: &self.mem_tracker,
-        };
-        let full = self
-            .unparallel_core
-            .emit(req, &agg_final, &*self.eval_ctx)?;
-        if !full {
+        let Some(state) = self.inline_partitions.as_mut() else {
             self.executed = true;
-        }
-        if let Some(t0) = final_start {
-            let elapsed = t0.elapsed().as_nanos() as i64;
-            if let Some(stats) = self.stats.as_ref() {
-                stats.final_wall_time.fetch_add(elapsed, Ordering::SeqCst);
-                if let Some(st) = stats.final_stats.first() {
-                    if req.num_rows() > 0 {
-                        st.task_num.fetch_add(1, Ordering::Relaxed);
-                    }
-                    st.exec_time.fetch_add(elapsed, Ordering::Relaxed);
-                    st.worker_time.fetch_add(elapsed, Ordering::Relaxed);
-                }
-            }
+            return Ok(());
+        };
+
+        // Match parallel `HashAggFinalWorker`'s holder chunk (`max_chunk_size` required rows) so
+        // per-partition chunk boundaries and `loops` match Go even when callers pass an initial
+        // `init_cap` chunk (e.g. `required_rows = 32`).
+        let max_chunk_size = self.base.base.alloc.max_chunk_size() as usize;
+        let orig_required = req.required_rows();
+        req.set_required_rows(max_chunk_size as isize, max_chunk_size);
+        let res = Self::inline_emit_next_partition(
+            state,
+            req,
+            &self.final_agg_funcs,
+            &*self.eval_ctx,
+            &self.alloc,
+            self.stats.as_ref(),
+        );
+        req.set_required_rows(orig_required as isize, max_chunk_size);
+
+        let done = res?;
+        if done {
+            self.executed = true;
+            self.inline_partitions = None;
+            self.alloc.flush();
         }
         Ok(())
+    }
+
+    // glue: inner partition drain loop for inline_fast_path_next
+    fn inline_emit_next_partition(
+        state: &mut InlinePartitionState,
+        req: &mut Chunk,
+        final_agg_funcs: &[Option<Arc<dyn AggFunc>>],
+        eval_ctx: &dyn tidb_expression::context::EvalContext,
+        alloc: &tidb_memory::TrackedAlloc,
+        stats: Option<&Arc<HashAggRuntimeStats>>,
+    ) -> Result<bool, Error> {
+        loop {
+            if let Some(emit_src) = state.cur_emit.as_mut() {
+                let p_idx = state.next_partition_idx - 1;
+                let t0 = stats.is_some().then(Instant::now);
+                let emit_res = tidb_base::panic_guard::catch_unwind_capture(
+                    std::panic::AssertUnwindSafe(|| {
+                        state.cur_core.emit_step(
+                            emit_src,
+                            req,
+                            usize::MAX,
+                            final_agg_funcs,
+                            eval_ctx,
+                        )
+                    }),
+                );
+                let (_, full) = match emit_res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => return Err(err),
+                    Err((payload, bt)) => return Err(Self::recover_inline_panic(payload, bt)),
+                };
+                if let Some(t0) = t0 {
+                    let elapsed = t0.elapsed().as_nanos() as i64;
+                    if let Some(stats) = stats {
+                        stats.final_wall_time.fetch_add(elapsed, Ordering::SeqCst);
+                        if let Some(st) = stats.final_stats.get(p_idx) {
+                            st.exec_time.fetch_add(elapsed, Ordering::Relaxed);
+                            st.worker_time.fetch_add(elapsed, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if emit_src.len() == 0 {
+                    state.cur_emit = None;
+                    state.cur_core.clear_and_shrink();
+                }
+                if req.num_rows() > 0 || full {
+                    return Ok(false);
+                }
+            }
+
+            let Some(table) = state.partitions.pop_front() else {
+                return Ok(true);
+            };
+            let p_idx = state.next_partition_idx;
+            state.next_partition_idx += 1;
+
+            // Every partition runs its final step (`task_num += 1`), matching
+            // `HashAggFinalWorker::send_final_result` which records `update_exec_time` once per
+            // final worker even when the partition is empty.
+            if let Some(stats) = stats
+                && let Some(st) = stats.final_stats.get(p_idx)
+            {
+                st.task_num.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let t0 = stats.is_some().then(Instant::now);
+            let _ = state.cur_core.begin_merge(table);
+            let emit_src = state.cur_core.take_groups(ColAlloc::Tracked(alloc.clone()));
+            if emit_src.len() == 0 {
+                if let Some(t0) = t0 {
+                    let elapsed = t0.elapsed().as_nanos() as i64;
+                    if let Some(stats) = stats {
+                        stats.final_wall_time.fetch_add(elapsed, Ordering::SeqCst);
+                        if let Some(st) = stats.final_stats.get(p_idx) {
+                            st.exec_time.fetch_add(elapsed, Ordering::Relaxed);
+                            st.worker_time.fetch_add(elapsed, Ordering::Relaxed);
+                        }
+                    }
+                }
+                continue;
+            }
+            state.cur_emit = Some(emit_src);
+        }
     }
 
     /// Executes hash aggregation in parallel using one fetcher, P partial workers, and F
