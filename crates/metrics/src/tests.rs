@@ -40,6 +40,24 @@ fn exposition_matches_go_definitions() {
     plan_cache_miss_prepared();
     expensive(ExpensiveExec::Sort);
     slow_query_cop_wait(0.005, 0.002, false);
+    slow_query_cop_mvcc_ratio_observe(2.5);
+    memory_limit_set(16_000_000_000.0);
+    cpu_profile_inc();
+    pd_api_execution_observe("GetStores", Duration::from_millis(4));
+    pd_api_request_inc("GetStores", "200 OK");
+    session_restricted_sql_inc();
+    load_privilege_inc(true);
+    load_sysvar_cache_inc(true);
+    meta_operation_duration(META_GET_SCHEMA_DIFF, true, Duration::from_millis(2));
+    index_lookup_push_down_duration_observe(0.01);
+    index_lookup_rows_normal_add(10);
+    index_lookup_rows_push_down_hit_add(5);
+    index_lookup_rows_push_down_miss_add(2);
+    index_lookup_push_down_row_number_observe(7.0);
+    index_lookup_cop_tasks_add(false, 1);
+    index_lookup_cop_tasks_add(true, 2);
+    distsql_copr_closest_read_inc("null");
+    distsql_copr_resp_body_size_observe("127.0.0.1:20160", 4.0);
     txn_cmd_duration(TxnCmd::Get, false, 0.0007);
     distsql_query(Duration::from_millis(2), true);
     distsql_query_with_labels("dag", "internal", false, Duration::from_millis(3));
@@ -104,6 +122,24 @@ fn exposition_matches_go_definitions() {
         r#"tidb_server_query_statement_processed_keys_count{db="",sql_type="general"} 1"#,
         "tidb_server_critical_error_total 1",
         "tidb_server_prepared_stmts 2",
+        r#"tidb_server_slow_query_cop_mvcc_ratio_count{sql_type="general"} 1"#,
+        "tidb_server_memory_quota_bytes 1.6e+10",
+        "tidb_server_cpu_profile_total 1",
+        r#"tidb_server_pd_api_execution_duration_seconds_count{type="GetStores"} 1"#,
+        r#"tidb_server_pd_api_request_total{result="200 OK",type="GetStores"} 1"#,
+        "tidb_session_restricted_sql_total 1",
+        r#"tidb_domain_load_privilege_total{type="ok"} 1"#,
+        r#"tidb_domain_load_sysvarcache_total{type="ok"} 1"#,
+        r#"tidb_meta_operation_duration_seconds_count{result="ok",type="get_schema_diff"} 1"#,
+        r#"tidb_executor_index_lookup_execute_duration_seconds_count{type="enable_index_lookup_push_down"} 1"#,
+        r#"tidb_executor_index_lookup_rows{type="normal"} 10"#,
+        r#"tidb_executor_index_lookup_rows{type="index_lookup_push_down_hit"} 5"#,
+        r#"tidb_executor_index_lookup_rows{type="index_lookup_push_down_miss"} 2"#,
+        r#"tidb_executor_index_lookup_row_number_count{type="enable_index_lookup_push_down"} 1"#,
+        r#"tidb_executor_index_lookup_cop_task_count{type="index_scan_normal"} 1"#,
+        r#"tidb_executor_index_lookup_cop_task_count{type="index_scan_with_lookup_push_down"} 2"#,
+        r#"tidb_distsql_copr_closest_read{type="null"} 1"#,
+        r#"tidb_distsql_copr_resp_size_count{store="127.0.0.1:20160"} 1"#,
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }

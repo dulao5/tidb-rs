@@ -1039,12 +1039,14 @@ impl SessionVars {
 /// the 6 dynamic statements-summary global variables (whose hooks only update the in-memory
 /// `stmt_summary::*` atomics and LRU map), and the 3 TopSQL tuning/sampling global variables
 /// (`tidb_top_sql_max_time_series_count`, `tidb_top_sql_max_meta_count`, and
-/// `tidb_top_sql_sample_rate`), and `tidb_simplified_metrics` (whose hook toggles the ported
-/// `unusedMetricsByGrafana` collectors in the default Prometheus registry). `tidb_enable_top_sql`
-/// is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal` hook for it:
-/// `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as
-/// subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 36] = [
+/// `tidb_top_sql_sample_rate`), `tidb_simplified_metrics` (whose hook toggles the ported
+/// `unusedMetricsByGrafana` collectors in the default Prometheus registry), and
+/// `tidb_schema_cache_size` (whose hook updates `SchemaCacheSize`, `SchemaCacheSizeOriginText`,
+/// and the local read-only `InfoCache` SIEVE capacity without writing TiKV meta).
+/// `tidb_enable_top_sql` is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal`
+/// hook for it: `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer`
+/// (`datasink.go:88/104`) as subscribers register/deregister.
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 37] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1084,6 +1086,8 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 36] = [
     "tidb_resource_control_strict_mode",
     // Simplified metrics mode toggle (D14.1, Go sysvar.go:L2785).
     "tidb_simplified_metrics",
+    // InfoSchema v2 SIEVE table cache capacity (local InfoCache only; never writes TiKV meta).
+    super::names::TiDBSchemaCacheSize,
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1569,5 +1573,132 @@ pub(super) mod readonly_global_sync_tests {
             (name == "tidb_simplified_metrics").then(|| "1".to_owned())
         });
         assert!(tidb_metrics::registry::is_simplified_mode());
+    }
+
+    #[test]
+    fn sync_readonly_memory_globals_syncs_tidb_schema_cache_size() {
+        use super::super::tidb_vars;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize},
+        };
+
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        type SchemaCacheHook = Arc<dyn Fn(u64) -> Result<(), Error> + Send + Sync>;
+        struct SchemaCacheRestore {
+            prev_size: u64,
+            prev_text: String,
+            prev_hook: Option<SchemaCacheHook>,
+        }
+        impl Drop for SchemaCacheRestore {
+            fn drop(&mut self) {
+                tidb_vars::SchemaCacheSize.store(self.prev_size, Ordering::SeqCst);
+                tidb_vars::SchemaCacheSizeOriginText.store(self.prev_text.clone());
+                *super::super::hook_state::ChangeSchemaCacheSize.write() = self.prev_hook.take();
+            }
+        }
+        let _schema_restore = SchemaCacheRestore {
+            prev_size: tidb_vars::SchemaCacheSize.load(Ordering::SeqCst),
+            prev_text: tidb_vars::SchemaCacheSizeOriginText.load(),
+            prev_hook: super::super::hook_state::ChangeSchemaCacheSize
+                .read()
+                .clone(),
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_arg = Arc::new(AtomicU64::new(u64::MAX));
+        let calls_cb = Arc::clone(&calls);
+        let last_cb = Arc::clone(&last_arg);
+        *super::super::hook_state::ChangeSchemaCacheSize.write() = Some(Arc::new(move |sz| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            last_cb.store(sz, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // Reset to compiled default first (512 MiB).
+        sync_readonly_memory_globals(|_| None);
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 512 << 20);
+        let base_calls = calls.load(Ordering::SeqCst);
+
+        // 1. Human-readable unit ("64MB") updates atomic, origin text, and hook once.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MB".to_owned())
+        });
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 64 << 20);
+        assert_eq!(tidb_vars::SchemaCacheSizeOriginText.load(), "64MB");
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 1);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 64 << 20);
+
+        // 2. Idempotence: identical value or numerically equivalent spelling ("67108864" / "64MiB")
+        //    must NOT re-invoke the ChangeSchemaCacheSize hook.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MB".to_owned())
+        });
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "67108864".to_owned())
+        });
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MiB".to_owned())
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 1);
+        assert_eq!(tidb_vars::SchemaCacheSizeOriginText.load(), "64MiB");
+
+        // 3. Different unit ("128MiB") updates once.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "128MiB".to_owned())
+        });
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 128 << 20);
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 2);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 128 << 20);
+
+        // 4. Below lower bound (>0 and <64MiB) clamps to 64MB, matching Go parseSchemaCacheSize.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "10KB".to_owned())
+        });
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 64 << 20);
+        assert_eq!(tidb_vars::SchemaCacheSizeOriginText.load(), "64MB");
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 3);
+
+        // 5. Above upper bound (> i64::MAX) clamps to i64::MAX.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "9999999999999999999".to_owned())
+        });
+        assert_eq!(
+            tidb_vars::SchemaCacheSize.load(Ordering::SeqCst),
+            i64::MAX as u64
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 4);
+
+        // 6. Zero disables the bound (unbounded cache).
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "0".to_owned())
+        });
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 0);
+        assert_eq!(tidb_vars::SchemaCacheSizeOriginText.load(), "0");
+        assert_eq!(calls.load(Ordering::SeqCst), base_calls + 5);
+        assert_eq!(last_arg.load(Ordering::SeqCst), 0);
+
+        // 7. Invalid values (including percentages, which Go v8.5.8 parseSchemaCacheSize rejects)
+        //    must log an error and preserve the previous SchemaCacheSize without calling the hook.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MB".to_owned())
+        });
+        let before_invalid = calls.load(Ordering::SeqCst);
+        for bad in ["50%", "bogus", "-1", ""] {
+            sync_readonly_memory_globals(|name| {
+                (name == "tidb_schema_cache_size").then(|| bad.to_owned())
+            });
+            assert_eq!(
+                tidb_vars::SchemaCacheSize.load(Ordering::SeqCst),
+                64 << 20,
+                "invalid value {bad:?} must preserve previous SchemaCacheSize"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                before_invalid,
+                "invalid value {bad:?} must not invoke ChangeSchemaCacheSize"
+            );
+        }
     }
 }

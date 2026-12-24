@@ -498,6 +498,17 @@ impl NewStack for FakeNew {
         let r = self.run(answer, format!("execute {stmt_id}"));
         Box::pin(async move { r })
     }
+    fn execute_prepared_streaming<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        _args: Vec<tidb_expression::param::BinaryParam>,
+    ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
+        let answer = self.script.lock().unwrap().answer.clone();
+        let r = self
+            .run(answer, format!("execute_streaming {stmt_id}"))
+            .map(|_| None);
+        Box::pin(async move { r })
+    }
     fn close(&mut self, stmt_id: u32) {
         self.script
             .lock()
@@ -11224,4 +11235,167 @@ fn d1011_all_memory_tables_plan_and_execute_without_panic() {
         mem_table_count >= 81 + 33 + 200,
         "expected >= 314 non-cluster memory tables exercised, got {mem_table_count}"
     );
+}
+
+/// Follow-up regression test for `#1589` review (Lucky): verifies that `Owner::New` and
+/// `Owner::Both` `COM_STMT_EXECUTE` error exits on the streaming (`try_execute_prepared_streaming`)
+/// and buffered (`execute`) paths call `PocEngine::start_new_stack_statement` exactly once across:
+/// - `Owner::New` streaming `NotRun::Blocked` (`external_shadow = false` and `true`)
+/// - `Owner::New` streaming `NotRun::NotIdle` (`external_shadow = false` and `true`)
+/// - `Owner::New` buffered `NotRun::NotIdle`
+/// - `Owner::Both` streaming `NotRun::Blocked` (`Strict` and `external_shadow = true`) and
+///   `NotRun::NotIdle` (`external_shadow = true`)
+///
+/// Note on `NotRun::Unrestorable`: `try_new_core` passes `fallback = false` for `Owner::New` (so
+/// `cp` is `None` at `router/mod.rs:2337`), and even when `fallback = true`, the `not_ready` check
+/// returns `NotRun::NotIdle` before taking `checkpoint()`, so `Session::restore` (`checkpoint.rs:114`)
+/// cannot fail through `try_new_core`.
+#[test]
+fn execute_streaming_owner_new_and_both_blocked_and_not_idle_start_statement_once() {
+    fn start_entries(p: &FakePoc) -> Vec<&str> {
+        p.log
+            .iter()
+            .filter(|l| l.starts_with("start"))
+            .map(String::as_str)
+            .collect()
+    }
+
+    let make_non_idle = |r: &mut Router| {
+        let core = r.new.session_mut().core_mut();
+        block_on(core.prepare_txn_ctx()).unwrap();
+        tidb_sessiontxn::TxnManager::advise_warmup(core).unwrap();
+        assert!(!r.new.session().is_idle());
+    };
+
+    let enable_shadow = |r: &mut Router| {
+        r.new.session_mut().set_external_read_config(
+            tidb_session::external_read_ts::ExternalReadConfig::new(
+                tidb_sessiontxn::sctx::ExternalReadTs::Pinned(42),
+                Duration::ZERO,
+            ),
+        );
+    };
+
+    // 1. Owner::New streaming `Blocked` (both external_shadow=false and external_shadow=true).
+    for shadow in [false, true] {
+        let mut p = poc();
+        p.prepare_fails = true;
+        let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::New { .. })));
+        if shadow {
+            enable_shadow(&mut r);
+        }
+        script.lock().unwrap().answer = Some(Answer::Blocked("D10.4"));
+        p.log.clear();
+        let outcome = block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
+        if shadow {
+            assert!(matches!(outcome, StreamingOutcome::Error(_)), "shadow=true");
+        } else {
+            assert!(
+                matches!(outcome, StreamingOutcome::Poc(Err(_))),
+                "shadow=false"
+            );
+        }
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "Owner::New streaming Blocked (shadow={shadow}): {:?}",
+            p.log
+        );
+    }
+
+    // 2. Owner::New streaming `NotIdle` (both external_shadow=false and external_shadow=true).
+    for shadow in [false, true] {
+        let mut p = poc();
+        p.prepare_fails = true;
+        let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::New { .. })));
+        if shadow {
+            enable_shadow(&mut r);
+        }
+        make_non_idle(&mut r);
+        p.log.clear();
+        let outcome = block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
+        if shadow {
+            assert!(matches!(outcome, StreamingOutcome::Error(_)), "shadow=true");
+        } else {
+            assert!(
+                matches!(outcome, StreamingOutcome::Poc(Err(_))),
+                "shadow=false"
+            );
+        }
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "Owner::New streaming NotIdle (shadow={shadow}): {:?}",
+            p.log
+        );
+    }
+
+    // 3. Owner::New buffered `NotIdle`.
+    {
+        let mut p = poc();
+        p.prepare_fails = true;
+        let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::New { .. })));
+        make_non_idle(&mut r);
+        p.log.clear();
+        let res = block_on(r.execute(&mut p, 1, vec![]));
+        assert!(res.is_err());
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "Owner::New buffered NotIdle: {:?}",
+            p.log
+        );
+    }
+
+    // 4. Owner::Both streaming `Blocked` (Strict & shadow) and `NotIdle` (shadow).
+    for (mode, shadow) in [
+        (NewStackMode::Strict, false),
+        (NewStackMode::Fallback, true),
+    ] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::Both { .. })));
+        if shadow {
+            enable_shadow(&mut r);
+        }
+        script.lock().unwrap().answer = Some(Answer::Blocked("D10.4"));
+        p.log.clear();
+        let outcome = block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
+        assert!(matches!(outcome, StreamingOutcome::Error(_)));
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "Owner::Both streaming Blocked ({mode:?}, shadow={shadow}): {:?}",
+            p.log
+        );
+    }
+    {
+        let mut p = poc();
+        let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::Both { .. })));
+        enable_shadow(&mut r);
+        make_non_idle(&mut r);
+        p.log.clear();
+        let outcome = block_on(r.try_execute_prepared_streaming(&mut p, 1, &[]));
+        assert!(matches!(outcome, StreamingOutcome::Error(_)));
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "Owner::Both streaming NotIdle (shadow=true): {:?}",
+            p.log
+        );
+    }
 }

@@ -891,12 +891,28 @@ impl<'a> PdHttpHelperClient<'a> {
     }
 
     // glue: shared GET + JSON decode helper for PD HTTP diagnostic endpoints
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        api_name: &str,
+        path: &str,
+    ) -> Result<T, Error> {
         let headers = [("X-Caller-ID", self.caller_id)];
-        let resp = self
+        let start = std::time::Instant::now();
+        let resp = match self
             .diag
             .pd_http_get(path, &headers, None, self.timeout)
-            .await?;
+            .await
+        {
+            Ok(resp) => {
+                tidb_metrics::pd_api_execution_observe(api_name, start.elapsed());
+                tidb_metrics::pd_api_request_inc(api_name, &pd_http_status_label(resp.status));
+                resp
+            }
+            Err(err) => {
+                tidb_metrics::pd_api_request_inc(api_name, "network error");
+                return Err(err);
+            }
+        };
         if resp.status != 200 {
             let body = String::from_utf8_lossy(&resp.body);
             return Err(errors::new(format!(
@@ -914,13 +930,26 @@ impl<'a> PdHttpHelperClient<'a> {
     // Failed return the zero value (`T::default()`) with no error.
     async fn get_json_infosync<T: serde::de::DeserializeOwned + Default>(
         &self,
+        api_name: &str,
         path: &str,
     ) -> Result<T, Error> {
         let headers = [("X-Caller-ID", self.caller_id)];
-        let resp = self
+        let start = std::time::Instant::now();
+        let resp = match self
             .diag
             .pd_http_get(path, &headers, None, self.timeout)
-            .await?;
+            .await
+        {
+            Ok(resp) => {
+                tidb_metrics::pd_api_execution_observe(api_name, start.elapsed());
+                tidb_metrics::pd_api_request_inc(api_name, &pd_http_status_label(resp.status));
+                resp
+            }
+            Err(err) => {
+                tidb_metrics::pd_api_request_inc(api_name, "network error");
+                return Err(err);
+            }
+        };
         if resp.status == 200 {
             return serde_json::from_slice(&resp.body).map_err(|e| {
                 errors::new(format!("failed to decode pd http response '{path}': {e}"))
@@ -948,21 +977,24 @@ impl<'a> PdHttpHelperClient<'a> {
     /// `pd.Client.GetStores` (`GET /pd/api/v1/stores`).
     // glue: pd/client/http.GetStores
     pub async fn get_stores(&self) -> Result<PdStoresInfo, Error> {
-        self.get_json("/pd/api/v1/stores").await
+        self.get_json("GetStores", "/pd/api/v1/stores").await
     }
 
     /// `pd.Client.GetRegions` (`GET /pd/api/v1/regions`).
     // glue: pd/client/http.GetRegions
     pub async fn get_regions(&self) -> Result<PdRegionsInfo, Error> {
-        self.get_json("/pd/api/v1/regions").await
+        self.get_json("GetRegions", "/pd/api/v1/regions").await
     }
 
     /// `pd.Client.GetRegionByKey` (`GET /pd/api/v1/region/key/<url.QueryEscape(key)>`).
     // glue: pd/client/http.GetRegionByKey
     pub async fn get_region_by_key(&self, key: &[u8]) -> Result<PdRegionInfo, Error> {
         let escaped = String::from_utf8_lossy(&query_escape(key)).into_owned();
-        self.get_json(&format!("/pd/api/v1/region/key/{escaped}"))
-            .await
+        self.get_json(
+            "GetRegionByKey",
+            &format!("/pd/api/v1/region/key/{escaped}"),
+        )
+        .await
     }
 
     /// `pd.Client.GetRegionsByKeyRange` (`GET /pd/api/v1/regions/key?key=...&end_key=...&limit=...`).
@@ -975,36 +1007,47 @@ impl<'a> PdHttpHelperClient<'a> {
     ) -> Result<PdRegionsInfo, Error> {
         let start_escaped = String::from_utf8_lossy(&query_escape(start_key)).into_owned();
         let end_escaped = String::from_utf8_lossy(&query_escape(end_key)).into_owned();
-        self.get_json(&format!(
-            "/pd/api/v1/regions/key?key={start_escaped}&end_key={end_escaped}&limit={limit}"
-        ))
+        self.get_json(
+            "GetRegionsByKeyRange",
+            &format!(
+                "/pd/api/v1/regions/key?key={start_escaped}&end_key={end_escaped}&limit={limit}"
+            ),
+        )
         .await
     }
 
     /// `pd.Client.GetHotReadRegions` (`GET /pd/api/v1/hotspot/regions/read`).
     // glue: pd/client/http.GetHotReadRegions
     pub async fn get_hot_read_regions(&self) -> Result<PdStoreHotPeersInfos, Error> {
-        self.get_json("/pd/api/v1/hotspot/regions/read").await
+        self.get_json("GetHotReadRegions", "/pd/api/v1/hotspot/regions/read")
+            .await
     }
 
     /// `pd.Client.GetHotWriteRegions` (`GET /pd/api/v1/hotspot/regions/write`).
     // glue: pd/client/http.GetHotWriteRegions
     pub async fn get_hot_write_regions(&self) -> Result<PdStoreHotPeersInfos, Error> {
-        self.get_json("/pd/api/v1/hotspot/regions/write").await
+        self.get_json("GetHotWriteRegions", "/pd/api/v1/hotspot/regions/write")
+            .await
     }
 
     /// `pd.Client.GetRegionByID` (`GET /pd/api/v1/region/id/<id>`).
     // glue: pd/client/http.GetRegionByID
     pub async fn get_region_by_id(&self, region_id: u64) -> Result<PdRegionInfo, Error> {
-        self.get_json(&format!("/pd/api/v1/region/id/{region_id}"))
-            .await
+        self.get_json(
+            "GetRegionByID",
+            &format!("/pd/api/v1/region/id/{region_id}"),
+        )
+        .await
     }
 
     /// `pd.Client.GetRegionsByStoreID` (`GET /pd/api/v1/regions/store/<store_id>`).
     // glue: pd/client/http.GetRegionsByStoreID
     pub async fn get_regions_by_store_id(&self, store_id: u64) -> Result<PdRegionsInfo, Error> {
-        self.get_json(&format!("/pd/api/v1/regions/store/{store_id}"))
-            .await
+        self.get_json(
+            "GetRegionsByStoreID",
+            &format!("/pd/api/v1/regions/store/{store_id}"),
+        )
+        .await
     }
 
     /// `pd.Client.GetRegionStatusByKeyRange` (`GET /pd/api/v1/stats/region?start_key=...&end_key=...[&count]`).
@@ -1022,14 +1065,17 @@ impl<'a> PdHttpHelperClient<'a> {
         } else {
             format!("/pd/api/v1/stats/region?start_key={start_escaped}&end_key={end_escaped}")
         };
-        self.get_json(&path).await
+        self.get_json("GetRegionStatusByKeyRange", &path).await
     }
 
     /// `pd.Client.GetAllRegionLabelRules` (`GET /pd/api/v1/config/region-label/rules`).
     // glue: pd/client/http.GetAllRegionLabelRules
     pub async fn get_all_region_label_rules(&self) -> Result<Vec<PdLabelRule>, Error> {
         let rules: Option<Vec<PdLabelRuleRaw>> = self
-            .get_json("/pd/api/v1/config/region-label/rules")
+            .get_json(
+                "GetAllRegionLabelRules",
+                "/pd/api/v1/config/region-label/rules",
+            )
             .await?;
         Ok(rules
             .unwrap_or_default()
@@ -1049,7 +1095,8 @@ impl<'a> PdHttpHelperClient<'a> {
         let start_hex = hex_encode_lower(start_key);
         let end_hex = hex_encode_lower(end_key);
         let path = format!("/pd/api/v1/regions/replicated?startKey={start_hex}&endKey={end_hex}");
-        self.get_json_infosync(&path).await
+        self.get_json_infosync("GetRegionsReplicatedStateByKeyRange", &path)
+            .await
     }
 
     /// `infosync.GetRegionDistributionByKeyRange` / `pd.Client.GetRegionDistributionByKeyRange`
@@ -1069,7 +1116,9 @@ impl<'a> PdHttpHelperClient<'a> {
         let path = format!(
             "/pd/api/v1/stats/region?use_hot&start_key={start_escaped}&end_key={end_escaped}&engine={engine}"
         );
-        let stats: PdRegionStats = self.get_json_infosync(&path).await?;
+        let stats: PdRegionStats = self
+            .get_json_infosync("GetRegionDistributionsByKeyRange", &path)
+            .await?;
         let mut distributions = Vec::with_capacity(stats.store_peer_count.len());
         for (&store_id, &region_peer_count) in &stats.store_peer_count {
             distributions.push(PdRegionDistribution {
@@ -1130,7 +1179,7 @@ impl<'a> PdHttpHelperClient<'a> {
     // go: pkg/domain/infosync/region.go GetSchedulerConfig L2 (takes explicit PdHttpHelperClient instead of global InfoSyncer, N2)
     pub async fn get_scheduler_config(&self, name: &str) -> Result<serde_json::Value, Error> {
         let path = format!("/pd/api/v1/scheduler-config/{name}/list");
-        self.get_json_infosync(&path).await
+        self.get_json_infosync("GetSchedulerConfig", &path).await
     }
 
     /// Pure-Rust projection of `GetSchedulerConfig(ctx, "balance-range-scheduler")` for
@@ -1155,7 +1204,9 @@ impl<'a> PdHttpHelperClient<'a> {
         group: &str,
     ) -> Result<PdGroupBundle, Error> {
         let path = format!("/pd/api/v1/config/placement-rule/{group}");
-        let mut bundle: PdGroupBundle = self.get_json_infosync(&path).await?;
+        let mut bundle: PdGroupBundle = self
+            .get_json_infosync("GetPlacementRuleBundleByGroup", &path)
+            .await?;
         bundle.group_id = group.to_owned();
         Ok(bundle)
     }
@@ -1168,13 +1219,44 @@ impl<'a> PdHttpHelperClient<'a> {
     pub async fn get_all_affinity_groups(
         &self,
     ) -> Result<BTreeMap<String, PdAffinityGroupState>, Error> {
-        let resp: PdAffinityGroupsResponse =
-            self.get_json_infosync("/pd/api/v2/affinity-groups").await?;
+        let resp: PdAffinityGroupsResponse = self
+            .get_json_infosync("GetAllAffinityGroups", "/pd/api/v2/affinity-groups")
+            .await?;
         Ok(resp
             .affinity_groups
             .into_iter()
             .filter_map(|(k, v)| v.map(|s| (k, s)))
             .collect())
+    }
+}
+
+/// Formats an HTTP status code like Go `http.Response.Status` (`"200 OK"`, `"404 Not Found"`, etc.).
+// glue: Go http.Response.Status formatting for tidb_server_pd_api_request_total{result}
+fn pd_http_status_label(status: u16) -> String {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    };
+    if reason.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} {reason}")
     }
 }
 

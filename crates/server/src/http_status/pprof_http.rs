@@ -684,6 +684,7 @@ mod unix_cpu {
             let mut sym_cache: HashMap<usize, ResolvedFrame> = HashMap::new();
 
             loop {
+                tidb_metrics::cpu_profile_inc();
                 let round_start_wall = SystemTime::now();
                 let round_start = Instant::now();
                 let round_deadline = round_start + ROUND_DURATION;

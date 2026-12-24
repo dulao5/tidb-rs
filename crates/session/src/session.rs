@@ -4892,6 +4892,7 @@ impl tidb_sessionctx::expropt::SQLExecutor for InternalSessionSqlExecutor {
         >,
     > {
         Box::pin(async move {
+            tidb_metrics::session_restricted_sql_inc();
             let formatted_sql = tidb_sessionctx::expropt::format_restricted_sql(sql, args)?;
             let mut inner = Session::build(
                 Dialect::MySQL,
