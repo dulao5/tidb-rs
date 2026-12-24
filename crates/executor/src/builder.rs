@@ -6437,8 +6437,6 @@ impl ExecutorBuilder {
             .iter()
             .any(|&l| l != tidb_parser::types::UnspecifiedLength);
 
-        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
-
         let mut reader_builder = match self
             .new_data_reader_builder(sctx, Some(Arc::clone(&inner_plan)))
             .await
@@ -6563,6 +6561,7 @@ impl ExecutorBuilder {
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
         Some(new_index_look_up_join(parts))
     }
 
