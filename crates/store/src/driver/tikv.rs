@@ -133,6 +133,7 @@ impl KVStore {
         client: Arc<TransactionClient>,
         safe_point: Arc<SafePointCache>,
     ) -> Arc<KVStore> {
+        super::register_store_limit_client(&client);
         Arc::new(KVStore { client, safe_point })
     }
 

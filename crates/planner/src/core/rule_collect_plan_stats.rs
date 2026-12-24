@@ -63,6 +63,10 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
         // Read-only node omits write-path plan.SCtx().UpdateColStatsUsage(...) (delegated to Go TiDB).
 
         // Prepare table metadata to avoid repeatedly fetching from InfoSchema below.
+        // Go: pkg/planner/core/rule_collect_plan_stats.go:60 (`plan.SCtx().GetDomainInfoSchema()`)
+        if let Some(accessor) = &ctx.domain_accessor {
+            accessor.note_domain_info_schema_access();
+        }
         let mut tbl_id2_tbl_info: HashMap<i64, Arc<TableInfo>> = HashMap::new();
         if let Some(is) = &ctx.domain_info_schema {
             for &physical_tbl_id in &visited_phys_tbl_ids {
@@ -644,6 +648,10 @@ fn record_single_table_runtime_stats(
     ctx: &PlanCtx<'_>,
     tbl_id: i64,
 ) -> Result<(Option<Arc<tidb_statistics::Table>>, bool), Error> {
+    // Go: pkg/planner/core/rule_collect_plan_stats.go:552 (`sctx.GetDomainInfoSchema()`)
+    if let Some(accessor) = &ctx.domain_accessor {
+        accessor.note_domain_info_schema_access();
+    }
     let Some(is) = &ctx.domain_info_schema else {
         return Ok((None, false));
     };

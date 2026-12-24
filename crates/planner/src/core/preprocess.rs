@@ -1862,6 +1862,10 @@ fn try_lock_mdl_inner(
         mdl.0.lock().insert(table_info.id, 0);
         *locked_id = table_info.id;
     }
+    // Go: pkg/planner/core/preprocess.go:2122 (`domainSchema := dom.InfoSchema()`)
+    if let Some(accessor) = domain_accessor {
+        accessor.note_domain_info_schema_access();
+    }
     let (domain_schema_ver, mut tbl, orig_tbl_ref) = if let Some(domain_schema) = domain_is {
         let ver = domain_schema.schema_meta_version();
         let (t, r) = match domain_schema.full_table_by_name(db_name, &table_info.name)? {

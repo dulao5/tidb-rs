@@ -24,8 +24,8 @@ enum SyncDisposition {
     /// Listed in `TIDB_RS_DEFAULT_OVERRIDES` and intentionally skipped by
     /// `sync_readonly_memory_globals` so cluster Go defaults cannot overwrite tidb-rs defaults.
     OverriddenDefault,
-    /// Affects read-path behavior but is tracked as a known follow-up gap (e.g. `tidb_store_limit`
-    /// standalone PR or `client-rust` dynamic PD options).
+    /// Affects read-path behavior but is tracked as a known follow-up gap (e.g. `client-rust`
+    /// dynamic PD options).
     KnownGap,
     /// Write / DDL / DML / Analyze / TTL / GC / password-write / DXF variable that does not apply
     /// on a read-only node (including Go's `SkipSysvarCache` variables).
@@ -226,6 +226,11 @@ const AUDIT: &[(&str, SyncDisposition, &str)] = &[
         SyncedInWhitelist,
         "Synced to SchemaCacheSize + local InfoCache SIEVE capacity (no TiKV meta write)",
     ),
+    (
+        "tidb_store_limit",
+        SyncedInWhitelist,
+        "Synced to hook_state::StoreLimit + dynamic client-rust per-client StoreLimiter fan-out (#1602 PR-2)",
+    ),
     // --- Intentional tidb-rs default override ---
     (
         "tidb_enable_instance_plan_cache",
@@ -274,11 +279,6 @@ const AUDIT: &[(&str, SyncDisposition, &str)] = &[
         "Synced in tidb_domain::sysvar_sync to tidb_vars::GCMaxWaitTime",
     ),
     // --- Known gaps tracked in #1602 ---
-    (
-        "tidb_store_limit",
-        KnownGap,
-        "Tracked in #1602 PR-2: standalone store-limit sync with zero hot-path overhead when 0",
-    ),
     (
         "tidb_tso_client_batch_max_wait_time",
         KnownGap,

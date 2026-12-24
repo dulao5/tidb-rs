@@ -226,7 +226,9 @@ impl PocRegistry {
     /// Attaches a [`PocRegistry`] to `domain`, subscribing to its reload callback, MDL-OFF
     /// self-version gate, and MDL-ON dual-stack filter.
     pub fn attach(domain: Arc<Domain>) -> Arc<Self> {
-        let initial_ver = domain.info_schema().map(|is| is.schema_meta_version());
+        let initial_ver = domain
+            .info_schema_uncounted()
+            .map(|is| is.schema_meta_version());
         let initial_ts = domain.schema_validator().synced_ts();
         let reg = Arc::new(Self {
             domain: Some(Arc::clone(&domain)),
@@ -369,7 +371,7 @@ impl PocRegistry {
             Some(dom) if !dom.ever_synced() => Err("not registered"),
             Some(dom) if !dom.can_serve_cached_read() => Err("deregistered"),
             Some(dom) => dom
-                .info_schema()
+                .info_schema_uncounted()
                 .map(|is| is.schema_meta_version())
                 .ok_or("no schema loaded"),
         };
@@ -377,13 +379,14 @@ impl PocRegistry {
         let mut state = self.state.lock();
         let switched = state.new_stack_paused != paused.is_some();
         state.new_stack_paused = paused.is_some();
-        let loaded = self
-            .domain
-            .as_ref()
-            .and_then(|d| d.info_schema())
-            .map_or(0, |is| is.schema_meta_version());
         drop(state);
         if switched {
+            let loaded = r.unwrap_or_else(|_| {
+                self.domain
+                    .as_ref()
+                    .and_then(|d| d.info_schema_uncounted())
+                    .map_or(0, |is| is.schema_meta_version())
+            });
             match paused {
                 Some(reason) => {
                     self.new_stack_pauses.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +418,7 @@ impl PocRegistry {
             let ver = state.latest_version.or_else(|| {
                 self.domain
                     .as_ref()
-                    .and_then(|d| d.info_schema())
+                    .and_then(|d| d.info_schema_uncounted())
                     .map(|is| is.schema_meta_version())
             });
             let ts = if state.latest_ts > 0 {
@@ -474,7 +477,7 @@ impl PocRegistry {
                 || self
                     .domain
                     .as_ref()
-                    .and_then(|d| d.info_schema())
+                    .and_then(|d| d.info_schema_uncounted())
                     .is_some_and(|is| is.schema_meta_version() > version);
             if stale {
                 drop(state);
@@ -522,7 +525,7 @@ impl PocRegistry {
                 || self
                     .domain
                     .as_ref()
-                    .and_then(|d| d.info_schema())
+                    .and_then(|d| d.info_schema_uncounted())
                     .is_some_and(|is| is.schema_meta_version() > version);
             if stale {
                 drop(state);
