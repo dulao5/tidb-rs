@@ -5,8 +5,8 @@
 - [x] VS1-14 第 1 部分（#235）：`ExecuteStmt` / `runStmt` / `finishStmt`、`LazyTxn` 只读部分、txnManager、回退检查点（VS1 plan §4.6）、KILL 到 coprocessor、中途丢弃的结果集
 - [x] VS1-14b 第 2 部分（#247）：`PrepareStmt` / `ExecutePreparedStmt` / `DropPreparedStmt` / `resolvePreparedStmt` / `GetSessionPlanCache`，预处理语句四种组合（VS1 plan §4.7）
 - [x] VS1-14m（#253）、VS1-20（#303）、VS2-09（#698）、TRY-DETACH（#1332）：只读 MDL、全局系统变量加载、显式只读事务与 `TxnInfo`/`checkTxnAborted`、服务端游标 `GetCursorTracker`/`TryDetach`
-- [ ] Slice C1（收口 1，见 [closeout-spec](closeout-spec.md) §5）：`Session::parse_bytes`/`parse_sql`（首次解析前加载全局 `sql_mode`、`parse_duration` 指标、`rollback_on_error`）、`Session::last_insert_id`、`Session::set_global_sys_var`（`INSTANCE` 作用域路由与 `SYSTEM_VARIABLES_ADMIN` 权限校验）、`Session::release_advisory_lock`/`release_all_advisory_locks` + 只读 `AdvisoryLockPropProvider`、`crates/session/src/metrics.rs` 消除 `D14.1` 桩、只读会话方法与 `EncodeSessionStates` 归位对齐（24 函数）、清理 `as_sctx`/`OptPropAdvisoryLock`/`validateStatementInTxn` 桩并在 `sessionexpr.rs:1181` 链接 `#1526`
-- [ ] Slice C2（收口 2，见 [closeout-spec](closeout-spec.md) §5）：4 个 `Auth*` 方法从 `driver_tidb.rs` 下沉至 `Session`，同步 `tidb-rs-tracker` 重划 178 个非只读/Go 专用函数（1 `DEF.MPP` + 177 `X`）、清理 `govec` 过时 `D05.3` 豁免引用并结案 `D05.3`（`147/147`）
+- [x] Slice C1（收口 1，见 [closeout-spec](closeout-spec.md) §5）：`Session::parse_bytes`/`parse_sql`（首次解析前加载全局 `sql_mode`、`parse_duration` 指标、`rollback_on_error`）、`Session::last_insert_id`、`Session::set_global_sys_var`（`INSTANCE` 作用域路由与 `SYSTEM_VARIABLES_ADMIN` 权限校验）、`Session::release_advisory_lock`/`release_all_advisory_locks` + 只读 `AdvisoryLockPropProvider`、`crates/session/src/metrics.rs` 消除 `D14.1` 桩、只读会话方法与 `EncodeSessionStates` 归位对齐（24 函数）、清理 `as_sctx`/`OptPropAdvisoryLock`/`validateStatementInTxn` 桩并在 `sessionexpr.rs:1181` 链接 `#1526`
+- [x] Slice C2（收口 2，见 [closeout-spec](closeout-spec.md) §5）：4 个 `Auth*` 方法从 `driver_tidb.rs` 下沉至 `Session`，同步 `tidb-rs-tracker` 重划 178 个非只读/Go 专用函数（1 `DEF.MPP` + 177 `X`）、清理 `govec` 过时 `D05.3` 豁免引用并结案 `D05.3`（`147/147`）
 
 下面是从其他块移交来的条目。
 

@@ -142,7 +142,7 @@ async fn close_without_next_closes_the_target_once() {
 
 /// The target plan runs to its end in the first `Next`, is closed there (the deferred
 /// `Close`), and not again by `Close`; the RU stats are registered on the target plan before
-/// its executor is closed, as `RU:0.00` (resource control is not ported; ruling).
+/// its executor is closed (`RU:0.00` when `ExecCtx.ru_details` is absent).
 #[tokio::test]
 async fn next_runs_the_target_and_closes_it_after_registering_ru() {
     let mut sctx = default_ctx();

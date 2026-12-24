@@ -874,7 +874,7 @@ impl TiDBDriver {
         if let Some(is) = self.info_schema.as_ref() {
             se.set_domain_info_schema(Arc::clone(is));
         }
-        se.vars_mut().tls_connection_state = tls_state;
+        se.set_tls_state(tls_state);
         se.set_collation(i32::from(collation))?;
         se.set_client_capability(capability);
         se.set_connection_id(conn_id);
@@ -1380,7 +1380,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.last_insert_id
     fn last_insert_id(&self) -> u64 {
-        self.session.vars().stmt_ctx().last_insert_id()
+        self.session.last_insert_id()
     }
 
     // glue: QueryCtx.warnings
@@ -1535,21 +1535,14 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.match_identity
     fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
-        let Some(handle) = self.priv_handle.as_ref() else {
-            return Ok((user.to_owned(), host.to_owned()));
-        };
-        let up = UserPrivileges::new("", "", Arc::clone(handle));
-        up.match_identity(user, host, true)
-            .ok_or_else(|| tidb_base::errors::new("user not found"))
+        self.session
+            .match_identity(self.priv_handle.as_ref(), user, host)
     }
 
     // glue: QueryCtx.auth_plugin_for_user
     fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
-        let Some(handle) = self.priv_handle.as_ref() else {
-            return Ok(tidb_base::mysql::AuthNativePassword.to_owned());
-        };
-        let up = UserPrivileges::new("", "", Arc::clone(handle));
-        up.get_auth_plugin_for_connection(auth_user, auth_host)
+        self.session
+            .auth_plugin_for_user(self.priv_handle.as_ref(), auth_user, auth_host)
     }
 
     // glue: QueryCtx.get_user_resources
@@ -1569,117 +1562,36 @@ impl QueryCtx for TiDBContext {
         salt: &[u8],
         is_unix_socket: bool,
     ) -> Result<(), Error> {
-        let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
-        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            // Fail closed when no privilege handle is attached.
-            return Err(
-                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
-                    user.username.clone(),
-                    user.hostname.clone(),
-                    has_pwd
-                )),
-            );
-        };
-
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        up.is_metric_table = Some(Arc::new(|t: &str| {
-            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
-        }));
-        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
-        else {
-            return Err(
-                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
-                    user.username.clone(),
-                    user.hostname.clone(),
-                    has_pwd
-                )),
-            );
-        };
-
-        let tls_state = self
-            .session
-            .vars()
-            .tls_connection_state
-            .as_ref()
-            .map(Arc::clone);
-        let info = up
-            .connection_verification_async(
+        self.session
+            .auth(
+                self.priv_handle.as_ref(),
                 user,
-                &auth_user,
-                &auth_host,
                 auth_data,
                 salt,
-                tls_state.as_deref(),
                 is_unix_socket,
-                None,
             )
-            .await?;
-        up.auth_success(&auth_user, &auth_host);
-        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
-        self.session.set_privilege_manager(Some(Arc::new(up)));
-        let vars = self.session.vars_mut();
-        vars.user = Some(UserIdentity {
-            username: user.username.clone(),
-            hostname: user.hostname.clone(),
-            current_user: false,
-            auth_username: auth_user,
-            auth_hostname: auth_host,
-            auth_plugin: user.auth_plugin.clone(),
-        });
-        vars.active_roles = default_roles;
-        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
-            .load(std::sync::atomic::Ordering::SeqCst)
-            && !info.resource_group_name.is_empty()
-        {
-            vars.resource_group_name = info.resource_group_name;
-        }
-        Ok(())
+            .await
     }
 
     // glue: QueryCtx.auth_without_verification
     fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
-        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            self.session.vars_mut().user = Some(user.clone());
-            return true;
-        };
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        up.is_metric_table = Some(Arc::new(|t: &str| {
-            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
-        }));
-        let auth_user = if user.auth_username.is_empty() {
-            user.username.as_str()
-        } else {
-            user.auth_username.as_str()
-        };
-        let auth_host = if user.auth_hostname.is_empty() {
-            user.hostname.as_str()
-        } else {
-            user.auth_hostname.as_str()
-        };
-        if !up.get_auth_without_verification(auth_user, auth_host) {
-            return false;
-        }
-        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
-        self.session.set_privilege_manager(Some(Arc::new(up)));
-        let vars = self.session.vars_mut();
-        vars.user = Some(user.clone());
-        vars.active_roles = default_roles;
-        true
+        self.session
+            .auth_without_verification(self.priv_handle.as_ref(), user)
     }
 
     // glue: QueryCtx.set_port
     fn set_port(&mut self, port: &str) {
-        self.session.vars_mut().port = port.to_owned();
+        self.session.set_port(port);
     }
 
     // glue: QueryCtx.set_compression_level
     fn set_compression_level(&mut self, level: i32) {
-        self.session.vars_mut().compression_level = i64::from(level);
+        self.session.set_compression_level(level);
     }
 
     // glue: QueryCtx.set_compression_algorithm
     fn set_compression_algorithm(&mut self, alg: isize) {
-        self.session.vars_mut().compression_algorithm = alg as i64;
+        self.session.set_compression_algorithm(alg);
     }
 
     // glue: QueryCtx.has_connection_admin_priv
@@ -1758,24 +1670,12 @@ impl QueryCtx for TiDBContext {
         self.parse_bytes(sql.as_bytes())
     }
 
-    // go: session.Parse L2 (raw wire bytes with GetParseParams, #582; sets SessionVars.DurationParse)
+    // glue: QueryCtx.parse_bytes delegating to Session::parse_bytes (Go session.Parse)
     fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-        let parse_start = std::time::Instant::now();
-        let opts = self.session.vars_mut().parse_options(true);
-        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let out = match tidb_parser::parse_bytes(sql, &opts) {
-            Ok(out) => out,
-            Err(e) => {
-                let err = tidb_parser::format_parse_error_bytes(sql, &e);
-                let vars = self.session.vars();
-                if !vars.in_restricted_sql {
-                    vars.stmt_ctx().append_error(err.clone());
-                }
-                return Err(err);
-            }
-        };
-        let dur_parse = i64::try_from(parse_start.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        self.session.vars_mut().duration_parse = dur_parse;
+        let parsed = self.session.parse_bytes(sql)?;
+        let out = parsed.output;
+        let opts = parsed.opts;
+        let client_enc = parsed.client_enc;
         let warns = out.warnings.iter().map(parser_warning).collect();
         let is_exact_single = out.stmts.len() == 1
             && out
@@ -1930,20 +1830,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.db_names (Go session.GetDBNames)
     fn db_names(&self) -> Vec<String> {
-        if !tidb_base::config::get_global_config()
-            .status
-            .record_db_label
-        {
-            return vec![String::new()];
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for t in &self.session.vars().stmt_ctx().tables {
-            names.insert(t.db.clone());
-        }
-        if names.is_empty() {
-            names.insert(self.session.vars().current_db.clone());
-        }
-        names.into_iter().collect()
+        tidb_session::session::get_db_names(self.session.vars())
     }
 
     // glue: QueryCtx.is_last_execute_ddl

@@ -7,8 +7,8 @@
 //!   [`new_sequence_allocator`], [`new_allocators`], and [`new_allocators_from_tbl_info`];
 //! - [`memid::InMemoryAllocator`] / [`memid::new_allocator_from_temp_tbl_info`] for
 //!   `TempTableGlobal` (`pkg/meta/autoid/memid.go`);
-//! - [`autoid_service::SinglePointAlloc`] (`AUTO_ID_CACHE = 1`, `blocked-by:D06.2` on
-//!   `NextGlobalAutoID` because the batch lives in the Go `autoid_service` leader's memory).
+//! - [`autoid_service::SinglePointAlloc`] (`AUTO_ID_CACHE = 1`, read-only `N = 0` peek via
+//!   [`autoid_service::ClientDiscover`] against the cluster's Go `autoid_service` leader).
 
 #![allow(non_upper_case_globals)]
 
@@ -31,7 +31,11 @@ use tidb_model::{SequenceInfo, TableInfo, TableInfoVersion5, TempTableGlobal};
 use crate::meta::{self, AutoIDAccessor, Mutator};
 use crate::table::Table;
 
-pub use autoid_service::SinglePointAlloc;
+pub use autoid_service::{
+    AUTO_ID_LEADER_PATH, AutoIDLeaderDiscover, AutoIDRequest, AutoIDResponse, AutoIDRpcClient,
+    AutoIDRpcDialer, AutoIDRpcError, Backoffer, ClientDiscover,
+    DEFAULT_NEXT_GLOBAL_AUTO_ID_TIMEOUT, NULLSPACE_ID, SinglePointAlloc, new_client_discover,
+};
 pub use memid::{InMemoryAllocator, new_allocator_from_temp_tbl_info};
 
 /// SystemSchemaIDFlag is the system schema/table id flag, uses the highest bit position as
@@ -150,10 +154,20 @@ impl AllocOption {
 }
 
 /// Requirement is the parameter required by NewAllocator.
-// glue: D06.2 part 2, autoid.Requirement (AutoIDClient is the autoid service, X)
+// glue: D06.2, autoid.Requirement (Store + optional AutoIDClient + API keyspace ID)
 pub trait Requirement: Send + Sync {
     // glue: interface method Requirement.Store
     fn store(&self) -> Arc<dyn Storage>;
+
+    // glue: interface method Requirement.AutoIDClient (defaults to None for store-only tests)
+    fn auto_id_client(&self) -> Option<Arc<ClientDiscover>> {
+        None
+    }
+
+    // glue: API keyspace ID sent in AutoIDRequest.keyspaceID (defaults to API v1 NullspaceID)
+    fn keyspace_id(&self) -> u32 {
+        NULLSPACE_ID
+    }
 }
 
 /// Allocator is an auto increment id generator (read-path methods + `Transfer`).
@@ -360,13 +374,20 @@ impl Allocator for StoreAllocator {
 }
 
 /// Constructs a [`SinglePointAlloc`] (`pkg/meta/autoid/autoid.go:592` `newSinglePointAlloc`).
-// go: newSinglePointAlloc L2 (ClientDiscover / autoid_service gRPC client not yet ported)
-pub fn new_single_point_alloc(db_id: i64, tbl_id: i64, is_unsigned: bool) -> SinglePointAlloc {
-    SinglePointAlloc::new(db_id, tbl_id, is_unsigned)
+// go: newSinglePointAlloc L2 (no MockForTest/failpoint; reads ClientDiscover + keyspace_id from Requirement)
+pub fn new_single_point_alloc(
+    r: Option<&Arc<dyn Requirement>>,
+    db_id: i64,
+    tbl_id: i64,
+    is_unsigned: bool,
+) -> SinglePointAlloc {
+    let keyspace_id = r.map_or(NULLSPACE_ID, |req| req.keyspace_id());
+    let client_discover = r.and_then(|req| req.auto_id_client());
+    SinglePointAlloc::new(db_id, tbl_id, is_unsigned, keyspace_id, client_discover)
 }
 
 /// NewAllocator returns a new auto increment id generator on the store.
-// go: NewAllocator L2 (AutoIDClient is X; singlePointAlloc returns blocked-by:D06.2 on NextGlobalAutoID)
+// go: NewAllocator L1
 pub fn new_allocator(
     r: Option<&Arc<dyn Requirement>>,
     db_id: i64,
@@ -395,7 +416,12 @@ pub fn new_allocator(
     // Use the MySQL compatible AUTO_INCREMENT mode (`AUTO_ID_CACHE = 1`).
     if alloc.custom_step && alloc.step == 1 && alloc.tb_version >= TableInfoVersion5 {
         if alloc_type == AutoIncrementType {
-            return Some(Arc::new(new_single_point_alloc(db_id, tb_id, is_unsigned)));
+            return Some(Arc::new(new_single_point_alloc(
+                r,
+                db_id,
+                tb_id,
+                is_unsigned,
+            )));
         } else if alloc_type == RowIDAllocType {
             // Now that the autoid and rowid allocator are separated, AUTO_ID_CACHE 1 does not
             // disable caching on the rowid allocator.

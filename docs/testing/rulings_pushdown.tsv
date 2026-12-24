@@ -79,9 +79,7 @@ R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731):
 R53	-	none	IndexLookUpJoin treats an outer row rejected by the outer filter as unmatched (#770); executor join matching only, no expression evaluation or TiKV pushdown
 R54	LikeSig	tikv-oracle	a cloned LIKE keeps its collator (#766; Go's derivedBinCollator clones to binCollator); TiKV builds its own collator from the pushed collation, as tidb-rs keeps it; the oracle covers LikeSig and finds no mismatch on it
 R56	-	none	session plan cache: BatchPointGet handle dedup shortens the cached handles, so Go warns "Handles length diff" on the next EXECUTE (#789, extends R48); a plan-cache warning only, no expression evaluation or TiKV pushdown
-R58	-	none	EXPLAIN ANALYZE prints RU:0.00 on the root row (no resource control); runtime-info text only, no expression evaluation or TiKV pushdown
 R59	-	none	EXPLAIN ANALYZE coprocessor rows without rpc_info / rpc_errors / backoff (client-rust reports no RPC stats yet); runtime-info text only, no expression evaluation or TiKV pushdown
-R60	-	none	EXPLAIN ANALYZE point-get rows without the snapshot statistics (client-rust returns no exec details yet); runtime-info text only, no expression evaluation or TiKV pushdown
 R61	-	none	EXPLAIN ANALYZE loops of a parallel HashAgg (N6 seeded partition decides how many final workers hand a chunk); executor runtime statistic only, no expression evaluation or TiKV pushdown
 R62	-	none	TiFlash / MPP boundary re-planned with TiKV-only access paths (#861); planning only, the same expressions are pushed to TiKV as for a table without TiFlash replicas, no expression evaluation changes
 R63	-	none	ParallelNestedLoopApplyExec / NestedLoopApplyExec chunk-full OnMissMatch early return (#930); TiDB-side Apply executor chunk boundary only, no expression evaluation or TiKV pushdown

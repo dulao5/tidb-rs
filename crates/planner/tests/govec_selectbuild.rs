@@ -71,10 +71,7 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// one, fails here: update the pin in the same PR. See D09.1 spec §6 for what each block
 /// stands for. Set `GOVEC_SELECTBUILD_BLOCKED=1` to list the statements (except the built-in
 /// function families of D08.9).
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // `SELECT NAME_CONST('n', 1) FROM t2` result-column naming hits `eval_ast_expr` (D09.2).
-    ("D09.2", 2),
-];
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[];
 
 fn vectors() -> String {
     format!(
@@ -1667,8 +1664,9 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// ported, and the 2 `ANY_VALUE` statements that build since D08.9 `MISC2a` is ported, and the
 /// 79 prepared-statement records (`sys/ps`: `ORDER BY ?`, `GROUP BY ?`,
 /// `GROUP_CONCAT(... ORDER BY ?)` and window `ORDER BY ?`) that build since the parameterized
-/// position (`ast.PositionExpr.P`, D02.2) is ported.
-const EXPECTED_R29_NORMALIZED: usize = 2644;
+/// position (`ast.PositionExpr.P`, D02.2) is ported, plus the 2 `NAME_CONST` records unblocked
+/// by `eval_ast_expr` (D09.2).
+const EXPECTED_R29_NORMALIZED: usize = 2646;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
