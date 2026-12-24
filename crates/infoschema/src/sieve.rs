@@ -578,6 +578,29 @@ where
         false
     }
 
+    /// Removes all entries whose key satisfies `pred`, scanning shards under read locks without
+    /// holding `evict_mu` and then removing matching keys cleanly (used by S6b generation GC to
+    /// evict unreachable old-generation cache entries in O(cache_len)).
+    // glue: S6b rs-native-opt O(cache_len) eviction on generation drop
+    pub(crate) fn remove_where(&self, mut pred: impl FnMut(&K) -> bool) -> usize {
+        let mut to_remove: Vec<K> = Vec::new();
+        for shard in 0..MAP_SHARDS {
+            let map = self.shards[shard].map.read();
+            for k in map.keys() {
+                if pred(k) {
+                    to_remove.push(k.clone());
+                }
+            }
+        }
+        let mut removed = 0usize;
+        for k in &to_remove {
+            if self.remove(k) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     // go: Sieve.Contains L1 [M-LOCK]
     pub fn contains(&self, key: &K) -> bool {
         let shard = &self.shards[self.shard_of(key)];
