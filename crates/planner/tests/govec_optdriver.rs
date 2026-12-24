@@ -216,6 +216,9 @@ fn expr_out(ectx: &dyn tidb_sessionctx::exprctx::EvalContext, e: &Expr) -> Value
             c.is_hidden
         ]),
         Expr::CorrelatedColumn(c) => json!(["r", c.column.unique_id, ft_out(&c.column.ret_type)]),
+        Expr::ScalarSubQuery(s) => {
+            json!(["sq", s.scalar_subquery_col_id, ft_out(&s.constant.ret_type)])
+        }
         Expr::Constant(k) => json!([
             "k",
             gs(&k.string_with_ctx(ectx, RedactLogDisable)),
@@ -753,7 +756,7 @@ fn build_plan(ctx: &PlanCtx<'_>, s: &Value) -> PhysicalPlanRef {
         "proj" => {
             let es = exprs("exprs");
             let mut proj = PhysicalProjection {
-                exprs: es.clone(),
+                exprs: es.clone().into(),
                 ..Default::default()
             }
             .init(ctx, stats(rows), 0, prop());

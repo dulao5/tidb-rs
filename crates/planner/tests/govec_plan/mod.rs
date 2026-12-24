@@ -333,8 +333,10 @@ pub fn schema_of(v: &Value, keys: &Value, unique_keys: &Value) -> Schema {
         .map(|c| Arc::new(col_of(c["col"].as_array().unwrap())))
         .collect();
     let mut s = new_schema(cols);
-    s.keys = keys_in(keys, &s.columns);
-    s.unique_keys = keys_in(unique_keys, &s.columns);
+    let ks = keys_in(keys, &s.columns);
+    let uks = keys_in(unique_keys, &s.columns);
+    s.set_keys(ks);
+    s.set_unique_keys(uks);
     s
 }
 
@@ -741,6 +743,9 @@ pub fn light(ctx: &PlanCtx<'_>, e: &Expr) -> Value {
             gs(c.orig_name.as_bytes())
         ]),
         Expr::CorrelatedColumn(c) => json!(["r", c.column.unique_id, ft_out(&c.column.ret_type)]),
+        Expr::ScalarSubQuery(s) => {
+            json!(["sq", s.scalar_subquery_col_id, ft_out(&s.constant.ret_type)])
+        }
         Expr::Constant(k) => {
             let ectx = ctx.eval_ctx();
             json!([

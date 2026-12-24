@@ -509,7 +509,8 @@ impl HeapSizer {
             | PhysicalKind::Window
             | PhysicalKind::Expand
             | PhysicalKind::Shuffle
-            | PhysicalKind::ShuffleReceiverStub => {}
+            | PhysicalKind::ShuffleReceiverStub
+            | PhysicalKind::ScalarSubQuery => {}
         }
     }
 
@@ -806,6 +807,9 @@ impl HeapSizer {
                     self.expr(d);
                 }
             }
+            Expr::ScalarSubQuery(s) => {
+                self.field_type_heap(&s.constant.ret_type);
+            }
             Expr::ScalarFunction(f) => {
                 self.cistr(&f.func_name);
                 if let Some(h) = f.hashcode.get() {
@@ -901,12 +905,11 @@ pub fn plan_structure_hash(p: &dyn PhysicalPlan) -> u64 {
         p.id().hash(h);
         let base = p.base_physical();
         base.is_sealed().hash(h);
-        {
-            let c = base.cost.lock();
+        base.with_cost(|c| {
             c.plan_cost_init.hash(h);
             c.plan_cost.to_bits().hash(h);
             c.plan_cost_ver2.get_cost().to_bits().hash(h);
-        }
+        });
         format!("{:?}", p.schema().columns.len()).hash(h);
         if let Some(x) = p.as_any().downcast_ref::<PointGetPlan>() {
             format!("{:?}", x.handle).hash(h);

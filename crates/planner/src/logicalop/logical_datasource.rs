@@ -237,7 +237,7 @@ impl DataSource {
     // glue: cached CowVec<Arc<FieldName>> for PhysPlanPartInfo (rs-native-opt)
     pub fn part_column_names(&self, arena: &crate::PlanArena) -> CowVec<Arc<FieldName>> {
         self.cached_part_names
-            .get_or_init(|| CowVec::from(self.output_names(arena).clone()))
+            .get_or_init(|| self.output_names(arena).clone())
             .clone()
     }
 }
@@ -329,7 +329,7 @@ impl LogicalPlan for DataSource {
         let origin_schema_columns = if will_prune_all {
             self.schema(&ctx.arena).columns.clone()
         } else {
-            Vec::new()
+            CowVec::new()
         };
         let origin_columns = if will_prune_all {
             self.columns.clone()

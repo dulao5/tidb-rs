@@ -226,6 +226,9 @@ fn dump(e: &Expr) -> Value {
             json!({ "corr": [c.column.unique_id, ft_out(&c.column.ret_type)] })
         }
         Expr::Constant(c) => json!({ "const": [datum_out(&c.value), ft_out(&c.ret_type)] }),
+        Expr::ScalarSubQuery(s) => {
+            json!({ "subq": [s.scalar_subquery_col_id, ft_out(&s.constant.ret_type)] })
+        }
         Expr::ScalarFunction(x) => {
             let args: Vec<Value> = x.get_args().iter().map(|a| dump(a)).collect();
             let all_vec = x.get_args().iter().all(|a| a.vectorized());

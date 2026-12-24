@@ -220,10 +220,11 @@ pub fn plan_cache_preprocess(
             }
         };
         // newTbl is the 'should be used' table info for this execution.
+        let tbl_id = tbl.id;
         let new_tbl = match try_lock_mdl_and_update_schema_if_necessary(
             vars,
             &stmt.db_name[i],
-            Arc::clone(&tbl),
+            tbl,
             is,
             domain_is,
             domain_accessor.map(|d| d.as_ref()),
@@ -241,11 +242,11 @@ pub fn plan_cache_preprocess(
                 }
                 tidb_base::log_warn!(
                     "meet error during tryLockMDLAndUpdateSchemaIfNecessary",
-                    "table name" => tbl.name.o.as_str(),
+                    "table name" => stmt.tbls[i].name.o.as_str(),
                     "error" => &err,
                 );
                 // Invalid the cache key related fields to avoid using plan cache.
-                stmt.relate_version.insert(tbl.id, u64::MAX);
+                stmt.relate_version.insert(tbl_id, u64::MAX);
                 schema_not_match = true;
                 continue;
             }
@@ -255,7 +256,9 @@ pub fn plan_cache_preprocess(
         }
         // Update the cache key related fields.
         stmt.relate_version.insert(new_tbl.id, new_tbl.revision);
-        stmt.tbls[i] = new_tbl;
+        if !Arc::ptr_eq(&stmt.tbls[i], &new_tbl) {
+            stmt.tbls[i] = new_tbl;
+        }
     }
 
     // step 4: check schema version

@@ -80,12 +80,12 @@ impl UnionScanExec {
     /// Open implements the Executor Open interface (`union_scan.go:75`).
     // go: UnionScanExec.Open L1 [M-GOCTX]
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
-        let _trace_region = tidb_execdetails::tracing::util::start_region(
+        let (_trace_region, open_span) = tidb_execdetails::tracing::util::start_region_ex(
             ctx.trace_span.as_ref(),
             "UnionScanExec.Open",
         );
         let open_ctx;
-        let ctx = if let Some(span) = _trace_region.span_cloned() {
+        let ctx = if let Some(span) = open_span {
             open_ctx = ctx.with_trace_span(Some(span));
             &open_ctx
         } else {

@@ -175,6 +175,9 @@ fn expr_out(ectx: &dyn tidb_sessionctx::exprctx::EvalContext, e: &Expr) -> Value
             c.is_hidden
         ]),
         Expr::CorrelatedColumn(c) => json!(["r", c.column.unique_id, ft_out(&c.column.ret_type)]),
+        Expr::ScalarSubQuery(s) => {
+            json!(["sq", s.scalar_subquery_col_id, ft_out(&s.constant.ret_type)])
+        }
         Expr::Constant(k) => json!([
             "k",
             gs(&k.string_with_ctx(ectx, RedactLogDisable)),
@@ -1556,7 +1559,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                             .collect()
                     })
                     .unwrap_or_default();
-                ctx.arena.schema_mut(child).keys = keys;
+                ctx.arena.schema_mut(child).set_keys(keys);
             }
             let (keys, max_one_row) = with_detached(&mut ctx, join_id, |node, ctx| {
                 let join = node.as_any_mut().downcast_mut::<LogicalJoin>().unwrap();

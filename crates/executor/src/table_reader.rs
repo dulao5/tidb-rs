@@ -347,12 +347,12 @@ impl TableReaderExecutor {
     /// Open initializes necessary variables for using this executor.
     // go: TableReaderExecutor.Open L2 (Drop closes partial SelectResults on error; correlated column values come from ExecCtx.eval_state, N4 §3.4)
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
-        let _trace_region = tidb_execdetails::tracing::util::start_region(
+        let (_trace_region, open_span) = tidb_execdetails::tracing::util::start_region_ex(
             ctx.trace_span.as_ref(),
             "TableReaderExecutor.Open",
         );
         let open_ctx;
-        let ctx = if let Some(span) = _trace_region.span_cloned() {
+        let ctx = if let Some(span) = open_span {
             open_ctx = ctx.with_trace_span(Some(span));
             &open_ctx
         } else {
@@ -1620,7 +1620,8 @@ mod tests {
                     slot: tidb_expression::CorrSlot(0),
                 })
                 .into_ref(),
-            ];
+            ]
+            .into();
             let scan_ref: PhysicalPlanRef = Arc::new(scan);
             plan.table_plan = Some(Arc::clone(&scan_ref));
             plan.table_plans = vec![scan_ref];
@@ -1863,7 +1864,7 @@ mod tests {
         });
         assert!(b.cor_col_in_dist_plan(&[sel]));
         let proj: Plan = Arc::new(PhysicalProjection {
-            exprs: vec![Arc::clone(&cor_expr)],
+            exprs: vec![Arc::clone(&cor_expr)].into(),
             ..Default::default()
         });
         assert!(b.cor_col_in_dist_plan(&[proj]));

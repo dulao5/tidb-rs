@@ -170,6 +170,7 @@ impl PbConverter<'_> {
             Expr::CorrelatedColumn(_) => self.con_or_cor_col_to_pb_expr(expr),
             Expr::Column(x) => self.column_to_pb_expr(x, true),
             Expr::ScalarFunction(x) => self.scalar_func_to_pb_expr(x),
+            Expr::ScalarSubQuery(_) => None,
         }
     }
 

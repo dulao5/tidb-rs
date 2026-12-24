@@ -103,7 +103,7 @@ impl LogicalProjection {
         // `LogicalProjection` use schema from `Exprs` to build key info. See `buildSchemaByExprs`.
         // So call `baseLogicalPlan.BuildKeyInfo` here to avoid duplicated building key info.
         crate::logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
-        self.schema_mut(&mut ctx.arena).keys = Vec::new();
+        self.schema_mut(&mut ctx.arena).keys.clear();
         // Preserve Go's `buildSchemaByExprs` `alloc_plan_column_id` side effect for non-column
         // expressions (which affects subsequent `Column#N` numbering) without allocating a
         // temporary `Schema` or cloning every `Column` (`rs-native-opt`).
@@ -150,7 +150,7 @@ impl LogicalProjection {
             }
             keys.push(new_key);
         }
-        self.schema_mut(&mut ctx.arena).keys = keys;
+        self.schema_mut(&mut ctx.arena).set_keys(keys);
     }
 
     /// TryToGetChildProp will check if this sort property can be pushed or not.
@@ -289,7 +289,7 @@ impl LogicalPlan for LogicalProjection {
                         );
                     }
                 }
-                Expr::CorrelatedColumn(_) => {
+                Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
                     // t1(a,b,c), t2(m,n)
                     // select a, (select c from t2 where m=b) from t1;
                     // take c as constant column here.

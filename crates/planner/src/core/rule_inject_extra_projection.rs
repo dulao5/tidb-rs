@@ -168,7 +168,7 @@ pub fn inject_proj_below_union(
         }
         if need_change {
             let mut proj = PhysicalProjection {
-                exprs,
+                exprs: exprs.into(),
                 ..Default::default()
             }
             .init(ctx, ch.stats_info().cloned(), 0, Vec::new());
@@ -331,7 +331,7 @@ pub fn inject_proj_below_agg(
     };
 
     let mut proj = PhysicalProjection {
-        exprs: proj_exprs,
+        exprs: proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -474,7 +474,7 @@ pub fn inject_proj_below_sort(ctx: &PlanCtx<'_>, mut p: PhysicalPlanRef) -> Phys
     }
 
     let mut top_proj = PhysicalProjection {
-        exprs: top_proj_exprs(p.schema()),
+        exprs: top_proj_exprs(p.schema()).into(),
         ..Default::default()
     }
     .init(
@@ -508,7 +508,7 @@ pub fn inject_proj_below_sort(ctx: &PlanCtx<'_>, mut p: PhysicalPlanRef) -> Phys
 
     let child_prop = child_prop(&*p);
     let mut bottom_proj = PhysicalProjection {
-        exprs: bottom_proj_exprs,
+        exprs: bottom_proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -580,7 +580,7 @@ pub fn turn_nominal_sort_into_proj(
         .scale_by_expect_cnt(child_prop.expected_cnt);
     let child_prop = Arc::new(child_prop);
     let mut bottom_proj = PhysicalProjection {
-        exprs: bottom_proj_exprs,
+        exprs: bottom_proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -593,7 +593,7 @@ pub fn turn_nominal_sort_into_proj(
     bottom_proj.set_children(vec![Arc::clone(&child_plan)]);
 
     let mut top_proj = PhysicalProjection {
-        exprs: top_proj_exprs(child_plan.schema()),
+        exprs: top_proj_exprs(child_plan.schema()).into(),
         ..Default::default()
     }
     .init(

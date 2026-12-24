@@ -4,7 +4,7 @@
 //! allocations when wide-table column/name slices (`tbl_cols`, `PhysPlanPartInfo`, etc.)
 //! are cloned across physical plan candidates and tasks without being mutated.
 
-use std::ops::{Deref, Index, IndexMut};
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::slice::SliceIndex;
 use std::sync::Arc;
 
@@ -61,6 +61,16 @@ impl<T> CowVec<T> {
     pub fn clear(&mut self) {
         self.0 = None;
     }
+
+    /// Returns `true` if two `CowVec`s share the same backing allocation (or are both empty).
+    #[inline]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl<T: Clone> CowVec<T> {
@@ -71,10 +81,88 @@ impl<T: Clone> CowVec<T> {
         Arc::make_mut(arc)
     }
 
+    /// Returns a mutable slice, cloning the backing buffer only if shared.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.is_empty() {
+            &mut []
+        } else {
+            self.make_mut().as_mut_slice()
+        }
+    }
+
     /// Appends an element to the back of the vector.
     #[inline]
     pub fn push(&mut self, value: T) {
         self.make_mut().push(value);
+    }
+
+    /// Removes and returns the last element, or `None` if empty.
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        if self.is_empty() {
+            None
+        } else {
+            self.make_mut().pop()
+        }
+    }
+
+    /// Inserts an element at `index`, shifting all elements after it to the right.
+    #[inline]
+    pub fn insert(&mut self, index: usize, element: T) {
+        self.make_mut().insert(index, element);
+    }
+
+    /// Swaps two elements in the vector.
+    #[inline]
+    pub fn swap(&mut self, a: usize, b: usize) {
+        if a != b {
+            self.make_mut().swap(a, b);
+        }
+    }
+
+    /// Reserves capacity for at least `additional` more elements.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > 0 {
+            self.make_mut().reserve(additional);
+        }
+    }
+
+    /// Resizes the vector in-place so that `len` is equal to `new_len`.
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, value: T) {
+        if new_len == 0 {
+            self.0 = None;
+        } else {
+            self.make_mut().resize(new_len, value);
+        }
+    }
+
+    /// Resizes the vector in-place using a closure to generate new elements.
+    #[inline]
+    pub fn resize_with<F: FnMut() -> T>(&mut self, new_len: usize, f: F) {
+        if new_len == 0 {
+            self.0 = None;
+        } else {
+            self.make_mut().resize_with(new_len, f);
+        }
+    }
+
+    /// Retains only the elements specified by the predicate.
+    #[inline]
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        if !self.is_empty() {
+            self.make_mut().retain(f);
+        }
+    }
+
+    /// Clones and appends all elements in a slice to the vector.
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[T]) {
+        if !other.is_empty() {
+            self.make_mut().extend_from_slice(other);
+        }
     }
 
     /// Extends the vector with elements from an iterator.
@@ -83,10 +171,67 @@ impl<T: Clone> CowVec<T> {
         self.make_mut().extend(iter);
     }
 
+    /// Moves all elements of `other` into `self`, leaving `other` empty.
+    #[inline]
+    pub fn append(&mut self, other: &mut Self) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.0 = other.0.take();
+            return;
+        }
+        let mut taken = other.0.take().unwrap();
+        match Arc::try_unwrap(taken) {
+            Ok(mut v) => self.make_mut().append(&mut v),
+            Err(arc) => {
+                self.make_mut().extend(arc.iter().cloned());
+                taken = arc;
+                drop(taken);
+            }
+        }
+    }
+
+    /// Removes consecutive repeated elements according to `same_bucket`.
+    #[inline]
+    pub fn dedup_by<F: FnMut(&mut T, &mut T) -> bool>(&mut self, same_bucket: F) {
+        if self.len() > 1 {
+            self.make_mut().dedup_by(same_bucket);
+        }
+    }
+
+    /// Sorts the vector with a comparator function.
+    #[inline]
+    pub fn sort_by<F: FnMut(&T, &T) -> std::cmp::Ordering>(&mut self, compare: F) {
+        if self.len() > 1 {
+            self.make_mut().sort_by(compare);
+        }
+    }
+
+    /// Splits the vector into two at the given index.
+    #[inline]
+    pub fn split_off(&mut self, at: usize) -> Self {
+        if at == self.len() {
+            Self::new()
+        } else {
+            Self::from(self.make_mut().split_off(at))
+        }
+    }
+
+    /// Removes the specified range from the vector in bulk, returning removed elements.
+    #[inline]
+    pub fn drain<R: std::ops::RangeBounds<usize>>(&mut self, range: R) -> std::vec::Drain<'_, T> {
+        self.make_mut().drain(range)
+    }
+
     /// Returns a mutable iterator over the elements, cloning only if shared.
     #[inline]
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
-        self.make_mut().iter_mut()
+        if self.is_empty() {
+            [].iter_mut()
+        } else {
+            self.make_mut().iter_mut()
+        }
     }
 
     /// Truncates the vector to `len` elements.
@@ -115,12 +260,53 @@ impl<T: Clone> CowVec<T> {
     }
 }
 
+impl<T: Clone> Extend<T> for CowVec<T> {
+    #[inline]
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+        if let Some(first) = iter.next() {
+            let v = self.make_mut();
+            v.push(first);
+            v.extend(iter);
+        }
+    }
+}
+
+impl<T: Clone> From<&[T]> for CowVec<T> {
+    #[inline]
+    fn from(s: &[T]) -> Self {
+        if s.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(s.to_vec())))
+        }
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for CowVec<T> {
+    #[inline]
+    fn from(arr: [T; N]) -> Self {
+        if N == 0 {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(Vec::from(arr))))
+        }
+    }
+}
+
 impl<T> Deref for CowVec<T> {
     type Target = [T];
 
     #[inline]
     fn deref(&self) -> &[T] {
         self.as_slice()
+    }
+}
+
+impl<T: Clone> DerefMut for CowVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
     }
 }
 
@@ -231,5 +417,39 @@ mod tests {
         assert_eq!(empty.capacity(), 0);
         let from_empty = CowVec::<Arc<i64>>::from(Vec::new());
         assert_eq!(from_empty.capacity(), 0);
+    }
+
+    #[test]
+    fn cow_vec_mutation_helpers_copy_on_write() {
+        let base = CowVec::from(vec![10, 20, 30, 40]);
+        let shared = base.clone();
+        assert!(base.ptr_eq(&shared));
+
+        // DerefMut / swap / insert / pop / retain / split_off / append / resize_with
+        let mut m = shared.clone();
+        m[0] = 11;
+        assert!(!base.ptr_eq(&m));
+        assert_eq!(base.as_slice(), &[10, 20, 30, 40]);
+        assert_eq!(m.as_slice(), &[11, 20, 30, 40]);
+
+        m.swap(0, 1);
+        assert_eq!(m.as_slice(), &[20, 11, 30, 40]);
+        m.insert(1, 99);
+        assert_eq!(m.pop(), Some(40));
+        m.retain(|&v| v != 11);
+        assert_eq!(m.as_slice(), &[20, 99, 30]);
+
+        let tail = m.split_off(2);
+        assert_eq!(m.as_slice(), &[20, 99]);
+        assert_eq!(tail.as_slice(), &[30]);
+
+        let mut ext = CowVec::from([1, 2]);
+        ext.extend_from_slice(&[3, 4]);
+        ext.extend([5]);
+        let mut other = CowVec::from([6, 7]);
+        ext.append(&mut other);
+        assert!(other.is_empty());
+        ext.resize_with(9, || 8);
+        assert_eq!(ext.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8, 8]);
     }
 }

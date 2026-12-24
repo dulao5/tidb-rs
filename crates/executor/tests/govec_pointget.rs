@@ -572,7 +572,7 @@ fn executor_replay(a: &[Value], want: &[Datum]) -> Option<String> {
         schema,
         tbl_info: Arc::clone(&tbl),
         handle: Some(h),
-        columns: tbl.columns.clone().unwrap_or_default(),
+        columns: tidb_model::ColInfos::from_table(Arc::clone(&tbl)),
         ..PointGetPlan::default()
     };
     plan.set_id(1);

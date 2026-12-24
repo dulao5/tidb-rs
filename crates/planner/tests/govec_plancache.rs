@@ -446,8 +446,13 @@ fn run_agg_cache(args: &[Value]) -> Value {
     let mut rebuilds = Vec::new();
     if cacheable && clone_ok {
         // Seal into an instance-level PlanCacheValue (A3) and verify heap sizing & immutability.
-        let pcv = new_plan_cache_value(&final_plan, &Vec::new(), &[], &Default::default())
-            .expect("new_plan_cache_value for cacheable agg plan");
+        let pcv = new_plan_cache_value(
+            &final_plan,
+            &tidb_types::field_name::NameSlice::new(),
+            &[],
+            &Default::default(),
+        )
+        .expect("new_plan_cache_value for cacheable agg plan");
         assert!(
             pcv.memory_usage() > 0,
             "{sql}: zero plan cache memory usage"

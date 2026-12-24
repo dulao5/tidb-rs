@@ -1,3 +1,5 @@
+//! go-file: pkg/util/tracing/util.go
+//!
 //! Lightweight in-process tracing recorder and formatter for `TRACE` (block D14.3, TR-3).
 //!
 //! Replaces Go's `opentracing` + `basictracer-go` + `appdash` stack with a zero-overhead
@@ -6,6 +8,14 @@
 //! 100-log circular buffer, and `client-go`'s TiKV `ExecDetailsV2` child-span synthesis.
 //!
 //! glue: D14.3 C2 span recorder, appdash JSON / row / log formatters, and TiKV ExecDetailsV2 spans.
+//!
+//! The region helpers of Go's `pkg/util/tracing/util.go` (execution statistics, D14.0) are ported
+//! over the same carrier (mapping rule M-GOCTX: the span a Go `context.Context` holds is the
+//! `Option<SpanHandle>` of `ExecCtx` / `tidb_kv::Context` / the session): [`start_region`]
+//! (`StartRegion`), [`start_region_ex`] (`StartRegionEx`) and `Drop for RegionGuard`
+//! (`Region.End`). `TraceInfoFromContext` / `ContextWithTraceInfo` are methods of
+//! `tidb_kv::Context`, which carries the trace info. The rest of `util.go` has no Go caller outside
+//! tests or only runs with `opentracing.enable` (block D14.0 spec section 4).
 
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -462,7 +472,11 @@ impl RegionGuard {
 }
 
 impl Drop for RegionGuard {
-    // glue: D14.3 RAII region span finish on drop
+    /// End marks the end of the traced code region.
+    ///
+    /// Go calls it as `defer r.End()`; here it runs when the guard is dropped (mapping rule
+    /// M-DEFER), also on early return, error and cancellation.
+    // go: Region.End L2 (runs from Drop, M-DEFER; only the opentracing span is finished: the runtime/trace region of Go's execution tracer has no Rust counterpart, D14.2 spec section 5.7)
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             h.finish();
@@ -470,13 +484,44 @@ impl Drop for RegionGuard {
     }
 }
 
-/// Starts a child region if `parent` is `Some`, otherwise returns a zero-cost no-op [`RegionGuard`].
-// glue: D14.3 StartRegion helper on Option<&SpanHandle>
+/// StartRegion provides better API, integrating both opentracing and runtime.trace facilities into one.
+/// Recommended usage is
+///
+/// ```text
+/// defer tracing.StartRegion(ctx, "myTracedRegion").End()
+/// ```
+///
+/// `parent` is the span of Go's `ctx` (`opentracing.SpanFromContext`, mapping rule M-GOCTX): a child
+/// region of it when it is `Some`, otherwise a zero-cost no-op [`RegionGuard`] (Go's `Region` with a
+/// nil `Span`).
+// go: StartRegion L2 (the runtime/trace region of Go's execution tracer is not started: it has no Rust counterpart, D14.2 spec section 5.7; the opentracing span is L1 over Option<SpanHandle> [M-GOCTX])
 pub fn start_region(parent: Option<&SpanHandle>, operation: impl Into<String>) -> RegionGuard {
     match parent {
         Some(p) => p.start_region(operation),
         None => RegionGuard::noop(),
     }
+}
+
+/// StartRegionEx returns Region together with the context.
+/// Recommended usage is
+///
+/// ```text
+///     r, ctx := tracing.StartRegionEx(ctx, "myTracedRegion")
+///     defer r.End()
+/// ```
+///
+/// Go returns the derived context; Rust returns the span that the derived context carries
+/// (mapping rule M-GOCTX): `Some(span)` when the region started a span (Go's
+/// `opentracing.ContextWithSpan(ctx, r.Span)`), `None` when the caller keeps its context
+/// unchanged.
+// go: StartRegionEx L1 [M-GOCTX]
+pub fn start_region_ex(
+    parent: Option<&SpanHandle>,
+    region_type: impl Into<String>,
+) -> (RegionGuard, Option<SpanHandle>) {
+    let r = start_region(parent, region_type);
+    let span = r.span_cloned();
+    (r, span)
 }
 
 /// Records an `"event"` log if `span` is `Some`; no-op otherwise.
@@ -1174,6 +1219,71 @@ mod tests {
         assert_eq!(spans[0].logs.len(), 2);
         assert_eq!(spans[1].operation, "trace");
         assert_eq!(spans[1].duration, 5_000_000);
+    }
+
+    /// `StartRegionEx`: the region's span is the one the derived context carries, and the
+    /// children started from it nest under it (Go's `TestTreeRelationship` shape over the Rust
+    /// carrier). Without a parent span the region is a no-op and the context stays unchanged.
+    #[test]
+    fn test_start_region_ex_returns_the_span_of_the_derived_context() {
+        let rec = SpanRecorder::with_trace_id(0x43);
+        let root = rec.start_root("trace");
+        {
+            let (r1, ctx1) = start_region_ex(Some(&root), "parent");
+            let ctx1 = ctx1.expect("a region under a span starts a span");
+            assert_eq!(ctx1.span_id(), r1.span().expect("span").span_id());
+            assert_eq!(ctx1.parent_span_id(), root.span_id());
+            let (r2, ctx2) = start_region_ex(Some(&ctx1), "child");
+            let ctx2 = ctx2.expect("nested span");
+            assert_eq!(ctx2.parent_span_id(), ctx1.span_id());
+            drop(r2);
+            drop(r1);
+        }
+        root.finish();
+        let ops: Vec<_> = rec
+            .take_spans()
+            .into_iter()
+            .map(|s| (s.operation, s.parent_span_id))
+            .collect();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].0, "child");
+        assert_eq!(ops[1], ("parent".to_owned(), root.span_id()));
+        assert_eq!(ops[2], ("trace".to_owned(), 0));
+
+        let (noop, ctx) = start_region_ex(None, "ignored");
+        assert!(noop.span().is_none());
+        assert!(ctx.is_none());
+    }
+
+    /// `defer r.End()` becomes `Drop for RegionGuard`: the span is finished when the function
+    /// returns early with an error and when its future is dropped before completion
+    /// (cancellation).
+    #[test]
+    fn test_region_end_runs_on_early_return_and_cancellation() {
+        use std::future::Future as _;
+        fn traced(parent: &SpanHandle, fail: bool) -> Result<(), &'static str> {
+            let (_r, _ctx) = start_region_ex(Some(parent), "traced");
+            if fail {
+                return Err("early return");
+            }
+            Ok(())
+        }
+        let rec = SpanRecorder::with_trace_id(0x44);
+        let root = rec.start_root("trace");
+        assert_eq!(traced(&root, true), Err("early return"));
+        assert_eq!(traced(&root, false), Ok(()));
+        let parent = root.clone();
+        let fut = async move {
+            let (_r, _ctx) = start_region_ex(Some(&parent), "cancelled");
+            std::future::pending::<()>().await;
+        };
+        let mut fut = Box::pin(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        drop(fut);
+        let ops: Vec<_> = rec.take_spans().into_iter().map(|s| s.operation).collect();
+        assert_eq!(ops, ["traced", "traced", "cancelled"]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! go-file: pkg/planner/optimize.go
+//! go-file: pkg/parser/ast/util.go
 //!
 //! Go package `pkg/planner`: `Optimize`, the entry point the compiler calls, and the
 //! optimizer driver around it (block D09.13): the statement hints (D13.3), the fast plan
@@ -13,11 +14,10 @@
 //! Boundaries on the way (each explicit, see the spec `specs/D09.13-optimizer/spec.md`):
 //! global SQL bindings (`D13.2`) are read from `mysql.bind_info`, matched, and applied via
 //! `hint::bind_hint` (failing closed with `blocked-by:D13.2` only while the initial
-//! `mysql.bind_info` load is pending or when a binding uses an unported AST), the alternative
-//! logical plan rounds (`tidb_opt_enable_alternative_logical_plans`, off by default: they need
-//! the statement context's build-state save / restore), the cascades planner (D09.17), the
-//! debug trace.
+//! `mysql.bind_info` load is pending or when a binding uses an unported AST), the cascades
+//! planner (D09.17), and the debug trace.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -75,7 +75,7 @@ pub enum OptimizedPlan {
 }
 
 /// IsReadOnly check whether the ast.Node is a read only statement.
-// go: IsReadOnly L1
+// go: pkg/planner/optimize.go IsReadOnly L1
 pub fn is_read_only(node: &Stmt, vars: &SessionVars) -> Result<bool, Error> {
     if let Stmt::Execute(exec_stmt) = node {
         let prepare_stmt = match get_prepared_stmt(exec_stmt, vars) {
@@ -630,9 +630,7 @@ fn optimize_stmt_plan(
         None
     };
 
-    if let Some(warmup) = &ctx.advise_txn_warmup {
-        warmup()?;
-    }
+    ctx.advise_txn_warmup()?;
 
     let enable_use_binding = ctx.vars.use_plan_baselines;
     let is_stmt_node = true;
@@ -762,15 +760,7 @@ fn optimize_stmt_plan(
                 return Err(err);
             }
             Err(_err) => {
-                // Invalid binding: mark the cached entry invalid in memory, emit `"no plan
-                // generated from bindings"`, and fall back to planning with `origin_stmt_hints`
-                // (keeping Go's SET_VAR restore at end of statement).
-                //
-                // Deliberately do NOT enqueue into `InvalidBindingCache` / write `status='deleted'`
-                // to `mysql.bind_info` yet (`go-gap` #1406): while planner error parity is
-                // incomplete, a Rust-only error must not delete a valid global binding cluster-wide
-                // (Go nodes in mixed clusters still auto-drop genuinely invalid bindings).
-                matched.entry.mark_invalid();
+                handle_invalid_binding(ctx.vars, matched.scope, &matched.entry);
                 ctx.vars
                     .stmt_ctx()
                     .append_warning(Error::plain("no plan generated from bindings"));
@@ -872,41 +862,124 @@ pub fn allow_in_read_only_mode(ctx: &PlanCtx<'_>, node: &Stmt) -> Result<bool, E
     is_read_only(node, ctx.vars)
 }
 
-/// `saveLogicalPlanBuildCtx` / `restoreLogicalPlanBuildCtx` save the statement context's
-/// logical-plan state, `PlannerSelectBlockAsName` (D13.3), `MapScalarSubQ`,
-/// `MapHashCode2UniqueID4ExtendedCol` (must also be saved/restored when unstubbed) and
-/// `RewritePhaseInfo` between the alternative build rounds
-/// (`tidb_opt_enable_alternative_logical_plans`, off by default). The statement context's
-/// build state (`StmtCtx.SaveLogicalPlanBuildState`) is not ported, so turning the rounds
-/// on is a boundary.
-// glue: stub of saveLogicalPlanBuildCtx, blocked-by:D09.13 (StmtCtx.SaveLogicalPlanBuildState of the alternative logical plan rounds, tidb_opt_enable_alternative_logical_plans)
-// glue: stub of restoreLogicalPlanBuildCtx, blocked-by:D09.13 (StmtCtx.RestoreLogicalPlanBuildState of the alternative logical plan rounds)
-pub fn save_logical_plan_build_ctx() -> Result<(), Error> {
-    Err(blocked(
-        "D09.13",
-        "the alternative logical plan rounds (saveLogicalPlanBuildCtx)",
-    ))
+/// Snapshot of session/statement logical-plan build context saved between alternative
+/// logical-plan rounds (`pkg/planner/optimize.go:479` `logicalPlanBuildCtx`).
+#[derive(Clone)]
+struct LogicalPlanBuildCtx {
+    stmt_ctx_state: tidb_sessionctx::stmtctx::LogicalPlanBuildState,
+    planner_select_block_as_name: Option<Vec<tidb_parser::ast::HintTable>>,
+    map_scalar_sub_q: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    map_hash_code_to_unique_id: HashMap<Vec<u8>, isize>,
+    duration_rewrite: i64,
+    duration_preprocess_sub_query: i64,
+    preprocess_sub_queries: i64,
+}
+
+/// `saveLogicalPlanBuildCtx` (`pkg/planner/optimize.go:487`): captures statement and session
+/// planning state before trying an alternative logical-plan build round.
+// go: saveLogicalPlanBuildCtx L1
+fn save_logical_plan_build_ctx(sess_vars: &SessionVars) -> LogicalPlanBuildCtx {
+    LogicalPlanBuildCtx {
+        stmt_ctx_state: sess_vars.stmt_ctx().save_logical_plan_build_state(),
+        planner_select_block_as_name: sess_vars.planner_select_block_as_name.clone(),
+        map_scalar_sub_q: sess_vars.state.map_scalar_sub_q.clone(),
+        map_hash_code_to_unique_id: sess_vars
+            .state
+            .map_hash_code_to_unique_id_4_extended_col
+            .clone(),
+        duration_rewrite: sess_vars.duration_rewrite,
+        duration_preprocess_sub_query: sess_vars.duration_preprocess_sub_query,
+        preprocess_sub_queries: sess_vars.preprocess_sub_queries,
+    }
+}
+
+/// `restoreLogicalPlanBuildCtx` (`pkg/planner/optimize.go:497`): restores the captured planning
+/// state before running another alternative round or when finalizing the winning round.
+// go: restoreLogicalPlanBuildCtx L1
+fn restore_logical_plan_build_ctx(
+    sess_vars: &mut SessionVars,
+    logical_plan_ctx: &LogicalPlanBuildCtx,
+) {
+    sess_vars
+        .stmt_ctx_mut()
+        .restore_logical_plan_build_state(&logical_plan_ctx.stmt_ctx_state);
+    sess_vars.planner_select_block_as_name = logical_plan_ctx.planner_select_block_as_name.clone();
+    sess_vars.state.map_scalar_sub_q = logical_plan_ctx.map_scalar_sub_q.clone();
+    sess_vars.state.map_hash_code_to_unique_id_4_extended_col =
+        logical_plan_ctx.map_hash_code_to_unique_id.clone();
+    sess_vars.duration_rewrite = logical_plan_ctx.duration_rewrite;
+    sess_vars.duration_preprocess_sub_query = logical_plan_ctx.duration_preprocess_sub_query;
+    sess_vars.preprocess_sub_queries = logical_plan_ctx.preprocess_sub_queries;
+}
+
+/// `shouldTryNonDecorrelationRound` (`pkg/planner/optimize.go:600`).
+// go: shouldTryNonDecorrelationRound L1
+fn should_try_non_decorrelation_round(sess_vars: &SessionVars) -> bool {
+    let sc = sess_vars.stmt_ctx();
+    sess_vars.enable_alternative_logical_plans
+        && sc.alternative_logical_plan_decorrelated_apply
+        && !sc
+            .alternative_logical_plan_same_order_index_join
+            .load(Ordering::SeqCst)
+}
+
+/// `shouldTryCorrelateRound` (`pkg/planner/optimize.go:606`).
+// go: shouldTryCorrelateRound L1
+fn should_try_correlate_round(sess_vars: &SessionVars) -> bool {
+    sess_vars.enable_alternative_logical_plans
+        && sess_vars
+            .stmt_ctx()
+            .alternative_logical_plan_prefer_correlate
+}
+
+/// `handleInvalidBinding` (`pkg/planner/optimize.go:839-851`): marks the matched binding invalid
+/// in memory and drops any matching session binding from the session binding store.
+///
+/// Deliberately does NOT enqueue into `InvalidBindingCache` / write `status='deleted'` to
+/// `mysql.bind_info` for global bindings yet (`go-gap` #1406): while planner error parity is
+/// incomplete, a Rust-only error must not delete a valid global binding cluster-wide (Go nodes
+/// in mixed clusters still auto-drop genuinely invalid bindings).
+// go: handleInvalidBinding L2 (global AddInvalidGlobalBinding deferred per #1406)
+fn handle_invalid_binding(
+    vars: &SessionVars,
+    _level: &str,
+    entry: &tidb_sessionctx::context::SqlBindingEntry,
+) {
+    entry.mark_invalid();
+    if let Some(session_handle) = vars.state.session_binding_handle.as_deref().and_then(|s| {
+        s.as_any()
+            .downcast_ref::<crate::session_binding::SessionBindingHandle>()
+    }) && !entry.sql_digest.is_empty()
+        && session_handle
+            .drop_session_binding(std::slice::from_ref(&entry.sql_digest))
+            .is_err()
+    {
+        tidb_base::log_info!("drop session bindings failed");
+    }
+    // Global AddInvalidGlobalBinding (mysql.bind_info deletion) is deferred per #1406.
 }
 
 /// `buildAndOptimizeLogicalPlanRound`: one build of the logical plan and its optimization.
 ///
-/// `PlanBuilder.Build` returns a logical plan for every statement it builds (the other
-/// statements are boundaries), so Go's non-logical branch is not reached. When a privilege
-/// manager is bound on `ctx`, `visit_info4_priv_check` + `check_privilege` run fail-fast;
-/// otherwise Go's nil-manager skip is taken. The cascades planner (`tidb_enable_cascades_planner`
-/// / the `USE_CASCADES` hint) is a boundary. Returns the best plan, its names and cost.
+/// Returns `(plan, names, cost, non_logical)`. When `non_logical` is `true`, the statement built
+/// a direct non-logical plan (EXPLAIN/SHOW/SET/PREPARE/etc.) and `optimize` returns it without
+/// running alternative logical-plan rounds. When a privilege manager is bound on `ctx`,
+/// `visit_info4_priv_check` + `check_privilege` run fail-fast once (`!*checked`); otherwise Go's
+/// nil-manager skip is taken. The cascades planner (`tidb_enable_cascades_planner` / the
+/// `USE_CASCADES` hint) is a boundary.
 ///
 /// Go's builder reads each node's own text (`SelectField.Text()` names an expression
 /// column); the Rust AST keeps spans into the statement's text, which the node wrapper
 /// carries, so the builder's `sql_text` is set from it after `Init`.
-// go: buildAndOptimizeLogicalPlanRound L2 (Build returns only logical plans; cascades is blocked-by:D09.17; the builder takes the node's text)
+// go: buildAndOptimizeLogicalPlanRound L2 (cascades is blocked-by:D09.17; the builder takes the node's text)
 fn build_and_optimize_logical_plan_round(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     hint_processor: &Arc<QBHintHandler>,
     checked: &mut bool,
-) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
+    opt_flag_adjust: Option<fn(u64) -> u64>,
+) -> Result<(PhysicalPlanRef, NameSlice, f64, bool), Error> {
     let mut builder = new_plan_builder(&[]);
     builder.init(
         ctx.vars,
@@ -921,7 +994,8 @@ fn build_and_optimize_logical_plan_round(
     builder.raw_sql = node.raw_sql();
     builder.client_enc = Some(node.client_enc());
 
-    let res = build_and_optimize_with_builder(ctx, node, is, &mut builder, checked);
+    let res =
+        build_and_optimize_with_builder(ctx, node, is, &mut builder, checked, opt_flag_adjust);
     // defer builder.HandleUnusedViewHints()
     builder.handle_unused_view_hints(ctx.vars);
     if res.is_ok() {
@@ -970,7 +1044,8 @@ fn build_and_optimize_with_builder<'ast>(
     is: &dyn InfoSchemaLookup,
     builder: &mut PlanBuilder<'ast>,
     checked: &mut bool,
-) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
+    opt_flag_adjust: Option<fn(u64) -> u64>,
+) -> Result<(PhysicalPlanRef, NameSlice, f64, bool), Error> {
     if matches!(*node.node, Stmt::Explain(ref e) if !matches!(e.stmt, Stmt::Show(_))) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
@@ -985,7 +1060,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = explain_plan.output_names();
-        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::ExplainFor(ref explain_for) = *node.node {
         reset_for_build(ctx.vars);
@@ -996,7 +1071,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = explain_plan.output_names();
-        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if matches!(
         *node.node,
@@ -1017,7 +1092,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = simple.output_names();
-        return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::Set(ref raw) = *node.node {
         reset_for_build(ctx.vars);
@@ -1028,7 +1103,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = set_plan.output_names();
-        return Ok((Arc::new(set_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(set_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::Prepare(ref raw) = *node.node {
         reset_for_build(ctx.vars);
@@ -1039,7 +1114,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = prep_plan.output_names();
-        return Ok((Arc::new(prep_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(prep_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::Deallocate(ref raw) = *node.node {
         reset_for_build(ctx.vars);
@@ -1050,7 +1125,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = dealloc_plan.output_names();
-        return Ok((Arc::new(dealloc_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(dealloc_plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::SetSessionStates(ref raw) = *node.node {
         reset_for_build(ctx.vars);
@@ -1061,7 +1136,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = simple.output_names();
-        return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(simple) as PhysicalPlanRef, names, 0.0, true));
     }
     if matches!(&*node.node, Stmt::CreateIndex(c) if c.is_hypo())
         || matches!(&*node.node, Stmt::DropIndex(d) if d.is_hypo)
@@ -1074,7 +1149,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = ddl.output_names();
-        return Ok((Arc::new(ddl) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(ddl) as PhysicalPlanRef, names, 0.0, true));
     }
     if let Stmt::Admin(ref admin) = *node.node
         && admin.tp != tidb_parser::ast::AdminStmtType::AdminShowDDLJobs
@@ -1087,7 +1162,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = plan.output_names();
-        return Ok((plan, names, 0.0));
+        return Ok((plan, names, 0.0, true));
     }
     if matches!(
         *node.node,
@@ -1106,7 +1181,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = plan.output_names();
-        return Ok((plan, names, 0.0));
+        return Ok((plan, names, 0.0, true));
     }
     if let Stmt::Show(ref show) = *node.node
         && show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId
@@ -1119,7 +1194,7 @@ fn build_and_optimize_with_builder<'ast>(
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
         let names = plan.output_names();
-        return Ok((Arc::new(plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(plan) as PhysicalPlanRef, names, 0.0, true));
     }
     if matches!(*node.node, Stmt::Trace(_)) {
         reset_for_build(ctx.vars);
@@ -1142,7 +1217,7 @@ fn build_and_optimize_with_builder<'ast>(
             return Err(err);
         }
         let names = trace_plan.output_names();
-        return Ok((Arc::new(trace_plan) as PhysicalPlanRef, names, 0.0));
+        return Ok((Arc::new(trace_plan) as PhysicalPlanRef, names, 0.0, true));
     }
 
     // todo: you can customize each round's special builder (like semi join rewrite or not by signal)
@@ -1154,20 +1229,23 @@ fn build_and_optimize_with_builder<'ast>(
     crate::core::recheck_cte::recheck_cte(&ctx.arena, p);
 
     // todo: also you can customize each round's special logical opt flag here (like decorrelate rule or not)
-    let opt_flag = builder.get_opt_flag();
+    let mut opt_flag = builder.get_opt_flag();
+    if let Some(adjust) = opt_flag_adjust {
+        opt_flag = adjust(opt_flag);
+    }
     if ctx.vars.get_enable_cascades_planner() {
         // glue: blocked-by:D09.17 (the cascades planner: cascades.DefaultOptimizer.FindBestPlan)
         return Err(blocked("D09.17", "the cascades planner"));
     }
     let (final_plan, cost) = do_optimize_plan(ctx, opt_flag, p)?;
-    Ok((final_plan, names, cost))
+    Ok((final_plan, names, cost, false))
 }
 
-/// `optimize`. The alternative logical plan rounds (`tidb_opt_enable_alternative_logical_plans`,
-/// off by default) need the statement context's build-state save / restore, a boundary
-/// ([`save_logical_plan_build_ctx`]); without them there is one round, whose plan is the
-/// best plan. `DurationOptimization` is recorded like Go's deferred function.
-// go: optimize L2 (the alternative rounds are blocked-by:D09.13: StmtCtx.SaveLogicalPlanBuildState)
+/// `optimize` (`pkg/planner/optimize.go:648-785`): builds and optimizes the default logical
+/// plan, and when `tidb_opt_enable_alternative_logical_plans` is enabled, evaluates eligible
+/// alternative rounds (`non-decorrelate`, `correlate`), picking the lowest-cost physical plan
+/// and restoring its build context. `DurationOptimization` is recorded across all rounds.
+// go: optimize L1
 pub fn optimize(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,
@@ -1192,19 +1270,117 @@ pub fn optimize(
     // build multi logical plan from raw AST.
     let need_restore_logical_plan_ctx = ctx.vars.enable_alternative_logical_plans;
     let mut checked = false;
-    if need_restore_logical_plan_ctx {
-        // initialLogicalPlanCtx = saveLogicalPlanBuildCtx(sessVars)
-        save_logical_plan_build_ctx()?;
+    let initial_logical_plan_ctx = if need_restore_logical_plan_ctx {
+        let saved = save_logical_plan_build_ctx(ctx.vars);
+        ctx.vars
+            .stmt_ctx_mut()
+            .reset_alternative_logical_plan_signals();
+        Some(saved)
+    } else {
+        None
+    };
+
+    let (mut best_plan, mut best_names, mut best_cost, non_logical) =
+        build_and_optimize_logical_plan_round(ctx, node, is, &hint_processor, &mut checked, None)?;
+    if non_logical {
+        ctx.vars.duration_optimization = begin_opt.elapsed().as_nanos() as i64;
+        return Ok((best_plan, best_names, 0.0));
+    }
+    let mut best_logical_plan_ctx =
+        need_restore_logical_plan_ctx.then(|| save_logical_plan_build_ctx(ctx.vars));
+    let mut best_visit_infos = ctx.built_visit_infos.clone();
+
+    struct AlternativeRound {
+        name: &'static str,
+        adjust_flag: fn(u64) -> u64,
+        enable_correlate_subquery: bool,
     }
 
-    let res = build_and_optimize_logical_plan_round(ctx, node, is, &hint_processor, &mut checked);
-    // optimizeStarted is set when the round reaches the logical optimization; the round
-    // reaches it whenever it builds a plan.
-    let (best_plan, best_names, best_cost) = res?;
-    ctx.vars.duration_optimization = begin_opt.elapsed().as_nanos() as i64;
+    // Pre-compute which rounds are enabled based on the signals from the first
+    // (default) build to prevent signal leakage across alternative rounds (Go optimize.go:721-732).
+    let mut enabled_rounds: Vec<AlternativeRound> = Vec::new();
+    if should_try_non_decorrelation_round(ctx.vars) {
+        enabled_rounds.push(AlternativeRound {
+            name: "non-decorrelate",
+            adjust_flag: |flag| flag & !crate::core::rule::logical_rules::FlagDecorrelate,
+            enable_correlate_subquery: false,
+        });
+    }
+    if should_try_correlate_round(ctx.vars) {
+        enabled_rounds.push(AlternativeRound {
+            name: "correlate",
+            adjust_flag: |flag| flag | crate::core::rule::logical_rules::FlagCorrelate,
+            enable_correlate_subquery: true,
+        });
+    }
 
-    // The alternative rounds: none is enabled without tidb_opt_enable_alternative_logical_plans.
-    // log-skip: optimize:769 alternative logical plan rounds are blocked-by:D09.13
+    if let Some(ref initial_ctx) = initial_logical_plan_ctx {
+        for round in enabled_rounds {
+            restore_logical_plan_build_ctx(ctx.vars, initial_ctx);
+            ctx.arena = crate::arena::PlanArena::new();
+
+            let saved_enable_correlate = ctx.vars.enable_correlate_subquery;
+            if round.enable_correlate_subquery {
+                ctx.vars.enable_correlate_subquery = true;
+            }
+            let round_res = build_and_optimize_logical_plan_round(
+                ctx,
+                node,
+                is,
+                &hint_processor,
+                &mut checked,
+                Some(round.adjust_flag),
+            );
+            if round.enable_correlate_subquery {
+                ctx.vars.enable_correlate_subquery = saved_enable_correlate;
+            }
+
+            match round_res {
+                Ok((plan, names, _cost, true)) => {
+                    ctx.vars.duration_optimization = begin_opt.elapsed().as_nanos() as i64;
+                    return Ok((plan, names, 0.0));
+                }
+                Ok((plan, names, cost, false)) => {
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_plan = plan;
+                        best_names = names;
+                        best_logical_plan_ctx = Some(save_logical_plan_build_ctx(ctx.vars));
+                        best_visit_infos = ctx.built_visit_infos.clone();
+                    }
+                }
+                Err(err)
+                    if crate::planctx::is_subquery_retry_sentinel(&err)
+                        || crate::planctx::is_stats_load_needs_async_wait(&err)
+                        || crate::util::domainmisc::is_latest_table_not_resident(&err)
+                            .is_some()
+                        || crate::core::plan_cache_utils::is_table_not_resident(&err).is_some() =>
+                {
+                    if let Some(ref best_ctx) = best_logical_plan_ctx {
+                        restore_logical_plan_build_ctx(ctx.vars, best_ctx);
+                    }
+                    ctx.built_visit_infos = best_visit_infos;
+                    ctx.vars.duration_optimization = begin_opt.elapsed().as_nanos() as i64;
+                    return Err(err);
+                }
+                Err(err) => {
+                    // Alternative rounds are optional optimizations. If one fails,
+                    // log and continue — the first round's plan is still valid.
+                    tidb_base::log_warn!(
+                        "alternative logical plan round failed",
+                        "round" => round.name,
+                        "error" => &err
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ref best_ctx) = best_logical_plan_ctx {
+        restore_logical_plan_build_ctx(ctx.vars, best_ctx);
+    }
+    ctx.built_visit_infos = best_visit_infos;
+    ctx.vars.duration_optimization = begin_opt.elapsed().as_nanos() as i64;
     Ok((best_plan, best_names, best_cost))
 }
 
@@ -1786,5 +1962,63 @@ mod kill_privilege_tests {
             tidb_base::incompatible_metadata::is_incompatible_metadata(&view_err),
             "check_table_is_view must propagate 1105, got {view_err:?}"
         );
+    }
+
+    #[test]
+    fn handle_invalid_binding_drops_matching_session_binding_for_global_scope() {
+        let make_entry = |digest: &str, bind_sql: &str| tidb_sessionctx::context::SqlBindingEntry {
+            original_sql: "select * from `t` where `a` = ?".to_owned(),
+            bind_sql: bind_sql.to_owned(),
+            default_db: "test".to_owned(),
+            status: "enabled".to_owned(),
+            create_time: tidb_types::time::Time::default(),
+            update_time: tidb_types::time::Time::default(),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: digest.to_owned(),
+            raw_sql_digest: digest.to_owned(),
+            plan_digest: String::new(),
+            fuzzy_digest: String::new(),
+            table_names: vec![("test".to_owned(), "t".to_owned())],
+            is_universal: false,
+            unported_ast: false,
+            invalid: std::sync::atomic::AtomicBool::new(false),
+            compiled_hints: std::sync::OnceLock::new(),
+            compiled_id: std::sync::OnceLock::new(),
+        };
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let handle = Arc::new(crate::session_binding::new_session_binding_handle());
+        let session_entry = Arc::new(make_entry(
+            "digest_shared",
+            "SELECT /*+ USE_INDEX(t, idx_a) */ * FROM t WHERE a = ?",
+        ));
+        let unrelated_entry = Arc::new(make_entry(
+            "digest_other",
+            "SELECT /*+ USE_INDEX(t, idx_b) */ * FROM t WHERE b = ?",
+        ));
+        handle.append_session_binding("digest_shared", vec![Arc::clone(&session_entry)]);
+        handle.append_session_binding("digest_other", vec![Arc::clone(&unrelated_entry)]);
+        vars.state.session_binding_handle = Some(Arc::clone(&handle) as _);
+
+        let global_entry = make_entry(
+            "digest_shared",
+            "SELECT /*+ USE_INDEX(t, missing_idx) */ * FROM t WHERE a = ?",
+        );
+        // Go `optimize.go:839-851` unconditionally drops any matching session binding before
+        // returning for `level == "session"`, even when the failing binding came from global scope.
+        handle_invalid_binding(&vars, "global", &global_entry);
+
+        assert!(
+            global_entry
+                .invalid
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        let remaining: Vec<String> = handle
+            .get_all_session_bindings()
+            .into_iter()
+            .map(|b| b.sql_digest.clone())
+            .collect();
+        assert_eq!(remaining, vec!["digest_other".to_owned()]);
     }
 }
