@@ -32,6 +32,7 @@ use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
 use tidb_codec::codec::{Decoder, new_decoder};
 use tidb_execdetails::execdetails::{RuntimeStats, TpRuntimeStatsWithSnapshot};
 use tidb_expression::{Column, Schema};
+use tidb_infoschema::table::ImmutableKvCache;
 use tidb_infoschema::table::column::{fill_virtual_column_value, get_col_origin_default_value};
 use tidb_infoschema::tables::{
     find_primary_index, primary_prefix_column_ids, try_get_common_pk_column_ids,
@@ -56,13 +57,14 @@ use tidb_types::etc::need_restored_data;
 
 use crate::builder::{
     ExecutorBuilder, build_index_usage_reporter, is_common_handle_read, new_replica_read_adjuster,
-    new_row_decoder,
+    new_row_decoder_with_meta,
 };
 use crate::consistency::Reporter;
 use crate::exec::ExecCtx;
 use crate::glue::{self, Plan, SessionContext, SnapshotRuntimeStats};
 use crate::internal::exec::executor::{
-    BaseExecutor, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
+    BaseExecutor, BaseExecutorV2, Executor, new_base_executor_v2_with_ret_types,
+    new_base_executor_with_ret_types,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
 use crate::select::{TableDualExec, set_option_for_top_sql};
@@ -125,10 +127,11 @@ impl ExecutorBuilder {
                 Ok(true) => {
                     // Every partition is pruned away: a table dual with no rows.
                     return Some(Box::new(TableDualExec {
-                        base: new_base_executor_v2(
+                        base: new_base_executor_v2_with_ret_types(
                             sctx.get_session_vars(),
                             &sctx.sql_killer(),
                             Some(p.schema().clone()),
+                            p.sealed_ret_field_types().cloned(),
                             p.id() as isize,
                             Vec::new(),
                         ),
@@ -166,15 +169,13 @@ impl ExecutorBuilder {
         }
 
         let index_usage_reporter = self.build_index_usage_reporter(sctx, p);
-        let mut e = PointGetExecutor::new(sctx, p, index_usage_reporter);
-        e.txn_scope = self.txn_scope.clone();
-        e.read_replica_scope = self.read_replica_scope.clone();
-        e.is_staleness = self.is_staleness;
-        e.partition_names = p.partition_names.clone();
-
-        e.base.base.alloc.set_init_cap(1);
-        e.base.base.alloc.set_max_chunk_size(1);
-        e.init(sctx, p);
+        let mut e = PointGetExecutor::new_initialized(
+            sctx,
+            p,
+            index_usage_reporter,
+            self.txn_scope.clone(),
+            self.is_staleness,
+        );
 
         let snapshot = match self.get_snapshot(sctx).await {
             Ok(s) => s,
@@ -220,12 +221,10 @@ impl ExecutorBuilder {
         };
         if p.tbl_info.table_cache_status_type == TableCacheStatusEnable {
             if let Some(cache_table) = self.get_cache_table(sctx, &p.tbl_info, snapshot_ts).await {
-                if let Some(snap) = e.snapshot.take() {
-                    e.snapshot = Some(Arc::new(crate::batch_point_get::CacheTableSnapshot::new(
-                        snap,
-                        Some(cache_table),
-                    )));
-                }
+                // rs-native-opt (#658): keep the cached table snapshot directly on the executor
+                // instead of wrapping `e.snapshot` in `Arc<CacheTableSnapshot>` so `next()` reads
+                // `&[u8]` slices zero-copy without `Vec<u8>` clones or `Box::pin` futures.
+                e.cache_table = Some(cache_table);
             } else if self.err.is_some() {
                 return None;
             }
@@ -290,12 +289,14 @@ pub struct PointGetExecutor {
     partition_names: Vec<CIStr>,
     /// Go's nil key is `None`.
     idx_key: Option<Key>,
-    handle_val: Vec<u8>,
     idx_vals: Vec<Datum>,
     txn_scope: String,
     read_replica_scope: String,
+    #[allow(dead_code)]
     is_staleness: bool,
     snapshot: Option<Arc<dyn Snapshot>>,
+    /// Direct handle to a cached table's immutable KV snapshot (`rs-native-opt`, #658).
+    cache_table: Option<Arc<ImmutableKvCache>>,
     done: bool,
     lock: bool,
     lock_wait_time: i64,
@@ -358,49 +359,86 @@ pub(crate) fn match_partition_names(
 }
 
 impl PointGetExecutor {
-    /// The executor before `Init` (Go's struct literal in `buildPointGet`).
-    // glue: Go struct literal of PointGetExecutor in buildPointGet
+    #[cfg(test)]
     fn new(
         sctx: &mut dyn SessionContext,
         p: &PointGetPlan,
         index_usage_reporter: Option<IndexUsageReporter>,
     ) -> PointGetExecutor {
+        Self::new_initialized(sctx, p, index_usage_reporter, String::new(), false)
+    }
+
+    /// Single-pass construction for `build_point_get` combining struct creation and `Init`
+    /// (`rs-native-opt`), avoiding duplicate `BaseExecutor`, `SessionState`, `info_schema`, and
+    /// `tbl_info` initialization while reusing `p.sealed_ret_field_types()` and
+    /// `p.sealed_row_decoder_meta()`.
+    // glue: single-pass PointGetExecutor constructor for build_point_get (rs-native-opt)
+    fn new_initialized(
+        sctx: &mut dyn SessionContext,
+        p: &PointGetPlan,
+        index_usage_reporter: Option<IndexUsageReporter>,
+        txn_scope: String,
+        is_staleness: bool,
+    ) -> PointGetExecutor {
+        let sess = SessionState::of(sctx);
+        let info_schema = if txn_scope.is_empty() || txn_scope == GlobalTxnScope {
+            None
+        } else {
+            sctx.get_txn_info_schema()
+                .or_else(|| sctx.get_domain_info_schema())
+                .map(|is| is as Arc<dyn tidb_infoschema::context::MetaOnlyInfoSchema>)
+        };
+        let decoder = new_row_decoder_with_meta(
+            &sess.expr_ctx,
+            Arc::clone(&sess.location),
+            &p.schema,
+            &p.tbl_info,
+            p.sealed_row_decoder_meta().cloned(),
+        );
         let killer = sctx.sql_killer();
-        PointGetExecutor {
-            base: new_base_executor(
-                sctx.get_session_vars(),
-                &killer,
-                Some(p.schema.clone()),
-                p.id() as isize,
-                Vec::new(),
-            ),
+        let mut base = new_base_executor_with_ret_types(
+            sctx.get_session_vars(),
+            &killer,
+            Some(p.schema.clone()),
+            p.sealed_ret_field_types().cloned(),
+            p.id() as isize,
+            Vec::new(),
+        );
+        base.base.alloc.set_init_cap(1);
+        base.base.alloc.set_max_chunk_size(1);
+        let (lock, lock_wait_time) = if p.tbl_info.temp_table_type == TempTableNone {
+            (p.lock, p.lock_wait_time)
+        } else {
+            (false, 0)
+        };
+        let mut e = PointGetExecutor {
+            base,
             index_usage_reporter,
             tbl_info: Arc::clone(&p.tbl_info),
-            handle: None,
-            idx_info: None,
-            partition_def_idx: None,
-            partition_names: Vec::new(),
+            handle: p.handle.clone(),
+            idx_info: p.index_info.clone(),
+            partition_def_idx: p.partition_idx,
+            partition_names: p.partition_names.clone(),
             idx_key: None,
-            handle_val: Vec::new(),
-            idx_vals: Vec::new(),
-            txn_scope: String::new(),
-            read_replica_scope: String::new(),
-            is_staleness: false,
+            idx_vals: p.index_values.clone(),
+            txn_scope,
+            read_replica_scope: sctx.get_read_replica_scope(),
+            is_staleness,
             snapshot: None,
+            cache_table: None,
             done: false,
-            lock: false,
-            lock_wait_time: 0,
-            row_decoder: None,
-            columns: tidb_model::ColInfos::new(),
+            lock,
+            lock_wait_time,
+            row_decoder: Some(decoder),
+            columns: p.columns.clone(),
             virtual_column_index: Vec::new(),
             virtual_column_ret_field_types: Vec::new(),
             stats: None,
-            info_schema: sctx
-                .get_txn_info_schema()
-                .or_else(|| sctx.get_domain_info_schema())
-                .map(|is| is as Arc<dyn tidb_infoschema::context::MetaOnlyInfoSchema>),
-            sess: SessionState::of(sctx),
-        }
+            info_schema,
+            sess,
+        };
+        e.build_virtual_column_info();
+        e
     }
 
     /// Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor
@@ -408,15 +446,19 @@ impl PointGetExecutor {
     // go: PointGetExecutor.Init L1 [M-CTX, M-SHARE]
     pub fn init(&mut self, sctx: &mut dyn SessionContext, p: &PointGetPlan) {
         self.sess = SessionState::of(sctx);
-        self.info_schema = sctx
-            .get_txn_info_schema()
-            .or_else(|| sctx.get_domain_info_schema())
-            .map(|is| is as Arc<dyn tidb_infoschema::context::MetaOnlyInfoSchema>);
-        let decoder = new_row_decoder(
+        self.info_schema = if self.txn_scope.is_empty() || self.txn_scope == GlobalTxnScope {
+            None
+        } else {
+            sctx.get_txn_info_schema()
+                .or_else(|| sctx.get_domain_info_schema())
+                .map(|is| is as Arc<dyn tidb_infoschema::context::MetaOnlyInfoSchema>)
+        };
+        let decoder = new_row_decoder_with_meta(
             &self.sess.expr_ctx,
             Arc::clone(&self.sess.location),
             &p.schema,
             &p.tbl_info,
+            p.sealed_row_decoder_meta().cloned(),
         );
         self.tbl_info = Arc::clone(&p.tbl_info);
         self.handle = p.handle.clone();
@@ -434,18 +476,22 @@ impl PointGetExecutor {
         self.row_decoder = Some(decoder);
         self.partition_def_idx = p.partition_idx;
         self.columns = p.columns.clone();
-        self.build_virtual_column_info();
 
         // It's necessary to at least reset the `runtimeStats` of the `BaseExecutor`.
         // As the `StmtCtx` may have changed, a new index usage reporter should also be created.
         let killer = sctx.sql_killer();
-        self.base = new_base_executor(
+        let mut base = new_base_executor_with_ret_types(
             sctx.get_session_vars(),
             &killer,
             Some(p.schema.clone()),
+            p.sealed_ret_field_types().cloned(),
             p.id() as isize,
             Vec::new(),
         );
+        base.base.alloc.set_init_cap(1);
+        base.base.alloc.set_max_chunk_size(1);
+        self.base = base;
+        self.build_virtual_column_info();
         self.index_usage_reporter = build_index_usage_reporter(sctx, p);
         self.read_replica_scope = sctx.get_read_replica_scope();
         if let Some(snapshot) = &self.snapshot {
@@ -489,8 +535,12 @@ impl PointGetExecutor {
     /// buildVirtualColumnInfo saves virtual column indices and sort them in definition order
     // go: PointGetExecutor.buildVirtualColumnInfo L1 [M-SHARE]
     fn build_virtual_column_info(&mut self) {
-        let schema = self.base.base.meta.schema();
-        self.virtual_column_index = build_virtual_column_index(&schema, &self.columns);
+        let Some(schema) = self.base.base.meta.get_schema() else {
+            self.virtual_column_index.clear();
+            self.virtual_column_ret_field_types.clear();
+            return;
+        };
+        self.virtual_column_index = build_virtual_column_index(schema, &self.columns);
         self.virtual_column_ret_field_types.clear();
         if !self.virtual_column_index.is_empty() {
             self.virtual_column_ret_field_types = self
@@ -507,6 +557,11 @@ impl PointGetExecutor {
         self.snapshot
             .as_ref()
             .expect("a built point get executor has a snapshot")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_table_for_bench(&mut self, cache: Arc<ImmutableKvCache>) {
+        self.cache_table = Some(cache);
     }
 
     // go: PointGetExecutor.getAndLock L1
@@ -572,6 +627,21 @@ impl PointGetExecutor {
         Ok(None)
     }
 
+    // glue: shared LOCK TABLES READ point-get-cache check for snapshot and zero-copy cached paths
+    fn check_point_get_cache_lock(&self) -> Result<(), Error> {
+        if let Some(lock) = &self.tbl_info.lock
+            && (lock.tp == TableLockRead || lock.tp == TableLockReadOnly)
+            && self.sess.enable_point_get_cache
+        {
+            // cacheDB.UnionGet: the store's memory cache of tables under LOCK TABLES READ.
+            return Err(blocked(
+                "X",
+                "the point get cache of a table locked by LOCK TABLES",
+            ));
+        }
+        Ok(())
+    }
+
     /// get will first try to get from txn buffer, then check the pessimistic lock cache,
     /// then the store. Kv.ErrNotExist will be returned if key is not found
     ///
@@ -585,16 +655,7 @@ impl PointGetExecutor {
         // `e.txn.Valid() && !e.txn.IsReadOnly()`: the transaction's mem buffer and the
         // pessimistic lock cache hold its writes and locks; a tidb-rs transaction has none.
 
-        if let Some(lock) = &self.tbl_info.lock
-            && (lock.tp == TableLockRead || lock.tp == TableLockReadOnly)
-            && self.sess.enable_point_get_cache
-        {
-            // cacheDB.UnionGet: the store's memory cache of tables under LOCK TABLES READ.
-            return Err(blocked(
-                "X",
-                "the point get cache of a table locked by LOCK TABLES",
-            ));
-        }
+        self.check_point_get_cache_lock()?;
         // if not read lock or table was unlock then snapshot get
         kvi::get_value(&ctx.kv_context(), &**self.snapshot(), key).await
     }
@@ -792,53 +853,71 @@ impl Executor for PointGetExecutor {
                     }
                 };
 
-                // lockNonExistIdxKey indicates the key will be locked regardless of its existence.
-                let lock_non_exist_idx_key = !self.sess.pessimistic_read_consistency;
-                // Non-exist keys are also locked if the isolation level is not read consistency,
-                // lock it before read here, then it's able to read from pessimistic lock cache.
-                let idx_key = self.idx_key.clone();
-                if lock_non_exist_idx_key {
-                    self.lock_key_if_needed(idx_key.as_ref())?;
-                    self.handle_val = match self.get(ctx, idx_key.as_ref()).await {
-                        Ok(v) => v,
-                        Err(err) => {
-                            if !ErrNotExist.equal(&err) {
-                                return Err(err);
-                            }
-                            Vec::new()
-                        }
-                    };
-                } else if self.lock {
-                    self.handle_val = self
-                        .lock_key_if_exists(idx_key.as_ref())?
-                        .unwrap_or_default();
+                let owned_handle_val;
+                let handle_val: &[u8] = if !self.lock && self.cache_table.is_some() {
+                    if let Some(idx_key) = self.idx_key.as_ref().filter(|k| !k.0.is_empty()) {
+                        self.check_point_get_cache_lock()?;
+                        self.cache_table
+                            .as_deref()
+                            .and_then(|c| c.get(&idx_key.0))
+                            .unwrap_or(&[])
+                    } else {
+                        &[]
+                    }
                 } else {
-                    self.handle_val = match self.get(ctx, idx_key.as_ref()).await {
-                        Ok(v) => v,
-                        Err(err) => {
-                            if !ErrNotExist.equal(&err) {
-                                return Err(err);
+                    // lockNonExistIdxKey indicates the key will be locked regardless of its existence.
+                    let lock_non_exist_idx_key = !self.sess.pessimistic_read_consistency;
+                    // Non-exist keys are also locked if the isolation level is not read consistency,
+                    // lock it before read here, then it's able to read from pessimistic lock cache.
+                    let idx_key = self.idx_key.clone();
+                    owned_handle_val = if lock_non_exist_idx_key {
+                        self.lock_key_if_needed(idx_key.as_ref())?;
+                        match self.get(ctx, idx_key.as_ref()).await {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if !ErrNotExist.equal(&err) {
+                                    return Err(err);
+                                }
+                                Vec::new()
                             }
-                            Vec::new()
+                        }
+                    } else if self.lock {
+                        self.lock_key_if_exists(idx_key.as_ref())?
+                            .unwrap_or_default()
+                    } else {
+                        match self.get(ctx, idx_key.as_ref()).await {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if !ErrNotExist.equal(&err) {
+                                    return Err(err);
+                                }
+                                Vec::new()
+                            }
                         }
                     };
-                }
+                    &owned_handle_val
+                };
 
-                if self.handle_val.is_empty() {
+                if handle_val.is_empty() {
                     return Ok(());
                 }
 
-                let iv = tablecodec::decode_handle_in_index_value(&self.handle_val)?;
-                self.handle = iv;
-
-                // The "pointGetRepeatableReadTest" failpoints are not ported.
-                if idx_info.global {
+                let iv = tablecodec::decode_handle_in_index_value(handle_val)?;
+                let global_pid = if idx_info.global {
                     // Go's nil PartitionID decodes to an error, as an empty slice does.
                     let (_, pid) = tidb_codec::decode_int(
-                        tablecodec::split_index_value(&self.handle_val)
+                        tablecodec::split_index_value(handle_val)
                             .partition_id
                             .unwrap_or(&[]),
                     )?;
+                    Some(pid)
+                } else {
+                    None
+                };
+                self.handle = iv;
+
+                // The "pointGetRepeatableReadTest" failpoints are not ported.
+                if let Some(pid) = global_pid {
                     tbl_id = pid;
                     let Some(pi) = self.tbl_info.get_partition_info() else {
                         // Go dereferences the nil partition info.
@@ -861,7 +940,21 @@ impl Executor for PointGetExecutor {
             .clone()
             .expect("a point get reads a handle (from the plan or the index)");
         let key = tablecodec::encode_row_key_with_handle(tbl_id, &handle);
-        let val = self.get_and_lock(ctx, &key).await?.unwrap_or_default();
+        let owned_val;
+        let val: &[u8] = if !self.lock && self.cache_table.is_some() {
+            if key.0.is_empty() {
+                &[]
+            } else {
+                self.check_point_get_cache_lock()?;
+                self.cache_table
+                    .as_deref()
+                    .and_then(|c| c.get(&key.0))
+                    .unwrap_or(&[])
+            }
+        } else {
+            owned_val = self.get_and_lock(ctx, &key).await?.unwrap_or_default();
+            &owned_val
+        };
         if val.is_empty() {
             if let Some(idx_info) = &self.idx_info
                 && !is_common_handle_read(&self.tbl_info, idx_info)
@@ -893,7 +986,7 @@ impl Executor for PointGetExecutor {
             &schema,
             &self.tbl_info,
             &handle,
-            &val,
+            val,
             req,
             self.row_decoder.as_ref().expect("Init built the decoder"),
         )?;
@@ -906,7 +999,7 @@ impl Executor for PointGetExecutor {
             1,
             &schema,
             &self.tbl_info,
-            &[&val],
+            &[val],
             &[&handle],
             req,
             Vec::new(),
@@ -955,7 +1048,7 @@ impl glue::PointGetExecutor for PointGetExecutor {
 }
 
 // go: shouldFillRowChecksum L1
-fn should_fill_row_checksum(schema: &Schema) -> (usize, bool) {
+pub(crate) fn should_fill_row_checksum(schema: &Schema) -> (usize, bool) {
     for (idx, col) in schema.columns.iter().enumerate() {
         if col.id == ExtraRowChecksumID as i64 {
             return (idx, true);

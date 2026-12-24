@@ -31,7 +31,7 @@ use crate::core::plan_cache_instance::InstancePlanCacheImpl;
 use crate::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
 use crate::core::plan_cache_utils::{
     InfoSchemaLookup, PlanCacheKeyEnv, PlanCacheStmt, PlanCacheValue, new_plan_cache_key,
-    new_plan_cache_value, parse_param_types,
+    new_plan_cache_value, parse_param_types_into,
 };
 use crate::core::plan_cacheable_checker::is_plan_cacheable;
 use crate::core::preprocess::{
@@ -198,8 +198,45 @@ pub fn plan_cache_preprocess(
     set_parameter_values_into_sctx(vars, eval_ctx, is_non_prepared, params)?;
 
     // step 3: add metadata lock and check each table's schema version
+    let skip_mdl = !vars.state.txn_ctx.enable_mdl
+        || is.schema_meta_version() == 0
+        || vars.state.snapshot_infoschema.is_some()
+        || vars.state.txn_ctx.is_staleness
+        || (crate::core::common_plans::is_auto_commit_txn(vars) && vars.stmt_ctx().is_read_only);
     let mut schema_not_match = false;
     for i in 0..stmt.db_name.len() {
+        // Fast path when MDL locking is skipped: borrow `&Arc<TableInfo>` directly from
+        // `InfoSchemaV2`'s version-bound hot slot with zero `Arc<dyn Table>` / `Arc<TableInfo>`
+        // refcount traffic when the cached `Arc` pointer is unchanged, while still refreshing
+        // `stmt.tbls[i]` whenever a reloaded `Arc<TableInfo>` has the same `(id, revision)`
+        // (matching Go's `stmt.tbls[i] = newTbl`, `rs-native-opt`).
+        if skip_mdl {
+            let expected_id = stmt.tbls[i].id;
+            let expected_rev = stmt.tbls[i].revision;
+            let mut fast_matched = false;
+            let mut refreshed_tbl: Option<Arc<tidb_model::TableInfo>> = None;
+            is.with_table_by_id(expected_id, &mut |tbl| {
+                if let Some(tbl) = tbl
+                    && tbl.id == expected_id
+                    && tbl.revision == expected_rev
+                    && tbl.state == tidb_model::StatePublic
+                    && tbl.temp_table_type != tidb_model::TempTableGlobal
+                {
+                    fast_matched = true;
+                    if !Arc::ptr_eq(&stmt.tbls[i], tbl) {
+                        refreshed_tbl = Some(Arc::clone(tbl));
+                    }
+                }
+            })?;
+            if fast_matched {
+                if let Some(new_tbl) = refreshed_tbl {
+                    stmt.tbls[i] = new_tbl;
+                }
+                vars.stmt_ctx_mut().related_table_ids.insert(expected_id);
+                stmt.relate_version.insert(expected_id, expected_rev);
+                continue;
+            }
+        }
         let tbl = match is.table_by_id(stmt.tbls[i].id)? {
             Some(tbl) => tbl,
             None => {
@@ -467,8 +504,9 @@ pub fn get_plan_from_plan_cache_with_privs(
         }
     }
 
-    let mut param_types = Vec::with_capacity(params.len());
-    parse_param_types(vars, eval_ctx.as_ref(), params, &mut param_types);
+    let mut param_types: smallvec::SmallVec<[FieldType; 8]> =
+        smallvec::SmallVec::with_capacity(params.len());
+    parse_param_types_into(vars, eval_ctx.as_ref(), params, &mut param_types);
     // glue: a TiKV-only re-plan of a statement Go plans on TiFlash always misses in Go (its
     // TiFlash plan is never cached), even when this session cached the same key earlier under
     // a real `tikv,tidb` setting (ruling R62, D05.3 spec §12)
@@ -478,18 +516,15 @@ pub fn get_plan_from_plan_cache_with_privs(
         .load(std::sync::atomic::Ordering::SeqCst);
     if vars.stmt_ctx().plan_cache_tracker.use_cache()
         && !tiflash_replanned
-        && let Some(cached_val) = lookup_plan_cache(parts, stmt, &param_types)
-        && let Some(res) = adjust_cached_plan(
-            parts,
-            vars,
-            is,
-            &cached_val,
-            is_non_prepared,
-            &binding,
-            stmt,
-        )?
+        && let Some(cache) = instance_plan_cache(parts)
     {
-        return Ok(res);
+        let cache_key = stmt.cache_key.clone();
+        if let Some(adjusted) = cache.with_cached_value(&cache_key, &param_types, |cached_val| {
+            adjust_cached_plan(parts, vars, is, cached_val, is_non_prepared, &binding, stmt)
+        }) && let Some(res) = adjusted?
+        {
+            return Ok(res);
+        }
     }
 
     generate_new_plan_with_privs(
@@ -523,18 +558,6 @@ fn instance_plan_cache(parts: &SessionPlanCtx) -> Option<&InstancePlanCacheImpl>
         .as_ref()?
         .as_any()
         .downcast_ref::<InstancePlanCacheImpl>()
-}
-
-/// lookupPlanCache: the instance cache's plan for the key and parameter types. With the
-/// instance cache off nothing is cached (A3 decision 2: there is no session-level cache).
-/// The hit is not cloned: the plan is immutable and shared (A3 spec §3.2).
-// go: lookupPlanCache L2 (no clone; no session-level cache, A3 decision 2)
-fn lookup_plan_cache(
-    parts: &SessionPlanCtx,
-    stmt: &PlanCacheStmt,
-    param_types: &[FieldType],
-) -> Option<Arc<PlanCacheValue>> {
-    instance_plan_cache(parts)?.get(&stmt.cache_key, param_types)
 }
 
 /// adjustCachedPlan: the privilege check, the rebuild of the ranges for the current

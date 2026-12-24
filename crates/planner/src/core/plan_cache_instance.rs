@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use crossbeam_utils::CachePadded;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use tidb_parser::types::FieldType;
 use tidb_sessionctx::context::InstancePlanCache;
@@ -64,9 +65,32 @@ struct Entry {
 }
 
 /// The plans of one key, newest first (Go's list after the head node).
-type Plans = SmallVec<[Entry; 1]>;
+///
+/// Each entry is wrapped in an `Arc` so cloning a shard map on rare writes (`put` / `evict`)
+/// preserves the live `last_used` atomic of surviving entries in O(1) (`rs-native-opt`).
+type Plans = SmallVec<[Arc<Entry>; 1]>;
 
 type Shard = HashMap<PlanCacheKey, Plans, BuildHasherDefault<PassThroughHasher>>;
+
+/// One cache shard: readers load an immutable snapshot via `ArcSwap` with zero shared lock or
+/// refcount writes; writers (`put` / `evict` / `delete_all`) serialize on `write_lock`, copy-on-
+/// write the shard map, swap the snapshot, and drop the old snapshot outside the lock
+/// (`rs-native-opt`).
+// glue: lock-free per-shard snapshot for InstancePlanCacheImpl (rs-native-opt)
+struct ShardSlot {
+    write_lock: Mutex<()>,
+    // interior: (b) lock-free published shard map, replaced under write_lock
+    snapshot: ArcSwap<Shard>,
+}
+
+impl ShardSlot {
+    fn new() -> Self {
+        Self {
+            write_lock: Mutex::new(()),
+            snapshot: ArcSwap::from_pointee(Shard::default()),
+        }
+    }
+}
 
 /// `last_used` is written only when it moves by more than this (A3 decision 7).
 const LAST_USED_GRANULARITY_NANOS: u64 = 1_000_000;
@@ -78,7 +102,7 @@ const LAST_USED_GRANULARITY_NANOS: u64 = 1_000_000;
 // go-exception: EXC.A3 instancePlanCache.headNodes (the sharded map has no head nodes, A3 spec §1.2)
 // go-exception: EXC.A3 instancePlanCache.createNode (an entry is built in Put, A3 spec §1.2)
 pub struct InstancePlanCacheImpl {
-    shards: Box<[CachePadded<RwLock<Shard>>]>,
+    shards: Box<[CachePadded<ShardSlot>]>,
     shard_mask: u64,
     tot_cost: AtomicI64,
     tot_plan: AtomicI64,
@@ -123,9 +147,7 @@ pub fn new_instance_plan_cache_with_shards(
 ) -> InstancePlanCacheImpl {
     let n = shards.max(1).next_power_of_two();
     InstancePlanCacheImpl {
-        shards: (0..n)
-            .map(|_| CachePadded::new(RwLock::new(Shard::default())))
-            .collect(),
+        shards: (0..n).map(|_| CachePadded::new(ShardSlot::new())).collect(),
         shard_mask: (n - 1) as u64,
         tot_cost: AtomicI64::new(0),
         tot_plan: AtomicI64::new(0),
@@ -167,7 +189,7 @@ impl InstancePlanCacheImpl {
     /// The shard of a key: bits 32.. of its hash (the map inside the shard uses the low bits
     /// for the bucket and the top 7 for its control bytes).
     // glue: A3 spec §3.4 (shard selection)
-    fn shard(&self, key: &PlanCacheKey) -> &RwLock<Shard> {
+    fn shard(&self, key: &PlanCacheKey) -> &ShardSlot {
         &self.shards[((key.hash_value() >> 32) & self.shard_mask) as usize]
     }
 
@@ -178,24 +200,45 @@ impl InstancePlanCacheImpl {
         self.flush_gen.load(Ordering::SeqCst)
     }
 
-    /// Get gets the cached value according to key and paramTypes.
-    // go: instancePlanCache.Get L1
+    /// Runs `f` on a borrowed `&PlanCacheValue` for `(key, param_types)` under a lock-free
+    /// `ArcSwap` guard, avoiding both shard `RwLock` contention and `Arc<PlanCacheValue>` refcount
+    /// traffic on concurrent single-key hits (`rs-native-opt`).
+    ///
+    /// Preserves the exact 1ms-throttled `last_used` LRU update semantics of Go's
+    /// `instancePlanCache.Get`.
+    // go: instancePlanCache.Get L2 (borrows &PlanCacheValue under lock-free ArcSwap shard snapshot, rs-native-opt)
+    pub fn with_cached_value<R>(
+        &self,
+        key: &PlanCacheKey,
+        param_types: &[FieldType],
+        f: impl FnOnce(&PlanCacheValue) -> R,
+    ) -> Option<R> {
+        let guard = self.shard(key).snapshot.load();
+        let plans = guard.get(key)?; // cache miss
+        let entry = self.find_matching_entry(plans, param_types)?;
+        Some(f(&entry.value))
+    }
+
+    /// Get gets an owned `Arc<PlanCacheValue>` according to key and paramTypes (convenience
+    /// wrapper over the lock-free shard snapshot for tests and callers needing ownership).
+    // glue: owned Arc<PlanCacheValue> wrapper mirroring with_cached_value
     pub fn get(
         &self,
         key: &PlanCacheKey,
         param_types: &[FieldType],
     ) -> Option<Arc<PlanCacheValue>> {
-        let shard = self.shard(key).read();
-        let plans = shard.get(key)?; // cache miss
-        self.get_plan_from_list(plans, param_types)
+        let guard = self.shard(key).snapshot.load();
+        let plans = guard.get(key)?; // cache miss
+        let entry = self.find_matching_entry(plans, param_types)?;
+        Some(Arc::clone(&entry.value))
     }
 
     // go: instancePlanCache.getPlanFromList L2 (the last_used write is throttled, A3 decision 7)
-    fn get_plan_from_list(
+    fn find_matching_entry<'a>(
         &self,
-        plans: &Plans,
+        plans: &'a Plans,
         param_types: &[FieldType],
-    ) -> Option<Arc<PlanCacheValue>> {
+    ) -> Option<&'a Arc<Entry>> {
         for node in plans {
             if check_types_compatibility4_pc(&node.value.param_types, param_types) {
                 // v.Plan is read-only, no need to lock
@@ -205,7 +248,7 @@ impl InstancePlanCacheImpl {
                         node.last_used.store(now, Ordering::Relaxed); // atomically update the lastUsed field
                     }
                 }
-                return Some(Arc::clone(&node.value));
+                return Some(node);
             }
         }
         None
@@ -226,33 +269,57 @@ impl InstancePlanCacheImpl {
             return false; // do nothing if eviction is in progress
         }
         let v_mem = value.memory_usage();
-        if v_mem + self.tot_cost.load(Ordering::SeqCst) > self.hard_mem_limit.load(Ordering::SeqCst)
-        {
+        let hard_limit = self.hard_mem_limit.load(Ordering::SeqCst);
+        if v_mem + self.tot_cost.load(Ordering::SeqCst) > hard_limit {
             return false; // do nothing if it exceeds the hard limit
         }
-        let mut shard = self.shard(key).write();
+        let slot = self.shard(key);
+        let write_guard = slot.write_lock.lock();
         if self.in_evict.load(Ordering::SeqCst) {
             return false; // do nothing if eviction is in progress
         }
         if self.flush_gen.load(Ordering::SeqCst) != flush_gen {
             return false; // the cache was flushed after this statement started optimizing
         }
-        let plans = shard.entry(key.clone()).or_default();
-        if plans
-            .iter()
-            .any(|n| check_types_compatibility4_pc(&n.value.param_types, param_types))
+        let cur = slot.snapshot.load();
+        if let Some(plans) = cur.get(key)
+            && plans
+                .iter()
+                .any(|n| check_types_compatibility4_pc(&n.value.param_types, param_types))
         {
             return false; // some other thread has inserted the same plan before
         }
-        plans.insert(
+        // Atomically reserve memory within hard_mem_limit before mutating the shard so
+        // concurrent puts across shards never overshoot the hard limit or drift accounting.
+        let hard_limit = self.hard_mem_limit.load(Ordering::SeqCst);
+        let mut cur_cost = self.tot_cost.load(Ordering::SeqCst);
+        loop {
+            let next_cost = cur_cost.saturating_add(v_mem);
+            if next_cost > hard_limit {
+                return false;
+            }
+            match self.tot_cost.compare_exchange_weak(
+                cur_cost,
+                next_cost,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_cost = actual,
+            }
+        }
+        let mut next: Shard = (**cur).clone();
+        next.entry(key.clone()).or_default().insert(
             0,
-            Entry {
+            Arc::new(Entry {
                 value,
                 last_used: CachePadded::new(AtomicU64::new(self.now())),
-            },
+            }),
         );
-        self.tot_cost.fetch_add(v_mem, Ordering::SeqCst);
         self.tot_plan.fetch_add(1, Ordering::SeqCst);
+        let old = slot.snapshot.swap(Arc::new(next));
+        drop(write_guard);
+        drop(old);
         true
     }
 
@@ -261,7 +328,8 @@ impl InstancePlanCacheImpl {
     pub fn values(&self) -> Vec<Arc<PlanCacheValue>> {
         let mut v = Vec::new();
         for shard in self.shards.iter() {
-            for plans in shard.read().values() {
+            let guard = shard.snapshot.load();
+            for plans in guard.values() {
                 v.extend(plans.iter().map(|e| Arc::clone(&e.value)));
             }
         }
@@ -273,22 +341,29 @@ impl InstancePlanCacheImpl {
     fn last_used_times(&self) -> Vec<u64> {
         let mut times = Vec::with_capacity(64);
         for shard in self.shards.iter() {
-            let shard = shard.read();
-            for plans in shard.values() {
+            let guard = shard.snapshot.load();
+            for plans in guard.values() {
                 times.extend(plans.iter().map(|n| n.last_used.load(Ordering::Relaxed)));
             }
         }
         times
     }
 
-    /// Removes the entries `remove` selects, one shard at a time; the removed values are
-    /// returned to be dropped by the caller after every lock is released.
+    /// Removes the entries `remove` selects, one shard at a time; the removed values and old
+    /// shard snapshots are returned to be dropped by the caller after every lock is released.
     // glue: A3 spec §3.4 (the removal of Evict / delete_all)
-    fn remove_where(&self, remove: impl Fn(&Entry) -> bool) -> Vec<Arc<PlanCacheValue>> {
-        let mut removed = Vec::new();
-        for shard in self.shards.iter() {
-            let mut shard = shard.write();
-            shard.retain(|_, plans| {
+    fn remove_where(&self, remove: impl Fn(&Entry) -> bool) -> (Vec<Arc<Shard>>, usize) {
+        let mut old_snapshots = Vec::new();
+        let mut num_removed = 0usize;
+        for slot in self.shards.iter() {
+            let write_guard = slot.write_lock.lock();
+            let cur = slot.snapshot.load();
+            let any_removed = cur.values().any(|plans| plans.iter().any(|e| remove(e)));
+            if !any_removed {
+                continue;
+            }
+            let mut next: Shard = (**cur).clone();
+            next.retain(|_, plans| {
                 let mut i = 0;
                 while i < plans.len() {
                     if remove(&plans[i]) {
@@ -296,7 +371,7 @@ impl InstancePlanCacheImpl {
                         self.tot_cost
                             .fetch_sub(e.value.memory_usage(), Ordering::SeqCst);
                         self.tot_plan.fetch_sub(1, Ordering::SeqCst);
-                        removed.push(e.value);
+                        num_removed += 1;
                     } else {
                         i += 1;
                     }
@@ -304,8 +379,11 @@ impl InstancePlanCacheImpl {
                 // post operation: clear empty heads
                 !plans.is_empty()
             });
+            let old = slot.snapshot.swap(Arc::new(next));
+            drop(write_guard);
+            old_snapshots.push(old);
         }
-        removed
+        (old_snapshots, num_removed)
     }
 
     /// calcEvictionThreshold: the last-used time at or before which entries are evicted
@@ -373,11 +451,11 @@ impl InstancePlanCache for InstancePlanCacheImpl {
         let threshold = self.calc_eviction_threshold(&mut last_used_times); // step 2
         let detail_info = format!("evict threshold: {threshold}");
         // step 3: if lastUsed<=threshold, evict this value
-        let removed = self.remove_where(|e| e.last_used.load(Ordering::Relaxed) <= threshold);
-        let num_evicted = removed.len();
+        let (old_snapshots, num_evicted) =
+            self.remove_where(|e| e.last_used.load(Ordering::Relaxed) <= threshold);
         drop(_reset);
         drop(_guard);
-        drop(removed);
+        drop(old_snapshots);
         (detail_info, num_evicted)
     }
 
@@ -415,10 +493,9 @@ impl InstancePlanCache for InstancePlanCacheImpl {
     fn delete_all(&self) -> usize {
         let guard = self.evict_mutex.lock();
         self.flush_gen.fetch_add(1, Ordering::SeqCst);
-        let removed = self.remove_where(|_| true);
-        let n = removed.len();
+        let (old_snapshots, n) = self.remove_where(|_| true);
         drop(guard);
-        drop(removed);
+        drop(old_snapshots);
         n
     }
 

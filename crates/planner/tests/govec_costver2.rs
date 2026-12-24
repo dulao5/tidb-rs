@@ -482,7 +482,7 @@ fn plan(c: &Value) -> Result<Value, Error> {
             let mut next: Box<dyn PhysicalPlan> = match o["kind"].as_str().unwrap() {
                 "sel" => Box::new(
                     PhysicalSelection {
-                        conditions: exprs,
+                        conditions: exprs.into(),
                         ..Default::default()
                     }
                     .init(ctx, st, 0, Vec::new()),
@@ -997,7 +997,7 @@ fn factor(args: &[Value]) -> Value {
     };
     let sel = |child: PhysicalPlanRef| -> PhysicalPlanRef {
         let mut s = PhysicalSelection {
-            conditions: vec![Arc::new(Expr::Column((*col).clone()))],
+            conditions: vec![Arc::new(Expr::Column((*col).clone()))].into(),
             ..Default::default()
         }
         .init(
@@ -1411,7 +1411,7 @@ fn costing_shared_children_copies_no_node() {
     ts.set_schema(new_schema(vec![Arc::clone(&col)]));
     ts.set_stats(st(100.0));
     let mut sel = PhysicalSelection {
-        conditions: vec![expr(&ctx, "f", &col)],
+        conditions: vec![expr(&ctx, "f", &col)].into(),
         ..Default::default()
     }
     .init(&ctx, st(10.0), 0, Vec::new());

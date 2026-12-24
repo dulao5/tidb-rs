@@ -496,6 +496,158 @@ fn points2_table_ranges(
 /// remainedConds, error)`.
 pub type ColumnRangeResult = (Ranges, Vec<ExprRef>, Vec<ExprRef>);
 
+/// Fast path for signed `BIGINT` (`TypeLonglong`) table-PK range rebuilds when every access
+/// condition is a simple `col <op> int_const` (`=`, `>=`, `>`, `<=`, `<`) with no fallback limit
+/// (`rs-native-opt`). Intersects `[low, high]` on stack with zero `FieldType` or `Vec<Point>`
+/// heap allocations; falls back (`None`) on any non-int, NULL, boundary, or complex expression so
+/// semantics remain bit-for-bit identical to the full ranger `Builder`.
+// glue: zero-alloc int table-range fast path for plan-cache rebuild (rs-native-opt)
+fn try_build_int_table_range_fast(
+    access_conditions: &[ExprRef],
+    sctx: &RangerContext,
+    tp: &FieldType,
+) -> Option<Ranges> {
+    if access_conditions.is_empty()
+        || !matches!(
+            tp.get_type(),
+            mysql::TypeTiny
+                | mysql::TypeShort
+                | mysql::TypeInt24
+                | mysql::TypeLong
+                | mysql::TypeLonglong
+        )
+        || mysql::has_unsigned_flag(tp.get_flag())
+    {
+        return None;
+    }
+
+    let mut low: i64 = i64::MIN;
+    let mut low_excl = false;
+    let mut high: i64 = i64::MAX;
+    let mut high_excl = false;
+
+    for cond in access_conditions {
+        let Expr::ScalarFunction(sf) = cond.as_ref() else {
+            return None;
+        };
+        let args = sf.get_args();
+        if args.len() != 2 {
+            return None;
+        }
+        let (const_expr, flipped) = match (args[0].as_ref(), args[1].as_ref()) {
+            (Expr::Column(_), Expr::Constant(c)) => {
+                if c.ret_type.eval_type() != tidb_parser::types::ETInt {
+                    return None;
+                }
+                (&args[1], false)
+            }
+            (Expr::Constant(c), Expr::Column(_)) => {
+                if c.ret_type.eval_type() != tidb_parser::types::ETInt {
+                    return None;
+                }
+                (&args[0], true)
+            }
+            _ => return None,
+        };
+        let dt = crate::ranger::points::eval_const(sctx, const_expr).ok()?;
+        if dt.kind() != tidb_types::datum::KindInt64 {
+            return None;
+        }
+        let v = dt.get_int64();
+        if v == i64::MIN || v == i64::MAX {
+            return None;
+        }
+
+        use tidb_expression::scalar_function::ast_func;
+        let op = sf.func_name.l.as_str();
+        let (c_low, c_low_excl, c_high, c_high_excl) = match (op, flipped) {
+            (ast_func::EQ, _) => (v, false, v, false),
+            (ast_func::GE, false) | (ast_func::LE, true) => (v, false, i64::MAX, false),
+            (ast_func::GT, false) | (ast_func::LT, true) => (v, true, i64::MAX, false),
+            (ast_func::LE, false) | (ast_func::GE, true) => (i64::MIN, false, v, false),
+            (ast_func::LT, false) | (ast_func::GT, true) => (i64::MIN, false, v, true),
+            _ => return None,
+        };
+
+        if c_low > low || (c_low == low && c_low_excl && !low_excl) {
+            low = c_low;
+            low_excl = c_low_excl;
+        }
+        if c_high < high || (c_high == high && c_high_excl && !high_excl) {
+            high = c_high;
+            high_excl = c_high_excl;
+        }
+    }
+
+    if low > high || (low == high && (low_excl || high_excl)) {
+        return Some(Vec::new());
+    }
+    let mut low_d = Datum::default();
+    low_d.set_int64(low);
+    let mut high_d = Datum::default();
+    high_d.set_int64(high);
+    Some(vec![Range {
+        low_val: vec![low_d],
+        low_exclude: low_excl,
+        high_val: vec![high_d],
+        high_exclude: high_excl,
+        collators: vec![collate::get_collator(CollationBin)],
+    }])
+}
+
+/// Builds range points and ranges from borrowed CNF conditions without cloning `ExprRef`s
+/// (`rs-native-opt`). Returns `(ranges, range_fallback)`.
+// glue: zero-clone core of buildColumnRange shared with build_table_range_ref (rs-native-opt)
+fn build_column_range_ref_impl(
+    access_conditions: &[ExprRef],
+    sctx: &RangerContext,
+    tp: &FieldType,
+    table_range: bool,
+    col_len: isize,
+    range_max_size: i64,
+) -> Result<(Ranges, bool), Error> {
+    if table_range
+        && range_max_size == 0
+        && col_len == UnspecifiedLength
+        && let Some(ranges) = try_build_int_table_range_fast(access_conditions, sctx, tp)
+    {
+        return Ok((ranges, false));
+    }
+    let mut rb = Builder::new(sctx);
+    let new_tp = new_field_type_for_ranger(tp);
+    let mut range_points = get_full_range();
+    for cond in access_conditions {
+        let collator = collate::get_collator(CollationBin);
+        let b = rb.build(cond, &new_tp, col_len, true);
+        range_points = rb.intersection(range_points, b, collator);
+        if let Some(err) = rb.err.take() {
+            return Err(err);
+        }
+    }
+    let new_tp_cow: std::borrow::Cow<'_, FieldType> = if new_tp.eval_type() != ETString
+        || new_tp.get_type() == mysql::TypeEnum
+        || new_tp.get_type() == mysql::TypeSet
+    {
+        std::borrow::Cow::Borrowed(&new_tp)
+    } else {
+        std::borrow::Cow::Owned(convert_string_ft_to_binary_collate(&new_tp))
+    };
+    let (mut ranges, range_fallback) = if table_range {
+        points2_table_ranges(sctx, range_points, new_tp_cow.as_ref(), range_max_size)?
+    } else {
+        points2_ranges(sctx, range_points, new_tp_cow.as_ref(), range_max_size)?
+    };
+    if range_fallback {
+        sctx.range_fallback_handler
+            .record_range_fallback(range_max_size);
+        return Ok((ranges, true));
+    }
+    if col_len != UnspecifiedLength {
+        ranges = union_ranges(sctx, ranges, true)?;
+    }
+    Ok((ranges, false))
+}
+
 /// buildColumnRange builds range from CNF conditions.
 /// rangeMaxSize is the max memory limit for ranges. O indicates no memory limit.
 /// The second return value is the conditions used to build ranges and the third return value is the remained conditions.
@@ -508,32 +660,38 @@ fn build_column_range_impl(
     col_len: isize,
     range_max_size: i64,
 ) -> Result<ColumnRangeResult, Error> {
-    let mut rb = Builder::new(sctx);
-    let new_tp = new_field_type_for_ranger(tp);
-    let mut range_points = get_full_range();
-    for cond in &access_conditions {
-        let collator = collate::get_collator(CollationBin);
-        let b = rb.build(cond, &new_tp, col_len, true);
-        range_points = rb.intersection(range_points, b, collator);
-        if let Some(err) = rb.err.take() {
-            return Err(err);
-        }
-    }
-    let new_tp = convert_string_ft_to_binary_collate(&new_tp);
-    let (mut ranges, range_fallback) = if table_range {
-        points2_table_ranges(sctx, range_points, &new_tp, range_max_size)?
-    } else {
-        points2_ranges(sctx, range_points, &new_tp, range_max_size)?
-    };
+    let (ranges, range_fallback) = build_column_range_ref_impl(
+        &access_conditions,
+        sctx,
+        tp,
+        table_range,
+        col_len,
+        range_max_size,
+    )?;
     if range_fallback {
-        sctx.range_fallback_handler
-            .record_range_fallback(range_max_size);
         return Ok((ranges, Vec::new(), access_conditions));
     }
-    if col_len != UnspecifiedLength {
-        ranges = union_ranges(sctx, ranges, true)?;
-    }
     Ok((ranges, access_conditions, Vec::new()))
+}
+
+/// Borrowed variant of [`build_table_range`] for plan-cache range rebuild: builds table PK ranges
+/// directly from `&[ExprRef]` with zero `ExprRef` cloning, returning `(ranges, range_fallback)`
+/// (`rs-native-opt`).
+// glue: zero-clone BuildTableRange for plan_cache_rebuild (rs-native-opt)
+pub fn build_table_range_ref(
+    access_conditions: &[ExprRef],
+    sctx: &RangerContext,
+    tp: &FieldType,
+    range_max_size: i64,
+) -> Result<(Ranges, bool), Error> {
+    build_column_range_ref_impl(
+        access_conditions,
+        sctx,
+        tp,
+        true,
+        UnspecifiedLength,
+        range_max_size,
+    )
 }
 
 /// BuildTableRange builds range of PK column for PhysicalTableScan.
@@ -1212,4 +1370,160 @@ pub fn range_single_col_to_string(
     }
 
     Ok(buf)
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use std::sync::Arc;
+
+    use tidb_base::mysql::{TypeLonglong, UnsignedFlag};
+    use tidb_expression::constant::Constant;
+    use tidb_expression::scalar_function::{ast_func, new_function_internal};
+    use tidb_expression::{Column, Expr, ExprRef};
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::ranger::context::RangerContext;
+    use tidb_types::datum::{Datum, new_int_datum};
+    use tidb_types::field_type::new_field_type;
+
+    use super::{build_table_range, build_table_range_ref};
+
+    fn make_ctx() -> RangerContext {
+        let sc = Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx_with_time_zone(
+            tidb_base::gostd::time::utc(),
+        ));
+        let ev = es::new_eval_context(vec![]);
+        let ectx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        RangerContext {
+            type_ctx: sc.type_ctx(),
+            err_ctx: sc.err_ctx(),
+            expr_ctx: ectx,
+            range_fallback_handler: Arc::clone(&sc.range_fallback_handler),
+            plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
+            optimizer_fix_control: std::collections::HashMap::new(),
+            use_cache: false,
+            in_prepared_plan_building: false,
+            regard_null_as_point: false,
+            opt_prefix_index_single_scan: false,
+        }
+    }
+
+    fn int_col() -> ExprRef {
+        Arc::new(Expr::Column(Column {
+            id: 1,
+            unique_id: 1,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Column::default()
+        }))
+    }
+
+    fn int_const(v: i64) -> ExprRef {
+        Arc::new(Expr::Constant(Constant::new(
+            new_int_datum(v),
+            new_field_type(TypeLonglong),
+        )))
+    }
+
+    fn null_const() -> ExprRef {
+        Arc::new(Expr::Constant(Constant::new(
+            Datum::default(),
+            new_field_type(TypeLonglong),
+        )))
+    }
+
+    fn cmp(ctx: &RangerContext, op: &str, lhs: ExprRef, rhs: ExprRef) -> ExprRef {
+        new_function_internal(
+            &*ctx.expr_ctx,
+            op,
+            new_field_type(TypeLonglong),
+            vec![lhs, rhs],
+        )
+        .unwrap()
+    }
+
+    fn assert_parity(ctx: &RangerContext, tp: &tidb_parser::types::FieldType, conds: Vec<ExprRef>) {
+        let (fast_ranges, fast_fb) = build_table_range_ref(&conds, ctx, tp, 0).unwrap();
+        let (ref_ranges, ref_access, ref_rem) =
+            build_table_range(conds.clone(), ctx, tp, 0).unwrap();
+        assert!(!fast_fb);
+        assert_eq!(ref_access.len(), conds.len());
+        assert!(ref_rem.is_empty());
+        assert_eq!(fast_ranges.len(), ref_ranges.len());
+        for (a, b) in fast_ranges.iter().zip(ref_ranges.iter()) {
+            assert_eq!(a.low_exclude, b.low_exclude);
+            assert_eq!(a.high_exclude, b.high_exclude);
+            assert_eq!(a.low_val.len(), b.low_val.len());
+            assert_eq!(a.high_val.len(), b.high_val.len());
+            assert!(a.low_val[0].equals(Some(&b.low_val[0])));
+            assert!(a.high_val[0].equals(Some(&b.high_val[0])));
+        }
+    }
+
+    #[test]
+    fn build_table_range_ref_fast_path_matches_full_builder() {
+        let ctx = make_ctx();
+        let signed_tp = new_field_type(TypeLonglong);
+        let mut unsigned_tp = new_field_type(TypeLonglong);
+        unsigned_tp.add_flag(UnsignedFlag);
+
+        // Simple range, equality, flipped operand order, empty intersection, boundary fallback, NULL, unsigned.
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![
+                cmp(&ctx, ast_func::GE, int_col(), int_const(100)),
+                cmp(&ctx, ast_func::LT, int_col(), int_const(110)),
+            ],
+        );
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![
+                cmp(&ctx, ast_func::GT, int_col(), int_const(5)),
+                cmp(&ctx, ast_func::LE, int_col(), int_const(20)),
+            ],
+        );
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![cmp(&ctx, ast_func::EQ, int_const(42), int_col())],
+        );
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![
+                cmp(&ctx, ast_func::LE, int_const(10), int_col()),
+                cmp(&ctx, ast_func::GT, int_const(20), int_col()),
+            ],
+        );
+        // Contradictory -> empty range.
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![
+                cmp(&ctx, ast_func::GT, int_col(), int_const(10)),
+                cmp(&ctx, ast_func::LT, int_col(), int_const(5)),
+            ],
+        );
+        // i64::MIN / i64::MAX boundary fallback.
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![cmp(&ctx, ast_func::GT, int_col(), int_const(i64::MAX))],
+        );
+        // NULL fallback.
+        assert_parity(
+            &ctx,
+            &signed_tp,
+            vec![cmp(&ctx, ast_func::EQ, int_col(), null_const())],
+        );
+        // Unsigned fallback.
+        assert_parity(
+            &ctx,
+            &unsigned_tp,
+            vec![
+                cmp(&ctx, ast_func::GE, int_col(), int_const(10)),
+                cmp(&ctx, ast_func::LT, int_col(), int_const(20)),
+            ],
+        );
+    }
 }

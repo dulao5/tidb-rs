@@ -1703,7 +1703,7 @@ fn construct_inner_table_scan_task(
             columns: ds.columns.clone(),
             table_as_name: ds.table_as_name.clone(),
             db_name: ds.db_name.clone(),
-            filter_condition: ds.pushed_down_conds.clone(),
+            filter_condition: ds.pushed_down_conds.clone().into(),
             ranges: ranges.to_vec(),
             range_info,
             keep_order,
@@ -1885,7 +1885,7 @@ fn construct_inner_sel(
         return nil_task(child);
     };
     let physical_sel = PhysicalSelection {
-        conditions: sel.conditions.clone(),
+        conditions: sel.conditions.clone().into(),
         ..Default::default()
     }
     .init(
@@ -3354,7 +3354,7 @@ pub fn exhaust_physical_plans4_logical_selection(
     let mut ret: Vec<PhysicalPlanRef> = Vec::with_capacity(new_props.len());
     for new_prop in new_props {
         let sel = PhysicalSelection {
-            conditions: p.conditions.clone(),
+            conditions: p.conditions.clone().into(),
             ..Default::default()
         }
         .init(

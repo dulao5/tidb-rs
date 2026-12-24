@@ -34,7 +34,7 @@ impl ClientConn {
 
     /// Raw-bytes entry point for `COM_STMT_PREPARE` (`#582`): passes wire bytes directly to
     /// `QueryCtx::prepare_bytes` without whole-payload charset decoding.
-    // go: clientConn.HandleStmtPrepare L1 (raw-byte entry point)
+    // go: clientConn.HandleStmtPrepare L2 (raw-byte entry point passing wire bytes to QueryCtx::prepare_bytes per #582)
     pub async fn handle_stmt_prepare_bytes(&mut self, sql: &[u8]) -> Result<(), Error> {
         let (stmt_id, columns, params) = match self.ctx.as_deref_mut() {
             Some(ctx) => ctx.prepare_bytes(sql).await?,
@@ -275,8 +275,17 @@ impl ClientConn {
                     sink.set_bound_params(param_types, bound_params);
                 }
 
-                self.execute_plan_cache_stmt_ref(&mut *stmt, &args[..num_params], use_cursor)
-                    .await
+                let sync_session_states = is_show_session_states_sql(stmt.sql());
+                if sync_session_states && let Some(ctx) = self.ctx.as_deref_mut() {
+                    ctx.sync_binary_prepared_stmts_for_session_states(Some(&*stmt));
+                }
+                let res = self
+                    .execute_plan_cache_stmt_ref(&mut *stmt, &args[..num_params], use_cursor)
+                    .await;
+                if sync_session_states && let Some(ctx) = self.ctx.as_deref_mut() {
+                    ctx.clear_binary_prepared_stmts_for_session_states();
+                }
+                res
             }
             .await;
             if args.capacity() <= 256 {
@@ -1154,4 +1163,15 @@ fn format_shadow_binary_param_preview(p: &BinaryParam) -> String {
             }
         },
     }
+}
+
+/// Fast check whether a prepared SQL string may be `SHOW SESSION_STATES` (to include the
+/// checked-out statement itself in `TiDBContext.EncodeSessionStates` during `COM_STMT_EXECUTE`).
+// glue: cheap SQL pre-filter for binary-executed SHOW SESSION_STATES
+fn is_show_session_states_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    bytes.len() >= 14
+        && bytes
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"session_states"))
 }
