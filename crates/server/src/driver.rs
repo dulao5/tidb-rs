@@ -134,6 +134,22 @@ pub trait ResultSet: Send {
     // glue: trait method for ResultSet.Columns
     fn columns<'a>(&'a mut self, ctx: &dyn QueryCtx) -> Result<&'a [Info], Error>;
 
+    /// Returns the protocol column metadata as a shared `Arc<[Info]>` (`rs-native-opt`, #658).
+    // glue: zero-clone Arc accessor for ResultSet::columns
+    fn columns_arc(&mut self, ctx: &dyn QueryCtx) -> Result<Arc<[Info]>, Error> {
+        Ok(Arc::from(self.columns(ctx)?))
+    }
+
+    /// Returns per-`PlanCacheValue` cached column metadata and pre-serialized wire-packet cache,
+    /// if this result set came from an eligible cached plan (`rs-native-opt`, #658).
+    // glue: optional pre-serialized ColumnDefinition41 wire cache accessor (#658)
+    fn cached_column_meta(
+        &mut self,
+        _ctx: &dyn QueryCtx,
+    ) -> Result<Option<Arc<crate::column::CachedColumnMeta>>, Error> {
+        Ok(None)
+    }
+
     /// Returns the underlying parser `FieldType`s of the result columns.
     // glue: trait method for ResultSet.FieldTypes
     fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error>;

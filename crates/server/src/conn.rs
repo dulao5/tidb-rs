@@ -3241,6 +3241,57 @@ impl ClientConn {
         (false, Err(err))
     }
 
+    // glue: pre-serialized column-count + ColumnDefinition41 wire writer (#658)
+    async fn write_cached_column_info_parts(
+        pkt: &mut Option<PacketIO>,
+        shadow_sink: Option<&mut DigestPacketSink>,
+        rs_encoder: &mut Option<ResultEncoder>,
+        data: &mut Vec<u8>,
+        meta: &crate::column::CachedColumnMeta,
+    ) -> (u64, Result<(), Error>) {
+        let Some(wire) = meta.get_or_build_wire(rs_encoder.as_mut()) else {
+            return Self::write_column_info_parts(
+                pkt,
+                shadow_sink,
+                rs_encoder,
+                data,
+                &meta.columns,
+            )
+            .await;
+        };
+        if let Some(sink) = shadow_sink {
+            sink.begin_result_set(u32::try_from(meta.columns.len()).unwrap_or(u32::MAX));
+            for i in 1..wire.packet_offsets.len() {
+                let start = wire.packet_offsets[i] as usize + 4;
+                let end = wire
+                    .packet_offsets
+                    .get(i + 1)
+                    .map_or(wire.framed_bytes.len(), |&o| o as usize);
+                sink.push_column(&wire.framed_bytes[start..end]);
+            }
+            return (0, Ok(()));
+        }
+        let Some(pkt_io) = pkt.as_mut() else {
+            return (0, Err(mysql::ErrBadConn.clone()));
+        };
+        let bytes_out = wire.framed_bytes.len() as u64;
+        let packet_count = wire.packet_offsets.len();
+        let start_seq = pkt_io.sequence();
+        if start_seq == 1 {
+            let res = pkt_io
+                .write_raw_packets(&wire.framed_bytes, packet_count)
+                .await;
+            return (bytes_out, res);
+        }
+        data.clear();
+        data.extend_from_slice(&wire.framed_bytes);
+        for (idx, &off) in wire.packet_offsets.iter().enumerate() {
+            data[off as usize + 3] = start_seq.wrapping_add(idx as u8);
+        }
+        let res = pkt_io.write_raw_packets(data, packet_count).await;
+        (bytes_out, res)
+    }
+
     // glue: split-borrow helper writing column count and column info packets into reused buffer
     async fn write_column_info_parts(
         pkt: &mut Option<PacketIO>,
@@ -3422,6 +3473,7 @@ impl ClientConn {
             }
         };
         let mut got_column_info = false;
+        let mut row_columns: Option<Arc<[Info]>> = None;
         let mut first_next = true;
         let mut shadow_eval_ctx: Option<(
             tidb_sessionctx::exprctx::EvalContextRef,
@@ -3469,27 +3521,59 @@ impl ClientConn {
                 // We need to call Next before we get columns.
                 // Otherwise, we will get incorrect columns info.
                 let cols_res = {
-                    let cols_slice = {
+                    let cached_meta = {
                         let Some(ctx_ref) = self.ctx.as_deref() else {
                             self.restore_write_buf(data);
                             return (false, Err(errors::new("clientConn has no QueryCtx")));
                         };
-                        rs.columns(ctx_ref)
+                        rs.cached_column_meta(ctx_ref)
                     };
-                    match cols_slice {
-                        Ok(cols) => {
-                            let (bytes_out, res) = Self::write_column_info_parts(
+                    match cached_meta {
+                        Ok(Some(meta)) => {
+                            let (bytes_out, res) = Self::write_cached_column_info_parts(
                                 &mut self.pkt,
                                 self.shadow_sink.as_deref_mut(),
                                 &mut self.rs_encoder,
                                 &mut data,
-                                cols,
+                                &meta,
                             )
                             .await;
                             if let Some(ctx) = self.ctx.as_deref() {
                                 ctx.add_out_packet_bytes(bytes_out);
                             }
+                            if res.is_ok() {
+                                row_columns = Some(Arc::clone(&meta.columns));
+                            }
                             res
+                        }
+                        Ok(None) => {
+                            let cols_arc = {
+                                let Some(ctx_ref) = self.ctx.as_deref() else {
+                                    self.restore_write_buf(data);
+                                    return (false, Err(errors::new("clientConn has no QueryCtx")));
+                                };
+                                rs.columns_arc(ctx_ref)
+                            };
+                            match cols_arc {
+                                Ok(cols) => {
+                                    let (bytes_out, res) = Self::write_column_info_parts(
+                                        &mut self.pkt,
+                                        self.shadow_sink.as_deref_mut(),
+                                        &mut self.rs_encoder,
+                                        &mut data,
+                                        &cols,
+                                    )
+                                    .await;
+                                    if let Some(ctx) = self.ctx.as_deref() {
+                                        ctx.add_out_packet_bytes(bytes_out);
+                                    }
+                                    if res.is_ok() {
+                                        row_columns = Some(cols);
+                                    }
+                                    res
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
                         Err(err) => Err(err),
                     }
@@ -3519,24 +3603,14 @@ impl ClientConn {
             }
             first_next = false;
 
+            let columns = row_columns.as_deref().unwrap_or(&[]);
             for i in 0..row_count {
                 data.truncate(4);
-                let dump_res = {
-                    let Some(ctx) = self.ctx.as_deref() else {
-                        self.restore_write_buf(data);
-                        return (false, Err(errors::new("clientConn has no QueryCtx")));
-                    };
-                    match rs.columns(ctx) {
-                        Ok(columns) => {
-                            let row = req.get_row(i);
-                            if binary {
-                                dump_binary_row(&mut data, columns, &row, self.rs_encoder.as_mut())
-                            } else {
-                                dump_text_row(&mut data, columns, &row, self.rs_encoder.as_mut())
-                            }
-                        }
-                        Err(err) => Err(err),
-                    }
+                let row = req.get_row(i);
+                let dump_res = if binary {
+                    dump_binary_row(&mut data, columns, &row, self.rs_encoder.as_mut())
+                } else {
+                    dump_text_row(&mut data, columns, &row, self.rs_encoder.as_mut())
                 };
                 if let Err(err) = dump_res {
                     self.restore_write_buf(data);
@@ -3607,11 +3681,11 @@ impl ClientConn {
         data.resize(4, 0);
         let start = stmt_detail.as_ref().map(|_| Instant::now());
 
-        let columns: Vec<Info> = {
+        let columns: Arc<[Info]> = {
             let Some(ctx) = self.ctx.as_deref() else {
                 return Err(errors::new("clientConn has no QueryCtx"));
             };
-            rs.columns(ctx)?.to_vec()
+            rs.columns_arc(ctx)?
         };
 
         let mut sent = 0usize;

@@ -707,7 +707,7 @@ impl ClientConn {
         mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
         let columns = match self.ctx.as_deref() {
-            Some(ctx) => rs.columns(ctx)?.to_vec(),
+            Some(ctx) => rs.columns_arc(ctx)?,
             None => return Err(errors::new("clientConn has no QueryCtx")),
         };
         stmt.store_result_set(Some(rs));

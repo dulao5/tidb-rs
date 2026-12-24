@@ -2214,6 +2214,29 @@ impl driver::ResultSet for crate::resultset::ResultSet {
         crate::resultset::ResultSet::columns(self, se)
     }
 
+    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::columns_arc
+    fn columns_arc(&mut self, ctx: &dyn QueryCtx) -> Result<Arc<[Info]>, Error> {
+        let se = ctx.as_tidb_session().ok_or_else(|| {
+            tidb_base::errors::new(
+                "TiDBResultSet requires a QueryCtx backed by tidb_session::Session",
+            )
+        })?;
+        crate::resultset::ResultSet::columns_arc(self, se)
+    }
+
+    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::cached_column_meta
+    fn cached_column_meta(
+        &mut self,
+        ctx: &dyn QueryCtx,
+    ) -> Result<Option<Arc<crate::column::CachedColumnMeta>>, Error> {
+        let se = ctx.as_tidb_session().ok_or_else(|| {
+            tidb_base::errors::new(
+                "TiDBResultSet requires a QueryCtx backed by tidb_session::Session",
+            )
+        })?;
+        crate::resultset::ResultSet::cached_column_meta(self, se)
+    }
+
     // glue: driver::ResultSet bridge for crate::resultset::ResultSet::field_types
     fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         let se = ctx.as_tidb_session().ok_or_else(|| {
