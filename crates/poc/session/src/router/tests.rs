@@ -10987,10 +10987,10 @@ fn d1011_all_memory_tables_plan_and_execute_without_panic() {
                 cluster_table_count += 1;
                 let explain_sql = format!("EXPLAIN SELECT * FROM {db}.`{tbl}`");
                 match rt.block_on(r.query(&mut p, &explain_sql)) {
-                    Err(err) if err.code == 1235 && err.message.contains("blocked-by:D09.13") => {}
+                    Err(err) if err.code == 1235 && err.message.contains("blocked-by:X") => {}
                     other => {
                         mismatches.push(format!(
-                            "cluster `{explain_sql}` expected Err(code=1235, blocked-by:D09.13), got {other:?}"
+                            "cluster `{explain_sql}` expected Err(code=1235, blocked-by:X), got {other:?}"
                         ));
                     }
                 }
