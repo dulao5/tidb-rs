@@ -784,6 +784,10 @@ pub struct HashJoinV2Exec {
     worker_wg: Arc<WaitGroup>,
     #[cfg(test)]
     last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// Test-only hook: when set, flips `finished = true` right before Phase-2 bucket build starts
+    /// so tests can deterministically exercise mid-Phase-2 cancellation (M1 regression test).
+    #[cfg(test)]
+    cancel_before_phase2_for_test: bool,
     /// Must stay the last field so its `Drop` runs after all executor-owned buffers/tasks.
     final_detach: Option<Arc<FinalDetach>>,
 }
@@ -820,13 +824,15 @@ pub fn new_hash_join_v2_exec(base: BaseExecutor, cfg: HashJoinV2Config) -> HashJ
         worker_wg: Arc::new(WaitGroup::new()),
         #[cfg(test)]
         last_owner_gone_tx: parking_lot::Mutex::new(None),
+        #[cfg(test)]
+        cancel_before_phase2_for_test: false,
         final_detach: None,
     }
 }
 
 impl HashJoinV2Exec {
     /// Computes `max_spill_round` matching Go `HashJoinV2Exec.initMaxSpillRound`.
-    // go: HashJoinV2Exec.initMaxSpillRound L1
+    // go: HashJoinV2Exec.initMaxSpillRound L2 (guards partition_number <= 1 against +Inf float cast; unreachable since spill is only registered when P > 1)
     pub fn init_max_spill_round(&mut self, partition_number: usize) {
         if partition_number <= 1 || partition_number > 1024 {
             self.max_spill_round = 1;
@@ -1025,6 +1031,8 @@ impl HashJoinV2Exec {
         let worker_wg = Arc::clone(&self.worker_wg);
         let aborts = Arc::clone(&tasks.aborts);
 
+        #[cfg(test)]
+        let cancel_before_phase2 = self.cancel_before_phase2_for_test;
         let orchestrator_fut = OwnedTask::new(
             start_build_and_probe(
                 ctx.clone(),
@@ -1048,6 +1056,8 @@ impl HashJoinV2Exec {
                 worker_wg,
                 aborts,
                 share.clone(),
+                #[cfg(test)]
+                cancel_before_phase2,
             ),
             share,
         );
@@ -1119,7 +1129,7 @@ impl HashJoinV2Exec {
 
 /// Top-level build-and-probe coordinator matching Go `HashJoinV2Exec.startBuildAndProbe` (S3
 /// single-round non-spill path; S5 extends with the restore-stack loop).
-// go: HashJoinV2Exec.startBuildAndProbe L2 (S3 single-round non-spill orchestrator; S5 adds restore loop; closes join_result_ch on drop [M-CH, M-PANIC])
+// go: HashJoinV2Exec.startBuildAndProbe L2 (S3 single-round non-spill orchestrator; S5 adds restore loop; recovers panic into join_result_ch before closing on drop [M-CH, M-PANIC])
 #[allow(clippy::too_many_arguments)]
 async fn start_build_and_probe(
     ctx: ExecCtx,
@@ -1143,82 +1153,110 @@ async fn start_build_and_probe(
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
+    #[cfg(test)] cancel_before_phase2: bool,
 ) -> OrchestratorOutput {
-    if base.finished.load(Ordering::SeqCst) {
-        ht_ctx.reset();
-        return OrchestratorOutput {
-            build_child: Some(build_child),
-            probe_child: Some(fetcher.probe_side_exec),
-            build_workers: build_workers.into_iter().map(Some).collect(),
-            probe_workers: probe_workers.into_iter().map(Some).collect(),
-        };
-    }
+    let join_result_tx_for_panic = join_result_tx.clone();
+    let ret = tidb_base::panic_guard::catch_unwind_future(async move {
+        if base.finished.load(Ordering::SeqCst) {
+            ht_ctx.reset();
+            drop(join_result_tx);
+            return OrchestratorOutput {
+                build_child: Some(build_child),
+                probe_child: Some(fetcher.probe_side_exec),
+                build_workers: build_workers.into_iter().map(Some).collect(),
+                probe_workers: probe_workers.into_iter().map(Some).collect(),
+            };
+        }
 
-    let build_handle = fetch_and_build_hash_table(
-        ctx.clone(),
-        base.clone(),
-        Arc::clone(&core),
-        Arc::clone(&eval_ctx),
-        ht_ctx,
-        build_child,
-        build_workers,
-        Arc::clone(&published_build),
-        build_finished_tx,
-        stats.clone(),
-        Arc::clone(&worker_wg),
-        Arc::clone(&aborts),
-        share.clone(),
-    );
+        let build_handle = fetch_and_build_hash_table(
+            ctx.clone(),
+            base.clone(),
+            Arc::clone(&core),
+            Arc::clone(&eval_ctx),
+            ht_ctx,
+            build_child,
+            build_workers,
+            Arc::clone(&published_build),
+            build_finished_tx,
+            stats.clone(),
+            Arc::clone(&worker_wg),
+            Arc::clone(&aborts),
+            share.clone(),
+            #[cfg(test)]
+            cancel_before_phase2,
+        );
 
-    let (probe_fetcher_handle, probe_worker_handles) = fetch_and_probe_hash_table(
-        ctx.clone(),
-        base.clone(),
-        Arc::clone(&core),
-        eval_ctx,
-        fetcher,
-        probe_workers,
-        worker_bases,
-        Arc::clone(&published_build),
-        can_skip_probe,
-        need_scan_row_table,
-        should_limit_probe_fetch_size_flag,
-        max_chunk_size,
-        stats.clone(),
-        Arc::clone(&worker_wg),
-        Arc::clone(&aborts),
-        share.clone(),
-    );
+        let (probe_fetcher_handle, probe_worker_handles) = fetch_and_probe_hash_table(
+            ctx.clone(),
+            base.clone(),
+            Arc::clone(&core),
+            eval_ctx,
+            fetcher,
+            probe_workers,
+            worker_bases,
+            Arc::clone(&published_build),
+            can_skip_probe,
+            need_scan_row_table,
+            should_limit_probe_fetch_size_flag,
+            max_chunk_size,
+            stats.clone(),
+            Arc::clone(&worker_wg),
+            Arc::clone(&aborts),
+            share.clone(),
+        );
 
-    let (build_out, probe_child, mut probe_workers_out) = wait_join_workers(
-        ctx,
-        base,
-        Arc::clone(&core),
-        worker_wg,
-        build_handle,
-        probe_fetcher_handle,
-        probe_worker_handles,
-        published_build,
-        need_scan_row_table,
-        stats,
-        aborts,
-        share,
-    )
+        let (build_out, probe_child, mut probe_workers_out) = wait_join_workers(
+            ctx,
+            base,
+            Arc::clone(&core),
+            worker_wg,
+            build_handle,
+            probe_fetcher_handle,
+            probe_worker_handles,
+            published_build,
+            need_scan_row_table,
+            stats,
+            aborts,
+            share,
+        )
+        .await;
+
+        let (build_child_back, build_workers_back, mut ht_ctx_back) = build_out;
+        if let Some(ref mut htc) = ht_ctx_back {
+            HashJoinV2Exec::reset_round(&mut probe_workers_out, htc, core.has_other_condition());
+        } else {
+            HashJoinV2Exec::reset_probe_status(&mut probe_workers_out, core.has_other_condition());
+        }
+        // Dropping `join_result_tx` closes `join_result_ch` (Go `defer close(e.joinResultCh)`).
+        drop(join_result_tx);
+
+        OrchestratorOutput {
+            build_child: build_child_back,
+            probe_child,
+            build_workers: build_workers_back,
+            probe_workers: probe_workers_out,
+        }
+    })
     .await;
 
-    let (build_child_back, build_workers_back, mut ht_ctx_back) = build_out;
-    if let Some(ref mut htc) = ht_ctx_back {
-        HashJoinV2Exec::reset_round(&mut probe_workers_out, htc, core.has_other_condition());
-    } else {
-        HashJoinV2Exec::reset_probe_status(&mut probe_workers_out, core.has_other_condition());
-    }
-    // Dropping `join_result_tx` closes `join_result_ch` (Go `defer close(e.joinResultCh)`).
-    drop(join_result_tx);
-
-    OrchestratorOutput {
-        build_child: build_child_back,
-        probe_child,
-        build_workers: build_workers_back,
-        probe_workers: probe_workers_out,
+    match ret {
+        Ok(out) => out,
+        Err((r, _)) => {
+            let _ = join_result_tx_for_panic
+                .send(HashjoinWorkerResult {
+                    chk: None,
+                    err: Some(get_recover_error(r)),
+                    src: None,
+                })
+                .await;
+            drop(join_result_tx_for_panic);
+            OrchestratorOutput {
+                build_child: None,
+                probe_child: None,
+                build_workers: Vec::new(),
+                probe_workers: Vec::new(),
+            }
+        }
     }
 }
 
@@ -1245,6 +1283,7 @@ fn fetch_and_build_hash_table(
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
+    #[cfg(test)] cancel_before_phase2: bool,
 ) -> JoinHandle<Owned<BuildPhaseOutput>> {
     let wg_for_task = Arc::clone(&worker_wg);
     let aborts_for_task = Arc::clone(&aborts);
@@ -1275,6 +1314,8 @@ fn fetch_and_build_hash_table(
                         &wg_for_task,
                         &aborts_for_task,
                         &share_for_task,
+                        #[cfg(test)]
+                        cancel_before_phase2,
                     ))
                     .await;
                 handle_fetch_and_build_hash_table_panic(
@@ -1568,6 +1609,23 @@ fn spawn_build_hash_table_workers(
     handles
 }
 
+/// Records `fetch_and_build_hash_table` duration on every exit path (Go `defer` at
+/// `hash_join_v2.go:1240-1242`, M-DEFER).
+struct BuildTimeGuard<'a> {
+    stats: Option<&'a Arc<HashJoinRuntimeStatsV2>>,
+    start: Instant,
+}
+
+impl Drop for BuildTimeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.stats {
+            s.base
+                .fetch_and_build_hash_table
+                .store(self.start.elapsed().as_nanos() as i64, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Coordinator body for Phase 1 (fetch + split-partition) and Phase 2 (merge + parallel bucket
 /// build), publishing `Arc<PublishedBuildV2>` on success (Go `fetchAndBuildHashTableImpl`).
 // go: HashJoinV2Exec.fetchAndBuildHashTableImpl L2 (S3 non-spill path; coordinates Phase-1 worker slots and safe Phase-2 segment reassembly)
@@ -1586,8 +1644,12 @@ async fn fetch_and_build_hash_table_impl(
     worker_wg: &Arc<WaitGroup>,
     aborts: &TaskAborts,
     share: &Option<Arc<FinalDetach>>,
+    #[cfg(test)] cancel_before_phase2: bool,
 ) {
-    let build_start = Instant::now();
+    let _build_time_guard = BuildTimeGuard {
+        stats,
+        start: Instant::now(),
+    };
     let concurrency = core.concurrency;
     let partition_number = core.partition_number;
     let ht_ctx = ht_ctx_slot.as_mut().expect("ht_ctx present");
@@ -1653,11 +1715,6 @@ async fn fetch_and_build_hash_table_impl(
     }
 
     if let Some(err) = err_rx.recv().await {
-        if let Some(s) = stats {
-            s.base
-                .fetch_and_build_hash_table
-                .store(build_start.elapsed().as_nanos() as i64, Ordering::SeqCst);
-        }
         let _ = build_finished_tx.send(err).await;
         return;
     }
@@ -1671,11 +1728,6 @@ async fn fetch_and_build_hash_table_impl(
     let total_segment_cnt = match ht_ctx.merge_row_tables_to_hash_table(partition_number, &[]) {
         Ok(cnt) => cnt,
         Err(err) => {
-            if let Some(s) = stats {
-                s.base
-                    .fetch_and_build_hash_table
-                    .store(build_start.elapsed().as_nanos() as i64, Ordering::SeqCst);
-            }
             let _ = build_finished_tx.send(err).await;
             return;
         }
@@ -1697,6 +1749,11 @@ async fn fetch_and_build_hash_table_impl(
         aborts,
         share.clone(),
     );
+
+    #[cfg(test)]
+    if cancel_before_phase2 {
+        base.finished.store(true, Ordering::SeqCst);
+    }
 
     let build_handles = spawn_build_hash_table_workers(
         ctx,
@@ -1735,12 +1792,13 @@ async fn fetch_and_build_hash_table_impl(
     }
 
     if let Some(err) = err_rx2.recv().await {
-        if let Some(s) = stats {
-            s.base
-                .fetch_and_build_hash_table
-                .store(build_start.elapsed().as_nanos() as i64, Ordering::SeqCst);
-        }
         let _ = build_finished_tx.send(err).await;
+        return;
+    }
+
+    // M1: if Close/LIMIT set `finished` during Phase 2, workers/producer may have stopped early
+    // and dropped unconsumed BuildTaskItems; exit cleanly without panicking in reassembly.
+    if base.finished.load(Ordering::SeqCst) {
         return;
     }
 
@@ -1769,11 +1827,6 @@ async fn fetch_and_build_hash_table_impl(
         tag_helper,
     });
     let _ = published_build.set(published);
-    if let Some(s) = stats {
-        s.base
-            .fetch_and_build_hash_table
-            .store(build_start.elapsed().as_nanos() as i64, Ordering::SeqCst);
-    }
 }
 
 /// Spawns the probe-side fetcher task (Go `HashJoinV2Exec.startProbeFetcher`).
@@ -2187,11 +2240,10 @@ impl Executor for HashJoinV2Exec {
         self.close_ch = Some(close_ch);
         self.finished = Arc::new(AtomicBool::new(false));
 
-        self.stats = if self.base.base.stats.runtime_stats().is_some() {
-            Some(Arc::new(HashJoinRuntimeStatsV2::new(concurrency)))
-        } else {
-            None
-        };
+        // S2 (Go v8.5.8 parity, hash_join_v2.go:758): create stats once and reuse across re-Opens.
+        if self.base.base.stats.runtime_stats().is_some() && self.stats.is_none() {
+            self.stats = Some(Arc::new(HashJoinRuntimeStatsV2::new(concurrency)));
+        }
         self.stmt_runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
         Ok(())
     }
@@ -2248,7 +2300,9 @@ impl Executor for HashJoinV2Exec {
             drop(run);
         }
 
-        let registered = self.stats.take().map(|s| s.snapshot());
+        // S2 (Go v8.5.8 parity, hash_join_v2.go:689): keep self.stats across re-Opens and
+        // register its accumulated snapshot on every Close (merging into RuntimeStatsColl).
+        let registered = self.stats.as_ref().map(|s| s.snapshot());
         self.release_disk();
         let closed = self.base.base.close().await;
         if let Some(s) = registered
@@ -2287,6 +2341,11 @@ impl HashJoinV2Exec {
     // glue: test accessor
     pub(crate) fn disk_tracker_for_test(&self) -> Option<&Arc<Tracker>> {
         self.disk_tracker.as_ref()
+    }
+
+    // glue: test hook for M1 Phase-2 cancellation regression test
+    pub(crate) fn set_cancel_before_phase2_for_test(&mut self, cancel: bool) {
+        self.cancel_before_phase2_for_test = cancel;
     }
 
     // glue: test hook of FinalDetach

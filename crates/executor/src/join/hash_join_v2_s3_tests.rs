@@ -916,6 +916,116 @@ async fn test_builder_extract_used_cols_and_v2_spill_gate() {
     }
 }
 
+/// Regression test for M1 + S3: cancelling (`finished = true`) inside build Phase 2 must exit
+/// cleanly without panicking in segment reassembly, must still record `build_hash_table` stats
+/// via `BuildTimeGuard`, and must zero `mem_tracker` on `Close`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_v2_shell_cancel_during_phase2_no_panic() {
+    let _off = TmpStorageOomOffGuard::acquire().await;
+    let mut sctx = make_session(16);
+    let coll = tidb_execdetails::execdetails::RuntimeStatsColl::new(None);
+    sctx.vars.stmt_ctx_mut().runtime_stats_coll = Some(Arc::clone(&coll));
+    let ctx = make_exec_ctx(&sctx);
+
+    let left_rows: Vec<(Option<i64>, i64)> = (0..128).map(|i| (Some(i % 17), i)).collect();
+    let right_rows: Vec<(Option<i64>, i64)> = (0..128).map(|i| (Some(i % 17), i * 2)).collect();
+    let mut exec = build_v2_shell(
+        &sctx,
+        JoinType::InnerJoin,
+        true,
+        4,
+        int_pair_chunks(&left_rows, 16),
+        int_pair_chunks(&right_rows, 16),
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    exec.set_cancel_before_phase2_for_test(true);
+
+    exec.open(&ctx).await.unwrap();
+    let mut out = exec::new_first_chunk(&exec);
+    exec.next(&ctx, &mut out).await.unwrap();
+    assert_eq!(out.num_rows(), 0, "cancelled Phase 2 must not emit rows");
+    exec.close().await.unwrap();
+
+    // S3: BuildTimeGuard recorded fetch_and_build_hash_table even on early-finished return.
+    let rendered = coll.get_root_stats(exec.base().meta.id() as i64).string();
+    assert!(
+        rendered.contains("build_hash_table:{"),
+        "expected build_hash_table stats on early Phase-2 cancel, got: {rendered}"
+    );
+    assert_eq!(exec.mem_tracker_for_test().unwrap().bytes_consumed(), 0);
+}
+
+/// S2 Go v8.5.8 parity test: `HashJoinV2Exec` creates `self.stats` once on first `Open`, reuses
+/// the same object across re-`Open`s (as under `ApplyExec`), and re-registers it on every `Close`
+/// so `RuntimeStatsColl` merges the accumulated counters (`C` after 1st close, `3*C` after 2nd).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_v2_shell_reopen_reuses_runtime_stats_go_parity() {
+    let _off = TmpStorageOomOffGuard::acquire().await;
+    let mut sctx = make_session(32);
+    let coll = tidb_execdetails::execdetails::RuntimeStatsColl::new(None);
+    sctx.vars.stmt_ctx_mut().runtime_stats_coll = Some(Arc::clone(&coll));
+    let ctx = make_exec_ctx(&sctx);
+
+    // 300 distinct keys guarantee deterministic non-zero `probe_collision` at concurrency = 1.
+    let left_rows: Vec<(Option<i64>, i64)> = (0..300).map(|i| (Some(i), i)).collect();
+    let right_rows: Vec<(Option<i64>, i64)> = (0..300).map(|i| (Some(i), i * 3)).collect();
+    let mut exec = build_v2_shell(
+        &sctx,
+        JoinType::InnerJoin,
+        true,
+        1,
+        int_pair_chunks(&left_rows, 16),
+        int_pair_chunks(&right_rows, 16),
+        None,
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let plan_id = exec.base().meta.id() as i64;
+
+    // 1st execution
+    exec.open(&ctx).await.unwrap();
+    let r1 = drain_int4(&ctx, &mut exec).await.unwrap();
+    exec.close().await.unwrap();
+    assert!(!r1.is_empty());
+    let s1 = coll.get_root_stats(plan_id).string();
+    let parse_collision = |s: &str| -> i64 {
+        let idx = s
+            .find("probe_collision:")
+            .unwrap_or_else(|| panic!("missing probe_collision in {s}"));
+        let rest = &s[idx + "probe_collision:".len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse::<i64>().unwrap()
+    };
+    let c1 = parse_collision(&s1);
+    assert!(c1 > 0, "expected non-zero probe_collision, got {s1}");
+
+    // 2nd execution (re-Open without recreating exec): Go reuses e.stats (now 2*c1) and
+    // RuntimeStatsColl::register_stats merges it into existing c1 -> 3*c1.
+    exec.open(&ctx).await.unwrap();
+    let r2 = drain_int4(&ctx, &mut exec).await.unwrap();
+    exec.close().await.unwrap();
+    assert_eq!(r1, r2);
+    let s2 = coll.get_root_stats(plan_id).string();
+    let c2 = parse_collision(&s2);
+    assert_eq!(
+        c2,
+        c1 * 3,
+        "Go v8.5.8 stats reuse + self-merge on re-Open must yield 3*c1 (s1={s1}, s2={s2})"
+    );
+}
+
 /// B1 Operator-level benchmark comparing Rust Hash Join v2 vs Rust Hash Join v1 across
 /// INT+VARCHAR, INT+DOUBLE, duplicate keys, Inner/LeftOuter, and 147-column wide-table scaling
 /// (`t = 1, 4, 8`; spec `v2-spec.md` §4.5.2 & §5.3).
