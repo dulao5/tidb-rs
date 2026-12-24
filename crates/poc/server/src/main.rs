@@ -522,6 +522,9 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // Go `cmd/tidb-server/main.go:290`: detect non-container cgroup limits (e.g. systemd
+    // `MemoryMax`) before the first `meminfo::mem_total()` / sysvar read.
+    tidb_memory::meminfo::init_memory_hook();
     tidb_log::print_tidb_info(&tidb_cfg);
 
     let effective_lease = match parse_lease(&tidb_cfg.lease) {

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::gostd::time::Location;
 use tidb_base::mysql::{self, SQLMode};
+use tidb_chunk::Row;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::mut_row_from_types;
 use tidb_expression::expression::eval_bool_with_type_ctx;
@@ -27,7 +28,9 @@ use tidb_model::ExtraPhysTblID;
 use tidb_parser::types::FieldType;
 use tidb_planner::util::HandleCols;
 use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_tablecodec::rowcodec::ChunkDecoderMeta;
 use tidb_types::collate::Collator;
+use tidb_types::context::{Context as TypeContext, DefaultStmtNoWarningContext};
 use tidb_types::datum::Datum;
 
 use crate::distsql::{IndexLookUpExecutor, IndexReaderExecutor};
@@ -74,6 +77,10 @@ pub struct UnionScanExec {
     /// Session `tidb_enable_vectorized_expression` forwarded to cached table batch filtering
     /// (`D16.1 Item 3`, `rs-native-opt`).
     pub enable_vectorized_expression: bool,
+    /// Optional pre-sealed immutable [`ChunkDecoderMeta`] from `PhysicalUnionScan::seal_exec_meta`
+    /// (`#658` Item 3, `rs-native-opt`), validated against logical `TableInfo` identity/revision
+    /// before reuse in `MemTableReader` / `MemIndexLookUpReader`.
+    pub row_decoder_meta: Option<Arc<ChunkDecoderMeta>>,
 }
 
 impl UnionScanExec {
@@ -416,6 +423,124 @@ impl CompareExec {
             return Ok(cmp);
         }
         Ok(0)
+    }
+
+    /// Compares two rows directly inside a [`Chunk`] by `used_index` and `handle_cols`
+    /// (`#658` Item 3, `rs-native-opt`), avoiding full-row `Vec<Datum>` materialization.
+    ///
+    /// Matches [`Self::compare`] and `HandleCols::compare` semantics bit-for-bit, including
+    /// NULL ordering, collations (`CommonHandleCols` `ctors[i]`, `IntHandleCols`
+    /// `DefaultStmtNoWarningContext` & `ctors[col_idx]`), and `self.desc` sign flip.
+    // glue: direct Chunk::Row comparator for SortedChunkRowsIter (#658 Item 3, rs-native-opt)
+    pub fn compare_rows(
+        &self,
+        sctx: &StatementContext,
+        ret_types: &[Arc<FieldType>],
+        a: Row<'_>,
+        b: Row<'_>,
+    ) -> Result<isize, Error> {
+        let tc = sctx.type_ctx();
+        for &col_off in &self.used_index {
+            let cmp = compare_row_col(
+                a,
+                b,
+                col_off,
+                &ret_types[col_off],
+                &tc,
+                self.collators[col_off],
+            )?;
+            if cmp != 0 {
+                return Ok(if self.desc { -cmp } else { cmp });
+            }
+        }
+        if let Some(ref hc) = self.handle_cols {
+            let cmp = match hc {
+                HandleCols::Int(ih) => {
+                    let col_idx = ih.get_col(0).expect("IntHandleCols column").index as usize;
+                    compare_row_col(
+                        a,
+                        b,
+                        col_idx,
+                        &ret_types[col_idx],
+                        &DefaultStmtNoWarningContext,
+                        self.collators[col_idx],
+                    )?
+                }
+                HandleCols::Common(ch) => {
+                    let mut res = 0isize;
+                    for (i, col) in ch.get_columns().iter().enumerate() {
+                        let col_idx = col.index as usize;
+                        // Match `CommonHandleCols::compare` (`ctors[i]`, upstream-pitfall #226).
+                        let c = compare_row_col(
+                            a,
+                            b,
+                            col_idx,
+                            &ret_types[col_idx],
+                            &tc,
+                            self.collators[i],
+                        )?;
+                        if c != 0 {
+                            res = c;
+                            break;
+                        }
+                    }
+                    res
+                }
+            };
+            if cmp != 0 {
+                return Ok(if self.desc { -cmp } else { cmp });
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[inline]
+fn compare_row_col(
+    a: Row<'_>,
+    b: Row<'_>,
+    col_off: usize,
+    ft: &FieldType,
+    tc: &TypeContext,
+    collator: &'static dyn Collator,
+) -> Result<isize, Error> {
+    let a_null = a.is_null(col_off);
+    let b_null = b.is_null(col_off);
+    if a_null || b_null {
+        return Ok(match (a_null, b_null) {
+            (true, true) => 0,
+            (true, false) => -1,
+            (false, true) => 1,
+            (false, false) => unreachable!(),
+        });
+    }
+    match ft.get_type() {
+        mysql::TypeLonglong
+        | mysql::TypeLong
+        | mysql::TypeInt24
+        | mysql::TypeShort
+        | mysql::TypeTiny => {
+            if mysql::has_unsigned_flag(ft.get_flag()) {
+                Ok(match a.get_uint64(col_off).cmp(&b.get_uint64(col_off)) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            } else {
+                Ok(match a.get_int64(col_off).cmp(&b.get_int64(col_off)) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+        }
+        _ => {
+            let da = a.get_datum(col_off, ft);
+            let db = b.get_datum(col_off, ft);
+            let (cmp, err) = da.compare(tc, &db, collator);
+            err?;
+            Ok(cmp)
+        }
     }
 }
 
