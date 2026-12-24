@@ -1,8 +1,8 @@
 //! go-file: pkg/infoschema/perfschema/tables.go
 //!
 //! Predefined `PERFORMANCE_SCHEMA` virtual table implementation (`perfSchemaTable`, block D06.6).
-//! Row retrieval (`getRows`, `IterRecords`, `dataForRemoteProfile`) belongs to memory-table
-//! execution (blocked-by:D10.11).
+//! Row retrieval (`getRows`, `IterRecords`, `dataForRemoteProfile`) lives in
+//! `crates/executor/src/perfschema_reader.rs`.
 
 #![allow(non_upper_case_globals)]
 
