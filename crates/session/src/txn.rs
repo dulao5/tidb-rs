@@ -215,8 +215,9 @@ impl LazyTxn {
             let last_state = info.state;
             let now = Instant::now();
             if let Some(last_change) = info.last_state_change_time {
+                let has_lock = info.block_start_time.is_some();
                 let dur = now.saturating_duration_since(last_change).as_secs_f64();
-                tidb_sessionctx::txninfo::txn_duration_histogram(last_state as i32, false)
+                tidb_sessionctx::txninfo::txn_duration_histogram(last_state as i32, has_lock)
                     .observe(dur);
             }
             info.state = state;
@@ -236,6 +237,14 @@ impl LazyTxn {
         current_sql_digest: String,
         all_sql_digests: Vec<String>,
     ) {
+        let now = Instant::now();
+        if let Some(last_change) = info.last_state_change_time {
+            let last_state = info.state;
+            let has_lock = info.block_start_time.is_some();
+            let dur = now.saturating_duration_since(last_change).as_secs_f64();
+            tidb_sessionctx::txninfo::txn_duration_histogram(last_state as i32, has_lock)
+                .observe(dur);
+        }
         if info.start_ts != 0 {
             tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
         }
@@ -243,7 +252,7 @@ impl LazyTxn {
         *info = TxnInfo {
             start_ts,
             state,
-            last_state_change_time: Some(Instant::now()),
+            last_state_change_time: Some(now),
             entries_count,
             current_sql_digest,
             all_sql_digests,
@@ -384,17 +393,30 @@ impl LazyTxn {
         Ok(())
     }
 
-    // go: LazyTxn.changeToInvalid L2 (no staging buffer: write path; txninfo metrics are D05.4 part 2)
+    // go: LazyTxn.changeToInvalid L2 (no staging buffer: write path)
     pub fn change_to_invalid(&mut self) {
         self.transaction = None;
         self.txn_future = None;
         self.kv_vars = None;
 
-        let mut info = self.mu.lock();
-        if info.start_ts != 0 {
-            tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
+        let (last_state, last_change, has_lock) = {
+            let mut info = self.mu.lock();
+            let last_state = info.state;
+            let last_change = info.last_state_change_time;
+            let has_lock = info.block_start_time.is_some();
+            if info.start_ts != 0 {
+                tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
+            }
+            *info = TxnInfo::default();
+            (last_state, last_change, has_lock)
+        };
+        if let Some(last_change) = last_change {
+            let dur = Instant::now()
+                .saturating_duration_since(last_change)
+                .as_secs_f64();
+            tidb_sessionctx::txninfo::txn_duration_histogram(last_state as i32, has_lock)
+                .observe(dur);
         }
-        *info = TxnInfo::default();
     }
 
     // go: LazyTxn.onStmtStart L1
@@ -787,5 +809,113 @@ mod tests {
         assert_eq!(reset_vars.backoff_weight, 2);
         assert!(reset_vars.kill_cancel.is_some());
         let _ = kill_cancel;
+    }
+
+    #[test]
+    fn lazy_txn_records_final_state_duration_on_commit_and_reset() {
+        use tidb_sessionctx::txninfo::{
+            TxnCommitting, TxnIdle, TxnRollingBack, TxnRunning, txn_duration_histogram,
+            txn_status_entering_counter,
+        };
+
+        struct Defaults;
+        impl tidb_sessionctx::variable::session::GlobalVarAccessor for Defaults {
+            fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+                Ok(tidb_sessionctx::variable::get_sys_var(name)
+                    .map(|v| v.value.clone())
+                    .unwrap_or_default())
+            }
+            fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+                Ok(String::new())
+            }
+            fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let store: Arc<dyn Storage> = Arc::new(RecordingStorage {
+            recorded: Arc::clone(&recorded),
+        });
+        let killer = tidb_memory::sqlkiller::SqlKiller::new();
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        let mut s_vars = SessionVars::new(Box::new(Defaults));
+        let mut lazy = LazyTxn::with_kill(killer.signal_handle(), kill_cancel);
+
+        let idle_dur_before = txn_duration_histogram(TxnIdle, false).get_sample_count();
+        let running_dur_before = txn_duration_histogram(TxnRunning, false).get_sample_count();
+        let committing_dur_before = txn_duration_histogram(TxnCommitting, false).get_sample_count();
+        let rollback_dur_before = txn_duration_histogram(TxnRollingBack, false).get_sample_count();
+        let committing_enter_before = txn_status_entering_counter(TxnCommitting).get();
+
+        // 1. Begin -> Running -> Idle -> Commit (change_to_invalid must time final Committing state).
+        lazy.change_to_pending(TxnFuture::new(
+            TxnTsFuture::Constant(100),
+            Arc::clone(&store),
+            "global".to_owned(),
+            false,
+        ));
+        futures::executor::block_on(lazy.wait(&mut s_vars)).unwrap();
+        lazy.on_stmt_start("digest_a");
+        lazy.on_stmt_end();
+        futures::executor::block_on(lazy.commit()).unwrap();
+        lazy.change_to_invalid();
+
+        assert!(
+            txn_duration_histogram(TxnIdle, false).get_sample_count() > idle_dur_before,
+            "idle state duration must be observed"
+        );
+        assert!(
+            txn_duration_histogram(TxnRunning, false).get_sample_count() > running_dur_before,
+            "running state duration must be observed"
+        );
+        assert!(
+            txn_status_entering_counter(TxnCommitting).get() > committing_enter_before,
+            "committing entering counter must increment"
+        );
+        assert!(
+            txn_duration_histogram(TxnCommitting, false).get_sample_count() > committing_dur_before,
+            "final committing state duration must be observed in change_to_invalid"
+        );
+
+        // 2. Begin -> Rollback (change_to_invalid must time final RollingBack state).
+        lazy.change_to_pending(TxnFuture::new(
+            TxnTsFuture::Constant(101),
+            Arc::clone(&store),
+            "global".to_owned(),
+            false,
+        ));
+        futures::executor::block_on(lazy.wait(&mut s_vars)).unwrap();
+        lazy.rollback().unwrap();
+        assert!(
+            txn_duration_histogram(TxnRollingBack, false).get_sample_count() > rollback_dur_before,
+            "final rolling_back state duration must be observed on rollback"
+        );
+
+        // 3. reset_txn_info on an active txn must time the state it leaves.
+        let idle_before_reset = txn_duration_histogram(TxnIdle, false).get_sample_count();
+        lazy.change_to_pending(TxnFuture::new(
+            TxnTsFuture::Constant(102),
+            Arc::clone(&store),
+            "global".to_owned(),
+            false,
+        ));
+        futures::executor::block_on(lazy.wait(&mut s_vars)).unwrap();
+        // Second wait/reset without invalidating first exercises reset_txn_info over an active state.
+        lazy.change_to_pending(TxnFuture::new(
+            TxnTsFuture::Constant(103),
+            store,
+            "global".to_owned(),
+            false,
+        ));
+        futures::executor::block_on(lazy.wait(&mut s_vars)).unwrap();
+        assert!(
+            txn_duration_histogram(TxnIdle, false).get_sample_count() > idle_before_reset,
+            "reset_txn_info must observe duration of the state it leaves"
+        );
+        lazy.change_to_invalid();
     }
 }

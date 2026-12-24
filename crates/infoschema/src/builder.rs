@@ -59,8 +59,8 @@ use crate::bundle_builder::BundleInfoBuilder;
 use crate::error::{ErrDatabaseNotExists, ErrTableNotExists};
 use crate::infoschema::SchemaTables;
 use crate::infoschema_v2::{
-    Data, IncompatibleTableEntry, InfoSchemaV2, TableItem, alloc_by_id, apply_create_schema,
-    apply_create_tables, apply_drop_schema, apply_drop_table,
+    Data, FullLoadStaging, IncompatibleTableEntry, InfoSchemaV2, TableItem, alloc_by_id,
+    apply_create_schema, apply_create_tables, apply_drop_schema, apply_drop_table,
     apply_modify_schema_charset_and_collate, apply_modify_schema_default_placement,
     apply_recover_schema, apply_table_update, is_special_db, log_incompatible_table_once,
     new_info_schema_v2, old_schema_info, schema_cache_capacity, update_info_schema_bundles,
@@ -1032,6 +1032,7 @@ impl Builder {
     pub async fn build(mut self, schema_ts: u64) -> InfoSchemaV2 {
         self.is.ts = schema_ts;
         update_info_schema_bundles(&mut self).await;
+        self.is.reset_hot_cache();
         self.is
     }
 
@@ -1052,7 +1053,11 @@ impl Builder {
     }
 
     // go: Builder.initVirtualTables L1
-    async fn init_virtual_tables(&mut self, schema_version: i64) -> Result<(), Error> {
+    async fn init_virtual_tables_staged(
+        &mut self,
+        staging: &mut FullLoadStaging,
+        schema_version: i64,
+    ) -> Result<(), Error> {
         // glue: Go's package init registered the drivers before any builder runs.
         crate::infoschema::init();
         crate::metrics_schema::init();
@@ -1063,7 +1068,8 @@ impl Builder {
             // Match Go `pkg/infoschema/builder.go:1014` (`createSchemaTablesForDB(driver.DBInfo, ...)`):
             // shallow-copy `DBInfo` so virtual `TableInfo` pointers are shared without invoking
             // `TableInfo::clone`, which would turn nil `indices` (`"index_info": null`) into `[]`.
-            self.create_schema_tables_for_db(
+            self.create_schema_tables_for_db_staged(
+                staging,
                 driver.db_info.copy(),
                 driver.table_from_meta,
                 schema_version,
@@ -1075,7 +1081,12 @@ impl Builder {
 
     /// InitWithDBInfos initializes an empty new InfoSchema with a slice of DBInfo, all
     /// placement rules, and schema version.
-    // go: Builder.InitWithDBInfos L1
+    ///
+    /// S6b (`rs-native-opt`, `specs/D06.3-infoschema/part2-560-spec.md` §10.3.2): stages all
+    /// user schemas, cold name-only mappings, and virtual tables 100% off-lock into an immutable
+    /// [`crate::index_v2::BaseIndex`] (0 write locks, 0 `mutation_epoch` bumps during build),
+    /// then swaps atomically via [`Data::commit_full_load`] (1 `mutation_epoch` bump at swap).
+    // go: Builder.InitWithDBInfos L2 (rs-native-opt S6b: off-lock BaseIndex build + single atomic swap)
     pub async fn init_with_db_infos(
         &mut self,
         db_infos: Vec<DBInfo>,
@@ -1085,36 +1096,32 @@ impl Builder {
     ) -> Result<(), Error> {
         Arc::make_mut(&mut self.is.misc).schema_meta_version = schema_version;
 
-        // We must not clear the historial versions like b.infoData = NewData(), because losing
-        // the historial versions would cause applyDiff get db not exist error and fail, then
-        // infoschema reloading retries with full load every time.
-        // See https://github.com/pingcap/tidb/issues/53442
-        //
-        // We must reset it, otherwise the stale tables remain and cause bugs later.
-        // For example, schema version 59:
-        //         107: t1
-        //         112: t2 (partitions p0=113, p1=114, p2=115)
-        // operation: alter table t2 exchange partition p0 with table t1
-        // schema version 60 if we do not reset:
-        //         107: t1   <- stale
-        //         112: t2 (partition p0=107, p1=114, p2=115)
-        //         113: t1
-        // See https://github.com/pingcap/tidb/issues/54796
-        self.info_data
-            .reset_before_full_load_async(schema_version)
-            .await;
+        // We must not clear historical versions like `b.infoData = NewData()` (TiDB #53442),
+        // and we must supersede stale tables from earlier versions (TiDB #54796). Under S6b,
+        // staging a fresh immutable `BaseIndex(schema_version)` and inserting it into `gens`
+        // achieves both with zero 700k tombstone writes and zero reader lock contention.
+        let _reload_guard = Data::begin_full_reload_guard(&self.info_data);
+        let mut staging = FullLoadStaging::new(schema_version, db_infos.len() + 3);
 
         self.bundle.init_bundle_info_builder();
 
         for di in db_infos {
-            self.create_schema_tables_for_db(di, table_from_meta, schema_version)
-                .await?;
+            self.create_schema_tables_for_db_staged(
+                &mut staging,
+                di,
+                table_from_meta,
+                schema_version,
+            )
+            .await?;
         }
 
-        // initMisc depends on the tables and schemas, so it should be called after createSchemaTablesForDB
+        // initMisc depends only on policies and resource_groups (updates `self.is.misc`).
         self.init_misc(policies, resource_groups);
 
-        self.init_virtual_tables(schema_version).await?;
+        self.init_virtual_tables_staged(&mut staging, schema_version)
+            .await?;
+
+        self.info_data.commit_full_load(staging);
 
         // (Go: sortAllTablesByID, the v1 buckets.)
         Ok(())
@@ -1144,9 +1151,10 @@ pub type TableFromMetaFunc =
     fn(Allocators, Option<&Factory>, Arc<TableInfo>) -> Result<TableRef, Error>;
 
 impl Builder {
-    // go: Builder.createSchemaTablesForDB L1 [M-MAPORDER]
-    async fn create_schema_tables_for_db(
+    // go: Builder.createSchemaTablesForDB L2 (rs-native-opt S6b: off-lock staging for BaseIndex)
+    async fn create_schema_tables_for_db_staged(
         &mut self,
+        staging: &mut FullLoadStaging,
         mut di: DBInfo,
         table_from_meta: TableFromMetaFunc,
         schema_version: i64,
@@ -1156,6 +1164,10 @@ impl Builder {
         let special = is_special_db(&di.name.l);
         let deprecated_tables: Vec<Arc<TableInfo>> =
             di.deprecated.tables.take().into_iter().flatten().collect();
+        let db_arc = self.info_data.intern_db_for_staging(di.id, &di.name);
+        let estimated = deprecated_tables.len() + di.table_name2_id.as_ref().map_or(0, |m| m.len());
+        let mut db_items = Vec::with_capacity(estimated);
+
         for t in &deprecated_tables {
             if self.refuse_unknown_actions && t.version > tidb_model::TableInfoVersion5 {
                 if tidb_base::incompatible_metadata::is_core_systable(&di.name.l, &t.name.l) {
@@ -1169,15 +1181,13 @@ impl Builder {
                         "",
                     ));
                 }
-                let _ = self
-                    .info_data
-                    .record_incompatible_table(IncompatibleTableEntry {
-                        table_id: t.id,
-                        db_name: di.name.o.clone(),
-                        table_name: t.name.o.clone(),
-                        version: t.version,
-                        error: String::new(),
-                    });
+                staging.recorded_incompat.push(IncompatibleTableEntry {
+                    table_id: t.id,
+                    db_name: di.name.o.clone(),
+                    table_name: t.name.o.clone(),
+                    version: t.version,
+                    error: String::new(),
+                });
                 if let Some(m) = &mut di.table_name2_id {
                     m.remove(&t.name.l);
                     m.remove(&t.name.o);
@@ -1200,7 +1210,13 @@ impl Builder {
                 })?;
 
             tables.insert(t.name.l.clone(), Arc::clone(&tbl));
-            self.add_table(schema_version, &di, t, Arc::clone(&tbl));
+            self.info_data.stage_table_for_full_load(
+                staging,
+                &db_arc,
+                t,
+                Arc::clone(&tbl),
+                &mut db_items,
+            );
             if let Some(m) = &mut di.table_name2_id
                 && !m.is_empty()
             {
@@ -1213,18 +1229,46 @@ impl Builder {
                 self.add_temporary_table(tbl_info.id);
             }
         }
-        // Add the rest name to ID mappings, taking ownership of `table_name2_id` so the
-        // transient full-load map is not retained inside `schema_map`.
+        // Stage the remaining name-to-ID mappings off-lock, yielding cooperatively every 4,096
+        // entries so Tokio tasks are never starved on 700k-table databases.
         if let Some(name2_id) = di.table_name2_id.take() {
-            self.info_data
-                .add_name_only_batch_async(&di.name, di.id, schema_version, name2_id)
-                .await;
+            const STAGE_YIELD_BATCH: usize = 4_096;
+            let mut count = 0usize;
+            for (name, table_id) in name2_id {
+                Data::stage_name_only_for_full_load(
+                    &db_arc,
+                    schema_version,
+                    name,
+                    table_id,
+                    &mut db_items,
+                );
+                count += 1;
+                if count.is_multiple_of(STAGE_YIELD_BATCH) {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        if !db_items.is_empty() {
+            staging
+                .grouped_items
+                .push((Arc::clone(&db_arc.name_l), db_items));
         }
         if special {
             // Go's addSpecialDB keeps the DBInfo with its tables (the same pointers).
             di.deprecated.tables = Some(deprecated_tables);
+            let di = Arc::new(di);
+            staging.special_dbs.push((
+                di.name.l.clone(),
+                Arc::new(SchemaTables {
+                    db_info: di,
+                    tables,
+                }),
+            ));
+        } else {
+            di.deprecated.tables = None;
+            di.table_name2_id = None;
+            staging.user_dbs.push(Arc::new(di));
         }
-        self.add_db(schema_version, di, tables);
 
         Ok(())
     }

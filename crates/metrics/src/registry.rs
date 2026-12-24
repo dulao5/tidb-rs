@@ -10,13 +10,58 @@
 //! go-file: pkg/metrics/server.go
 //! go-file: pkg/metrics/session.go
 //! go-file: pkg/metrics/stats.go
+//! go-file: pkg/planner/core/metrics/metrics.go
 //!
 //! Go `pkg/metrics` initialization, registration, result-label helper, and simplified-metrics
 //! toggle, mapped onto `tidb-metrics`'s Prometheus collectors.
 
 use std::sync::{LazyLock, Mutex};
 
+use prometheus::Gauge;
+
 static SIMPLIFIED_MODE: Mutex<bool> = Mutex::new(false);
+
+static SESSION_PLAN_CACHE_INSTANCE_PLAN_NUM: LazyLock<Gauge> = LazyLock::new(|| {
+    crate::PLAN_CACHE_INSTANCE_PLAN_NUM.with_label_values(&[" session-plan-cache"])
+});
+static INSTANCE_PLAN_CACHE_INSTANCE_PLAN_NUM: LazyLock<Gauge> = LazyLock::new(|| {
+    crate::PLAN_CACHE_INSTANCE_PLAN_NUM.with_label_values(&[" instance-plan-cache"])
+});
+static SESSION_PLAN_CACHE_INSTANCE_MEMORY_USAGE: LazyLock<Gauge> = LazyLock::new(|| {
+    crate::PLAN_CACHE_INSTANCE_MEMORY_USAGE.with_label_values(&[" session-plan-cache"])
+});
+static INSTANCE_PLAN_CACHE_INSTANCE_MEMORY_USAGE: LazyLock<Gauge> = LazyLock::new(|| {
+    crate::PLAN_CACHE_INSTANCE_MEMORY_USAGE.with_label_values(&[" instance-plan-cache"])
+});
+static INSTANCE_PLAN_CACHE_INSTANCE_NUM_EVICT: LazyLock<Gauge> = LazyLock::new(|| {
+    crate::PLAN_CACHE_INSTANCE_PLAN_NUM.with_label_values(&[" instance-plan-cache-last-evict"])
+});
+
+/// Returns the session or instance plan cache plan count gauge (`pkg/planner/core/metrics/metrics.go:81`).
+// go: pkg/planner/core/metrics/metrics.go GetPlanCacheInstanceNumCounter L2 (placed in tidb-metrics because tidb-domain rank 12 < tidb-planner rank 13)
+pub fn get_plan_cache_instance_num_counter(instance_plan_cache: bool) -> &'static Gauge {
+    if instance_plan_cache {
+        &INSTANCE_PLAN_CACHE_INSTANCE_PLAN_NUM
+    } else {
+        &SESSION_PLAN_CACHE_INSTANCE_PLAN_NUM
+    }
+}
+
+/// Returns the session or instance plan cache memory usage gauge (`pkg/planner/core/metrics/metrics.go:89`).
+// go: pkg/planner/core/metrics/metrics.go GetPlanCacheInstanceMemoryUsage L2 (placed in tidb-metrics because tidb-domain rank 12 < tidb-planner rank 13)
+pub fn get_plan_cache_instance_memory_usage(instance_plan_cache: bool) -> &'static Gauge {
+    if instance_plan_cache {
+        &INSTANCE_PLAN_CACHE_INSTANCE_MEMORY_USAGE
+    } else {
+        &SESSION_PLAN_CACHE_INSTANCE_MEMORY_USAGE
+    }
+}
+
+/// Returns the instance plan cache eviction gauge (`pkg/planner/core/metrics/metrics.go:97`).
+// go: pkg/planner/core/metrics/metrics.go GetPlanCacheInstanceEvict L2 (placed in tidb-metrics because tidb-domain rank 12 < tidb-planner rank 13)
+pub fn get_plan_cache_instance_evict() -> &'static Gauge {
+    &INSTANCE_PLAN_CACHE_INSTANCE_NUM_EVICT
+}
 
 /// Go `metrics.RetLabel(err)`: `"ok"` on success, `"err"` on failure.
 // go: pkg/metrics/metrics.go RetLabel L1
@@ -25,8 +70,8 @@ pub fn ret_label(ok: bool) -> &'static str {
 }
 
 /// Package `init()` entry point (`pkg/metrics/metrics.go:73`).
-// go: pkg/metrics/metrics.go init L2 (Rust has no package init(); invoked via LazyLock / init())
-pub fn init_pkg() {
+// go: pkg/metrics/metrics.go init L2 (Rust has no package init(); invoked by register_metrics at startup)
+fn init() {
     init_metrics();
 }
 
@@ -52,7 +97,7 @@ pub fn init_metrics() {
 /// Registers all read-side metrics in the default Prometheus registry (`pkg/metrics/metrics.go:124`).
 // go: pkg/metrics/metrics.go RegisterMetrics L2 (eagerly forces LazyLock collectors which register into prometheus default registry)
 pub fn register_metrics() {
-    init_metrics();
+    init();
     crate::register_all_eager_children();
 }
 
@@ -66,8 +111,11 @@ pub fn register_metrics() {
 /// - `MemoryUsage` (`tidb_server_memory_usage`)
 /// - `TokenGauge` (`tidb_server_tokens`)
 ///
-/// The other 8 TiDB collectors in Go's list are unported write/MPP/owner metrics, and the 8
-/// `tikvmetrics.*` collectors live in `client-rust`.
+/// Known gap (tracked in #1591): 3 TiKV client collectors in Go's `unusedMetricsByGrafana`
+/// (`tidb_tikvclient_batch_wait_overload`, `tidb_sli_tikv_small_read_duration`, and
+/// `tidb_sli_tikv_read_throughput`) are private statics in `client-rust` and remain visible in
+/// simplified mode until `client-rust` exposes a toggle helper. The remaining 8 TiDB collectors
+/// and 5 TiKV collectors in Go's list are not registered on this read-only node.
 // go: pkg/metrics/metrics.go ToggleSimplifiedMode L2 (toggles the 5 ported TiDB collectors from Go's unusedMetricsByGrafana list)
 pub fn toggle_simplified_mode(simplified: bool) {
     let mut is_simplified = SIMPLIFIED_MODE

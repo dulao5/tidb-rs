@@ -4425,5 +4425,29 @@ mod tests {
                 "{table_name} must not be blocked in D12.15 P5"
             );
         }
+
+        // D10.11: after removing the `allow_mem_table` allowlist in `PlanBuilder.buildMemTable`,
+        // any synthetic/unknown memory table returns an explicit error at executor build time
+        // rather than panicking or silently returning empty rows.
+        let unknown_plan = PhysicalMemTable {
+            sp: tidb_planner::core::util::PhysicalSchemaProducer::default(),
+            db_name: CIStr::new("INFORMATION_SCHEMA"),
+            table: Arc::new(TableInfo {
+                name: CIStr::new("__SYNTHETIC_UNKNOWN_MEMTABLE"),
+                ..Default::default()
+            }),
+            columns: Vec::new(),
+            extractor: None,
+            query_time_range: Default::default(),
+        };
+        let err = match build_mem_table(&mut sctx, &unknown_plan).await {
+            Ok(_) => panic!("unknown memory table must error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string()
+                .contains("unknown memory table INFORMATION_SCHEMA.__SYNTHETIC_UNKNOWN_MEMTABLE"),
+            "unexpected error for unknown memory table: {err}"
+        );
     }
 }

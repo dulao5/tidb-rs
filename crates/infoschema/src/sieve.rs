@@ -67,14 +67,55 @@ impl SieveSize for String {
 }
 
 /// Shared entry metadata stored behind `Arc` in both the shard map and the eviction slab so
-/// lock-free shard readers and `evict_mu` hand scans observe the exact same `visited` flag.
+/// lock-free shard readers and `evict_mu` hand scans observe the exact same `visited` and
+/// `evicted` flags.
 struct EntryMeta<V> {
     value: V,
     visited: AtomicBool,
+    /// Set to `true` (Release) before removing or overwriting this entry in `shards[i].map`,
+    /// allowing version-bound hot-slot readers to reject evicted entries lock-free without a
+    /// global eviction epoch (`rs-native-opt`).
+    evicted: AtomicBool,
     /// Slab index of this entry's node in `EvictState::ll` (immutable for the entry's lifetime).
     element: usize,
     /// Cached byte size charged against `capacity` (immutable for the entry's lifetime).
     size: u64,
+}
+
+/// Borrowed handle to a resident SIEVE entry shared by `InfoSchemaV2` version-bound hot slots
+/// (`rs-native-opt`). Checking [`Self::is_evicted`] guarantees the entry is still resident in
+/// SIEVE without locking any shard or invalidating unrelated hot tables when cold tables evict.
+// glue: crate-internal shared SIEVE entry handle for InfoSchemaV2 hot slots (rs-native-opt)
+pub(crate) struct SieveEntryRef<V>(Arc<EntryMeta<V>>);
+
+impl<V> Clone for SieveEntryRef<V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<V> SieveEntryRef<V> {
+    #[inline]
+    pub(crate) fn value(&self) -> &V {
+        &self.0.value
+    }
+
+    #[inline]
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.0.evicted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_visited(&self) {
+        if !self.0.visited.load(Ordering::Relaxed) {
+            self.0.visited.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
 }
 
 impl<V: SieveSize> EntryMeta<V> {
@@ -391,12 +432,15 @@ where
             let new_meta = Arc::new(EntryMeta {
                 value,
                 visited: AtomicBool::new(true),
+                evicted: AtomicBool::new(false),
                 element,
                 size,
             });
             ev.ll.node_mut(element).meta = Arc::clone(&new_meta);
             let mut map = self.shards[shard].map.write();
-            map.insert(key, new_meta);
+            if let Some(old) = map.insert(key, new_meta) {
+                old.evicted.store(true, Ordering::Release);
+            }
             self.shards[shard].invalidate_snap_locked();
             return;
         }
@@ -417,16 +461,63 @@ where
         let meta = Arc::new(EntryMeta {
             value,
             visited: AtomicBool::new(false),
+            evicted: AtomicBool::new(false),
             element: idx,
             size: entry_size,
         });
         ev.ll.push_front_at(idx, key.clone(), Arc::clone(&meta));
         {
             let mut map = self.shards[shard].map.write();
-            map.insert(key, meta);
+            if let Some(old) = map.insert(key, meta) {
+                old.evicted.store(true, Ordering::Release);
+            }
             self.shards[shard].invalidate_snap_locked();
         }
         self.len.store(ev.ll.len, Ordering::Release);
+    }
+
+    /// Looks up `key` and returns the shared [`SieveEntryRef`] (observing SIEVE visited/metrics
+    /// hooks identically to [`Self::get`]) so `InfoSchemaV2` hot slots can share the entry and
+    /// check its per-entry `evicted` flag lock-free (`rs-native-opt`).
+    // glue: shared entry-handle lookup for InfoSchemaV2 version-bound hot slots (rs-native-opt)
+    pub(crate) fn get_entry_ref(&self, key: &K) -> Option<SieveEntryRef<V>> {
+        let shard = &self.shards[self.shard_of(key)];
+        let entry = {
+            let snap_guard = shard.snap.load();
+            if let Some(map) = snap_guard.as_deref() {
+                map.get(key).map(|meta| {
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
+                    }
+                    SieveEntryRef(Arc::clone(meta))
+                })
+            } else {
+                let map = shard.map.read();
+                let res = map.get(key).map(|meta| {
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
+                    }
+                    SieveEntryRef(Arc::clone(meta))
+                });
+                shard.maybe_publish_snap_locked(&map);
+                res
+            }
+        };
+        let hook = self.hook.load();
+        if entry.is_some() {
+            hook.0.on_hit();
+        } else {
+            hook.0.on_miss();
+        }
+        entry
+    }
+
+    /// Records a cache hit through the installed [`SieveStatusHook`] when served from an
+    /// `InfoSchemaV2` version-bound hot slot (`rs-native-opt`).
+    // glue: keep SIEVE hit metrics exact on InfoSchemaV2 hot-slot hits (rs-native-opt)
+    #[inline]
+    pub(crate) fn record_hit(&self) {
+        self.hook.load().0.on_hit();
     }
 
     // go: Sieve.Get L1 [M-LOCK]
@@ -485,6 +576,73 @@ where
         }
 
         false
+    }
+
+    /// Removes all entries whose key satisfies `pred`, batching per shard so `evict_mu`,
+    /// `shard.map.write()`, snapshot invalidation, and hook updates happen once per 64-entry chunk
+    /// instead of per key, and dropping removed values strictly outside all locks (used by S6b
+    /// generation GC to avoid stalling concurrent readers).
+    // glue: S6b rs-native-opt batched O(cache_len) eviction on generation drop
+    pub(crate) fn remove_where(&self, mut pred: impl FnMut(&K) -> bool) -> usize {
+        const REMOVE_CHUNK: usize = 64;
+        let mut total_removed = 0usize;
+        let mut shard_keys: Vec<K> = Vec::new();
+        for shard in 0..MAP_SHARDS {
+            shard_keys.clear();
+            {
+                let map = self.shards[shard].map.read();
+                for k in map.keys() {
+                    if pred(k) {
+                        shard_keys.push(k.clone());
+                    }
+                }
+            }
+            if shard_keys.is_empty() {
+                continue;
+            }
+            for chunk in shard_keys.chunks(REMOVE_CHUNK) {
+                let mut to_drop: Vec<Arc<EntryMeta<V>>> = Vec::with_capacity(chunk.len());
+                {
+                    let mut ev = self.evict_mu.lock();
+                    {
+                        let mut map = self.shards[shard].map.write();
+                        for k in chunk {
+                            if let Some(meta) = map.remove(k) {
+                                meta.evicted.store(true, Ordering::Release);
+                                to_drop.push(meta);
+                            }
+                        }
+                        if !to_drop.is_empty() {
+                            self.shards[shard].invalidate_snap_locked();
+                        }
+                    }
+                    if !to_drop.is_empty() {
+                        for meta in &to_drop {
+                            let element = meta.element;
+                            if matches!(ev.hand, Hand::Node(h) if h == element) {
+                                ev.hand = match ev.ll.prev(element) {
+                                    Some(p) => Hand::Node(p),
+                                    None => Hand::None,
+                                };
+                            }
+                            if ev.ll.nodes.get(element).is_some_and(Option::is_some) {
+                                ev.ll.remove(element);
+                            }
+                            ev.size -= meta.size;
+                        }
+                        self.size.store(ev.size, Ordering::Release);
+                        self.len.store(ev.ll.len, Ordering::Release);
+                        let hook = self.hook.load();
+                        hook.0.on_update_size(ev.size);
+                        total_removed += to_drop.len();
+                    }
+                }
+                // Drop removed `EntryMeta<V>` (and thus `TableRef` / `CachedTableImpl`) strictly
+                // outside `evict_mu` and `shard.map`.
+                drop(to_drop);
+            }
+        }
+        total_removed
     }
 
     // go: Sieve.Contains L1 [M-LOCK]
@@ -546,7 +704,12 @@ where
                 if map.is_empty() {
                     continue;
                 }
-                map.drain().map(|(_, m)| m).collect()
+                map.drain()
+                    .map(|(_, m)| {
+                        m.evicted.store(true, Ordering::Release);
+                        m
+                    })
+                    .collect()
             };
             for meta in drained {
                 if ev.ll.nodes.get(meta.element).is_some_and(Option::is_some) {
@@ -579,7 +742,8 @@ where
         let removed = {
             let mut map = self.shards[shard].map.write();
             let r = map.remove(key);
-            if r.is_some() {
+            if let Some(ref meta) = r {
+                meta.evicted.store(true, Ordering::Release);
                 self.shards[shard].invalidate_snap_locked();
             }
             r

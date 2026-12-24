@@ -489,6 +489,9 @@ impl Compiler {
             let rctx = resolve_ctx.lock();
             count_stmt_node(&stmt_node, &rctx, in_restricted_sql, &resource_group);
         }
+        if !in_restricted_sql {
+            sctx.get_session_vars_mut().last_stmt_node_counted = true;
+        }
         let mut lower_priority = false;
         if sctx.get_session_vars().stmt_ctx().priority == NoPriority {
             lower_priority = need_lower_priority(&final_plan);

@@ -6720,6 +6720,8 @@ impl Session {
     ) -> Result<Option<ExecStmtResult>, Error> {
         // A re-plan whose planning panicked did not restore the engines (ruling R62).
         restore_tiflash_replan_engines(&mut self.core.sctx);
+        self.core.sctx.vars.last_stmt_node_counted = false;
+        self.core.sctx.vars.last_compile_duration_recorded = false;
         self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
 
         // failpoint mockStmtSlow: not ported.
@@ -7130,6 +7132,7 @@ impl Session {
             .map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.core.sctx.vars.duration_compile = dur_compile.as_nanos() as i64;
         tidb_metrics::compile_duration_scoped(dur_compile, self.core.sctx.is_internal());
+        self.core.sctx.vars.last_compile_duration_recorded = true;
         self.core.sctx.last_executed_plan = stmt
             .plan
             .clone()

@@ -2853,7 +2853,7 @@ fn convert_to_partial_index_scan(
             ..Default::default()
         });
         let mut index_plan = PhysicalSelection {
-            conditions: pushed_filters,
+            conditions: pushed_filters.into(),
             ..Default::default()
         }
         .init(ctx, Some(stats), ds.query_block_offset(), Vec::new());
@@ -2893,7 +2893,7 @@ fn convert_to_partial_table_scan(
             new_filter_conds.push(Arc::clone(cond));
         }
     }
-    ts.filter_condition = new_filter_conds;
+    ts.filter_condition = new_filter_conds.into();
     if match_prop.matched() {
         if ts.table.get_partition_info().is_some()
             && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
@@ -3136,7 +3136,7 @@ fn build_index_merge_table_scan(
     let ts_qb_offset = ts.query_block_offset();
     let current_top_plan: PhysicalPlanRef = if !pushed_filters.is_empty() {
         let mut sel = PhysicalSelection {
-            conditions: pushed_filters,
+            conditions: pushed_filters.into(),
             ..Default::default()
         }
         .init(ctx, sel_stats, ts_qb_offset, Vec::new());
@@ -3654,7 +3654,7 @@ impl PhysicalIndexScan {
                 .expect("initStats")
                 .scale_by_expect_cnt(count);
             let mut index_sel = PhysicalSelection {
-                conditions: index_conds,
+                conditions: index_conds.into(),
                 ..Default::default()
             }
             .init(ctx, Some(stats), is_qb_offset, Vec::new());
@@ -3666,7 +3666,7 @@ impl PhysicalIndexScan {
         if !table_conds.is_empty() {
             cop_task.finish_index_plan()?;
             let mut table_sel = PhysicalSelection {
-                conditions: table_conds.clone(),
+                conditions: table_conds.clone().into(),
                 ..Default::default()
             }
             .init(ctx, Some(final_stats), is_qb_offset, Vec::new());
@@ -4264,7 +4264,7 @@ fn convert_to_point_get(
         None => r_tsk.set_plan(point_get),
         Some(conditions) => {
             let mut sel = PhysicalSelection {
-                conditions,
+                conditions: conditions.into(),
                 ..Default::default()
             }
             .init(
@@ -4387,7 +4387,7 @@ fn convert_to_batch_point_get(
         None => r_tsk.set_plan(batch_point_get),
         Some(conditions) => {
             let mut sel = PhysicalSelection {
-                conditions,
+                conditions: conditions.into(),
                 ..Default::default()
             }
             .init(
@@ -4437,11 +4437,11 @@ pub(crate) fn add_pushed_down_selection(
     cop_task: &mut CopTask,
     stats: Arc<StatsInfo>,
 ) -> Result<(), Error> {
-    (ts.filter_condition, cop_task.root_task_conds) =
-        split_sel_conds_with_virtual_column(&ts.filter_condition);
-    let new_root_conds;
-    (ts.filter_condition, new_root_conds) =
-        push_down_exprs(&ctx.push_down_ctx()?, &ts.filter_condition, ts.store_type);
+    let (new_filter, root_conds) = split_sel_conds_with_virtual_column(&ts.filter_condition);
+    cop_task.root_task_conds = root_conds;
+    let (pushed_filter, new_root_conds) =
+        push_down_exprs(&ctx.push_down_ctx()?, &new_filter, ts.store_type);
+    ts.filter_condition = pushed_filter.into();
     cop_task.root_task_conds.extend(new_root_conds);
 
     // Add filter condition to table plan now.
@@ -4507,7 +4507,7 @@ fn get_original_physical_table_scan(
         tbl_col_hists: ds.tbl_col_hists.clone(),
         const_cols_by_cond: path.const_cols.clone(),
         prop: Some(Arc::new(prop.clone())),
-        filter_condition: path.table_filters.clone(),
+        filter_condition: path.table_filters.clone().into(),
         ..Default::default()
     }
     .init(ctx, ds.query_block_offset());

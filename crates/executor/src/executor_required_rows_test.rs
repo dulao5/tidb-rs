@@ -438,7 +438,7 @@ pub(crate) fn build_selection_exec(
         ),
         batched: false,
         has_sleep: false,
-        filters,
+        filters: filters.into(),
         selected: Vec::new(),
         input_row: None,
         child_result: None,

@@ -709,7 +709,7 @@ impl TableReaderExecutor {
         Ok(kv_reqs)
     }
 
-    // go-exception: DEF.MPP TableReaderExecutor.buildKVReqForPartitionTableScan (TiFlash BatchCop only, spec §9.5)
+    // TiFlash BatchCop-only path (`TableReaderExecutor.buildKVReqForPartitionTableScan`, reclassified DEF.MPP, spec §9.5) is not ported.
 
     // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing goes through the cached get_ddl_owner of D06.5 Part 2b)
     pub(crate) fn build_kv_req(
@@ -1887,7 +1887,7 @@ mod tests {
         })
         .into_ref();
         let sel: Plan = Arc::new(PhysicalSelection {
-            conditions: vec![Arc::clone(&cor_expr)],
+            conditions: vec![Arc::clone(&cor_expr)].into(),
             ..Default::default()
         });
         assert!(b.cor_col_in_dist_plan(&[sel]));
@@ -1905,7 +1905,7 @@ mod tests {
         });
         assert!(b.cor_col_in_dist_plan(&[topn]));
         let scan_lm = PhysicalTableScan {
-            late_materialization_filter_condition: vec![cor_expr],
+            late_materialization_filter_condition: vec![cor_expr].into(),
             ..Default::default()
         };
         assert!(b.cor_col_in_dist_plan(&[Arc::new(scan_lm)]));

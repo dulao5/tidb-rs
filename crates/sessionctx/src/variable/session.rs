@@ -1039,10 +1039,12 @@ impl SessionVars {
 /// the 6 dynamic statements-summary global variables (whose hooks only update the in-memory
 /// `stmt_summary::*` atomics and LRU map), and the 3 TopSQL tuning/sampling global variables
 /// (`tidb_top_sql_max_time_series_count`, `tidb_top_sql_max_meta_count`, and
-/// `tidb_top_sql_sample_rate`). `tidb_enable_top_sql` is intentionally excluded because Go
-/// `sysvar.go:1056` has no `SetGlobal` hook for it: `TopSQLEnable` is controlled solely by
-/// `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as subscribers register/deregister.
-pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 35] = [
+/// `tidb_top_sql_sample_rate`), and `tidb_simplified_metrics` (whose hook toggles the ported
+/// `unusedMetricsByGrafana` collectors in the default Prometheus registry). `tidb_enable_top_sql`
+/// is intentionally excluded because Go `sysvar.go:1056` has no `SetGlobal` hook for it:
+/// `TopSQLEnable` is controlled solely by `DefaultDataSinkRegisterer` (`datasink.go:88/104`) as
+/// subscribers register/deregister.
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 36] = [
     super::names::TiDBServerMemoryLimit,
     super::names::TiDBServerMemoryLimitSessMinSize,
     "tidb_mem_oom_action",
@@ -1080,6 +1082,8 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 35] = [
     "tidb_redact_log",
     // Resource control strict mode (pure atomic, D15.2 S1).
     "tidb_resource_control_strict_mode",
+    // Simplified metrics mode toggle (D14.1, Go sysvar.go:L2785).
+    "tidb_simplified_metrics",
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1520,5 +1524,50 @@ pub(super) mod readonly_global_sync_tests {
         });
         assert!(tidb_vars::EnableResourceControl.load(Ordering::SeqCst));
         assert!(tidb_vars::EnableResourceControlStrictMode.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sync_readonly_memory_globals_syncs_tidb_simplified_metrics() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalsRestore::capture();
+        struct SimplifiedRestore(bool);
+        impl Drop for SimplifiedRestore {
+            fn drop(&mut self) {
+                tidb_metrics::toggle_simplified_mode(self.0);
+            }
+        }
+        let _simplified_restore = SimplifiedRestore(tidb_metrics::registry::is_simplified_mode());
+
+        // Ensure collectors are registered before toggling.
+        tidb_metrics::registry::register_metrics();
+
+        // 1. Startup reading an existing persisted `tidb_simplified_metrics = ON` from
+        //    `mysql.global_variables` enables simplified mode immediately.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_simplified_metrics").then(|| "ON".to_owned())
+        });
+        assert!(tidb_metrics::registry::is_simplified_mode());
+        let text_on = tidb_metrics::gather_text();
+        assert!(
+            !text_on.contains("# TYPE tidb_server_tokens "),
+            "simplified mode ON must unregister tidb_server_tokens"
+        );
+
+        // 2. Subsequent SysVarSync::rebuild picking up a remote `SET GLOBAL = OFF` restores them.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_simplified_metrics").then(|| "OFF".to_owned())
+        });
+        assert!(!tidb_metrics::registry::is_simplified_mode());
+        let text_off = tidb_metrics::gather_text();
+        assert!(
+            text_off.contains("# TYPE tidb_server_tokens "),
+            "simplified mode OFF must re-register tidb_server_tokens"
+        );
+
+        // 3. Remote `SET GLOBAL = 1` toggles back ON.
+        sync_readonly_memory_globals(|name| {
+            (name == "tidb_simplified_metrics").then(|| "1".to_owned())
+        });
+        assert!(tidb_metrics::registry::is_simplified_mode());
     }
 }
