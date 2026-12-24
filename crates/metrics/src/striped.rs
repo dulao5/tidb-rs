@@ -366,6 +366,9 @@ mod tests {
                     }
                     barrier.wait();
                     let t0 = Instant::now();
+                    // Synchronous OS-thread benchmark driver (not a Tokio worker); sleep for
+                    // the measurement window without burning a CPU core.
+                    #[allow(clippy::disallowed_methods)]
                     thread::sleep(Duration::from_secs_f64(SECS));
                     stop.store(true, Ordering::Relaxed);
                     let total: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();
