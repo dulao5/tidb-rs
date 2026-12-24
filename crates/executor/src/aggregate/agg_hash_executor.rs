@@ -1722,6 +1722,11 @@ impl HashAggExec {
         }
 
         if chk1.num_rows() == 0 {
+            // Count the probe chunk as the 1-chunk path does, so the statement's peak memory
+            // (`Mem_max`, `MAX_MEM`) is not 0 on empty input.
+            let chk1_mem = chk1.memory_usage();
+            self.mem_tracker.consume(chk1_mem)?;
+            let _ = self.mem_tracker.consume(-chk1_mem);
             self.inline_fast_path = true;
             self.is_child_return_empty = true;
             self.is_child_drained = true;
