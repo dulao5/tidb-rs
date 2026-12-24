@@ -7925,6 +7925,165 @@ mod tests {
             (1.0, 1.0),
             "execution error after compile must increment statement_total and compile_duration by 1"
         );
+
+        // 4. Post-compile fallback to PoC (T1): new stack compiles (counting statement_total +
+        //    compile_duration_scoped) and then returns `Blocked` during executor build before
+        //    opening any executor, so the router restores the checkpoint, calls
+        //    `start_fallback_statement`, and falls back to the PoC. Both counters must still
+        //    advance by exactly 1 (gutting `start_fallback_statement` causes 2.0 / 2.0).
+        struct PostCompileBlockedNewStack(NewSession);
+        impl crate::router::NewStack for PostCompileBlockedNewStack {
+            fn session(&self) -> &tidb_session::Session {
+                self.0.session()
+            }
+            fn session_mut(&mut self) -> &mut tidb_session::Session {
+                self.0.session_mut()
+            }
+            fn info_schema_version(&self) -> Option<i64> {
+                self.0.info_schema_version()
+            }
+            fn execute<'a>(
+                &'a mut self,
+                _stmt: tidb_parser::ast::Stmt,
+                _sql: &'a str,
+            ) -> crate::router::BoxFut<'a, Result<tidb_mysql_protocol::Response, Error>>
+            {
+                Box::pin(async move {
+                    tidb_metrics::stmt_node_inc("Select", "", tidb_metrics::DEFAULT_RESOURCE_GROUP);
+                    tidb_metrics::compile_duration_scoped(Duration::from_micros(1), false);
+                    let vars = self.0.session_mut().vars_mut();
+                    vars.last_stmt_node_counted = true;
+                    vars.last_compile_duration_recorded = true;
+                    Err(tidb_base::blocked::blocked(
+                        "D12.7",
+                        "simulated post-compile executor-builder block",
+                    ))
+                })
+            }
+            fn execute_streaming<'a>(
+                &'a mut self,
+                _stmt: tidb_server::driver::QueryStmt,
+            ) -> crate::router::BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>>
+            {
+                Box::pin(async move {
+                    tidb_metrics::stmt_node_inc("Select", "", tidb_metrics::DEFAULT_RESOURCE_GROUP);
+                    tidb_metrics::compile_duration_scoped(Duration::from_micros(1), false);
+                    let vars = self.0.session_mut().vars_mut();
+                    vars.last_stmt_node_counted = true;
+                    vars.last_compile_duration_recorded = true;
+                    Err(tidb_base::blocked::blocked(
+                        "D12.7",
+                        "simulated post-compile executor-builder block",
+                    ))
+                })
+            }
+            fn prepare<'a>(
+                &'a mut self,
+                sql: &'a str,
+            ) -> crate::router::BoxFut<'a, Result<crate::router::NewPrepared, Error>> {
+                self.0.prepare(sql)
+            }
+            fn execute_prepared<'a>(
+                &'a mut self,
+                stmt_id: u32,
+                params: &'a [tidb_mysql_protocol::Param],
+                raw: &'a tidb_mysql_protocol::RawParams,
+            ) -> crate::router::BoxFut<'a, Result<tidb_mysql_protocol::Response, Error>>
+            {
+                self.0.execute_prepared(stmt_id, params, raw)
+            }
+            fn close(&mut self, stmt_id: u32) {
+                self.0.close(stmt_id);
+            }
+        }
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        poc.schema_version = Some(1);
+        poc.stmt = Some(crate::StmtMetrics::default());
+        let router = Router::new(
+            NewStackMode::Fallback,
+            Box::new(PostCompileBlockedNewStack(ns)),
+            &poc.values(),
+        );
+        let mut ctx = TestDualStackCtx::new(router, poc);
+        ctx.command_metrics = true;
+
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let mut cc = ClientConn::new(1016);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        let conn_task = tokio::spawn(async move {
+            cc.run().await;
+            cc
+        });
+
+        let before_stmt = metric_value(
+            r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+        );
+        let before_compile =
+            metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+        let mut payload = vec![mysql::ComQuery];
+        payload.extend_from_slice(b"SELECT 1");
+        let len = payload.len();
+        let hdr = [
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            0u8,
+        ];
+        client_io.write_all(&hdr).await.unwrap();
+        client_io.write_all(&payload).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let (_, first) = read_packet(&mut client_io).await;
+        assert_ne!(first[0], 0xff, "post-compile fallback must succeed on PoC");
+        loop {
+            let (_, pkt) = read_packet(&mut client_io).await;
+            if pkt.first() == Some(&0xfe) && pkt.len() < 9 {
+                break;
+            }
+        }
+        client_io
+            .write_all(&[1u8, 0, 0, 0, mysql::ComQuit])
+            .await
+            .unwrap();
+        client_io.flush().await.unwrap();
+        let cc = conn_task.await.unwrap();
+        let ctx_ref = cc
+            .get_ctx()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestDualStackCtx>()
+            .unwrap();
+        assert_eq!(ctx_ref.router.last_stmt().engine, Engine::Poc);
+        assert_eq!(
+            ctx_ref.poc.poc_runs, 1,
+            "PoC must have executed the fallback"
+        );
+        let after_stmt = metric_value(
+            r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"}"#,
+        );
+        let after_compile =
+            metric_value(r#"tidb_session_compile_duration_seconds_count{sql_type="general"}"#);
+        assert_eq!(
+            (after_stmt - before_stmt, after_compile - before_compile),
+            (1.0, 1.0),
+            "post-compile fallback to PoC must increment statement_total and compile_duration by 1"
+        );
     }
 
     /// Regression test for `#1028`: `COM_STMT_PREPARE` over `ClientConn` must preserve
