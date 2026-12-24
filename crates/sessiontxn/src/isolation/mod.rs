@@ -2,6 +2,7 @@
 //! (block D05.4 part 1, the read path).
 
 mod base;
+pub mod metrics;
 mod optimistic;
 mod readcommitted;
 mod repeatable_read;

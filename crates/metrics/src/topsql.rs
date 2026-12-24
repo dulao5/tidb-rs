@@ -1,3 +1,5 @@
+//! go-file: pkg/metrics/topsql.go
+//!
 //! Top SQL Prometheus metrics (Go `pkg/metrics/topsql.go`).
 
 use std::sync::LazyLock;

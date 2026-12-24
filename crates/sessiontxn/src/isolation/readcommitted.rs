@@ -243,7 +243,7 @@ impl BaseTxnContextProvider {
     /// handleAfterQueryError will be called when the handle point is `StmtErrAfterQuery`.
     /// At this point the query will be retried if the error is a write conflict of a read
     /// with ts checking (never set here: `tidb_rc_read_check_ts` is rejected).
-    // go: PessimisticRCTxnContextProvider.handleAfterQueryError L2 (no metrics counter, D14.1)
+    // go: PessimisticRCTxnContextProvider.handleAfterQueryError L1
     fn rc_handle_after_query_error(
         &mut self,
         sctx: &mut dyn SessionCtx,
@@ -254,6 +254,7 @@ impl BaseTxnContextProvider {
             return no_idea();
         }
 
+        super::metrics::rc_read_check_ts_write_conflict_counter().inc();
         tidb_base::log_info!(
             "RC read with ts checking has failed, retry RC read",
             "sql" => &vars.stmt_ctx().original_sql,

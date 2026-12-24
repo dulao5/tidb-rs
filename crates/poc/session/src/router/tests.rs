@@ -71,6 +71,8 @@ struct FakePoc {
     resource_group_name: String,
     /// Active roles synced back from the new stack after `SET ROLE`.
     active_roles: Vec<tidb_parser::auth::RoleIdentity>,
+    /// Whether the current command already recorded a statement start (mirrors `StmtMetrics::active`).
+    stmt_started: bool,
 }
 
 fn col(name: &str) -> ColumnDef {
@@ -162,9 +164,31 @@ impl PocEngine for FakePoc {
     fn set_applied(&self) -> usize {
         self.set_applied
     }
-    fn begin_command(&mut self) {}
+    fn begin_command(&mut self) {
+        self.stmt_started = false;
+    }
     fn start_statement(&mut self, kind: StmtType, _parse: Duration) {
+        if self.stmt_started {
+            return;
+        }
+        self.stmt_started = true;
         self.log.push(format!("start {kind:?}"));
+    }
+    fn start_new_stack_statement(&mut self, kind: StmtType, _parse: Duration) {
+        self.stmt_started = true;
+        self.log.push(format!("start_new {kind:?}"));
+    }
+    fn start_fallback_statement(
+        &mut self,
+        kind: StmtType,
+        _parse: Duration,
+        stmt_already_counted: bool,
+        compile_already_recorded: bool,
+    ) {
+        self.stmt_started = true;
+        self.log.push(format!(
+            "start_fallback {kind:?} stmt={stmt_already_counted} compile={compile_already_recorded}"
+        ));
     }
     fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
         Box::pin(async move {
@@ -244,8 +268,12 @@ impl PocEngine for FakePoc {
         params: Vec<Param>,
     ) -> BoxFut<'_, Result<Response, SqlError>> {
         Box::pin(async move {
-            // As the real `execute_inner`: it starts the statement itself.
-            self.log.push("start Select".into());
+            // As the real `execute_inner`: it starts the statement itself (a no-op when
+            // `start_fallback_statement` already started this command).
+            if !self.stmt_started {
+                self.stmt_started = true;
+                self.log.push("start Select".into());
+            }
             self.log.push(format!("execute {stmt_id}"));
             if !params.is_empty() {
                 self.log.push(format!("params {params:?}"));
@@ -1800,7 +1828,7 @@ fn new_stack_answer_is_returned() {
     let res = block_on(r.query(&mut p, POINT));
     assert_eq!(rows(&res).map(|r| r.0), Some(1));
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
-    assert_eq!(p.log, ["start Select"]);
+    assert_eq!(p.log, ["start_new Select"]);
     assert_eq!(r.last_stmt().engine, Engine::New);
 }
 
@@ -2096,8 +2124,15 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
         let res = block_on(r.query(&mut p, sql));
         let e = res.clone().unwrap_err();
         assert_eq!((e.code, e.message.as_str()), (1235, poc_answer), "{sql}");
-        assert!(
-            p.log.iter().any(|l| l == "start Select"),
+        let start_entries: Vec<&str> = p
+            .log
+            .iter()
+            .filter(|l| l.starts_with("start"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            start_entries,
+            vec!["start_fallback Select stmt=false compile=false"],
             "{sql}: {:?}",
             p.log
         );
@@ -3245,12 +3280,26 @@ fn long_data_params_reach_the_engine_that_runs() {
 /// weekly QPS): answered by the new stack, fallen back, or 1235.
 #[test]
 fn execute_starts_the_statement_once() {
-    let starts = |p: &FakePoc| p.log.iter().filter(|l| l.starts_with("start")).count();
-    for (mode, answer) in [
-        (NewStackMode::Fallback, Answer::Rows),
-        (NewStackMode::Fallback, Answer::Blocked("D10.2")),
-        (NewStackMode::Fallback, Answer::GoError),
-        (NewStackMode::Strict, Answer::Blocked("D10.2")),
+    fn start_entries(p: &FakePoc) -> Vec<&str> {
+        p.log
+            .iter()
+            .filter(|l| l.starts_with("start"))
+            .map(String::as_str)
+            .collect()
+    }
+    for (mode, answer, expected_start) in [
+        (NewStackMode::Fallback, Answer::Rows, "start_new Select"),
+        (
+            NewStackMode::Fallback,
+            Answer::Blocked("D10.2"),
+            "start Select",
+        ),
+        (NewStackMode::Fallback, Answer::GoError, "start_new Select"),
+        (
+            NewStackMode::Strict,
+            Answer::Blocked("D10.2"),
+            "start_new Select",
+        ),
     ] {
         let mut p = poc();
         let (mut r, script) = scripted(mode, &p);
@@ -3259,7 +3308,12 @@ fn execute_starts_the_statement_once() {
         script.lock().unwrap().answer = Some(answer.clone());
         p.log.clear();
         let _ = block_on(r.execute(&mut p, 1, vec![]));
-        assert_eq!(starts(&p), 1, "{mode:?} {answer:?}: {:?}", p.log);
+        assert_eq!(
+            start_entries(&p),
+            vec![expected_start],
+            "{mode:?} {answer:?}: {:?}",
+            p.log
+        );
     }
     // New-only statements too.
     let mut p = poc();
@@ -3271,7 +3325,12 @@ fn execute_starts_the_statement_once() {
         script.lock().unwrap().answer = Some(answer.clone());
         p.log.clear();
         let _ = block_on(r.execute(&mut p, 1, vec![]));
-        assert_eq!(starts(&p), 1, "new-only {answer:?}: {:?}", p.log);
+        assert_eq!(
+            start_entries(&p),
+            vec!["start_new Select"],
+            "new-only {answer:?}: {:?}",
+            p.log
+        );
     }
 }
 
@@ -3814,6 +3873,23 @@ impl PocEngine for OneShotFakePoc {
     fn start_statement(&mut self, kind: StmtType, parse: Duration) {
         self.inner.start_statement(kind, parse)
     }
+    fn start_new_stack_statement(&mut self, kind: StmtType, parse: Duration) {
+        self.inner.start_new_stack_statement(kind, parse)
+    }
+    fn start_fallback_statement(
+        &mut self,
+        kind: StmtType,
+        parse: Duration,
+        stmt_already_counted: bool,
+        compile_already_recorded: bool,
+    ) {
+        self.inner.start_fallback_statement(
+            kind,
+            parse,
+            stmt_already_counted,
+            compile_already_recorded,
+        )
+    }
     fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
         Box::pin(async move {
             let res = match &lowered.stmt {
@@ -4088,7 +4164,7 @@ fn runtime_kill_oom_runaway_never_fallback_and_restore_preserves_kill() {
         assert_eq!(got.code, *code, "code mismatch for {code}");
         assert_eq!(
             p.log,
-            vec!["start Select".to_owned()],
+            vec!["start_new Select".to_owned()],
             "kill/OOM/runaway ({code}) must NEVER fall back to PoC: {:?}",
             p.log
         );
@@ -5437,9 +5513,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         let resp = rt.block_on(r.execute(&mut p, 10, vec![])).unwrap();
         assert!(matches!(resp, Response::Ok(_)), "mode={mode:?}: {resp:?}");
         assert_eq!(r.last.engine, Engine::New);
-        assert!(
-            p.log.iter().any(|l| l == "start Begin"),
-            "expected StmtType::Begin, log={:?}",
+        assert_eq!(
+            p.log
+                .iter()
+                .filter(|l| l.starts_with("start"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["start_new Begin"],
+            "expected StmtType::Begin on new stack once, log={:?}",
             p.log
         );
         assert!(r.new.session().vars().in_txn());
@@ -5461,9 +5542,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             .unwrap();
         assert!(matches!(sel_resp, Response::Encoded(_)));
         assert_eq!(r.last.engine, Engine::New);
-        assert!(
-            p.log.iter().any(|l| l == "start Select"),
-            "expected StmtType::Select, log={:?}",
+        assert_eq!(
+            p.log
+                .iter()
+                .filter(|l| l.starts_with("start"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["start_new Select"],
+            "expected StmtType::Select on new stack once, log={:?}",
             p.log
         );
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
@@ -5593,9 +5679,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         p.log.clear();
         let commit_resp = rt.block_on(r.execute(&mut p, 11, vec![])).unwrap();
         assert!(matches!(commit_resp, Response::Ok(_)));
-        assert!(
-            p.log.iter().any(|l| l == "start Commit"),
-            "expected StmtType::Commit, log={:?}",
+        assert_eq!(
+            p.log
+                .iter()
+                .filter(|l| l.starts_with("start"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["start_new Commit"],
+            "expected StmtType::Commit on new stack once, log={:?}",
             p.log
         );
         assert!(!r.new.session().vars().in_txn());
@@ -5615,9 +5706,14 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(tracker.active_count(), 1);
         p.log.clear();
         rt.block_on(r.execute(&mut p, 12, vec![])).unwrap();
-        assert!(
-            p.log.iter().any(|l| l == "start Rollback"),
-            "expected StmtType::Rollback, log={:?}",
+        assert_eq!(
+            p.log
+                .iter()
+                .filter(|l| l.starts_with("start"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["start_new Rollback"],
+            "expected StmtType::Rollback on new stack once, log={:?}",
             p.log
         );
         assert!(!r.new.session().vars().in_txn());
@@ -6346,7 +6442,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             };
             assert_eq!(
                 p.log,
-                vec!["start Show"],
+                vec!["start_new Show"],
                 "PoC::run must not execute for `{sql}`: {:?}",
                 p.log
             );
