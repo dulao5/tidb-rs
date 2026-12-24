@@ -8,20 +8,28 @@
 //! precedence (`pkg/bindinfo/binding_cache.go:getFromMemory` +
 //! `pkg/bindinfo/binding_match.go:matchSQLBinding`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::blocked::{blocked, blocked_by};
+use tidb_domain::BindingValidationOutcome;
+use tidb_infoschema::InfoSchemaV2;
+use tidb_infoschema::table::TableRef;
+use tidb_model::{DBInfo, TableInfo};
 use tidb_parser::ast::Stmt;
-use tidb_parser::{collect_table_names, normalize_stmt_for_binding};
+use tidb_parser::model::CIStr;
+use tidb_parser::{ParseOptions, collect_table_names, normalize_stmt_for_binding};
 use tidb_sessionctx::context::{
     CompiledBindingError, DomainAccessor, SqlBindingEntry, SqlBindingLookup,
 };
-use tidb_sessionctx::variable::session::SessionVars;
+use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 
+use crate::core::plan_cache_utils::{InfoSchemaLookup, NotResidentTarget, is_table_not_resident};
 use crate::hint::{HintIgnorePlanCache, HintsSet, parse_hints_set};
+use crate::planctx::PlanCtx;
 
 /// Tracks `sql_digest` values whose `bind_sql` failed hint compilation so we log at most once.
 static WARNED_INVALID_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
@@ -33,14 +41,399 @@ pub const SCOPE_GLOBAL: &str = "global";
 /// Scope label matching Go `bindinfo.ScopeSession`.
 pub const SCOPE_SESSION: &str = "session";
 
-/// Registers the planner's hint compiler with `tidb-domain` so `mysql.bind_info` rows populate
-/// `compiled_hints` and `compiled_id` at load time (mirroring Go `newBinding` calling
-/// `prepareHints` for byte-exact `Binding.size()` / `calcBindCacheKVMem` accounting).
-// glue: N0 inversion hook registering prepare_entry_hints with tidb-domain
+/// Minimal read-only [`GlobalVarAccessor`] for isolated binding-load validation (`#1329`).
+struct ValidationGlobalVarAccessor;
+
+impl GlobalVarAccessor for ValidationGlobalVarAccessor {
+    // glue: no-op GlobalVarAccessor for isolated binding validation
+    fn get_global_sys_var(&self, _name: &str) -> Result<String, Error> {
+        Err(tidb_base::errors::new("empty result"))
+    }
+    // glue: no-op GlobalVarAccessor for isolated binding validation
+    fn set_global_sys_var_only(
+        &mut self,
+        _name: &str,
+        _val: &str,
+        _update_local: bool,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+    // glue: no-op GlobalVarAccessor for isolated binding validation
+    fn get_tidb_table_value(&self, _name: &str) -> Result<String, Error> {
+        Err(tidb_base::errors::new("empty result"))
+    }
+    // glue: no-op GlobalVarAccessor for isolated binding validation
+    fn set_tidb_table_value(
+        &mut self,
+        _name: &str,
+        _val: &str,
+        _comment: &str,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Overlay [`InfoSchemaLookup`] checking asynchronously preloaded [`TableRef`]s ahead of
+/// `InfoSchemaV2`'s resident SIEVE cache so SIEVE-evicted valid tables are never falsely dropped.
+struct BindingValidationLookup<'a> {
+    is: &'a InfoSchemaV2,
+    by_name: &'a HashMap<(String, String), TableRef>,
+    by_id: &'a HashMap<i64, TableRef>,
+}
+
+impl InfoSchemaLookup for BindingValidationLookup<'_> {
+    // glue: InfoSchemaLookup::table_by_name with async-preloaded overlay
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        InfoSchemaLookup::table_by_name(self.is, schema, table)
+    }
+
+    // glue: borrowed TableByName with async-preloaded overlay
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            f(t.meta());
+            return Ok(());
+        }
+        self.is.with_table_by_name(schema, table, f)
+    }
+
+    // glue: InfoSchemaLookup::full_table_by_name with async-preloaded overlay
+    fn full_table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Option<TableRef>, Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.is.full_table_by_name(schema, table)
+    }
+
+    // glue: InfoSchemaLookup::table_by_id with async-preloaded overlay
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        InfoSchemaLookup::table_by_id(self.is, id)
+    }
+
+    // glue: borrowed TableByID with async-preloaded overlay
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        self.is.with_table_by_id(id, f)
+    }
+
+    // glue: InfoSchemaLookup::full_table_by_id with async-preloaded overlay
+    fn full_table_by_id(&self, id: i64) -> Result<Option<TableRef>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.is.full_table_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup::find_table_by_tbl_or_part_id delegation
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.is.find_table_by_tbl_or_part_id(id)
+    }
+
+    // glue: InfoSchemaLookup::schema_name_by_id delegation
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        self.is.schema_name_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup::schema_by_id delegation
+    fn schema_by_id(&self, id: i64) -> Option<Arc<DBInfo>> {
+        self.is.schema_by_id(id)
+    }
+
+    // glue: InfoSchemaLookup::schema_meta_version delegation
+    fn schema_meta_version(&self) -> i64 {
+        self.is.schema_meta_version()
+    }
+
+    // glue: InfoSchemaLookup::has_temporary_table (load validation never sees session temp tables)
+    fn has_temporary_table(&self) -> bool {
+        false
+    }
+
+    // glue: InfoSchemaLookup::snapshot returning owned overlay for subquery/view sub-plans
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(OwnedBindingValidationLookup {
+            is: self.is.snapshot(),
+            by_name: self.by_name.clone(),
+            by_id: self.by_id.clone(),
+        })
+    }
+}
+
+/// Owned snapshot counterpart of [`BindingValidationLookup`] returned by `InfoSchemaLookup::snapshot`.
+struct OwnedBindingValidationLookup {
+    is: Arc<dyn InfoSchemaLookup>,
+    by_name: HashMap<(String, String), TableRef>,
+    by_id: HashMap<i64, TableRef>,
+}
+
+impl InfoSchemaLookup for OwnedBindingValidationLookup {
+    // glue: owned InfoSchemaLookup::table_by_name with async-preloaded overlay
+    fn table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Arc<TableInfo>, Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return Ok(Arc::clone(t.meta()));
+        }
+        self.is.table_by_name(schema, table)
+    }
+
+    // glue: owned borrowed TableByName with async-preloaded overlay
+    fn with_table_by_name(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+        f: &mut dyn FnMut(&TableInfo),
+    ) -> Result<(), Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            f(t.meta());
+            return Ok(());
+        }
+        self.is.with_table_by_name(schema, table, f)
+    }
+
+    // glue: owned InfoSchemaLookup::full_table_by_name with async-preloaded overlay
+    fn full_table_by_name(&self, schema: &CIStr, table: &CIStr) -> Result<Option<TableRef>, Error> {
+        if !self.by_name.is_empty()
+            && let Some(t) = self.by_name.get(&(schema.l.clone(), table.l.clone()))
+        {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.is.full_table_by_name(schema, table)
+    }
+
+    // glue: owned InfoSchemaLookup::table_by_id with async-preloaded overlay
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.is.table_by_id(id)
+    }
+
+    // glue: owned borrowed TableByID with async-preloaded overlay
+    fn with_table_by_id(
+        &self,
+        id: i64,
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
+    ) -> Result<(), Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            f(Some(t.meta()));
+            return Ok(());
+        }
+        self.is.with_table_by_id(id, f)
+    }
+
+    // glue: owned InfoSchemaLookup::full_table_by_id with async-preloaded overlay
+    fn full_table_by_id(&self, id: i64) -> Result<Option<TableRef>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t)));
+        }
+        self.is.full_table_by_id(id)
+    }
+
+    // glue: owned InfoSchemaLookup::find_table_by_tbl_or_part_id delegation
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(t) = self.by_id.get(&id) {
+            return Ok(Some(Arc::clone(t.meta())));
+        }
+        self.is.find_table_by_tbl_or_part_id(id)
+    }
+
+    // glue: owned InfoSchemaLookup::schema_name_by_id delegation
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        self.is.schema_name_by_id(id)
+    }
+
+    // glue: owned InfoSchemaLookup::schema_by_id delegation
+    fn schema_by_id(&self, id: i64) -> Option<Arc<DBInfo>> {
+        self.is.schema_by_id(id)
+    }
+
+    // glue: owned InfoSchemaLookup::schema_meta_version delegation
+    fn schema_meta_version(&self) -> i64 {
+        self.is.schema_meta_version()
+    }
+
+    // glue: owned InfoSchemaLookup::has_temporary_table
+    fn has_temporary_table(&self) -> bool {
+        false
+    }
+
+    // glue: owned InfoSchemaLookup::snapshot
+    fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+        Arc::new(Self {
+            is: self.is.snapshot(),
+            by_name: self.by_name.clone(),
+            by_id: self.by_id.clone(),
+        })
+    }
+}
+
+/// Validates a loaded global binding entry against `InfoSchemaV2`, mirroring Go
+/// `pkg/bindinfo/binding.go:prepareHints` (`#1329`):
+/// - `"deleted"` rows pass immediately (Go `binding.go:142`).
+/// - Parses `bind_sql` and compiles hints (`prepare_entry_hints`), escalating invalid-hint
+///   warnings to errors when `hints_str` is empty (`binding.go:177-179`).
+/// - When `is_opt` is `Some`, `!entry.is_universal`, and `bind_sql` contains no `?` parameter
+///   markers (`binding.go:160-169`), validates `bind_sql` via synchronous `optimize_stmt_for_explain`
+///   with an isolated `SessionVars` (`use_plan_baselines = false`, `in_restricted_sql = true`,
+///   `explain_non_evaled_sub_query = true`, `stats_load_sync_wait = 0`, `eval_subquery_first_row = None`,
+///   `stats_handle = None`) so subqueries are never executed and stats sync-load never waits.
+/// - Recovers panics as [`BindingValidationOutcome::Invalid`] (`binding.go:135-139`).
+/// - Keeps unported `blocked-by:*` AST/features as [`BindingValidationOutcome::Valid`] so valid
+///   Go bindings (e.g. DML bindings under `D09.15`) are not falsely hidden.
+// glue: load-time prepareHints + EXPLAIN plan validation hook invoked by tidb-domain (#1329)
+pub fn validate_binding_entry_for_load(
+    entry: &SqlBindingEntry,
+    is_opt: Option<&InfoSchemaV2>,
+    preloaded_by_name: &HashMap<(String, String), TableRef>,
+    preloaded_by_id: &HashMap<i64, TableRef>,
+) -> BindingValidationOutcome {
+    if entry.status == "deleted" {
+        return BindingValidationOutcome::Valid;
+    }
+
+    let res = tidb_base::panic_guard::catch_unwind_silent(std::panic::AssertUnwindSafe(|| {
+        if entry.unported_ast {
+            return BindingValidationOutcome::Valid;
+        }
+        let parse_opts =
+            ParseOptions::default().with_charsets("utf8mb4", &entry.charset, &entry.collation);
+        let parsed = match tidb_parser::parse(&entry.bind_sql, &parse_opts) {
+            Ok(p) => p,
+            Err(pe) => {
+                return BindingValidationOutcome::Invalid(tidb_parser::format_parse_error(
+                    &entry.bind_sql,
+                    &pe,
+                ));
+            }
+        };
+        if parsed.stmts.len() != 1 {
+            return BindingValidationOutcome::Invalid(
+                tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax),
+            );
+        }
+        let mut stmt = parsed.stmts.into_iter().next().expect("1 stmt");
+        if matches!(stmt, Stmt::Unported(_)) {
+            return BindingValidationOutcome::Valid;
+        }
+
+        match prepare_entry_hints(entry) {
+            Ok(_) => {}
+            Err(CompiledBindingError::UnsupportedAst(_)) => {
+                return BindingValidationOutcome::Valid;
+            }
+            Err(CompiledBindingError::InvalidHintOrSql(msg)) => {
+                return BindingValidationOutcome::Invalid(tidb_base::errors::new(msg));
+            }
+        }
+
+        let Some(is) = is_opt else {
+            return BindingValidationOutcome::Valid;
+        };
+        if entry.is_universal || crate::session_binding::stmt_has_param_marker(&stmt) {
+            return BindingValidationOutcome::Valid;
+        }
+
+        let mut vars = SessionVars::new(Box::new(ValidationGlobalVarAccessor));
+        vars.use_plan_baselines = false;
+        vars.in_restricted_sql = true;
+        vars.explain_non_evaled_sub_query = true;
+        vars.state.stats_load_sync_wait = 0;
+        vars.current_db = entry.default_db.clone();
+        vars.stmt_ctx_mut().in_explain_stmt = true;
+        vars.stmt_ctx_mut().in_explain_analyze_stmt = false;
+
+        let ev = es::new_eval_context(vec![]);
+        let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        let mut pctx = PlanCtx::new(&mut vars, expr_ctx);
+        pctx.has_dirty_content = Some(Arc::new(|_| false));
+        pctx.eval_subquery_first_row = None;
+        pctx.stats_handle = None;
+
+        let lookup = BindingValidationLookup {
+            is,
+            by_name: preloaded_by_name,
+            by_id: preloaded_by_id,
+        };
+        let mut node = crate::core::resolve::new_node_w(&mut stmt);
+        match crate::optimize::optimize_stmt_for_explain(
+            &mut pctx,
+            &mut node,
+            &lookup,
+            Some(&lookup),
+        ) {
+            Ok(_) => BindingValidationOutcome::Valid,
+            Err(err) => {
+                if let Some(target) = is_table_not_resident(&err) {
+                    match target {
+                        NotResidentTarget::ByName { schema, table, .. } => {
+                            BindingValidationOutcome::NotResidentByName { schema, table }
+                        }
+                        NotResidentTarget::ById { table_id, .. } => {
+                            BindingValidationOutcome::NotResidentById { table_id }
+                        }
+                    }
+                } else if blocked_by(&err).is_some() {
+                    BindingValidationOutcome::Valid
+                } else {
+                    BindingValidationOutcome::Invalid(err)
+                }
+            }
+        }
+    }));
+
+    match res {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_owned()
+            };
+            BindingValidationOutcome::Invalid(tidb_base::errors::new(format!(
+                "panic when preparing hints for binding {}, panic: {msg}",
+                entry.bind_sql
+            )))
+        }
+    }
+}
+
+/// Registers the planner's hint compiler and load-time validator with `tidb-domain` so
+/// `mysql.bind_info` rows populate `compiled_hints`/`compiled_id` and skip invalid bindings
+/// (e.g. dropped tables) on load, mirroring Go `newBinding` calling `prepareHints` (`#1329`).
+// glue: N0 inversion hook registering validate_binding_entry_for_load with tidb-domain
 pub fn register_binding_hint_preparer() {
-    tidb_domain::set_prepare_binding_hints(|entry| {
-        let _ = prepare_entry_hints(entry);
-    });
+    tidb_domain::set_prepare_binding_hints(validate_binding_entry_for_load);
 }
 
 /// Cached statement matching metadata stored on `PlanCacheStmt` (Go `bindinfo.BindingMatchInfo`).

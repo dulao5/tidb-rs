@@ -333,6 +333,7 @@ fn main() {
     #[cfg(feature = "heap-prof")]
     tidb_prof_conf::ensure_linked();
     tidb_planner::register_expression_hooks();
+    tidb_planner::bindinfo::register_binding_hint_preparer();
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);

@@ -1529,3 +1529,466 @@ async fn d132_s3_stale_preload_does_not_resurrect_dropped_binding_after_reload()
     );
     domain.close().await;
 }
+
+#[tokio::test]
+async fn d1329_strict_validator_registration_fails_fast_when_unregistered() {
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let store = Arc::new(common::MvccStore::default());
+    store
+        .states
+        .write()
+        .push((10, Arc::new(snapshot_with_bind_info_rows(&[]))));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.reload_at(10).await.unwrap();
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(None));
+
+    let err = domain
+        .reload_bind_info()
+        .await
+        .expect_err("strict domain must fail fast when binding validator hook is unregistered");
+    assert!(
+        err.to_string()
+            .contains("binding validator hook is not registered"),
+        "unexpected error: {err}"
+    );
+    let err_full = domain
+        .reload_bind_info_full()
+        .await
+        .expect_err("reload_bind_info_full must also fail fast when hook is unregistered");
+    assert!(
+        err_full
+            .to_string()
+            .contains("binding validator hook is not registered"),
+        "unexpected error: {err_full}"
+    );
+    assert!(!domain.bind_info_cache().is_loaded());
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d1329_invalid_row_advances_last_update_time_keeps_prior_cached_and_skips_preload() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_domain::BindingValidationOutcome;
+    use tidb_infoschema::InfoSchemaV2;
+    use tidb_infoschema::table::TableRef;
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    static REJECT_T_KEEP: AtomicBool = AtomicBool::new(false);
+    fn test_validator(
+        entry: &SqlBindingEntry,
+        _is: Option<&InfoSchemaV2>,
+        _by_name: &HashMap<(String, String), TableRef>,
+        _by_id: &HashMap<i64, TableRef>,
+    ) -> BindingValidationOutcome {
+        if entry.bind_sql.contains("t_drop") || entry.bind_sql.contains("bad_hint") {
+            return BindingValidationOutcome::Invalid(tidb_base::errors::new(
+                "Table 'test.t_drop' doesn't exist",
+            ));
+        }
+        if REJECT_T_KEEP.load(Ordering::SeqCst) && entry.bind_sql.contains("t_keep") {
+            return BindingValidationOutcome::Invalid(tidb_base::errors::new(
+                "Table 'test.t_keep' doesn't exist",
+            ));
+        }
+        BindingValidationOutcome::Valid
+    }
+
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    REJECT_T_KEEP.store(false, Ordering::SeqCst);
+
+    let store = Arc::new(common::MvccStore::default());
+    let t1 = make_time(2026, 3, 1, 10, 0, 0);
+    let t2 = make_time(2026, 3, 1, 10, 0, 5);
+    let t3 = make_time(2026, 3, 1, 10, 0, 10);
+
+    let (orig_keep, dig_keep) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_keep` WHERE `a` = 1");
+    let (orig_drop, dig_drop) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_drop` WHERE `a` = 1");
+
+    let row_keep_v1 = make_row(
+        orig_keep.clone(),
+        "SELECT /*+ USE_INDEX(t_keep, idx_a) */ * FROM `test`.`t_keep` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_keep.string(),
+    );
+    let row_drop = make_row(
+        orig_drop.clone(),
+        "SELECT /*+ USE_INDEX(t_drop, idx_a) */ * FROM `test`.`t_drop` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_drop.string(),
+    );
+
+    store.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[
+            (1, row_keep_v1.clone()),
+            (2, row_drop.clone()),
+        ])),
+    ));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(Some(test_validator)));
+    domain.reload_at(10).await.unwrap();
+
+    // 1. Initial load: `t_drop` is skipped, `t_keep` is cached, and `last_update_time` still
+    //    advances to `t2` (the skipped invalid row's update_time, Go global_handle.go:243-247).
+    domain.reload_bind_info().await.unwrap();
+    let cached = domain.list_global_bindings();
+    assert_eq!(cached.len(), 1, "only valid t_keep binding must be cached");
+    assert_eq!(cached[0].sql_digest, dig_keep.string());
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t2),
+        0,
+        "skipped invalid row must still advance last_update_time"
+    );
+    assert_eq!(domain.bind_info_cache().load().raw_enabled_table_count(), 2);
+    assert_eq!(domain.bind_info_cache().enabled_count(), 1);
+    // Skipped row must NOT enter fuzzy2sql_digests -> never triggers on-demand storage reload.
+    let drop_stmt = parse(
+        "SELECT * FROM `test`.`t_drop` WHERE `a` = 99",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let (_, drop_fuzzy) = normalize_stmt_for_binding(&drop_stmt, "", true).unwrap();
+    assert!(
+        domain
+            .bind_info_cache()
+            .missing_sql_digests(&drop_fuzzy)
+            .is_empty(),
+        "skipped invalid binding must never register in fuzzy2sql_digests"
+    );
+
+    // 2. Incremental reload where a newer row for the SAME `sql_digest` fails validation:
+    //    must advance `last_update_time` to `t3` while KEEPING the old cached `v1` binding
+    //    (Go global_handle.go:251 `continue` without `RemoveBinding`).
+    let row_keep_bad_v2 = make_row(
+        orig_keep,
+        "SELECT /*+ bad_hint() */ * FROM `test`.`t_keep` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t3,
+        t3,
+        "manual",
+        dig_keep.string(),
+    );
+    store.states.write().push((
+        20,
+        Arc::new(snapshot_with_bind_info_rows(&[
+            (1, row_keep_v1.clone()),
+            (2, row_drop.clone()),
+            (3, row_keep_bad_v2),
+        ])),
+    ));
+    domain.reload_bind_info().await.unwrap();
+    let cached_after_inc = domain.list_global_bindings();
+    assert_eq!(
+        cached_after_inc.len(),
+        1,
+        "incremental invalid update must keep previously cached binding"
+    );
+    assert_eq!(cached_after_inc[0].bind_sql, row_keep_v1.bind_sql);
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t3),
+        0,
+        "incremental skipped row must still advance last_update_time"
+    );
+
+    // 3. Simulate `DROP TABLE t_keep`: periodic incremental reload keeps cached `t_keep`,
+    //    whereas `ADMIN RELOAD BINDINGS` (`reload_bind_info_full`) drops it.
+    REJECT_T_KEEP.store(true, Ordering::SeqCst);
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(
+        domain.list_global_bindings().len(),
+        1,
+        "periodic incremental reload must preserve already-cached binding after DROP TABLE"
+    );
+    domain.reload_bind_info_full().await.unwrap();
+    assert!(
+        domain.list_global_bindings().is_empty(),
+        "ADMIN RELOAD BINDINGS (full reload) must drop bindings whose tables no longer exist"
+    );
+
+    REJECT_T_KEEP.store(false, Ordering::SeqCst);
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d1329_transient_error_preserves_cache_and_last_update_time_then_recovers() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_domain::BindingValidationOutcome;
+    use tidb_infoschema::InfoSchemaV2;
+    use tidb_infoschema::table::TableRef;
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    struct FlakyStore {
+        inner: Arc<common::MvccStore>,
+        fail_transient: AtomicBool,
+    }
+    impl tidb_kv::kv::Storage for FlakyStore {
+        fn begin<'a>(
+            &'a self,
+            opts: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            self.inner.get_snapshot(ver)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            self.inner.get_client()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            self.inner.close()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn current_version<'a>(
+            &'a self,
+            txn_scope: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            if self.fail_transient.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(tidb_base::errors::new("injected PD/TiKV transient timeout"))
+                });
+            }
+            self.inner.current_version(txn_scope)
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+    }
+
+    fn accept_all(
+        _entry: &SqlBindingEntry,
+        _is: Option<&InfoSchemaV2>,
+        _by_name: &HashMap<(String, String), TableRef>,
+        _by_id: &HashMap<i64, TableRef>,
+    ) -> BindingValidationOutcome {
+        BindingValidationOutcome::Valid
+    }
+
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    let mvcc = Arc::new(common::MvccStore::default());
+    let t1 = make_time(2026, 3, 2, 10, 0, 0);
+    let t2 = make_time(2026, 3, 2, 10, 0, 5);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`ta` WHERE `a` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`tb` WHERE `b` = 1");
+    let row_a = make_row(
+        orig_a,
+        "SELECT /*+ USE_INDEX(ta, idx_a) */ * FROM `test`.`ta` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT /*+ USE_INDEX(tb, idx_b) */ * FROM `test`.`tb` WHERE `b` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a.clone())])),
+    ));
+    let flaky = Arc::new(FlakyStore {
+        inner: Arc::clone(&mvcc),
+        fail_transient: AtomicBool::new(false),
+    });
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&flaky) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(Some(accept_all)));
+    domain.reload_at(10).await.unwrap();
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(domain.list_global_bindings().len(), 1);
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t1),
+        0
+    );
+
+    // Inject transient TiKV/PD error while a newer binding (`row_b` at `t2`) exists in storage:
+    // reload must fail, preserve `row_a`, and NOT advance `last_update_time`.
+    mvcc.states.write().push((
+        20,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
+    ));
+    flaky.fail_transient.store(true, Ordering::SeqCst);
+    assert!(
+        domain.reload_bind_info().await.is_err(),
+        "transient error must abort reload round"
+    );
+    assert_eq!(
+        domain.list_global_bindings().len(),
+        1,
+        "old cache must remain intact on transient error"
+    );
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t1),
+        0,
+        "last_update_time must NOT advance on transient error"
+    );
+
+    // Clear transient error: next reload recovers cleanly and loads `row_b`.
+    flaky.fail_transient.store(false, Ordering::SeqCst);
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(domain.list_global_bindings().len(), 2);
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t2),
+        0
+    );
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d1329_evicted_binding_invalid_on_storage_reload_clears_fuzzy_index() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_domain::BindingValidationOutcome;
+    use tidb_infoschema::InfoSchemaV2;
+    use tidb_infoschema::table::TableRef;
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    static REJECT_EVICTED: AtomicBool = AtomicBool::new(false);
+    static EVICTED_DIGEST_CELL: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+    fn validator(
+        entry: &SqlBindingEntry,
+        _is: Option<&InfoSchemaV2>,
+        _by_name: &HashMap<(String, String), TableRef>,
+        _by_id: &HashMap<i64, TableRef>,
+    ) -> BindingValidationOutcome {
+        if REJECT_EVICTED.load(Ordering::SeqCst) && entry.sql_digest == *EVICTED_DIGEST_CELL.lock()
+        {
+            return BindingValidationOutcome::Invalid(tidb_base::errors::new(
+                "Table 'test.evicted_t' doesn't exist",
+            ));
+        }
+        BindingValidationOutcome::Valid
+    }
+
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    REJECT_EVICTED.store(false, Ordering::SeqCst);
+
+    let mvcc = Arc::new(common::MvccStore::default());
+    let t1 = make_time(2026, 3, 3, 10, 0, 0);
+    let t2 = make_time(2026, 3, 3, 10, 0, 1);
+    let (orig_a, dig_a) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `db_a`.`t_ev` WHERE `k` = 1");
+    let (orig_b, dig_b) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `db_b`.`t_ev` WHERE `k` = 1");
+    let row_a = make_row(
+        orig_a,
+        "SELECT /*+ USE_INDEX(t_ev, idx_k) */ * FROM `db_a`.`t_ev` WHERE `k` = 1",
+        "db_a",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_a.string(),
+    );
+    let row_b = make_row(
+        orig_b,
+        "SELECT /*+ USE_INDEX(t_ev, idx_k) */ * FROM `db_b`.`t_ev` WHERE `k` = 1",
+        "db_b",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_b.string(),
+    );
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
+    ));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&mvcc) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(Some(validator)));
+    domain.reload_at(10).await.unwrap();
+
+    // Size cache to hold only 1 binding so `row_a` (older) gets evicted while `row_b` stays.
+    let single_mem = {
+        domain.reload_bind_info().await.unwrap();
+        let all = domain.list_global_bindings();
+        assert_eq!(all.len(), 2);
+        tidb_domain::calc_bind_cache_kv_mem(dig_b.string(), &[Arc::clone(&all[0])])
+    };
+    domain
+        .bind_info_cache()
+        .set_binding_cache_capacity(single_mem + 16);
+    domain.reload_bind_info_full().await.unwrap();
+    assert!(domain.bind_info_cache().has_evicted());
+
+    let stmt = parse(
+        "SELECT * FROM `db_b`.`t_ev` WHERE `k` = 7",
+        &ParseOptions::default(),
+    )
+    .unwrap()
+    .stmts
+    .pop()
+    .unwrap();
+    let (_, fuzzy) = normalize_stmt_for_binding(&stmt, "", true).unwrap();
+    let missing_before = domain.bind_info_cache().missing_sql_digests(&fuzzy);
+    assert_eq!(missing_before, vec![dig_a.string().to_owned()]);
+
+    // Simulate `db_a.t_ev` dropped after eviction: on-demand preload skips invalid `dig_a`
+    // and removes `dig_a` from `fuzzy2sql_digests` so subsequent queries do NOT re-read storage.
+    *EVICTED_DIGEST_CELL.lock() = dig_a.string().to_owned();
+    REJECT_EVICTED.store(true, Ordering::SeqCst);
+    let _ = domain.preload_evicted_bindings(&fuzzy, 5_000).await;
+    assert!(
+        domain
+            .bind_info_cache()
+            .missing_sql_digests(&fuzzy)
+            .is_empty(),
+        "invalid evicted binding must be cleared from fuzzy2sql_digests to prevent per-query storage scans"
+    );
+
+    REJECT_EVICTED.store(false, Ordering::SeqCst);
+    domain.close().await;
+}

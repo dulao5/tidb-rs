@@ -222,6 +222,7 @@ async fn setup_with_inner(
     cfg.max_staleness = Duration::from_secs(5);
     customize(&mut cfg);
     let storage: Arc<dyn tidb_kv::kv::Storage> = Arc::new(kv.store_driver().unwrap());
+    tidb_planner::bindinfo::register_binding_hint_preparer();
     let domain = Domain::start_cluster(storage, cfg).await.unwrap();
     assert!(
         domain.wait_admissible(Duration::from_secs(15)).await,

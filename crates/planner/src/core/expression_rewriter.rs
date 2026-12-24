@@ -1050,6 +1050,7 @@ pub fn register_expression_hooks() {
     tidb_expression::simple_rewriter::register_eval_simple_ast(Box::new(eval_ast_expr));
     tidb_expression::simple_rewriter::register_eval_simple_unary_ast(Box::new(eval_unary_ast_expr));
     crate::core::expression_codec_fn::register_codec_hooks();
+    crate::bindinfo::register_binding_hint_preparer();
     tidb_expression::builtin_info::register_decode_plan_hook(Arc::new(
         tidb_observe::plancodec::codec::decode_plan,
     ));
