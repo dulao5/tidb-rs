@@ -363,9 +363,16 @@ impl BaseJoinProbe {
         hash_value: u64,
         serialized_key: &[u8],
         row: tidb_chunk::row::Row<'_>,
-    ) {
-        if self.spill_tmp_chk.is_empty() {
-            return;
+    ) -> Result<(), Error> {
+        debug_assert!(
+            part_index < self.spill_tmp_chk.len(),
+            "probe spill buffers not initialized for partition {part_index} (len={})",
+            self.spill_tmp_chk.len()
+        );
+        if part_index >= self.spill_tmp_chk.len() {
+            return Err(Error::plain(
+                "probe spill buffers not initialized for spilled partition",
+            ));
         }
         let is_full = {
             let tmp = &mut self.spill_tmp_chk[part_index];
@@ -379,6 +386,7 @@ impl BaseJoinProbe {
             let full = std::mem::replace(&mut self.spill_tmp_chk[part_index], fresh);
             self.pending_spill_chunks.push((part_index, full));
         }
+        Ok(())
     }
 
     /// Returns accumulated hash collision count during probe.
@@ -550,19 +558,27 @@ impl BaseJoinProbe {
             self.matched_rows_part_idx[logical_row_index] = part_index;
 
             if spilled_partitions.get(part_index).copied().unwrap_or(false) {
-                if !self.spill_tmp_chk.is_empty() {
-                    let is_full = {
-                        let tmp = &mut self.spill_tmp_chk[part_index];
-                        tmp.append_uint64(0, hash_value);
-                        tmp.append_bytes(1, &self.serialized_keys[logical_row_index]);
-                        tmp.append_partial_row(2, chk.get_row(logical_row_index));
-                        tmp.is_full()
-                    };
-                    if is_full {
-                        let fresh = self.alloc_or_reuse_spill_chk();
-                        let full = std::mem::replace(&mut self.spill_tmp_chk[part_index], fresh);
-                        self.pending_spill_chunks.push((part_index, full));
-                    }
+                debug_assert!(
+                    part_index < self.spill_tmp_chk.len(),
+                    "probe spill buffers not initialized for partition {part_index} (len={})",
+                    self.spill_tmp_chk.len()
+                );
+                if part_index >= self.spill_tmp_chk.len() {
+                    return Err(Error::plain(
+                        "probe spill buffers not initialized for spilled partition",
+                    ));
+                }
+                let is_full = {
+                    let tmp = &mut self.spill_tmp_chk[part_index];
+                    tmp.append_uint64(0, hash_value);
+                    tmp.append_bytes(1, &self.serialized_keys[logical_row_index]);
+                    tmp.append_partial_row(2, chk.get_row(logical_row_index));
+                    tmp.is_full()
+                };
+                if is_full {
+                    let fresh = self.alloc_or_reuse_spill_chk();
+                    let full = std::mem::replace(&mut self.spill_tmp_chk[part_index], fresh);
+                    self.pending_spill_chunks.push((part_index, full));
                 }
                 self.spilled_idx.push(logical_row_index);
                 self.matched_rows_headers[logical_row_index] = RowRef::NIL;
@@ -671,7 +687,7 @@ impl BaseJoinProbe {
                     new_hash_val,
                     serialized_key_bytes,
                     pruned.get_row(idx),
-                );
+                )?;
                 self.spilled_idx.push(idx);
                 self.matched_rows_headers[idx] = RowRef::NIL;
             } else {

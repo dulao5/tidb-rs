@@ -118,9 +118,10 @@ impl OuterJoinProbe {
             spilled_partitions,
         )?;
         self.prepare_is_not_matched_rows();
-        // When the probe side is the outer side (e.g. LeftOuterJoin with right build) and all
-        // partitions spilled in Round 0, any NULL-key or probe-filtered rows were NOT spilled and
-        // must still run through `probe_for_inner_side_build` to emit `(probe_row, NULLs)`.
+        // Ruling R114 (#1564): overrides Go base_join_probe.go:175-181 defer when the probe side
+        // is the outer side (e.g. LeftOuterJoin with right build) and all partitions spilled in
+        // Round 0 — NULL-key or probe-filtered rows were NOT spilled and must still run through
+        // `probe_for_inner_side_build` to emit `(probe_row, NULLs)`.
         if !self.is_outer_side_build && self.base.spilled_idx.len() < self.base.chunk_rows {
             self.base.current_probe_row = 0;
         }

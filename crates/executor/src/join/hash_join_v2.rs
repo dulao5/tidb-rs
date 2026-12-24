@@ -826,7 +826,7 @@ impl ProbeWorkerV2 {
 
     /// Loops `JoinProbeV2::probe` until the current probe chunk finishes, emitting full output
     /// chunks to `join_result_ch` and recycling empty chunks from `join_chk_resource_ch`.
-    // go: ProbeWorkerV2.probeAndSendResult L2 (skips Probe loop only in restore rounds when all partitions spilled, fixing Go v8.5.8 wrong-result bug #1564 that drops Round-0 outer NULL/filtered probe rows; failpoint not ported)
+    // go: ProbeWorkerV2.probeAndSendResult L2 (skips Probe loop only in restore rounds when all partitions spilled, fixing Go v8.5.8 hash_join_v2.go:935-941 + base_join_probe.go:175-181 wrong-result bug #1564 / R114 that drops Round-0 outer NULL/filtered probe rows; failpoint not ported)
     #[allow(clippy::too_many_arguments)]
     async fn probe_and_send_result(
         &mut self,
@@ -1233,6 +1233,10 @@ pub struct HashJoinV2Exec {
     /// so tests can deterministically exercise mid-Phase-2 cancellation (M1 regression test).
     #[cfg(test)]
     cancel_before_phase2_for_test: bool,
+    /// Test-only hook: when set, injects a build-side error during the first restore round
+    /// (`build_finished_tx`) so tests can deterministically verify Ruling R115 (#1566).
+    #[cfg(test)]
+    inject_restore_build_error_for_test: bool,
     /// Test-only temp directory override isolating parallel spill tests.
     #[cfg(test)]
     temp_dir_override: Option<std::path::PathBuf>,
@@ -1278,6 +1282,8 @@ pub fn new_hash_join_v2_exec(base: BaseExecutor, cfg: HashJoinV2Config) -> HashJ
         last_owner_gone_tx: parking_lot::Mutex::new(None),
         #[cfg(test)]
         cancel_before_phase2_for_test: false,
+        #[cfg(test)]
+        inject_restore_build_error_for_test: false,
         #[cfg(test)]
         temp_dir_override: None,
         final_detach: None,
@@ -1505,6 +1511,8 @@ impl HashJoinV2Exec {
 
         #[cfg(test)]
         let cancel_before_phase2 = self.cancel_before_phase2_for_test;
+        #[cfg(test)]
+        let inject_restore_build_error = self.inject_restore_build_error_for_test;
         let orchestrator_fut = OwnedTask::new(
             start_build_and_probe(
                 ctx.clone(),
@@ -1533,6 +1541,8 @@ impl HashJoinV2Exec {
                 share.clone(),
                 #[cfg(test)]
                 cancel_before_phase2,
+                #[cfg(test)]
+                inject_restore_build_error,
             ),
             share,
         );
@@ -1635,11 +1645,17 @@ impl RestoreDiskGuard {
         let b = std::mem::take(&mut self.build_disks);
         let p = std::mem::take(&mut self.probe_disks);
         let detach = self.final_detach.clone();
-        let _ = spawn_spill_blocking(ctx, move || {
+        if let Err(err) = spawn_spill_blocking(ctx, move || {
             let _detach = detach;
             close_restored_disk_containers(b, p);
         })
-        .await;
+        .await
+        {
+            tidb_base::log_warn!(
+                "failed to close restored hash join spill disk containers",
+                "error" => &err
+            );
+        }
     }
 }
 
@@ -1682,6 +1698,7 @@ async fn start_build_and_probe(
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) -> OrchestratorOutput {
     let join_result_tx_for_panic = join_result_tx.clone();
     let ret = tidb_base::panic_guard::catch_unwind_future(async move {
@@ -1752,6 +1769,8 @@ async fn start_build_and_probe(
 
             #[cfg(test)]
             let cancel_p2 = cancel_before_phase2 && !in_restore;
+            #[cfg(test)]
+            let inject_restore_err = inject_restore_build_error && in_restore;
             let build_handle = fetch_and_build_hash_table(
                 ctx.clone(),
                 round_base.clone(),
@@ -1771,6 +1790,8 @@ async fn start_build_and_probe(
                 share.clone(),
                 #[cfg(test)]
                 cancel_p2,
+                #[cfg(test)]
+                inject_restore_err,
             );
 
             let probe_source = if in_restore {
@@ -1999,6 +2020,7 @@ fn fetch_and_build_hash_table(
     aborts: TaskAborts,
     share: Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) -> JoinHandle<Owned<BuildPhaseOutput>> {
     let wg_for_task = Arc::clone(&worker_wg);
     let aborts_for_task = Arc::clone(&aborts);
@@ -2038,6 +2060,8 @@ fn fetch_and_build_hash_table(
                         &share_for_task,
                         #[cfg(test)]
                         cancel_before_phase2,
+                        #[cfg(test)]
+                        inject_restore_build_error,
                     ))
                     .await;
                 handle_fetch_and_build_hash_table_panic(
@@ -2617,11 +2641,17 @@ async fn fetch_and_build_hash_table_impl(
     aborts: &TaskAborts,
     share: &Option<Arc<FinalDetach>>,
     #[cfg(test)] cancel_before_phase2: bool,
+    #[cfg(test)] inject_restore_build_error: bool,
 ) {
     let _build_time_guard = BuildTimeGuard {
         stats,
         start: Instant::now(),
     };
+    #[cfg(test)]
+    if inject_restore_build_error && restore_build_disks.is_some() {
+        let _ = build_finished_tx.try_send(Error::plain("injected restore build error"));
+        return;
+    }
     let concurrency = core.concurrency;
     let partition_number = core.partition_number;
     let ht_ctx = ht_ctx_slot.as_mut().expect("ht_ctx present");
@@ -3016,7 +3046,7 @@ fn start_probe_join_workers(
 
 /// Awaits the restore build, forwards any restore build error to `join_result_ch`, and spawns
 /// `concurrency` restore probe workers reading `restored_probe_disks`.
-// go-part: HashJoinV2Exec.startProbeJoinWorkers L2 (inRestore branch; forwards restore build_finished errors to join_result_ch instead of dropping them)
+// go-part: HashJoinV2Exec.startProbeJoinWorkers L2 (inRestore branch; forwards restore build_finished errors to join_result_ch instead of dropping them per Ruling R115 / #1566, fixing Go hash_join_v2.go:821-828)
 #[allow(clippy::too_many_arguments)]
 async fn start_restore_probe_join_workers(
     ctx: &ExecCtx,
@@ -3689,6 +3719,11 @@ impl HashJoinV2Exec {
     // glue: test hook for M1 Phase-2 cancellation regression test
     pub(crate) fn set_cancel_before_phase2_for_test(&mut self, cancel: bool) {
         self.cancel_before_phase2_for_test = cancel;
+    }
+
+    // glue: test hook for Ruling R115 (#1566) restore-round build error propagation test
+    pub(crate) fn set_inject_restore_build_error_for_test(&mut self, inject: bool) {
+        self.inject_restore_build_error_for_test = inject;
     }
 
     // glue: test hook of FinalDetach

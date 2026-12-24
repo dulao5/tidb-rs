@@ -1209,9 +1209,81 @@ fn test_s5_rehash_row_table_builder_restore_and_lifo_stack() {
     assert_eq!(total_rows, 2);
     assert_eq!(total_valid, 1);
 
+    // 3. prepare_for_restoring checks `last_round + 1 > max_spill_round` unconditionally BEFORE
+    //    checking `build_rows_in_disk.is_empty()` (Go hash_join_spill_helper.go:510-516 L1), so
+    //    even a clean round at `last_round == max_spill_round` returns `Exceed max spill round`.
+    assert!(
+        helper.prepare_for_restoring(0, 3).is_ok(),
+        "round 0 with no spill must succeed cleanly"
+    );
+    let max_err = helper.prepare_for_restoring(3, 3).expect_err(
+        "last_round == max_spill_round must raise Exceed max spill round even without re-spill",
+    );
+    assert!(
+        max_err.to_string().contains(exceedMaxSpillRoundErrInfo),
+        "expected '{exceedMaxSpillRoundErrInfo}', got: {max_err}"
+    );
+
     // reset_for_restore clears memory while keeping memory_tracker attached.
     ht_ctx.reset_for_restore();
     assert_eq!(mem.bytes_consumed(), 0);
     ht_ctx.reset();
     helper.close();
+}
+
+/// Regression test for Ruling R115 (#1566): a build-side error during a restore round must
+/// propagate to `Next` (client) instead of being swallowed by `startProbeJoinWorkers` (Go
+/// `pkg/executor/join/hash_join_v2.go:821-828`), across both inner-build and outer-build joins,
+/// leaving zero leaked temp files and zero tracker bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_s5_restore_build_error_propagates_to_client_no_silent_row_loss() {
+    let _guard = SpillGlobalsFixture::acquire().await;
+
+    let build_rows: Vec<(Option<i64>, i64)> = (0..768).map(|i| (Some(i % 128), i)).collect();
+    let probe_rows: Vec<(Option<i64>, i64)> = (0..512).map(|i| (Some(i % 128), i + 1000)).collect();
+    let build_chunks = make_rows_chunks(&build_rows, 64, 512);
+    let probe_chunks = make_rows_chunks(&probe_rows, 64, 128);
+
+    // Cover both InnerJoin (need_scan_row_table = false) and outer-build LeftOuterJoin
+    // (need_scan_row_table = true) so wait_join_workers also skips scan_row_table_after_probe_done.
+    for &(join_type, right_as_build) in &[
+        (JoinType::InnerJoin, true),
+        (JoinType::LeftOuterJoin, false),
+    ] {
+        let tmp = TestTempDir::new("restore_build_err");
+        let (sctx, _sess) = make_session_with_quota(64, 140 * 1024);
+        let ctx = make_exec_ctx(&sctx);
+        let (left_chks, right_chks) = if right_as_build {
+            (probe_chunks.clone(), build_chunks.clone())
+        } else {
+            (build_chunks.clone(), probe_chunks.clone())
+        };
+        let mut exec = build_v2_exec(
+            &sctx,
+            join_type,
+            right_as_build,
+            4,
+            left_chks,
+            right_chks,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            tmp.path(),
+            None,
+            None,
+        );
+        exec.set_inject_restore_build_error_for_test(true);
+        exec.open(&ctx).await.unwrap();
+        let err = drain_sorted_rows(&ctx, &mut exec).await.expect_err(
+            "restore-round build error must propagate to client without silent row loss",
+        );
+        assert!(
+            err.to_string().contains("injected restore build error"),
+            "expected injected restore build error for {join_type:?}, got: {err}"
+        );
+        exec.close().await.unwrap();
+        assert_eq!(exec.mem_tracker_for_test().unwrap().bytes_consumed(), 0);
+        assert_eq!(exec.disk_tracker_for_test().unwrap().bytes_consumed(), 0);
+        assert_eq!(count_files_in_dir(tmp.path()), 0);
+    }
 }

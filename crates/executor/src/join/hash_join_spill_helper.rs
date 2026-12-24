@@ -1062,9 +1062,9 @@ impl HashJoinSpillHelper {
         {
             let mut d = self.disk.lock();
             d.spill_round_for_test = d.spill_round_for_test.max(last_round);
-            if !d.spill_triggered {
-                return Ok((Vec::new(), Vec::new()));
-            }
+            // Match Go pkg/executor/join/hash_join_spill_helper.go:510-516: check
+            // `last_round + 1 > max_spill_round` unconditionally before checking whether
+            // `build_rows_in_disk` was populated in this round.
             if last_round + 1 > max_spill_round {
                 return Err(Error::plain(exceedMaxSpillRoundErrInfo));
             }
@@ -1124,7 +1124,7 @@ impl HashJoinSpillHelper {
 
     /// Pushes all partitions spilled in `last_round` onto the LIFO restore stack and resets
     /// per-round tracking for the next restore round (Go `hashJoinSpillHelper.prepareForRestoring`).
-    // go: hashJoinSpillHelper.prepareForRestoring L2 (checks spill_triggered before max_spill_round so a clean final allowed round finishes instead of raising Exceed max spill round; triggerIntest not ported)
+    // go: hashJoinSpillHelper.prepareForRestoring L1 (triggerIntest not ported)
     pub fn prepare_for_restoring(
         &self,
         last_round: usize,
@@ -1148,12 +1148,17 @@ impl HashJoinSpillHelper {
         final_detach: Option<Arc<FinalDetach>>,
     ) -> Result<(), Error> {
         let (lb, lp) = self.prepare_for_restoring_take_leftovers(last_round, max_spill_round)?;
-        if !lb.is_empty() || !lp.is_empty() {
-            let _ = spawn_spill_blocking(ctx, move || {
+        if (!lb.is_empty() || !lp.is_empty())
+            && let Err(err) = spawn_spill_blocking(ctx, move || {
                 let _detach = final_detach;
                 close_disk_containers(lb, lp, Vec::new());
             })
-            .await;
+            .await
+        {
+            tidb_base::log_warn!(
+                "failed to close leftover hash join spill disk containers",
+                "error" => &err
+            );
         }
         Ok(())
     }
