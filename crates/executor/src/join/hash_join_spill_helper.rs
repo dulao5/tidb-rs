@@ -459,7 +459,7 @@ impl HashJoinSpillHelper {
     ///    brings `self.mem_tracker.bytes_consumed()` to `<= bytes_limit * 0.5`, returns them.
     /// 2. Otherwise stable-sorts unspilled partitions descending by memory usage and appends them
     ///    until `bytes_consumed_after_released <= bytes_limit * 0.5`.
-    // go: hashJoinSpillHelper.choosePartitionsToSpill L1
+    // go: hashJoinSpillHelper.choosePartitionsToSpill L2 (per-partition memory counts finalized segments only matching Go join_row_table.go:227; A1 TrackedAlloc charges open segment buffers into mem_tracker.bytes_consumed() and S1 independent atomic used bitmaps are included in finalized segment totals, which may affect near-tie rankings)
     pub fn choose_partitions_to_spill(
         &self,
         partition_mem_usage: &[i64],
@@ -836,10 +836,10 @@ impl HashJoinSpillHelper {
         }
     }
 
-    /// Computes total memory usage per partition across `worker_slots` (both finalized and open
-    /// unfinalized segments, matching A1 `TrackedAlloc` accounting), flushing open segments first
-    /// so `mem_tracker.bytes_consumed()` is up to date (§4.5.2, §4.7).
-    // glue: partition memory snapshot from Phase-1 worker slots
+    /// Computes finalized-segment memory usage per partition across `worker_slots` (matching Go
+    /// `getPartitionMemoryUsage` -> `rowTable.getTotalUsedBytesInSegments`), flushing open segments
+    /// first so `mem_tracker.bytes_consumed()` reflects current A1 allocations.
+    // glue: finalized-only partition memory snapshot from Phase-1 worker slots
     pub fn compute_partition_mem_from_slots(
         &self,
         worker_slots: &[WorkerRowTablesSlot],
@@ -852,20 +852,16 @@ impl HashJoinSpillHelper {
                     if let Some(last) = rt.segments.last_mut() {
                         last.flush_alloc();
                     }
-                    usage[part_id] += rt
-                        .segments
-                        .iter()
-                        .map(RowTableSegment::total_used_bytes)
-                        .sum::<i64>();
+                    usage[part_id] += rt.get_total_used_bytes_in_segments();
                 }
             }
         }
         usage
     }
 
-    /// Computes total memory usage per partition across owned `ht_ctx.row_tables` (both finalized
-    /// and open unfinalized segments).
-    // glue: partition memory snapshot from Phase-2 HashTableContext row_tables
+    /// Computes finalized-segment memory usage per partition across owned `ht_ctx.row_tables`
+    /// (matching Go `getPartitionMemoryUsage` -> `rowTable.getTotalUsedBytesInSegments`).
+    // glue: finalized-only partition memory snapshot from Phase-2 HashTableContext row_tables
     pub fn compute_partition_mem_from_tables(
         &self,
         row_tables: &mut [Vec<Option<RowTable>>],
@@ -877,11 +873,7 @@ impl HashJoinSpillHelper {
                     if let Some(last) = rt.segments.last_mut() {
                         last.flush_alloc();
                     }
-                    usage[part_id] += rt
-                        .segments
-                        .iter()
-                        .map(RowTableSegment::total_used_bytes)
-                        .sum::<i64>();
+                    usage[part_id] += rt.get_total_used_bytes_in_segments();
                 }
             }
         }

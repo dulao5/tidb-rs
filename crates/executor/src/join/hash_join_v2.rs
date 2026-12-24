@@ -43,7 +43,6 @@ use tidb_parser::types::FieldType;
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_runtime::WaitGroup;
 use tidb_sessionctx::exprctx::EvalContextRef;
-use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
@@ -75,6 +74,9 @@ use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
 pub struct HashJoinV2Config {
     pub eval_ctx: EvalContextRef,
     pub enable_vectorized_expression: bool,
+    /// Snapshot of `tidb_enable_tmp_storage_on_oom` captured once in `ExecutorBuilder::build_hash_join`
+    /// so `Open` / re-`Open` (e.g. under `ApplyExec`) never observes a mid-query `SET GLOBAL` flip.
+    pub enable_tmp_storage_on_oom: bool,
     pub init_chunk_size: usize,
     pub max_chunk_size: usize,
     pub join_type: JoinType,
@@ -2245,8 +2247,9 @@ impl Executor for HashJoinV2Exec {
     }
 
     /// Opens children, constructs `JoinTableMeta` + `HashJoinCtxV2Core` + `ProbeWorkerV2`s,
-    /// attaches memory/disk trackers, and prepares runtime stats (Go `HashJoinV2Exec.Open`).
-    // go: HashJoinV2Exec.Open L2 (statement trackers from ExecCtx, N2; S4 adds spill action registration)
+    /// attaches memory/disk trackers, registers `HashJoinSpillAction` if enabled by builder config,
+    /// and prepares runtime stats (Go `HashJoinV2Exec.Open`).
+    // go: HashJoinV2Exec.Open L2 (statement trackers from ExecCtx, N2; reads builder-captured enable_tmp_storage_on_oom instead of re-reading global atomic so mid-query SET GLOBAL cannot activate spill on an executor built under OFF)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         if let Err(err) = self.base.base.open(ctx).await {
             self.close_ch = None;
@@ -2397,7 +2400,7 @@ impl Executor for HashJoinV2Exec {
         );
 
         self.max_spill_round = 1;
-        if EnableTmpStorageOnOOM.load(Ordering::SeqCst) && partition_number > 1 {
+        if self.cfg.enable_tmp_storage_on_oom && partition_number > 1 {
             self.init_max_spill_round(partition_number);
             if let Some(sess_tracker) = ctx.session_mem_tracker() {
                 let action = new_hash_join_spill_action(Arc::clone(&spill_helper));
@@ -2532,6 +2535,11 @@ impl HashJoinV2Exec {
     // glue: test accessor
     pub(crate) fn spill_helper_for_test(&self) -> Option<Arc<HashJoinSpillHelper>> {
         self.spill_helper.clone()
+    }
+
+    // glue: test accessor
+    pub(crate) fn has_spill_action_for_test(&self) -> bool {
+        self.spill_action.is_some()
     }
 
     // glue: test hook isolating spill temp files per test

@@ -265,6 +265,7 @@ fn build_padded_v2_exec(
     let cfg = HashJoinV2Config {
         eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
         enable_vectorized_expression: sctx.vars.enable_vectorized_expression,
+        enable_tmp_storage_on_oom: true,
         init_chunk_size: sctx.vars.init_chunk_size as usize,
         max_chunk_size: sctx.vars.max_chunk_size as usize,
         join_type,
@@ -603,6 +604,7 @@ async fn test_try_to_spill_before_bucket_allocation_no_double_sub() {
                 seg.valid_join_key_pos.push(r);
             }
             seg.row_start_offset.push(seg.raw_data.len() as u64);
+            seg.finalized = true;
             seg.flush_alloc();
             ht_ctx.row_tables[0][part_id] = Some(RowTable {
                 segments: vec![seg],
@@ -1144,6 +1146,7 @@ async fn test_inner_and_outer_join_v2_under_apply_exec() {
         let cfg = HashJoinV2Config {
             eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
             enable_vectorized_expression: sctx.vars.enable_vectorized_expression,
+            enable_tmp_storage_on_oom: false,
             init_chunk_size: 16,
             max_chunk_size: 16,
             join_type,
@@ -1293,4 +1296,136 @@ async fn test_inner_and_outer_join_v2_under_apply_exec() {
             "{join_type:?} under NestedLoopApplyExec mismatch"
         );
     }
+}
+
+/// Regression test for M1: `ExecutorBuilder::build_hash_join` captures `EnableTmpStorageOnOOM`
+/// once into `HashJoinV2Config::enable_tmp_storage_on_oom`. Flipping `EnableTmpStorageOnOOM`
+/// from `OFF` to `ON` between `build_hash_join` and `Open` (or between Apply re-`Open`s) must
+/// NOT register a live `HashJoinSpillAction` on an executor built under `OFF`.
+#[tokio::test]
+async fn test_builder_captures_oom_spill_flag_once_no_mid_query_flip() {
+    use tidb_planner::PhysicalPlan as _;
+    use tidb_planner::core::physical_plans::PhysicalHashJoin;
+    use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
+
+    use crate::adapter::TelemetryInfo;
+    use crate::builder::new_executor_builder;
+    use crate::testutil::TmpStorageOomOffGuard;
+
+    let (mut sctx, _sess_tracker) = make_session_with_quota(64, 1024);
+    sctx.vars.use_hash_join_v2 = true;
+    let ft = new_field_type(TypeLonglong);
+    let expr_ctx = sctx.get_expr_ctx();
+
+    let l_col = Arc::new(Column {
+        unique_id: 1,
+        index: 0,
+        ret_type: Arc::new(ft.clone()),
+        ..Column::default()
+    });
+    let r_col = Arc::new(Column {
+        unique_id: 2,
+        index: 0,
+        ret_type: Arc::new(ft.clone()),
+        ..Column::default()
+    });
+    let (l_plan, _) = crate::testutil::mock_plan_with_column(4, Arc::clone(&l_col));
+    let (r_plan, _) = crate::testutil::mock_plan_with_column(4, Arc::clone(&r_col));
+    let eq = new_function(
+        &*expr_ctx,
+        ast::EQ,
+        new_field_type(TypeTiny),
+        vec![
+            Expr::Column((*l_col).clone()).into_ref(),
+            Expr::Column(Column {
+                index: 1,
+                ..(*r_col).clone()
+            })
+            .into_ref(),
+        ],
+    )
+    .unwrap();
+    let mut hj = PhysicalHashJoin {
+        concurrency: 4,
+        equal_conditions: vec![eq],
+        ..PhysicalHashJoin::default()
+    };
+    hj.join_type = JoinType::InnerJoin;
+    hj.inner_child_idx = 1;
+    hj.left_join_keys = vec![Arc::clone(&l_col)];
+    hj.right_join_keys = vec![Arc::clone(&r_col)];
+    hj.is_null_eq = vec![false];
+    hj.set_schema(new_schema(vec![
+        l_col,
+        Arc::new(Column {
+            index: 1,
+            ..(*r_col).clone()
+        }),
+    ]));
+    hj.base_join.sp.base.children = vec![l_plan, r_plan];
+
+    // 1. Build under EnableTmpStorageOnOOM = OFF -> routes to HashJoinV2Exec with flag captured false.
+    let mut exec = {
+        let _off = TmpStorageOomOffGuard::acquire().await;
+        let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+        b.build_hash_join(&mut sctx, &hj).await.unwrap()
+    };
+    assert_eq!(exec.go_type_name(), "*join.HashJoinV2Exec");
+
+    // 2. Flip global EnableTmpStorageOnOOM = ON before Open (simulating concurrent SET GLOBAL).
+    let _on = SpillGlobalsFixture::acquire().await;
+    assert!(
+        EnableTmpStorageOnOOM.load(Ordering::SeqCst),
+        "global EnableTmpStorageOnOOM must be ON before Open"
+    );
+
+    // 3. Open (and re-Open, as under ApplyExec): must NOT register HashJoinSpillAction.
+    let ctx = make_exec_ctx(&sctx);
+    for round in 0..2 {
+        exec.open(&ctx).await.unwrap();
+        let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.as_ref().unwrap();
+        let err = stmt_tracker.consume(2048).unwrap_err();
+        assert_eq!(
+            err.code(),
+            8175,
+            "round {round}: executor built under OFF must escalate to 8175 (no spill action registered) even after global flip to ON: {err}"
+        );
+        let _ = stmt_tracker.consume(-2048);
+        exec.close().await.unwrap();
+    }
+
+    // 4. Also verify direct HashJoinV2Exec::has_spill_action_for_test() stays false when built
+    //    with enable_tmp_storage_on_oom = false while global EnableTmpStorageOnOOM is ON.
+    let mut b2 = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+    let l_mock = Box::new(MockBatchExec::new(
+        &sctx,
+        new_schema(vec![Arc::new(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(ft.clone()),
+            ..Column::default()
+        })]),
+        Vec::new(),
+        None,
+    ));
+    let r_mock = Box::new(MockBatchExec::new(
+        &sctx,
+        new_schema(vec![Arc::new(Column {
+            unique_id: 2,
+            index: 0,
+            ret_type: Arc::new(ft),
+            ..Column::default()
+        })]),
+        Vec::new(),
+        None,
+    ));
+    let mut v2_direct = b2
+        .build_hash_join_v2_from_child_execs(&mut sctx, &hj, l_mock, r_mock, false)
+        .unwrap();
+    v2_direct.open(&ctx).await.unwrap();
+    assert!(
+        !v2_direct.has_spill_action_for_test(),
+        "HashJoinV2Exec built with enable_tmp_storage_on_oom=false must not register spill_action even when global flag is ON"
+    );
+    v2_direct.close().await.unwrap();
 }

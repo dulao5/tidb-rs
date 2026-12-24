@@ -182,6 +182,7 @@ fn build_v2_shell(
     let cfg = HashJoinV2Config {
         eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
         enable_vectorized_expression: true,
+        enable_tmp_storage_on_oom: false,
         init_chunk_size: sctx.vars.init_chunk_size as usize,
         max_chunk_size: sctx.vars.max_chunk_size as usize,
         join_type,
@@ -1142,6 +1143,7 @@ async fn hashjoin_v2_bench() {
             let cfg = HashJoinV2Config {
                 eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
                 enable_vectorized_expression: true,
+                enable_tmp_storage_on_oom: false,
                 init_chunk_size: 1024,
                 max_chunk_size: 1024,
                 join_type,
