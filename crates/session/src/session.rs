@@ -2052,13 +2052,17 @@ impl SessCtx {
     }
 
     /// `GetInfoSchema()`: the external snapshot schema (when pinned to a cached historical
-    /// snapshot), else the snapshot schema (`SnapshotInfoschema`, D06.5; `tidb_snapshot`
-    /// statements run on the PoC), else the transaction's, else the domain's.
-    // go: session.GetInfoSchema L2 (no SnapshotInfoschema / temporary tables: D06.5, D06.4)
+    /// snapshot), else `SnapshotInfoschema` (`tidb_snapshot` / `tx_read_ts`), else the
+    /// transaction's, else the domain's.
+    // go: session.GetInfoSchema L2 (no local temporary tables: D06.4)
     pub fn get_info_schema(&self) -> InfoSchemaRef {
-        // log-skip: session.GetInfoSchema:4494 SnapshotInfoschema is blocked-by:D05.4 (stale read)
         if let Some(is) = &self.external_read.cached_info_schema {
             return Arc::clone(is);
+        }
+        if let Some(is) = &self.vars.state.snapshot_infoschema
+            && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
+        {
+            return is;
         }
         if let Some(is) = &self.vars.state.txn_ctx.info_schema
             && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
@@ -2758,6 +2762,62 @@ impl SessionCore {
     /// evaluator that refers to an `AS OF` reads it in the prepared AST. The statement's
     /// tables are then loaded into each InfoSchema at a stale read ts, which the planner reads
     /// synchronously (D06.3 spec §11.2).
+    // glue: D05.4 stale read prefetch for BeginStmt (top-level and prepared EXECUTE)
+    async fn prefetch_begin_stale_read(&mut self, raw: &ast::BeginStmt) {
+        use tidb_sessiontxn::staleread::{calculate_as_of_ts_expr, get_external_timestamp};
+        let ctx = self.stale_read_kv_ctx();
+        let peak_read_ts = self
+            .sctx
+            .vars
+            .state
+            .txn_read_ts
+            .as_ref()
+            .map_or(0, |t| t.peak_txn_read_ts());
+        let prefetched = if let Some(as_of) = &raw.as_of {
+            match calculate_as_of_ts_expr(&mut self.sctx, &as_of.ts_expr) {
+                Ok(start_ts) => {
+                    let store = self.sctx.get_store();
+                    match tidb_sessionctx::context::validate_snapshot_read_ts(
+                        &ctx,
+                        store.as_ref(),
+                        start_ts,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => Some(Ok(start_ts)),
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                Err(err) => Some(Err(err)),
+            }
+        } else if peak_read_ts == 0
+            && self.sctx.vars.enable_external_ts_read
+            && !self.sctx.vars.in_restricted_sql
+        {
+            match get_external_timestamp(self.sctx.vars.stmt_ctx()) {
+                Ok(start_ts) => {
+                    let store = self.sctx.get_store();
+                    match tidb_sessionctx::context::validate_snapshot_read_ts(
+                        &ctx,
+                        store.as_ref(),
+                        start_ts,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => Some(Ok(start_ts)),
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+                Err(err) => Some(Err(err)),
+            }
+        } else {
+            None
+        };
+        self.sctx.vars.state.prefetched_begin_stale_ts = prefetched;
+    }
+
     // glue: D05.4 stale read spec §2.7 (the session's prefetch before a Preprocess run)
     pub(crate) async fn prefetch_stale_read_for_preprocess(
         &mut self,
@@ -2770,6 +2830,11 @@ impl SessionCore {
             ProcessorCalls, StalenessTSEvaluator, prefetch_stale_read_inputs,
         };
         let ctx = self.stale_read_kv_ctx();
+        self.sctx.vars.state.prefetched_begin_stale_ts = None;
+        if let ast::Stmt::Begin(raw) = stmt {
+            self.prefetch_begin_stale_read(raw).await;
+            return Ok(Default::default());
+        }
         let inputs = match stale_read_call_sites(&self.sctx.vars, stmt) {
             StaleReadCallSites::SelectTables(tables) => {
                 if tables.is_empty() {
@@ -2833,6 +2898,11 @@ impl SessionCore {
         let ctx = self.stale_read_kv_ctx();
         let inputs = {
             let taken = TakenPreparedAst::take(&prepared);
+            if let ast::Stmt::Begin(raw) = taken.stmt() {
+                self.prefetch_begin_stale_read(raw).await;
+                slot.lock().begin_prefetched = true;
+                return Ok(());
+            }
             let StaleReadCallSites::SelectTables(tables) =
                 stale_read_call_sites(&self.sctx.vars, taken.stmt())
             else {
@@ -4451,7 +4521,7 @@ impl SessionContext for SessionCore {
         }
         .boxed()
     }
-    // glue: D12.12 SHOW6b Domain::get_snapshot_info_schema hook for SHOW TABLE STATUS
+    // glue: D12.12 SHOW6b / D05.4 Domain::get_snapshot_info_schema hook
     fn get_snapshot_info_schema(
         &mut self,
         snapshot_ts: u64,
@@ -4462,6 +4532,27 @@ impl SessionContext for SessionCore {
                 Some(d) => d.get_snapshot_info_schema(snapshot_ts).await.map(Some),
                 None => Ok(None),
             }
+        }
+        .boxed()
+    }
+    // glue: D05.4 sessionctx.ValidateSnapshotReadTS hook for SetExecutor.setSysVariable
+    fn validate_snapshot_read_ts(
+        &mut self,
+        read_ts: u64,
+        is_stale_read: bool,
+        for_tidb_snapshot: bool,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        let store = self.sctx.get_store();
+        let ctx = tidb_kv::Context::background()
+            .with_validate_read_ts_for_tidb_snapshot(for_tidb_snapshot);
+        async move {
+            tidb_sessionctx::context::validate_snapshot_read_ts(
+                &ctx,
+                store.as_ref(),
+                read_ts,
+                is_stale_read,
+            )
+            .await
         }
         .boxed()
     }
@@ -5655,6 +5746,156 @@ impl Session {
         self.core.sctx.vars.port = port.to_owned();
     }
 
+    /// `MatchIdentity` resolves `(user, host)` against the privilege table into `(auth_user, auth_host)`
+    /// (Go `session.MatchIdentity`, `pkg/session/session.go:3241`).
+    // go: session.MatchIdentity L2 (explicit privilege Handle)
+    pub fn match_identity(
+        &self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &str,
+        host: &str,
+    ) -> Result<(String, String), Error> {
+        let Some(handle) = priv_handle else {
+            return Ok((user.to_owned(), host.to_owned()));
+        };
+        let up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(handle));
+        up.match_identity(user, host, true)
+            .ok_or_else(|| tidb_base::errors::new("user not found"))
+    }
+
+    /// `AuthPluginForUser` returns the configured authentication plugin for `(auth_user, auth_host)`
+    /// (Go `session.AuthPluginForUser`, `pkg/session/session.go:2902`).
+    // go: session.AuthPluginForUser L2 (explicit privilege Handle)
+    pub fn auth_plugin_for_user(
+        &self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        auth_user: &str,
+        auth_host: &str,
+    ) -> Result<String, Error> {
+        let Some(handle) = priv_handle else {
+            return Ok(tidb_base::mysql::AuthNativePassword.to_owned());
+        };
+        let up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(handle));
+        up.get_auth_plugin_for_connection(auth_user, auth_host)
+    }
+
+    /// `Auth` authenticates a client connection, attaches the session's `PrivilegeManager`, and
+    /// populates `SessionVars.user`, `active_roles`, and `resource_group_name`
+    /// (Go `session.Auth`, `pkg/session/session.go:2914`).
+    // go: session.Auth L2 (explicit privilege Handle; no failedLoginTracking/passwordLocking write path or sandbox mode per D03.1-D1(a)/D04.1)
+    pub async fn auth(
+        &mut self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &tidb_parser::auth::UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error> {
+        let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+        let Some(handle) = priv_handle.map(Arc::clone) else {
+            // Fail closed when no privilege handle is attached.
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+
+        let mut up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
+        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
+        else {
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+
+        let tls_state = self
+            .core
+            .sctx
+            .vars
+            .tls_connection_state
+            .as_ref()
+            .map(Arc::clone);
+        let info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                tls_state.as_deref(),
+                is_unix_socket,
+                None,
+            )
+            .await?;
+        up.auth_success(&auth_user, &auth_host);
+        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
+        self.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.vars_mut();
+        vars.user = Some(tidb_parser::auth::UserIdentity {
+            username: user.username.clone(),
+            hostname: user.hostname.clone(),
+            current_user: false,
+            auth_username: auth_user,
+            auth_hostname: auth_host,
+            auth_plugin: user.auth_plugin.clone(),
+        });
+        vars.active_roles = default_roles;
+        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !info.resource_group_name.is_empty()
+        {
+            vars.resource_group_name = info.resource_group_name;
+        }
+        Ok(())
+    }
+
+    /// `AuthWithoutVerification` attaches user identity and default roles without password
+    /// verification (Go `session.AuthWithoutVerification`, `pkg/session/session.go:3259`).
+    // go: session.AuthWithoutVerification L2 (explicit privilege Handle)
+    pub fn auth_without_verification(
+        &mut self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &tidb_parser::auth::UserIdentity,
+    ) -> bool {
+        let Some(handle) = priv_handle.map(Arc::clone) else {
+            self.vars_mut().user = Some(user.clone());
+            return true;
+        };
+        let mut up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
+        let auth_user = if user.auth_username.is_empty() {
+            user.username.as_str()
+        } else {
+            user.auth_username.as_str()
+        };
+        let auth_host = if user.auth_hostname.is_empty() {
+            user.hostname.as_str()
+        } else {
+            user.auth_hostname.as_str()
+        };
+        if !up.get_auth_without_verification(auth_user, auth_host) {
+            return false;
+        }
+        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
+        self.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.vars_mut();
+        vars.user = Some(user.clone());
+        vars.active_roles = default_roles;
+        true
+    }
+
     /// Returns whether this TiDB instance is the DDL owner (`SessionCore::is_ddl_owner`).
     // glue: delegator to SessionCore::is_ddl_owner
     pub fn is_ddl_owner(&self) -> bool {
@@ -6568,9 +6809,12 @@ impl Session {
                 .expect("stmt_node present before compile");
             self.core.sctx.stale_read_inputs = stale_read_inputs.clone();
             let compile_res = {
-                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
-                if self.core.sctx.external_read.used_cached_snapshot_schema {
-                    self.core.sctx.vars.state.snapshot_infoschema = true;
+                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema.clone();
+                if self.core.sctx.external_read.used_cached_snapshot_schema
+                    && let Some(is) = self.core.sctx.external_read.cached_info_schema.as_ref()
+                {
+                    self.core.sctx.vars.state.snapshot_infoschema =
+                        Some(TxnInfoSchema(Arc::clone(is) as _));
                 }
                 let r = compiler.compile_retryable_with_raw_span(
                     &mut self.core,
@@ -8069,7 +8313,7 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
 /// (D02.2): they are told apart by their grammar rule ([`ast::Node::kind`]), `DO` and
 /// `SPLIT REGION` among them; `SetOprSelectList` is never a statement of the Rust AST.
 // go: session.validateStatementReadOnlyInStaleness L1
-pub(crate) fn validate_statement_read_only_in_staleness(
+pub fn validate_statement_read_only_in_staleness(
     vars: &SessionVars,
     stmt_node: &ast::Stmt,
 ) -> Result<(), Error> {

@@ -692,7 +692,7 @@ impl SessionVars {
         };
         if t.used() && t.peak_txn_read_ts() > 0 {
             self.state.txn_read_ts = Some(TxnReadTS::new(0));
-            self.state.snapshot_infoschema = false;
+            self.state.snapshot_infoschema = None;
         }
     }
 
