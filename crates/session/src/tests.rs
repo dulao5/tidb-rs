@@ -16029,7 +16029,7 @@ fn pr_a_load_stmt_tables_invalidation_matrix() {
     // Helper: register a prepared statement with precomputed `preload_tables` as PREPARE does.
     let register_prep = |s: &mut Session, id: u32, sql: &str, stmt_db: &str| {
         let parsed = parse(sql);
-        let (preload_tables, is_show_stmt) =
+        let preload_tables =
             tidb_planner::core::plan_cache_utils::extract_preload_tables(&parsed, stmt_db);
         let ps = tidb_planner::core::plan_cache_utils::PlanCacheStmt {
             prepared_ast: tidb_planner::core::plan_cache_utils::Prepared {
@@ -16038,7 +16038,6 @@ fn pr_a_load_stmt_tables_invalidation_matrix() {
             },
             stmt_db: stmt_db.to_owned(),
             preload_tables: Some(preload_tables),
-            is_show_stmt,
             ..Default::default()
         };
         s.vars_mut()
@@ -16319,5 +16318,214 @@ fn pr_a_load_stmt_tables_invalidation_matrix() {
         .table_by_name(&CIStr::new("db1"), &CIStr::new("t"))
         .unwrap();
     assert_eq!((resolved.id, resolved.revision), (101, 2));
+    s.sctx().stmt_pinned.lock().clear();
+}
+
+/// Regression test for `#1600` R2: verifies `load_stmt_tables` records the exact same SIEVE cache
+/// hit/miss counts as `main` across all three single-table paths:
+/// - Resident non-view table: 1 hit, 0 misses
+/// - Resident single-table view (with no inner table): 2 hits, 0 misses (same as `main`: single
+///   probe in `load_tables` + BFS probe)
+/// - Evicted single table: 0 hits, 1 miss (same as `main`: single miss in `table_by_name`)
+#[test]
+fn pr_a_load_stmt_tables_cache_hit_miss_parity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tidb_infoschema::infoschema_v2::TableItem;
+    use tidb_infoschema::sieve::SieveStatusHook;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo, ViewInfo};
+    use tidb_parser::model::CIStr;
+
+    struct Hook {
+        hits: Arc<AtomicU64>,
+        misses: Arc<AtomicU64>,
+    }
+    impl SieveStatusHook for Hook {
+        fn on_hit(&self) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_miss(&self) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_evict(&self) {}
+        fn on_update_size(&self, _: u64) {}
+        fn on_update_limit(&self, _: u64) {}
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    s.vars_mut().current_db = "db1".to_owned();
+
+    struct StoreReq(Arc<dyn tidb_kv::kv::Storage>);
+    impl tidb_infoschema::autoid::Requirement for StoreReq {
+        fn store(&self) -> Arc<dyn tidb_kv::kv::Storage> {
+            Arc::clone(&self.0)
+        }
+    }
+    let req: Arc<dyn tidb_infoschema::autoid::Requirement> =
+        Arc::new(StoreReq(Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>));
+
+    let hits = Arc::new(AtomicU64::new(0));
+    let misses = Arc::new(AtomicU64::new(0));
+    let data = tidb_infoschema::new_data();
+    data.set_cache_status_hook(Box::new(Hook {
+        hits: Arc::clone(&hits),
+        misses: Arc::clone(&misses),
+    }));
+
+    let db1 = DBInfo {
+        id: 1,
+        name: CIStr::new("db1"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut b = tidb_infoschema::new_builder(Some(req), None, Arc::clone(&data));
+    rt.block_on(b.init_with_db_infos(vec![db1], vec![], vec![], 1))
+        .unwrap();
+
+    let make_tbl = |id: i64, name: &str| {
+        let info = Arc::new(TableInfo {
+            id,
+            dbid: 1,
+            name: CIStr::new(name),
+            state: StatePublic,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("a"),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            ..Default::default()
+        });
+        table_from_meta(
+            tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, &info),
+            info,
+        )
+        .unwrap()
+    };
+    let make_view = |id: i64, name: &str, select_stmt: &str| {
+        let info = Arc::new(TableInfo {
+            id,
+            dbid: 1,
+            name: CIStr::new(name),
+            state: StatePublic,
+            view: Some(Box::new(ViewInfo {
+                select_stmt: select_stmt.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        table_from_meta(
+            tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, &info),
+            info,
+        )
+        .unwrap()
+    };
+
+    data.add(
+        TableItem {
+            db_name: CIStr::new("db1"),
+            db_id: 1,
+            table_name: CIStr::new("t1"),
+            table_id: 101,
+            schema_version: 1,
+            tomb: false,
+        },
+        make_tbl(101, "t1"),
+    );
+    data.add(
+        TableItem {
+            db_name: CIStr::new("db1"),
+            db_id: 1,
+            table_name: CIStr::new("v1"),
+            table_id: 102,
+            schema_version: 1,
+            tomb: false,
+        },
+        make_view(102, "v1", "SELECT 1"),
+    );
+
+    let is = Arc::new(rt.block_on(b.build(1)));
+    s.set_domain_info_schema(Arc::clone(&is));
+
+    let reset_counts = || {
+        hits.store(0, Ordering::Relaxed);
+        misses.store(0, Ordering::Relaxed);
+    };
+
+    // 1. Single resident non-view table: 1 hit, 0 misses (both cold SIEVE and warm VersionHotCache).
+    reset_counts();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &parse("SELECT a FROM t1"),
+    ))
+    .unwrap();
+    assert_eq!(
+        (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+        (1, 0),
+        "resident non-view table (SIEVE) must record exactly 1 hit, 0 misses"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+
+    reset_counts();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &parse("SELECT a FROM t1"),
+    ))
+    .unwrap();
+    assert_eq!(
+        (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+        (1, 0),
+        "resident non-view table (VersionHotCache) must record exactly 1 hit, 0 misses"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+
+    // 2. Single-table view: 2 hits, 0 misses (exact parity with main: load_tables + BFS).
+    reset_counts();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &parse("SELECT * FROM v1"),
+    ))
+    .unwrap();
+    assert_eq!(
+        (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+        (2, 0),
+        "single-table view must record exactly 2 hits, 0 misses (same as main)"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+
+    // Repeat when view is warm in VersionHotCache: still exactly 2 hits, 0 misses.
+    reset_counts();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &parse("SELECT * FROM v1"),
+    ))
+    .unwrap();
+    assert_eq!(
+        (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+        (2, 0),
+        "warm single-table view must still record exactly 2 hits, 0 misses"
+    );
+    s.sctx().stmt_pinned.lock().clear();
+
+    // 3. Evicted single table: 0 hits, 1 miss (exact parity with main).
+    is.evict_table(&CIStr::new("db1"), &CIStr::new("t1"));
+    reset_counts();
+    rt.block_on(crate::session::load_stmt_tables(
+        s.sctx(),
+        &parse("SELECT a FROM t1"),
+    ))
+    .unwrap();
+    assert_eq!(
+        (hits.load(Ordering::Relaxed), misses.load(Ordering::Relaxed)),
+        (0, 1),
+        "evicted single table must record exactly 0 hits, 1 miss (same as main)"
+    );
     s.sctx().stmt_pinned.lock().clear();
 }

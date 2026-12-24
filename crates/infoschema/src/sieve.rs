@@ -522,6 +522,50 @@ where
         entry
     }
 
+    /// Conditional cache lookup that marks `visited` and records a cache hit ONLY when the key
+    /// is present AND `accept(&meta.value)` returns `true`; misses and rejected entries (e.g.,
+    /// views falling back to the async loader) leave `visited` and hit/miss counters untouched so
+    /// the subsequent `table_by_name` lookup records the exact single hit/miss (`#1600` R2).
+    // glue: conditional SIEVE entry lookup avoiding duplicate hit/miss/visited accounting (rs-native-opt)
+    pub(crate) fn get_entry_ref_if(
+        &self,
+        key: &K,
+        accept: impl FnOnce(&V) -> bool,
+    ) -> Option<SieveEntryRef<V>> {
+        let shard = &self.shards[self.shard_of(key)];
+        let entry = {
+            let snap_guard = shard.snap.load();
+            if let Some(map) = snap_guard.as_deref() {
+                map.get(key).and_then(|meta| {
+                    if !accept(&meta.value) {
+                        return None;
+                    }
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
+                    }
+                    Some(SieveEntryRef(Arc::clone(meta)))
+                })
+            } else {
+                let map = shard.map.read();
+                let res = map.get(key).and_then(|meta| {
+                    if !accept(&meta.value) {
+                        return None;
+                    }
+                    if !meta.visited.load(Ordering::Relaxed) {
+                        meta.visited.store(true, Ordering::Relaxed);
+                    }
+                    Some(SieveEntryRef(Arc::clone(meta)))
+                });
+                shard.maybe_publish_snap_locked(&map);
+                res
+            }
+        };
+        if entry.is_some() {
+            self.hook.load().0.on_hit();
+        }
+        entry
+    }
+
     /// Records a cache hit through the installed [`SieveStatusHook`] when served from an
     /// `InfoSchemaV2` version-bound hot slot (`rs-native-opt`).
     // glue: keep SIEVE hit metrics exact on InfoSchemaV2 hot-slot hits (rs-native-opt)
