@@ -431,7 +431,7 @@ fn clear_expr_not_null(expr: &mut ExprRef, uids: &[i64]) {
                 Arc::make_mut(&mut mcc.column.ret_type).del_flag(NotNullFlag);
             }
         }
-        Expr::Constant(_) => {}
+        Expr::Constant(_) | Expr::ScalarSubQuery(_) => {}
     }
 }
 

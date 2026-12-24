@@ -112,7 +112,8 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
         | PhysicalKind::SQLBindPlan
-        | PhysicalKind::MemTable => false,
+        | PhysicalKind::MemTable
+        | PhysicalKind::ScalarSubQuery => false,
         PhysicalKind::Show => plan
             .as_any()
             .downcast_ref::<crate::core::physical_plans::PhysicalShow>()

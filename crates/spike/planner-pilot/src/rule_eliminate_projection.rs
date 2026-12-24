@@ -256,6 +256,7 @@ fn set_ret_type_flag(e: &mut ExprRef, flag: usize) {
         Expr::Column(c) => c.ret_type_mut().set_flag(flag),
         Expr::CorrelatedColumn(c) => c.column.ret_type_mut().set_flag(flag),
         Expr::Constant(c) => c.ret_type.set_flag(flag),
+        Expr::ScalarSubQuery(s) => s.constant.ret_type.set_flag(flag),
         Expr::ScalarFunction(f) => f.ret_type_mut().set_flag(flag),
     }
 }

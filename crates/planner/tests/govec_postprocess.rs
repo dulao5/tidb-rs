@@ -366,7 +366,7 @@ fn idx(e: &Expr) -> Value {
                     walk(a, out);
                 }
             }
-            Expr::Constant(_) => {}
+            Expr::Constant(_) | Expr::ScalarSubQuery(_) => {}
         }
     }
     let mut out = Vec::new();

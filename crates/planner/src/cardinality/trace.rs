@@ -114,6 +114,7 @@ pub(crate) fn expr_to_string(
             crate::ranger::ranger::restore_value(&mut buf, &value)?;
             Ok(String::from_utf8_lossy(&buf).into_owned())
         }
+        Expr::ScalarSubQuery(s) => Ok(s.display_string()),
     }
 }
 

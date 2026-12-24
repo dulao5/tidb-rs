@@ -557,3 +557,262 @@ fn correlated_aggregates_having_order_by_and_on_clause_rejection() {
         "only the inner derived table's LIMIT 10 should exist (no extra Limit 1 from EXISTS)"
     );
 }
+
+/// D09.6 close-out: `EXPLAIN` with `tidb_opt_enable_non_eval_scalar_subquery = ON` creates
+/// `Expr::ScalarSubQuery` (`ScalarQueryCol#N`) and registers `ScalarSubqueryEvalCtx` without
+/// invoking `EvalSubqueryFirstRow`, rendering `ScalarSubquery_M` (`Output: ScalarQueryCol#N`)
+/// in both row and `tidb_json` EXPLAIN formats.
+#[test]
+fn d096_explain_non_evaled_scalar_and_exists_subquery_renders_scalar_subquery_tree() {
+    fn explain_rows(sql: &str) -> Vec<Vec<String>> {
+        let out =
+            parse(sql, &ParseOptions::default()).unwrap_or_else(|e| panic!("parse {sql}: {e}"));
+        let mut stmt = out.stmts.into_iter().next().unwrap();
+        let is_arc = tables() as Arc<dyn InfoSchemaLookup>;
+        let is = InfoSchemaHandle(Arc::clone(&is_arc));
+        let mut vars = new_vars();
+        vars.explain_non_evaled_sub_query = true;
+        vars.stmt_ctx_mut().in_explain_stmt = true;
+        let resolve_ctx = {
+            let mut node = new_node_w(&mut stmt);
+            let (_, res) = preprocess(
+                &mut vars,
+                &mut node,
+                vec![with_preprocessor_return(PreprocessorReturn {
+                    info_schema: Some(is.clone()),
+                    ..Default::default()
+                })],
+            );
+            res.unwrap_or_else(|e| panic!("preprocess {sql}: {}", err_str(&e)));
+            node.get_resolve_context()
+        };
+        let mut pb = new_plan_builder(&[]);
+        pb.init(&mut vars, Some(is), None);
+        pb.raw_sql = sql.as_bytes();
+        pb.resolve_ctx = Some(resolve_ctx);
+        let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
+        ctx.client = Some(Arc::new(MockClient));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        // Deliberately leave `eval_subquery_first_row = None` to prove EXPLAIN never evaluates.
+        ctx.eval_subquery_first_row = None;
+        let tidb_parser::ast::Stmt::Explain(mut explain_stmt) = stmt else {
+            panic!("expected ExplainStmt for {sql}");
+        };
+        let mut explain = pb
+            .build_explain(&mut ctx, &mut explain_stmt, is_arc.as_ref())
+            .unwrap_or_else(|e| panic!("build_explain `{sql}` failed: {}", err_str(&e)));
+        explain.prepare_schema().unwrap();
+        explain
+            .render_result(&ctx)
+            .unwrap_or_else(|e| panic!("render_result `{sql}` failed: {}", err_str(&e)))
+    }
+
+    // 1. Scalar subquery (single column) in row format: Projection uses StringWithCtx (rendering
+    // embedded NULL Constant `<nil>->Column#6`), while ScalarSubQuery_10 renders `Output: ScalarQueryCol#5`.
+    let rows = explain_rows("EXPLAIN SELECT (SELECT 1) FROM t1");
+    assert_eq!(
+        rows,
+        vec![
+            vec!["Projection_11", "10000.00", "root", "", "<nil>->Column#6",],
+            vec![
+                "└─TableReader_13",
+                "10000.00",
+                "root",
+                "",
+                "data:TableFullScan_12",
+            ],
+            vec![
+                "  └─TableFullScan_12",
+                "10000.00",
+                "cop[tikv]",
+                "table:t1",
+                "keep order:false, stats:pseudo",
+            ],
+            vec![
+                "ScalarSubQuery_10",
+                "N/A",
+                "root",
+                "",
+                "Output: ScalarQueryCol#5",
+            ],
+            vec!["└─MaxOneRow_7", "1.00", "root", "", ""],
+            vec!["  └─Projection_8", "1.00", "root", "", "1->Column#4"],
+            vec!["    └─TableDual_9", "1.00", "root", "", "rows:1"],
+        ]
+    );
+
+    // 2. Multi-column scalar subquery (RowFunc of ScalarSubQueryExprs): Projection renders
+    // `and(eq(<nil>, 1), eq(<nil>, 2))` and ScalarSubQuery lists both ScalarQueryCol outputs.
+    let rows = explain_rows("EXPLAIN SELECT (SELECT 1, 2) = (1, 2) FROM t1");
+    assert_eq!(
+        rows[0],
+        vec![
+            "Projection_11",
+            "10000.00",
+            "root",
+            "",
+            "and(eq(<nil>, 1), eq(<nil>, 2))->Column#8",
+        ]
+    );
+    assert_eq!(
+        rows[3],
+        vec![
+            "ScalarSubQuery_10",
+            "N/A",
+            "root",
+            "",
+            "Output: ScalarQueryCol#6,ScalarQueryCol#7",
+        ]
+    );
+
+    // 3. Uncorrelated EXISTS and NOT EXISTS (table-backed and table-less): NOT wraps `<nil>`
+    // in `not(<nil>)`, matching Go's StringWithCtx on embedded Constant.
+    let rows_exists_t2 = explain_rows("EXPLAIN SELECT EXISTS (SELECT 1 FROM t2) FROM t1");
+    assert_eq!(
+        rows_exists_t2[0],
+        vec!["Projection_9", "10000.00", "root", "", "<nil>->Column#12"]
+    );
+    assert_eq!(
+        rows_exists_t2[3],
+        vec![
+            "ScalarSubQuery_8",
+            "N/A",
+            "root",
+            "",
+            "Output: ScalarQueryCol#11",
+        ]
+    );
+
+    let rows_not_exists_t2 = explain_rows("EXPLAIN SELECT NOT EXISTS (SELECT 1 FROM t2) FROM t1");
+    assert_eq!(
+        rows_not_exists_t2[0],
+        vec![
+            "Projection_9",
+            "10000.00",
+            "root",
+            "",
+            "not(<nil>)->Column#12",
+        ]
+    );
+    assert_eq!(
+        rows_not_exists_t2[3],
+        vec![
+            "ScalarSubQuery_8",
+            "N/A",
+            "root",
+            "",
+            "Output: ScalarQueryCol#11",
+        ]
+    );
+
+    let rows_exists_dual = explain_rows("EXPLAIN SELECT EXISTS (SELECT 1) FROM t1");
+    assert_eq!(
+        rows_exists_dual[0],
+        vec!["Projection_8", "10000.00", "root", "", "<nil>->Column#6"]
+    );
+    assert_eq!(
+        rows_exists_dual[3],
+        vec![
+            "ScalarSubQuery_7",
+            "N/A",
+            "root",
+            "",
+            "Output: ScalarQueryCol#5",
+        ]
+    );
+
+    let rows_not_exists_dual = explain_rows("EXPLAIN SELECT NOT EXISTS (SELECT 1) FROM t1");
+    assert_eq!(
+        rows_not_exists_dual[0],
+        vec![
+            "Projection_8",
+            "10000.00",
+            "root",
+            "",
+            "not(<nil>)->Column#6",
+        ]
+    );
+    assert_eq!(
+        rows_not_exists_dual[3],
+        vec![
+            "ScalarSubQuery_7",
+            "N/A",
+            "root",
+            "",
+            "Output: ScalarQueryCol#5",
+        ]
+    );
+
+    // 4. Selection uses ExplainInfo (so WHERE prints `ScalarQueryCol#N`, matching Go).
+    let rows_where = explain_rows("EXPLAIN SELECT a FROM t1 WHERE a = (SELECT 1)");
+    assert_eq!(
+        rows_where,
+        vec![
+            vec![
+                "Selection_12",
+                "8000.00",
+                "root",
+                "",
+                "eq(test.t1.a, ScalarQueryCol#5)",
+            ],
+            vec![
+                "└─TableReader_14",
+                "10000.00",
+                "root",
+                "",
+                "data:TableFullScan_13",
+            ],
+            vec![
+                "  └─TableFullScan_13",
+                "10000.00",
+                "cop[tikv]",
+                "table:t1",
+                "keep order:false, stats:pseudo",
+            ],
+            vec![
+                "ScalarSubQuery_9",
+                "N/A",
+                "root",
+                "",
+                "Output: ScalarQueryCol#5",
+            ],
+            vec!["└─MaxOneRow_6", "1.00", "root", "", ""],
+            vec!["  └─Projection_7", "1.00", "root", "", "1->Column#4"],
+            vec!["    └─TableDual_8", "1.00", "root", "", "rows:1"],
+        ]
+    );
+
+    // 5. `FORMAT = 'tidb_json'` renders `<nil>->Column#6` on Projection and `Output: ScalarQueryCol#5`
+    // on ScalarSubQuery_10.
+    let json_rows = explain_rows("EXPLAIN FORMAT = 'tidb_json' SELECT (SELECT 1) FROM t1");
+    assert_eq!(json_rows.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&json_rows[0][0]).unwrap();
+    let arr = parsed.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], "Projection_11");
+    assert_eq!(arr[0]["operatorInfo"], "<nil>->Column#6");
+    assert_eq!(arr[1]["id"], "ScalarSubQuery_10");
+    assert_eq!(arr[1]["operatorInfo"], "Output: ScalarQueryCol#5");
+
+    // 6. Embedded Constant delegation for ExplainNormalizedInfo4InList ("?") and EvalVectorFloat32.
+    use tidb_expression::BuildContext as _;
+    let sq = Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
+        5,
+        FieldType::new(TypeLong),
+        tidb_expression::CoercibilityNumeric,
+    ));
+    let ev = new_expr_ctx().get_eval_ctx();
+    assert_eq!(sq.explain_info(&*ev), b"ScalarQueryCol#5");
+    assert_eq!(sq.explain_normalized_info(), b"ScalarQueryCol#5");
+    assert_eq!(sq.explain_normalized_info4_in_list(), b"?");
+    assert_eq!(
+        sq.string_with_ctx(&*ev, tidb_base::errors::RedactLogDisable),
+        b"<nil>"
+    );
+    let st = tidb_expression::expression::EvalState::default();
+    assert!(
+        sq.eval_vector_float32(&*ev, &st, tidb_chunk::Row::default())
+            .unwrap()
+            .is_none()
+    );
+}
