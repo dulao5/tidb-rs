@@ -21,12 +21,20 @@ set -euo pipefail
 tables=700000
 dbs=100
 cache_mb=512
+rust_cache_mb=""
 hot_tables=16
 rows_per_table=2000
 range_width=50
 readers=8
 warmup_s=3
 duration_s=60
+two_phase_cold=0
+cold_phase_s=0
+steady_duration_s=60
+steady_window_s=5
+steady_stable_windows=3
+steady_delta_pp=1.0
+steady_max_wait_s=180
 ddl_interval_ms=500
 reload_interval_s=15
 cold_warmup_tables=0
@@ -55,12 +63,20 @@ while [ $# -gt 0 ]; do
     --tables) tables="$2"; shift 2 ;;
     --dbs) dbs="$2"; shift 2 ;;
     --cache-mb) cache_mb="$2"; shift 2 ;;
+    --rust-cache-mb) rust_cache_mb="$2"; shift 2 ;;
     --hot-tables) hot_tables="$2"; shift 2 ;;
     --rows-per-table) rows_per_table="$2"; shift 2 ;;
     --range-width) range_width="$2"; shift 2 ;;
     --readers) readers="$2"; shift 2 ;;
     --warmup-s) warmup_s="$2"; shift 2 ;;
     --duration-s) duration_s="$2"; shift 2 ;;
+    --two-phase-cold) two_phase_cold=1; shift ;;
+    --cold-phase-s) cold_phase_s="$2"; shift 2 ;;
+    --steady-duration-s) steady_duration_s="$2"; shift 2 ;;
+    --steady-window-s) steady_window_s="$2"; shift 2 ;;
+    --steady-stable-windows) steady_stable_windows="$2"; shift 2 ;;
+    --steady-delta-pp) steady_delta_pp="$2"; shift 2 ;;
+    --steady-max-wait-s) steady_max_wait_s="$2"; shift 2 ;;
     --ddl-interval-ms) ddl_interval_ms="$2"; shift 2 ;;
     --reload-interval-s) reload_interval_s="$2"; shift 2 ;;
     --cold-warmup-tables) cold_warmup_tables="$2"; shift 2 ;;
@@ -269,8 +285,11 @@ wait_sql() {
   return 1
 }
 
+last_startup_ready_ms=""
 start_target() {
   local eng="$1" log_file="$2" slow_file="$3"
+  local t_start_ms t_end_ms
+  t_start_ms=$(python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)')
   : >"$log_file"
   if [ "$eng" = "go" ]; then
     spawn_pinned target_pid "$target_cpus" "$go_tidb_bin" \
@@ -308,6 +327,8 @@ start_target() {
     fi
     sleep 0.5
   done
+  t_end_ms=$(python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)')
+  last_startup_ready_ms=$((t_end_ms - t_start_ms))
 }
 
 # 3. Start isolated 1-PD + 1-TiKV + Go DDL helper TiDB pinned to non-target CPUs.
@@ -401,7 +422,14 @@ IFS=',' read -ra regime_arr <<< "$regimes"
 round=0
 for eng in "${order_arr[@]}"; do
   round=$((round + 1))
-  echo "[E2E] === Round $round: engine=$eng (tables=$tables dbs=$dbs cache_mb=$cache_mb readers=$readers duration=${duration_s}s restart_between=$restart_between_regimes) ===" >&2
+  eng_cache_mb="$cache_mb"
+  if [ "$eng" = "rust" ] && [ -n "$rust_cache_mb" ]; then
+    eng_cache_mb="$rust_cache_mb"
+  fi
+  if [ -n "$rust_cache_mb" ]; then
+    python3 "$here/e2e_driver.py" set-cache-mb --port "$ddl_port" --cache-mb "$eng_cache_mb"
+  fi
+  echo "[E2E] === Round $round: engine=$eng (tables=$tables dbs=$dbs cache_mb=$eng_cache_mb readers=$readers duration=${duration_s}s two_phase_cold=$two_phase_cold restart_between=$restart_between_regimes) ===" >&2
 
   # Startup verification once per round.
   ver_log="$out/logs/target_r${round}_${eng}_verify.log"
@@ -415,6 +443,7 @@ for eng in "${order_arr[@]}"; do
     --target-cpus "$target_cpus" \
     --other-cpus "$other_cpus" \
     --log-file "$ver_log" \
+    --startup-ready-ms "$last_startup_ready_ms" \
     --tables "$tables" \
     --dbs "$dbs" \
     --range-width "$range_width" \
@@ -427,6 +456,18 @@ for eng in "${order_arr[@]}"; do
   fi
 
   cur_log="$ver_log"
+  two_phase_args=()
+  if [ "$two_phase_cold" = 1 ]; then
+    two_phase_args=(
+      --two-phase-cold
+      --cold-phase-s "$cold_phase_s"
+      --steady-duration-s "$steady_duration_s"
+      --steady-window-s "$steady_window_s"
+      --steady-stable-windows "$steady_stable_windows"
+      --steady-delta-pp "$steady_delta_pp"
+      --steady-max-wait-s "$steady_max_wait_s"
+    )
+  fi
   for rg in "${regime_arr[@]}"; do
     rg=$(echo "$rg" | xargs)
     [ -z "$rg" ] && continue
@@ -456,7 +497,7 @@ for eng in "${order_arr[@]}"; do
       --log-file "$cur_log" \
       --tables "$tables" \
       --dbs "$dbs" \
-      --cache-mb "$cache_mb" \
+      --cache-mb "$eng_cache_mb" \
       --hot-tables "$hot_tables" \
       --rows-per-table "$rows_per_table" \
       --range-width "$range_width" \
@@ -467,6 +508,7 @@ for eng in "${order_arr[@]}"; do
       --reload-interval-s "$reload_interval_s" \
       --cold-warmup-tables "$cold_warmup_tables" \
       --zipf-s "$zipf_s" \
+      "${two_phase_args[@]}" \
       $restarted_flag \
       --out "$results_jsonl"
 
@@ -492,7 +534,11 @@ done
   echo "- CPU pinning: target \`tidb-server\` = \`$target_cpus\`, other (PD/TiKV/DDL-helper/reload-daemon/load-client) = \`$other_cpus\`"
   echo "- tidb-rs: \`$(cd "$root" && git rev-parse --short=8 HEAD)\`"
   echo "- Go reference: \`$(sed -n 's/^tag=//p' "$root/tidb-reference.lock")\` (\`$(sed -n 's/^commit=//p' "$root/tidb-reference.lock" | cut -c1-12)\`)"
-  echo "- Config: \`tables=$tables\`, \`dbs=$dbs\`, \`cache_mb=$cache_mb\`, \`hot_tables=$hot_tables\`, \`rows_per_table=$rows_per_table\`, \`range_width=$range_width\`, \`readers=$readers\`, \`warmup_s=$warmup_s\`, \`duration_s=$duration_s\`, \`ddl_interval_ms=$ddl_interval_ms\`, \`reload_interval_s=$reload_interval_s\`, \`cold_warmup_tables=$cold_warmup_tables\`, \`restart_between_regimes=$restart_between_regimes\`, \`order=$order\`"
+  two_phase_cfg=""
+  if [ "$two_phase_cold" = 1 ]; then
+    two_phase_cfg=", \`cold_phase_s=$cold_phase_s\`, \`steady_duration_s=$steady_duration_s\`, \`steady_max_wait_s=$steady_max_wait_s\`"
+  fi
+  echo "- Config: \`tables=$tables\`, \`dbs=$dbs\`, \`cache_mb=$cache_mb\`${rust_cache_mb:+, \`rust_cache_mb=$rust_cache_mb\`}, \`hot_tables=$hot_tables\`, \`rows_per_table=$rows_per_table\`, \`range_width=$range_width\`, \`readers=$readers\`, \`warmup_s=$warmup_s\`, \`duration_s=$duration_s\`, \`two_phase_cold=$two_phase_cold\`${two_phase_cfg}, \`ddl_interval_ms=$ddl_interval_ms\`, \`reload_interval_s=$reload_interval_s\`, \`cold_warmup_tables=$cold_warmup_tables\`, \`restart_between_regimes=$restart_between_regimes\`, \`order=$order\`"
   echo
   python3 "$here/e2e_summarize.py" "$results_jsonl"
 } >"$out/summary.md"

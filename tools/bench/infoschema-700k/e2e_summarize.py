@@ -51,15 +51,31 @@ def load_records(path):
 
 
 def qtypes_for_regime(rg):
-    if rg == "baseline_do1":
+    base = rg.split(":", 1)[0]
+    if base == "baseline_do1":
         return ["do1"]
-    if rg in ("cold_uniform", "cold_zipf"):
+    if base in ("cold_uniform", "cold_zipf"):
         return ["cold"]
-    if rg == "steady_point":
+    if base == "steady_point":
         return ["point"]
-    if rg == "steady_range":
+    if base == "steady_range":
         return ["range"]
     return ["point", "range"]
+
+
+def row_steady_status(rows):
+    """Returns (steady_ok: bool, note: str) for a group of regime rows."""
+    metas = [x.get("phase_meta") for x in rows if isinstance(x.get("phase_meta"), dict)]
+    steady_metas = [m for m in metas if m.get("phase") == "steady"]
+    if not steady_metas:
+        return True, ""
+    waits = [m.get("stabilize_wait_s") for m in steady_metas if m.get("stabilize_wait_s") is not None]
+    wait_s = f"{med(waits):.1f}s" if waits else "—"
+    if any(m.get("steady_reached") is False for m in steady_metas):
+        max_w = steady_metas[0].get("steady_max_wait_s")
+        max_s = f"{max_w:.0f}s" if max_w is not None else wait_s
+        return False, f"UNSTABILIZED (timeout {max_s})"
+    return True, f"steady (wait {wait_s})"
 
 
 def main():
@@ -77,9 +93,9 @@ def main():
     print("## 1. Startup, CPU Isolation & Cgroup Verification")
     print()
     print(
-        "| Engine | Rounds | Target CPUs (Verified / Cfg) | Cgroup `memory.max` | Seeded DBs | Sample DB Tables | `tidb_schema_cache_size` | Startup Full Load (ms) | Startup RSS (MiB) | Startup VmHWM (MiB) | Point / Range Plan |"
+        "| Engine | Rounds | Target CPUs (Verified / Cfg) | Cgroup `memory.max` | Seeded DBs | Sample DB Tables | `tidb_schema_cache_size` | Startup Ready (ms) | Startup Full Load (ms) | Startup RSS (MiB) | Startup VmHWM (MiB) | Point / Range Plan |"
     )
-    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|")
+    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for eng in ("go", "rust"):
         rows = v_by_eng.get(eng, [])
         if not rows:
@@ -93,6 +109,7 @@ def main():
         print(
             f"| `{eng}` | {len(rows)} | {t_cpus} | {cg_str} | {r0.get('seeded_dbs_seen')} | "
             f"{r0.get('sample_db_tables_seen')} | {r0.get('schema_cache_size')} | "
+            f"{fmt_med_spread([x.get('startup_ready_ms') for x in rows], 1)} | "
             f"{fmt_med_spread([x.get('startup_full_load_ms') for x in rows], 1)} | "
             f"{fmt_med_spread([x.get('startup_rss_mb') for x in rows], 1)} | "
             f"{fmt_med_spread([x.get('startup_hwm_mb') for x in rows], 1)} | `{p_plan}` / `{rg_plan}` |"
@@ -108,23 +125,35 @@ def main():
         grouped[(rg, r["engine"])].append(r)
 
     def regime_cache_limit_status(rg):
-        """Returns (valid: bool, reason: str) checking Go vs Rust cache_limit_mb and cfg cache_mb."""
+        """Returns (valid: bool, note: str) checking each engine's observed cache_limit_mb against
+        its own configured cache_mb (supporting intentional asymmetric comparisons such as
+        Go 512 MiB vs Rust 676 MiB while flagging any drift from configured limits).
+        """
         lims = {}
-        cfg_mb = None
+        cfgs = {}
         for eng in ("go", "rust"):
             rows = grouped.get((rg, eng), [])
             if rows:
-                cfg_mb = rows[0].get("cache_mb")
+                cfgs[eng] = rows[0].get("cache_mb")
                 lims[eng] = med([x.get("cache_limit_mb") for x in rows])
         reasons = []
-        if "go" in lims and "rust" in lims and lims["go"] is not None and lims["rust"] is not None:
-            if abs(lims["go"] - lims["rust"]) > 1.0:
-                reasons.append(f"go={lims['go']:.1f} vs rust={lims['rust']:.1f} MiB")
         for eng, lm in lims.items():
+            cfg_mb = cfgs.get(eng)
             if lm is not None and cfg_mb is not None and abs(lm - float(cfg_mb)) > 1.0:
                 reasons.append(f"{eng}={lm:.1f} != cfg={cfg_mb}")
+        if (
+            "go" in lims
+            and "rust" in lims
+            and lims["go"] is not None
+            and lims["rust"] is not None
+            and cfgs.get("go") == cfgs.get("rust")
+            and abs(lims["go"] - lims["rust"]) > 1.0
+        ):
+            reasons.append(f"go={lims['go']:.1f} vs rust={lims['rust']:.1f} MiB")
         if reasons:
             return False, "; ".join(reasons)
+        if "go" in cfgs and "rust" in cfgs and cfgs["go"] != cfgs["rust"]:
+            return True, f"asymmetric (go={cfgs['go']} MiB, rust={cfgs['rust']} MiB)"
         return True, "OK"
 
     invalid_regimes = [
@@ -191,7 +220,14 @@ def main():
                     "hwm": med(hwm_v),
                 }
                 s_srv = f"{fmt(med(savg_v), 3)} / {fmt(med(smax_v))}"
-                eng_label = f"`{eng}`" if rg_valid else f"`{eng}` (**INVALID**)"
+                st_ok, st_note = row_steady_status(rows)
+                stats_eng[eng]["steady_ok"] = st_ok
+                if not rg_valid:
+                    eng_label = f"`{eng}` (**INVALID**)"
+                elif not st_ok:
+                    eng_label = f"`{eng}` (**{st_note}**)"
+                else:
+                    eng_label = f"`{eng}`"
                 print(
                     f"| `{rg}` | `{qt}` | {eng_label} | {fmt_med_spread(qps_v, 1)} | "
                     f"{fmt_med_spread(p50_v)} | {fmt_med_spread(p99_v)} | {fmt_med_spread(p999_v)} | "
@@ -203,6 +239,11 @@ def main():
                     print(
                         f"| `{rg}` | `{qt}` | **INVALID** | **INVALID** ({rg_invalid_reason}) | "
                         "INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | — |"
+                    )
+                elif not (stats_eng["go"]["steady_ok"] and stats_eng["rust"]["steady_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **UNSTABILIZED** | **UNSTABILIZED (not reported as steady-state)** | "
+                        "— | — | — | — | — | — | — | — | — |"
                     )
                 else:
                     g, ru = stats_eng["go"], stats_eng["rust"]
@@ -226,15 +267,24 @@ def main():
             if cold_warm == 0
             else f"pre-warmed `{cold_warm}` seeded tables"
         )
+        eng_cfgs = {}
+        for x in regimes:
+            eng = x.get("engine")
+            if eng in ("go", "rust") and eng not in eng_cfgs and x.get("cache_mb") is not None:
+                eng_cfgs[eng] = x["cache_mb"]
+        if len(eng_cfgs) == 2 and eng_cfgs["go"] != eng_cfgs["rust"]:
+            limit_desc = f"`go={eng_cfgs['go']} MiB, rust={eng_cfgs['rust']} MiB`"
+        else:
+            limit_desc = f"`{r0.get('cache_mb')} MiB`"
         print(
-            f"- Cache limit: `{r0.get('cache_mb')} MiB` vs estimated seeded working set `~{r0.get('est_working_set_mb')} MiB` "
+            f"- Cache limit: {limit_desc} vs estimated seeded working set `~{r0.get('est_working_set_mb')} MiB` "
             f"(`{r0.get('tables')}` tables); cold regimes start from {warm_note}; target restarted between regimes = `{r0.get('restarted_before_regime')}`."
         )
         print()
     print(
-        "| Regime | Engine | Hit Rate (%) | Cache Hits (med) | Cache Misses (med) | Cache Evicts (med) | Start Cache (MiB) | End Cache (MiB) | Cache Limit (MiB) | Start RSS (MiB) | Status |"
+        "| Regime | Engine | Hit Rate (%) | Cache Hits (med) | Cache Misses (med) | Cache Evicts (med) | Retained (miss-evict) | Accounted B/Table | Start Cache (MiB) | End Cache (MiB) | Cache Limit (MiB) | Start RSS (MiB) | Status |"
     )
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for rg in regime_order:
         rg_valid, rg_invalid_reason = regime_cache_limit_status(rg)
         for eng in ("go", "rust"):
@@ -243,18 +293,43 @@ def main():
                 continue
             hits_med = med([x.get("cache_hits") for x in rows])
             miss_med = med([x.get("cache_misses") for x in rows])
+            ev_med = med([x.get("cache_evicts") for x in rows])
             if hits_med is not None and miss_med is not None and (hits_med + miss_med) > 0:
                 hit_rate_s = f"{100.0 * hits_med / (hits_med + miss_med):.2f}%"
             else:
                 hit_rate_s = "—"
+            ret_vals = []
+            bpt_vals = []
+            for x in rows:
+                ret = x.get("cache_retained_end")
+                if ret is None:
+                    cm = x.get("cache_misses")
+                    ce = x.get("cache_evicts")
+                    if cm is not None and ce is not None:
+                        ret = cm - ce
+                if ret is not None:
+                    ret_vals.append(ret)
+                cs1 = x.get("cache_size_end_mb")
+                if ret is not None and ret > 0 and cs1 is not None and cs1 > 0.1:
+                    bpt_vals.append((cs1 * 1024 * 1024) / ret)
             lim_med = med([x.get("cache_limit_mb") for x in rows])
             lim_s = fmt(lim_med, 1)
-            status_s = "OK" if rg_valid else f"**INVALID** ({rg_invalid_reason})"
+            st_ok, st_note = row_steady_status(rows)
+            if not rg_valid:
+                status_s = f"**INVALID** ({rg_invalid_reason})"
+            elif not st_ok:
+                status_s = f"**{st_note}**"
+            elif st_note:
+                status_s = f"{rg_invalid_reason}; {st_note}" if rg_invalid_reason != "OK" else st_note
+            else:
+                status_s = rg_invalid_reason
             print(
                 f"| `{rg}` | `{eng}` | {hit_rate_s} | "
                 f"{fmt_med_spread([x.get('cache_hits') for x in rows], 0)} | "
                 f"{fmt_med_spread([x.get('cache_misses') for x in rows], 0)} | "
                 f"{fmt_med_spread([x.get('cache_evicts') for x in rows], 0)} | "
+                f"{fmt_med_spread(ret_vals, 0)} | "
+                f"{fmt(med(bpt_vals), 0)} | "
                 f"{fmt(med([x.get('cache_size_start_mb') for x in rows]), 2)} | "
                 f"{fmt(med([x.get('cache_size_end_mb') for x in rows]), 2)} | "
                 f"{lim_s} | "
