@@ -1983,12 +1983,34 @@ impl IndexLookUpExecutor {
     }
 
     /// Close implements Exec Close interface.
-    // go: IndexLookUpExecutor.Close L2 (watch signal + drain result_rx + await JoinHandles + ordered stats registration; omits D14.1 metrics, M-DEFER, M-WG)
+    // go: IndexLookUpExecutor.Close L2 (watch signal + drain result_rx + await JoinHandles + ordered stats registration and D14.1 metrics, M-DEFER, M-WG)
     pub async fn close_impl(&mut self) -> Result<(), Error> {
         let res = self.close_body().await;
-        // LIFO defer equivalent: register runtime stats last after all workers have joined (spec §10.5).
+        // LIFO defer equivalent: register runtime stats and observe IndexLookUp metrics after all
+        // workers have joined (`pkg/executor/distsql.go:1205-1224`, spec §10.5).
+        if self.index_look_up_push_down
+            && let Some(rt_stats) = self.base.stats.runtime_stats()
+        {
+            let nanos = rt_stats.get_time().max(0) as u64;
+            tidb_metrics::index_lookup_push_down_duration_observe(
+                std::time::Duration::from_nanos(nanos).as_secs_f64(),
+            );
+        }
         if let (Some(stats), Some(coll)) = (&self.stats, &self.ctx.stmt_runtime_stats_coll) {
             coll.register_stats(self.base.meta.id() as i64, Box::new(stats.snapshot()));
+            let idx_root_id = self
+                .idx_plans
+                .last()
+                .map_or(self.base.meta.id() as i64, |p| p.id() as i64);
+            let (index_scan_cop_tasks, _) = coll.get_cop_count_and_rows(idx_root_id);
+            if self.index_look_up_push_down {
+                tidb_metrics::index_lookup_push_down_row_number_observe(
+                    stats.get_index_scan_basic_stats().get_act_rows() as f64,
+                );
+                tidb_metrics::index_lookup_cop_tasks_add(true, index_scan_cop_tasks.max(0) as u64);
+            } else {
+                tidb_metrics::index_lookup_cop_tasks_add(false, index_scan_cop_tasks.max(0) as u64);
+            }
         }
         res
     }
@@ -2634,7 +2656,7 @@ impl IndexWorker {
         })
     }
 
-    // go: indexWorker.buildAndDispatchLookupTasks L2 (select! on finished_rx; omits D14.1 counters; pairs work_tx/result_tx via oneshot, M-CH)
+    // go: indexWorker.buildAndDispatchLookupTasks L2 (select! on finished_rx; pairs work_tx/result_tx via oneshot, M-CH)
     async fn build_and_dispatch_lookup_tasks(
         &mut self,
         cur_result_idx: usize,
@@ -2646,6 +2668,7 @@ impl IndexWorker {
         }
 
         let completed_task = if !data.completed_rows.is_empty() {
+            tidb_metrics::index_lookup_rows_push_down_hit_add(data.completed_rows.len() as u64);
             *task_id += 1;
             Some(Self::build_completed_task(data.completed_rows))
         } else {
@@ -2653,6 +2676,12 @@ impl IndexWorker {
         };
 
         let table_pair = if !data.handles.is_empty() {
+            let row_cnt = data.handles.len() as u64;
+            if self.shared.index_look_up_push_down {
+                tidb_metrics::index_lookup_rows_push_down_miss_add(row_cnt);
+            } else {
+                tidb_metrics::index_lookup_rows_normal_add(row_cnt);
+            }
             let (mut work_task, done_rx) = self.build_table_task(data.handles, data.ret_chunk);
             if self.shared.partition_table_mode {
                 work_task.partition_table =

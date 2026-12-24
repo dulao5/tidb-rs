@@ -359,6 +359,7 @@ impl Inner {
             Some(&mut stop_rx),
         )
         .await;
+        tidb_metrics::load_privilege_inc(res.is_ok());
         self.report_reload_outcome(true, &res);
         res
     }

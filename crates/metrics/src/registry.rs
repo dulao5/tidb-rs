@@ -117,30 +117,38 @@ pub fn init_ddl_metrics() {
 }
 
 /// Initializes DistSQL metrics (`pkg/metrics/distsql.go:35`).
-// go: pkg/metrics/distsql.go InitDistSQLMetrics L2 (registers ported DistSQL metrics; remaining read-path metrics follow in D14.1 PR 2)
+// go: pkg/metrics/distsql.go InitDistSQLMetrics L2 (registers all live read-side DistSQL metrics; Go DistSQLScanKeys*Histogram have 0 callers in v8.5.8)
 pub fn init_distsql_metrics() {
     LazyLock::force(&crate::DISTSQL_QUERY);
     LazyLock::force(&crate::DISTSQL_COPR_CACHE);
     LazyLock::force(&crate::DISTSQL_PARTIAL_NUM);
+    LazyLock::force(&crate::DISTSQL_COPR_CLOSEST_READ);
+    LazyLock::force(&crate::DISTSQL_COPR_RESP_SIZE);
 }
 
 /// Initializes Domain metrics (`pkg/metrics/domain.go:33`).
-// go: pkg/metrics/domain.go InitDomainMetrics L2 (registers ported domain metrics; load_privilege / load_sysvarcache follow in D14.1 PR 2)
+// go: pkg/metrics/domain.go InitDomainMetrics L2 (registers all live read-side domain metrics; HandleSchemaValidate has 0 callers in Go v8.5.8)
 pub fn init_domain_metrics() {
     LazyLock::force(&crate::LEASE_EXPIRE_TIME);
     LazyLock::force(&crate::LOAD_SCHEMA_COUNTER);
     LazyLock::force(&crate::LOAD_SCHEMA_DURATION);
     LazyLock::force(&crate::INFO_CACHE_COUNTERS);
+    LazyLock::force(&crate::LOAD_PRIVILEGE_TOTAL);
+    LazyLock::force(&crate::LOAD_SYSVAR_CACHE_TOTAL);
 }
 
 /// Initializes Executor metrics (`pkg/metrics/executor.go:81`).
-// go: pkg/metrics/executor.go InitExecutorMetrics L2 (registers read-side executor metrics incl. ExecPhaseDuration and DbStmtNodeCounter; write/MPP metrics are X/DEF.MPP, IndexLookUp metrics follow in PR 2)
+// go: pkg/metrics/executor.go InitExecutorMetrics L2 (registers all read-side executor metrics incl. IndexLookUp, ExecPhaseDuration, DbStmtNodeCounter; write/MPP metrics are X/DEF.MPP)
 pub fn init_executor_metrics() {
     LazyLock::force(&crate::EXPENSIVE_TOTAL);
     LazyLock::force(&crate::STATEMENT_TOTAL);
     LazyLock::force(&crate::DB_STMT_NODE_COUNTER);
     LazyLock::force(&crate::EXEC_PHASE_DURATION);
     LazyLock::force(&crate::ONGOING_TXN_DURATION);
+    LazyLock::force(&crate::INDEX_LOOKUP_EXECUTOR_DURATION);
+    LazyLock::force(&crate::INDEX_LOOKUP_ROWS);
+    LazyLock::force(&crate::INDEX_LOOKUP_EXECUTOR_ROW_NUMBER);
+    LazyLock::force(&crate::INDEX_LOOKUP_COP_TASK_COUNT);
 }
 
 /// Initializes InfoSchema v2 table cache metrics (`pkg/metrics/infoschema.go:37`).
@@ -152,8 +160,10 @@ pub fn init_infoschema_v2_metrics() {
 }
 
 /// Initializes Meta metrics (`pkg/metrics/meta.go:33`).
-// go: pkg/metrics/meta.go InitMetaMetrics L2 (read-side MetaHistogram wired in D14.1 PR 2; autoid write metrics are X)
-pub fn init_meta_metrics() {}
+// go: pkg/metrics/meta.go InitMetaMetrics L2 (registers read-side MetaHistogram; autoid write metrics are X)
+pub fn init_meta_metrics() {
+    LazyLock::force(&crate::META_HISTOGRAM);
+}
 
 /// Initializes Resource Group / runaway syncer metrics (`pkg/metrics/resource_group.go:63`).
 // go: pkg/metrics/resource_group.go InitResourceGroupMetrics L2 (registers runaway checker + syncer metrics; write-side runaway flusher is X)
@@ -166,7 +176,7 @@ pub fn init_resource_group_metrics() {
 }
 
 /// Initializes Server metrics (`pkg/metrics/server.go:80`).
-// go: pkg/metrics/server.go InitServerMetrics L2 (registers read-side server metrics incl. RCCheckTSWriteConfilictCounter; remaining Grafana read metrics follow in D14.1 PR 2)
+// go: pkg/metrics/server.go InitServerMetrics L2 (registers all live read-side server metrics; write/MPP/Go-runtime-only metrics are X/DEF.MPP)
 pub fn init_server_metrics() {
     LazyLock::force(&crate::PACKET_IO_BYTES);
     LazyLock::force(&crate::QUERY_DURATION);
@@ -193,7 +203,12 @@ pub fn init_server_metrics() {
     LazyLock::force(&crate::SLOW_QUERY_PROCESS);
     LazyLock::force(&crate::SLOW_QUERY_COP);
     LazyLock::force(&crate::SLOW_QUERY_WAIT);
+    LazyLock::force(&crate::SLOW_QUERY_COP_MVCC_RATIO);
     LazyLock::force(&crate::MAXPROCS);
+    LazyLock::force(&crate::MEMORY_LIMIT);
+    LazyLock::force(&crate::CPU_PROFILE_TOTAL);
+    LazyLock::force(&crate::PD_API_EXECUTION_DURATION);
+    LazyLock::force(&crate::PD_API_REQUEST_TOTAL);
     LazyLock::force(&crate::CONN_IDLE);
     LazyLock::force(&crate::SERVER_INFO);
     LazyLock::force(&crate::TOKENS);
@@ -201,7 +216,7 @@ pub fn init_server_metrics() {
 }
 
 /// Initializes Session metrics (`pkg/metrics/session.go:55`).
-// go: pkg/metrics/session.go InitSessionMetrics L2 (registers read-side session metrics incl. TxnStatusEnteringCounter and TxnDurationHistogram; write/pessimistic txn metrics are X)
+// go: pkg/metrics/session.go InitSessionMetrics L2 (registers all read-side session metrics incl. SessionRestrictedSQLCounter, TxnStatusEnteringCounter, TxnDurationHistogram; write/pessimistic txn metrics are X)
 pub fn init_session_metrics() {
     LazyLock::force(&crate::PARSE_DURATION);
     LazyLock::force(&crate::COMPILE_DURATION);
@@ -209,6 +224,7 @@ pub fn init_session_metrics() {
     LazyLock::force(&crate::TRANSACTION_DURATION);
     LazyLock::force(&crate::STATEMENT_PER_TRANSACTION);
     LazyLock::force(&crate::SCHEMA_LEASE_ERROR_COUNTER);
+    LazyLock::force(&crate::SESSION_RESTRICTED_SQL_TOTAL);
     LazyLock::force(&crate::TXN_STATUS_ENTERING_COUNTER);
     LazyLock::force(&crate::TXN_DURATION_HISTOGRAM);
 }

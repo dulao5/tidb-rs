@@ -1672,10 +1672,12 @@ impl ExecStmt {
         // The metrics (`adapter.go:1826-1839`):
         // - TotalQueryProcHistogram{General,Internal}: the prototype's statement metrics
         //   observe tidb_server_slow_query_process_duration_seconds for both stacks, so it is
-        //   not observed again here. CopMVCCRatioHistogramGeneral is not registered in
-        //   tidb-metrics yet.
+        //   not observed again here.
+        // - CopMVCCRatioHistogramGeneral: observed for non-restricted slow queries when
+        //   ScanDetail.ProcessedKeys > 0 (`adapter.go:1836-1838`).
         // - TotalCopProcHistogram / TotalCopWaitHistogram: the execution details' process and
         //   wait times (`SetSlowLogItems` always sets them).
+        let in_restricted_sql = sctx.get_session_vars().in_restricted_sql;
         let time_detail = slow_items
             .exec_detail
             .as_ref()
@@ -1684,8 +1686,19 @@ impl ExecStmt {
         tidb_metrics::slow_query_cop_wait(
             tidb_base::gostd::time::duration_seconds(time_detail.process_time),
             tidb_base::gostd::time::duration_seconds(time_detail.wait_time),
-            sctx.get_session_vars().in_restricted_sql,
+            in_restricted_sql,
         );
+        if !in_restricted_sql
+            && let Some(scan_detail) = slow_items
+                .exec_detail
+                .as_ref()
+                .and_then(|d| d.scan_detail.as_ref())
+            && scan_detail.processed_keys > 0
+        {
+            tidb_metrics::slow_query_cop_mvcc_ratio_observe(
+                scan_detail.total_keys as f64 / scan_detail.processed_keys as f64,
+            );
+        }
         if let Some(dom) = sctx.domain_accessor() {
             let sess_vars = sctx.get_session_vars();
             let user_string = sess_vars

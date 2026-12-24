@@ -978,7 +978,8 @@ impl Server {
         Ok(())
     }
 
-    /// Exports `token-limit` and `max_connections` to `tidb_config_status{type}`.
+    /// Exports `token-limit` and `max_connections` to `tidb_config_status{type}` and populates
+    /// `tidb_server_memory_quota_bytes` from `tidb_memory::meminfo::mem_total()`.
     // go: Server.reportConfig L1
     pub fn report_config(&self) {
         tidb_metrics::config_status_set("token-limit", self.cfg.token_limit as f64);
@@ -986,6 +987,9 @@ impl Server {
             "max_connections",
             f64::from(self.effective_max_connections()),
         );
+        if let Ok(mem_limit) = tidb_memory::meminfo::mem_total() {
+            tidb_metrics::memory_limit_set(mem_limit as f64);
+        }
     }
 
     /// Runs the MySQL protocol server: emits `server-start`, reports config metrics, binds TCP

@@ -1304,7 +1304,7 @@ impl ExecutorBuilder {
         };
 
         let is_outer = v.join_type != JoinType::InnerJoin;
-        // executor_metrics.ExecutorCounterNestedLoopApplyExec.Inc(): executor metrics (D14.1) are not ported.
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::NestedLoopApply);
 
         // Try parallel mode when concurrency > 1; fall back to serial on any clone/build failure.
         if v.concurrency > 1 {
@@ -2793,7 +2793,7 @@ impl ExecutorBuilder {
     /// reads (the expression context, the memory limit). The executor counter
     /// (`executor_metrics.ExecutorCounterSortExec`) is not in the executor's metrics yet (the
     /// metric vectors of D14.1).
-    // go: executorBuilder.buildSort L2 (the executor gets the session values it reads; the executor counter is not ported, see the comment)
+    // go: executorBuilder.buildSort L2 (the executor gets the session values it reads)
     async fn build_sort(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -2805,6 +2805,7 @@ impl ExecutorBuilder {
             return None;
         }
         let sort_exec = new_sort_exec_of(sctx, v.schema(), v.id(), child_exec, &v.by_items);
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::Sort);
         Some(Box::new(sort_exec))
     }
 
@@ -3052,6 +3053,7 @@ impl ExecutorBuilder {
             t.rank_info.truncate_key_exprs = vec![Expr::Column((**prefix_col).clone()).into_ref()];
             t.rank_info.truncate_key_prefix_char_counts = vec![v.prefix_len];
         }
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::TopN);
         Some(Box::new(t))
     }
 
@@ -3277,6 +3279,7 @@ pub fn build_stream_agg_from_child_exec_with_env(
         }
     }
 
+    tidb_metrics::expensive(tidb_metrics::ExpensiveExec::StreamAgg);
     Ok(e)
 }
 
@@ -3363,6 +3366,7 @@ pub fn build_hash_agg_from_child_exec_with_env(
         }
     }
 
+    tidb_metrics::expensive(tidb_metrics::ExpensiveExec::HashAgg);
     Ok(e)
 }
 
@@ -4973,6 +4977,7 @@ impl ExecutorBuilder {
             }
         }
 
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpExecutor);
         Some(ret)
     }
 
@@ -5107,7 +5112,7 @@ impl ExecutorBuilder {
         sctx.get_session_vars()
             .stmt_ctx()
             .append_table_id(ts.table.id);
-        // executor_metrics.ExecutorCounterIndexMergeReaderExecutor.Inc(): D14.1 metrics not ported.
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexMergeReaderExecutor);
 
         if !sctx
             .get_session_vars()
@@ -6159,6 +6164,7 @@ impl ExecutorBuilder {
             v.id() as isize,
             vec![left_exec, right_exec],
         );
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::HashJoin);
         Some(new_hash_join_v1_exec(
             base,
             ctx_v1,
@@ -6406,6 +6412,7 @@ impl ExecutorBuilder {
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
         Some(new_index_look_up_join(parts))
     }
 
@@ -6546,8 +6553,7 @@ impl ExecutorBuilder {
                 max_chunk_size: vars.max_chunk_size as usize,
             },
         );
-        // executor_metrics.ExecutorCounterMergeJoinExec.Inc(): the executor metrics (D14.1)
-        // are not ported.
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::MergeJoin);
         Some(new_merge_join_exec(base, core))
     }
 
