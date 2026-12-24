@@ -1546,7 +1546,7 @@ impl<'ast> PlanBuilder<'ast> {
 
 /// `ast.HasWindowFlag`: whether a window function is in `e`, outside subqueries (the parser
 /// sets `FlagHasWindowFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasWindowFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasWindowFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub fn has_window_flag(e: &Expr) -> bool {
     match e {
         Expr::Window(_) => true,
@@ -2195,7 +2195,7 @@ fn is_sys_db(db_lower_name: &str) -> bool {
 
 /// `ast.HasAggFlag`: whether an aggregate function is in `e`, outside subqueries (the parser
 /// sets `FlagHasAggregateFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasAggFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasAggFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub(crate) fn has_agg_flag(e: &Expr) -> bool {
     match e {
         Expr::Aggregate(_) => true,
