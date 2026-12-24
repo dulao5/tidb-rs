@@ -210,12 +210,13 @@ pub fn new_executor_builder(
 impl ExecutorBuilder {
     /// The executor of `p`; on failure `b.err` is set and `None` returned, as Go.
     ///
-    /// Plans other than the VS1 operators have no kind yet (`PhysicalKind` grows with the
-    /// operators); in Go they reach the `default` branch's error the same way.
+    /// Any `PhysicalKind` without an executor case (e.g., `PhysicalTableScan`, `PhysicalIndexScan`,
+    /// `PhysicalLocalIndexLookUp`, `NominalSort`, `CTEDefinition`, `ScalarSubQuery`) falls into
+    /// Go's `default` branch returning `ErrUnknownPlan("Unknown Plan %T", ...)`.
     ///
     /// The executors with children (VS1-34…VS1-36) build them recursively: such a call is
     /// boxed (`Box::pin(self.build(..))`), an async fn cannot recurse unboxed.
-    // go: executorBuilder.build L1
+    // go: executorBuilder.build L2 (default branch formats Go type name `*core.<Type>` from PhysicalKind via go_unknown_plan_type_name instead of Go reflect %T; out-of-scope SHOW statements return blocked-by:X)
     pub async fn build(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -671,18 +672,19 @@ impl ExecutorBuilder {
             }
             _ => {}
         }
-        // glue: stub, blocked-by:D12.0, X (the buildXxx of each executor)
-        let (block, what) = match v.kind() {
+        match v.kind() {
             PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             PhysicalKind::Show
                 if v.as_any()
                     .downcast_ref::<tidb_planner::core::physical_plans::PhysicalShow>()
                     .is_some() =>
             {
-                (
+                // glue: stub, blocked-by:X (out-of-scope SHOW statements: BRIE backups/restores, CREATE PROCEDURE)
+                self.err = Some(blocked(
                     "X",
                     "out-of-scope SHOW statement (BRIE backups/restores, CREATE PROCEDURE)",
-                )
+                ));
+                None
             }
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
@@ -714,7 +716,7 @@ impl ExecutorBuilder {
                     "a {:?} plan of another plan type",
                     v.kind()
                 )));
-                return None;
+                None
             }
             PhysicalKind::Sort
             | PhysicalKind::TopN
@@ -734,48 +736,37 @@ impl ExecutorBuilder {
             | PhysicalKind::IndexMergeJoin => {
                 unreachable!("built above")
             }
-            // A table scan or index scan is pushed down inside a reader, never built on its own:
-            // Go's `default` branch.
-            PhysicalKind::TableScan => {
+            // Go `builder.go:335` default branch: plans never built directly as an executor
+            // (`PhysicalTableScan`, `PhysicalIndexScan`, `PhysicalLocalIndexLookUp`,
+            // `NominalSort`, `CTEDefinition`, `ScalarSubQuery`) return `ErrUnknownPlan`.
+            other => {
                 self.err = Some(
                     tidb_base::dbterror::exeerrors::ErrUnknownPlan.gen_with_stack(
                         "Unknown Plan %T",
                         vec![tidb_base::gofmt::Arg::Stringer(
                             Vec::new(),
-                            "*core.PhysicalTableScan",
+                            go_unknown_plan_type_name(other),
                         )],
                     ),
                 );
-                return None;
+                None
             }
-            PhysicalKind::IndexScan => {
-                self.err = Some(
-                    tidb_base::dbterror::exeerrors::ErrUnknownPlan.gen_with_stack(
-                        "Unknown Plan %T",
-                        vec![tidb_base::gofmt::Arg::Stringer(
-                            Vec::new(),
-                            "*core.PhysicalIndexScan",
-                        )],
-                    ),
-                );
-                return None;
-            }
-            PhysicalKind::LocalIndexLookUp => {
-                self.err = Some(
-                    tidb_base::dbterror::exeerrors::ErrUnknownPlan.gen_with_stack(
-                        "Unknown Plan %T",
-                        vec![tidb_base::gofmt::Arg::Stringer(
-                            Vec::new(),
-                            "*core.PhysicalLocalIndexLookUp",
-                        )],
-                    ),
-                );
-                return None;
-            }
-            _ => ("D12.0", "an executor for this plan"),
-        };
-        self.err = Some(blocked(block, what));
-        None
+        }
+    }
+}
+
+/// Maps non-executable `PhysicalKind` variants to Go's `*core.<Type>` `%T` type name for
+/// `ErrUnknownPlan` (`pkg/executor/builder.go:335`).
+// glue: Go reflect %T type-name mapping for executorBuilder.build default ErrUnknownPlan
+fn go_unknown_plan_type_name(kind: PhysicalKind) -> &'static str {
+    match kind {
+        PhysicalKind::TableScan => "*core.PhysicalTableScan",
+        PhysicalKind::IndexScan => "*core.PhysicalIndexScan",
+        PhysicalKind::LocalIndexLookUp => "*core.PhysicalLocalIndexLookUp",
+        PhysicalKind::NominalSort => "*core.NominalSort",
+        PhysicalKind::CTEDefinition => "*core.CTEDefinition",
+        PhysicalKind::ScalarSubQuery => "*core.ScalarSubQuery",
+        _ => "*core.PhysicalPlan",
     }
 }
 

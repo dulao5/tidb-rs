@@ -620,7 +620,7 @@ async fn exec_returns_a_record_set_or_runs_without_delay() {
         assert!(stmt.exec(&mut s).await.unwrap().is_none());
     }
 
-    // A plan without an executor yet fails with its block.
+    // A plan without an executor case hits Go's `default` branch (`ErrUnknownPlan`).
     {
         let mut stmt = crate::testutil::TestExecStmt::new(
             "select".to_owned(),
@@ -629,7 +629,14 @@ async fn exec_returns_a_record_set_or_runs_without_delay() {
         )
         .await;
         let err = stmt.exec(&mut s).await.err().unwrap();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.0"));
+        assert!(
+            tidb_base::dbterror::exeerrors::ErrUnknownPlan.equal(&err),
+            "expected ErrUnknownPlan, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("Unknown Plan *core.NominalSort"),
+            "unexpected ErrUnknownPlan text: {err}"
+        );
     }
 }
 
@@ -1052,4 +1059,11 @@ async fn mock_plan_and_test_plan_survive_slow_log_encoding() {
     s.vars.stmt_ctx_mut().set_binary_plan(String::new());
     assert!(!get_plan_tree(&mut s).is_empty());
     assert!(!get_binary_plan(&mut s).unwrap().is_empty());
+
+    // Exercise `ExecStmt::get_sql_plan_digest` and `select::{start,stop}` lifecycle hooks (D12.0).
+    let (sql_d, plan_d) = stmt.get_sql_plan_digest(&s);
+    assert!(!sql_d.is_empty());
+    assert!(!plan_d.is_empty());
+    crate::select::start();
+    crate::select::stop();
 }

@@ -606,9 +606,9 @@ fn autocommit_read_prefetches_tso_and_ends_idle() {
 }
 
 /// VS1 plan §4.3: the executed-statement count (the router's "an executor opened" check)
-/// moves only after the executor was built and opened. A builder that stops at a boundary
-/// stub (here a plan kind without an executor yet, `blocked-by:D12.0`; the cached-table,
-/// locking-read and txn-scope stubs of the builder are the same path) is a normal fallback.
+/// moves only after the executor was built and opened. A builder error before opening an
+/// executor (here a non-executable `NominalSort` plan returning `ErrUnknownPlan`) must not
+/// increment `executed_stmts`.
 #[test]
 fn executed_stmts_counts_only_opened_executors() {
     let store = MockStore::new(10);
@@ -617,13 +617,20 @@ fn executed_stmts_counts_only_opened_executors() {
     let mut stmt = compile(&mut s, "SELECT a FROM t", 0);
     stmt.plan = Some(mock_plan_of_kind(0, tidb_planner::PhysicalKind::NominalSort).0);
     let Err(e) = block_on(run_stmt(&mut s, stmt)) else {
-        panic!("a plan kind without an executor is a boundary stub");
+        panic!("a non-executable NominalSort plan must return ErrUnknownPlan");
     };
-    assert_eq!(blocked(&e), Some("D12.0"));
+    assert!(
+        tidb_base::dbterror::exeerrors::ErrUnknownPlan.equal(&e),
+        "expected ErrUnknownPlan, got: {e}"
+    );
+    assert!(
+        e.to_string().contains("Unknown Plan *core.NominalSort"),
+        "unexpected ErrUnknownPlan text: {e}"
+    );
     assert_eq!(
         s.executed_stmts(),
         0,
-        "a builder's Blocked is not an opened executor"
+        "a builder failure is not an opened executor"
     );
 
     let stmt = compile(&mut s, "SELECT a FROM t", 1);
