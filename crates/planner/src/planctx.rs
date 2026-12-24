@@ -76,7 +76,7 @@ pub struct PlanCtx<'s> {
     pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
     /// `EvalSubqueryFirstRow`: evaluates an uncorrelated subquery physical plan during
     /// optimization and returns its first row (or `None` if empty). Injected by the executor
-    /// layer (`N0` interface inversion); `None` stops at a D09.6 boundary.
+    /// layer (`N0` interface inversion); `None` in standalone planner tests without an executor.
     pub eval_subquery_first_row: Option<EvalSubqueryFirstRowFn>,
     /// The stale read inputs of the plan cache's second `Preprocess` of a prepared statement
     /// ([`crate::core::plan_cache::PlanCacheStaleRead`]; `None`: the caller does not

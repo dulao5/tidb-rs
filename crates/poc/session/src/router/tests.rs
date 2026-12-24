@@ -2160,9 +2160,9 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     }
 }
 
-/// D09.6: subqueries in expressions enter the new stack; decorrelated subqueries execute on it
-/// and unported subquery shapes (e.g. uncorrelated scalar subquery eval before PR 2b) stop at
-/// `blocked-by:D09.6` before opening any executor, restoring the session cleanly in fallback mode.
+/// D09.6: subqueries in expressions enter the new stack; decorrelated and uncorrelated subqueries
+/// execute on it end-to-end, while unsupported combinations (e.g. `@@tidb_current_ts` with a
+/// subquery) route to PoC before opening any executor, restoring the session cleanly.
 #[test]
 fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
     let rt = tokio::runtime::Builder::new_multi_thread()

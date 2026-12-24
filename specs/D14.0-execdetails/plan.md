@@ -26,6 +26,6 @@
 
 ## 后续
 
-- `tracing/util.go`：随 D05.3（ExecCtx / M-GOCTX）与 `TRACE` 执行器。
-- `MergeTiFlashRUConsumption`、`RUDetails.Update`：随 MPP / TiFlash 客户端。
+- `tracing/util.go`：已完成（spec §3.4、§4 第 1 条，issue #1555）。
+- `MergeTiFlashRUConsumption`、`RUDetails.Update`：改归 `DEF.MPP`，随 MPP / TiFlash 客户端。
 - D00.1 中等 D14.0 的部分：`StatementContext` 加上 `SyncExecDetails`、`RuntimeStatsColl`、`LockKeysDuration` 等字段，`GetExecDetails`，`ResetForRetry` 重置 exec details；`DistSQLContext` 还要等 D07.2。涉及 sessionctx 的 govec `stmtctx` 领域，单独一个 PR。

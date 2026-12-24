@@ -124,6 +124,7 @@ impl<'a> ExecDetailsScope<'a> {
 }
 
 impl Drop for ExecDetailsScope<'_> {
+    // glue: folds client-rust's per-request exec details into the statement's details on scope exit
     fn drop(&mut self) {
         if let (Some(local), Some(dst)) = (&self.local, self.dst) {
             let snap = local.snapshot();
@@ -375,7 +376,7 @@ impl TiKVDriver {
             store.kv_store.client().shutdown_liveness();
             return Ok(cached);
         }
-        // go: client-go tikv.NewKVStore L3 (starts background safeTSUpdater after store construction; ADR 0008)
+        // go-l3: ADR-0008 client-go tikv.NewKVStore (starts background safeTSUpdater after store construction)
         store.kv_store.set_safe_ts_refresh_enabled(true);
         cache.insert(uuid, Arc::clone(&store));
         Ok(store)

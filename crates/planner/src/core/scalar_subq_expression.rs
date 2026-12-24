@@ -21,7 +21,6 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_chunk::{Chunk, Column as ChunkColumn, Row};
 use tidb_codec::number::encode_int;
 use tidb_expression::constant::{Constant, new_null};
@@ -29,89 +28,139 @@ use tidb_expression::context::EvalContext;
 use tidb_expression::expression::{
     ConstLevel, ConstNone, Expr, ExprRef, ScalarSubQFlag, TraverseAction,
 };
-use tidb_expression::{Column, Schema};
+use tidb_expression::{Column, Schema, new_schema};
 use tidb_parser::types::FieldType;
 use tidb_types::MyDecimal;
 use tidb_types::datum::Datum;
+use tidb_types::field_name::NameSlice;
 use tidb_types::json::BinaryJSON;
 use tidb_types::time::{Duration, Time, ZeroDuration, ZeroTime};
 
-use crate::baseimpl::Plan;
+use crate::base::PhysicalPlan;
 use crate::core::preprocess::InfoSchemaHandle;
 use crate::physicalop::PhysicalPlanRef;
+use crate::physicalop::base_physical_plan::BasePhysicalPlan;
 use crate::planctx::PlanCtx;
+
+/// Mutable evaluation cache for [`ScalarSubqueryEvalCtx`].
+#[derive(Default)]
+struct ScalarSubqueryEvalState {
+    eval_err: Option<Error>,
+    evaled: bool,
+    cols_data: Vec<Datum>,
+}
 
 /// ScalarSubqueryEvalCtx stores the plan for the subquery, used by [`ScalarSubQueryExpr`].
 pub struct ScalarSubqueryEvalCtx {
-    pub plan: Plan,
+    pub base: BasePhysicalPlan,
+    pub empty_schema: Schema,
 
     // The context for evaluating the subquery.
     pub scalar_sub_query: PhysicalPlanRef,
     pub is: Option<InfoSchemaHandle>,
-    pub eval_err: Option<Error>,
-    pub evaled: bool,
-
     pub output_col_ids: Vec<i64>,
-    pub cols_data: Vec<Datum>,
+    state: Mutex<ScalarSubqueryEvalState>,
+}
+
+impl Clone for ScalarSubqueryEvalCtx {
+    // glue: Clone impl for ScalarSubqueryEvalCtx (PhysicalPlan::clone_plan)
+    fn clone(&self) -> Self {
+        let st = self.state.lock();
+        Self {
+            base: self.base.clone(),
+            empty_schema: self.empty_schema.clone(),
+            scalar_sub_query: Arc::clone(&self.scalar_sub_query),
+            is: self.is.clone(),
+            output_col_ids: self.output_col_ids.clone(),
+            state: Mutex::new(ScalarSubqueryEvalState {
+                eval_err: st.eval_err.clone(),
+                evaled: st.evaled,
+                cols_data: st.cols_data.clone(),
+            }),
+        }
+    }
 }
 
 impl fmt::Debug for ScalarSubqueryEvalCtx {
     // glue: Debug formatting for ScalarSubqueryEvalCtx
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let evaled = self.state.lock().evaled;
         f.debug_struct("ScalarSubqueryEvalCtx")
-            .field("plan", &self.plan)
-            .field("evaled", &self.evaled)
+            .field("plan", &self.base.plan)
+            .field("evaled", &evaled)
             .field("output_col_ids", &self.output_col_ids)
             .finish()
     }
 }
 
 impl ScalarSubqueryEvalCtx {
+    /// Creates an uninitialized [`ScalarSubqueryEvalCtx`] (follow with `.init(ctx, offset)`).
+    // glue: Go composite literal ScalarSubqueryEvalCtx{...}
+    pub fn new(
+        scalar_sub_query: PhysicalPlanRef,
+        is: Option<InfoSchemaHandle>,
+        output_col_ids: Vec<i64>,
+    ) -> Self {
+        Self {
+            base: BasePhysicalPlan::default(),
+            empty_schema: new_schema(Vec::new()),
+            scalar_sub_query,
+            is,
+            output_col_ids,
+            state: Mutex::new(ScalarSubqueryEvalState::default()),
+        }
+    }
+
     /// Returns the evaluated column datum for `col_id`, evaluating the subquery once on demand.
     // go: ScalarSubqueryEvalCtx.getColVal L1 [M-CTX]
-    pub fn get_col_val(&mut self, pctx: &mut PlanCtx<'_>, col_id: i64) -> Result<Datum, Error> {
+    pub fn get_col_val(&self, pctx: &mut PlanCtx<'_>, col_id: i64) -> Result<Datum, Error> {
         self.self_eval(pctx)?;
+        let st = self.state.lock();
         for (i, &id) in self.output_col_ids.iter().enumerate() {
             if id == col_id {
-                return Ok(self.cols_data.get(i).cloned().unwrap_or_default());
+                return Ok(st.cols_data.get(i).cloned().unwrap_or_default());
             }
         }
         Err(tidb_base::errors::new(format!(
             "Could not found the ScalarSubQueryExpr#{col_id} in the ScalarSubquery_{}",
-            self.plan.id()
+            self.base.plan.id()
         )))
     }
 
     /// Evaluates the subquery once and caches either the first row or the error.
     // go: ScalarSubqueryEvalCtx.selfEval L1 [M-CTX]
-    pub fn self_eval(&mut self, pctx: &mut PlanCtx<'_>) -> Result<(), Error> {
-        if self.evaled {
-            return match &self.eval_err {
-                Some(err) => Err(err.clone()),
-                None => Ok(()),
-            };
+    pub fn self_eval(&self, pctx: &mut PlanCtx<'_>) -> Result<(), Error> {
+        {
+            let st = self.state.lock();
+            if st.evaled {
+                return match &st.eval_err {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(()),
+                };
+            }
         }
-        self.evaled = true;
         let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
-            blocked(
-                "D09.6",
-                "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
-            )
+            tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
         });
         let eval_fn = match eval_fn {
             Ok(f) => f,
             Err(err) => {
-                self.eval_err = Some(err.clone());
+                let mut st = self.state.lock();
+                st.evaled = true;
+                st.eval_err = Some(err.clone());
                 return Err(err);
             }
         };
-        match eval_fn(pctx.vars, &self.scalar_sub_query, self.is.as_ref()) {
+        let res = eval_fn(pctx.vars, &self.scalar_sub_query, self.is.as_ref());
+        let mut st = self.state.lock();
+        st.evaled = true;
+        match res {
             Ok(row) => {
-                self.cols_data = row.unwrap_or_default();
+                st.cols_data = row.unwrap_or_default();
                 Ok(())
             }
             Err(err) => {
-                self.eval_err = Some(err.clone());
+                st.eval_err = Some(err.clone());
                 Err(err)
             }
         }
@@ -137,6 +186,38 @@ impl ScalarSubqueryEvalCtx {
     }
 }
 
+impl PhysicalPlan for ScalarSubqueryEvalCtx {
+    crate::physical_plan_boilerplate!(ScalarSubQuery);
+
+    // glue: baseimpl.Plan.Schema (empty schema for PhysicalPlan trait)
+    fn schema(&self) -> &Schema {
+        &self.empty_schema
+    }
+
+    // glue: accessor for schema mutation
+    fn set_schema(&mut self, schema: Schema) {
+        self.empty_schema = schema;
+    }
+
+    // glue: baseimpl.Plan.OutputNames
+    fn output_names(&self) -> NameSlice {
+        NameSlice::new()
+    }
+
+    // glue: baseimpl.Plan.SetOutputNames
+    fn set_output_names(&mut self, _names: NameSlice) {}
+
+    // glue: delegates PhysicalPlan::explain_info to ScalarSubqueryEvalCtx::explain_info
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        ScalarSubqueryEvalCtx::explain_info(self)
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
 /// ScalarSubQueryExpr is an expression placeholder for non-correlated scalar subqueries
 /// which can be evaluated during the optimizing phase.
 #[derive(Debug)]
@@ -144,7 +225,7 @@ pub struct ScalarSubQueryExpr {
     pub scalar_subquery_col_id: i64,
 
     // The context for evaluating the subquery.
-    pub eval_ctx: Arc<Mutex<ScalarSubqueryEvalCtx>>,
+    pub eval_ctx: Arc<ScalarSubqueryEvalCtx>,
     pub eval_err: Option<Error>,
     pub evaled: bool,
 
@@ -176,7 +257,7 @@ impl ScalarSubQueryExpr {
     // glue: Go composite literal &ScalarSubQueryExpr{...}
     pub fn new(
         scalar_subquery_col_id: i64,
-        eval_ctx: Arc<Mutex<ScalarSubqueryEvalCtx>>,
+        eval_ctx: Arc<ScalarSubqueryEvalCtx>,
         ret_type: FieldType,
     ) -> Self {
         Self {
@@ -197,10 +278,7 @@ impl ScalarSubQueryExpr {
 
     // go: ScalarSubQueryExpr.selfEvaluate L1 [M-CTX]
     fn self_evaluate(&mut self, pctx: &mut PlanCtx<'_>) -> Result<(), Error> {
-        let col_val = self
-            .eval_ctx
-            .lock()
-            .get_col_val(pctx, self.scalar_subquery_col_id);
+        let col_val = self.eval_ctx.get_col_val(pctx, self.scalar_subquery_col_id);
         match col_val {
             Ok(val) => {
                 self.constant.value = val;
@@ -540,14 +618,12 @@ mod tests {
 
     use tidb_base::mysql::TypeLonglong;
     use tidb_expression::BuildContext;
-    use tidb_observe::plancodec::id::TypeScalarSubQuery;
     use tidb_sessionctx::exprstatic as es;
     use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
     use tidb_types::datum::new_int_datum;
     use tidb_types::field_type::new_field_type;
 
     use super::*;
-    use crate::baseimpl::new_base_plan;
     use crate::core::physical_plans::PhysicalTableDual;
 
     struct DummyAcc;
@@ -584,21 +660,13 @@ mod tests {
             ..Default::default()
         }
         .init(&pctx, None, 0);
-        let plan = new_base_plan(&pctx, TypeScalarSubQuery, 0);
-        let plan_id = plan.id();
-        let ssctx = Arc::new(Mutex::new(ScalarSubqueryEvalCtx {
-            plan,
-            scalar_sub_query: Arc::new(dual),
-            is: None,
-            eval_err: None,
-            evaled: false,
-            output_col_ids: vec![10, 20],
-            cols_data: Vec::new(),
-        }));
+        let ssctx =
+            Arc::new(ScalarSubqueryEvalCtx::new(Arc::new(dual), None, vec![10, 20]).init(&pctx, 0));
+        let plan_id = ssctx.base.plan.id();
 
-        assert!(ssctx.lock().schema().is_none());
+        assert!(ssctx.schema().is_none());
         assert_eq!(
-            ssctx.lock().explain_info(),
+            ssctx.explain_info(),
             "Output: ScalarQueryCol#10,ScalarQueryCol#20"
         );
 

@@ -252,7 +252,7 @@ impl<'a> Builder<'a> {
                 return self.build_from_scalar_func(x, new_tp, prefix_len, convert_to_sort_key);
             }
             Expr::Constant(_) => return self.build_from_constant(expr),
-            Expr::CorrelatedColumn(_) => {}
+            Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {}
         }
 
         get_full_range()
