@@ -1476,12 +1476,12 @@ fn gc_collect_referred_foreign_key_item(
     dels
 }
 
-/// Candidate entry collected during chunked read-lock GC of `table_info_resident` / `pid2tid`
-/// (#560 S6a). `Superseded` entries are always emitted before any `OrphanTomb` anchor of the
-/// same logical group so batch deletes never temporarily expose an older live entry.
-enum AuxGcCandidate<K> {
-    Superseded(K),
-    OrphanTomb(K),
+/// Candidate entry collected during chunked read-lock GC of `pid2tid` (#560 S6a).
+/// `Superseded` entries are always emitted before any `OrphanTomb` anchor of the same
+/// `partition_id` group so batch deletes never temporarily expose an older live entry.
+enum PidGcCandidate {
+    Superseded(IdKey),
+    OrphanTomb(IdKey),
 }
 
 /// Chunked read-lock collector for `Data::table_info_resident` (#560 S6a, `rs-native-opt`:
@@ -1490,12 +1490,12 @@ enum AuxGcCandidate<K> {
 ///
 /// Pruning rule per `(db_name_l, table_id)`:
 /// - Keep all entries with `schema_version > cut_ver`.
-/// - Retain the newest entry with `schema_version <= cut_ver` as the `#195` anchor, and collect
-///   all strictly older entries as `Superseded`.
-/// - If that anchor itself is a `tomb`, emit it as `OrphanTomb` *after* all `Superseded`
-///   entries of its group; write-lock removal drops it once no strictly older entry remains,
-///   because absence in `table_info_resident` is semantically identical to a tomb for all
-///   snapshots `V >= cut_ver`.
+/// - Retain the newest entry with `schema_version <= cut_ver` as the `#195` anchor — **even if
+///   it is a `tomb`** — and collect only strictly older entries (`Superseded`).
+///   Keeping the tomb anchor is required to preserve Go's `ListTablesWithSpecialAttribute`
+///   (`pkg/infoschema/infoschema_v2.go:1800-1811`) cross-group `lastTableID` dedup behavior
+///   when a cross-DB rename leaves two adjacent `(db_l, tid)` groups; every full reload still
+///   collapses to at most 1 entry per historical `(db_l, tid)` with zero per-reload growth.
 ///
 /// Returns `(candidates, hit_limit)` where `hit_limit == false` means the full tree was scanned.
 // glue: #560 S6a chunked GC collector for table_info_resident (rs-native-opt; Go GCOldVersion does not prune it)
@@ -1503,11 +1503,11 @@ fn gc_collect_table_info_resident(
     bt_lock: &Index<ResidentKey, TableInfoItem>,
     cut_ver: i64,
     max_items: usize,
-) -> (Vec<AuxGcCandidate<ResidentKey>>, bool) {
-    let mut dels: Vec<AuxGcCandidate<ResidentKey>> = Vec::new();
+) -> (Vec<ResidentKey>, bool) {
+    let mut dels: Vec<ResidentKey> = Vec::new();
     let mut cursor: Option<ResidentKey> = None;
     let mut prev_group: Option<(String, i64)> = None;
-    let mut anchor: Option<(ResidentKey, bool)> = None;
+    let mut anchored = false;
     let mut hit_limit = false;
 
     loop {
@@ -1525,24 +1525,17 @@ fn gc_collect_table_info_resident(
                     .as_ref()
                     .is_some_and(|(d, tid)| *d == k.0 && *tid == k.1);
                 if !same {
-                    if let Some((ak, true)) = anchor.take() {
-                        dels.push(AuxGcCandidate::OrphanTomb(ak));
-                        if dels.len() >= max_items {
-                            hit_limit = true;
-                            break;
-                        }
-                    }
                     prev_group = Some((k.0.clone(), k.1));
-                    anchor = None;
+                    anchored = false;
                 }
-                if anchor.is_some() {
-                    dels.push(AuxGcCandidate::Superseded(k.clone()));
+                if anchored {
+                    dels.push(k.clone());
                     if dels.len() >= max_items {
                         hit_limit = true;
                         break;
                     }
                 } else if item.schema_version <= cut_ver {
-                    anchor = Some((k.clone(), item.tomb));
+                    anchored = true;
                 }
                 if scanned >= GC_CHUNK_SCAN {
                     cursor = Some(k.clone());
@@ -1555,24 +1548,23 @@ fn gc_collect_table_info_resident(
             break;
         }
     }
-    if !hit_limit && let Some((ak, true)) = anchor.take() {
-        dels.push(AuxGcCandidate::OrphanTomb(ak));
-    }
     (dels, hit_limit)
 }
 
 /// Chunked read-lock collector for `Data::pid2tid` (#560 S6a, `rs-native-opt`: Go `GCOldVersion`
 /// at `pkg/infoschema/infoschema_v2.go:489-510` never prunes `pid2tid`).
 ///
-/// Uses the same per-`partition_id` `#195` anchor + orphan-tomb rule as
-/// [`gc_collect_table_info_resident`].
+/// Per `partition_id`: keeps versions `> cut_ver`, retains the newest entry `<= cut_ver` as
+/// `#195` anchor, collects strictly older entries as `Superseded`, and drops a `tomb` anchor
+/// (`OrphanTomb`) once no older entry remains (`pid2tid` lookups are strictly per-`partition_id`
+/// with no cross-group dedup, so absence is identical to tomb for all `V >= cut_ver`).
 // glue: #560 S6a chunked GC collector for pid2tid (rs-native-opt; Go GCOldVersion does not prune it)
 fn gc_collect_pid2tid(
     bt_lock: &Index<IdKey, PartitionItem>,
     cut_ver: i64,
     max_items: usize,
-) -> (Vec<AuxGcCandidate<IdKey>>, bool) {
-    let mut dels: Vec<AuxGcCandidate<IdKey>> = Vec::new();
+) -> (Vec<PidGcCandidate>, bool) {
+    let mut dels: Vec<PidGcCandidate> = Vec::new();
     let mut cursor: Option<IdKey> = None;
     let mut prev_pid: Option<i64> = None;
     let mut anchor: Option<(IdKey, bool)> = None;
@@ -1592,7 +1584,7 @@ fn gc_collect_pid2tid(
                 let same = prev_pid == Some(k.0);
                 if !same {
                     if let Some((ak, true)) = anchor.take() {
-                        dels.push(AuxGcCandidate::OrphanTomb(ak));
+                        dels.push(PidGcCandidate::OrphanTomb(ak));
                         if dels.len() >= max_items {
                             hit_limit = true;
                             break;
@@ -1602,7 +1594,7 @@ fn gc_collect_pid2tid(
                     anchor = None;
                 }
                 if anchor.is_some() {
-                    dels.push(AuxGcCandidate::Superseded(*k));
+                    dels.push(PidGcCandidate::Superseded(*k));
                     if dels.len() >= max_items {
                         hit_limit = true;
                         break;
@@ -1622,16 +1614,17 @@ fn gc_collect_pid2tid(
         }
     }
     if !hit_limit && let Some((ak, true)) = anchor.take() {
-        dels.push(AuxGcCandidate::OrphanTomb(ak));
+        dels.push(PidGcCandidate::OrphanTomb(ak));
     }
     (dels, hit_limit)
 }
 
 impl Data {
     /// Chunked GC for `Data::table_info_resident` (#560 S6a, `rs-native-opt`).
-    /// Returns `(removed, has_more)`. Drops freed `Arc<TableInfo>` outside the write lock and
-    /// advances `resident_gc_clean_ver` only under `read()` when `resident_write_gen` is
-    /// unchanged so repeated GC rounds at the same cutoff skip in O(1) without locking.
+    /// Prunes only entries strictly older than each `(db_name_l, table_id)` group's `<= cut_ver`
+    /// `#195` anchor (keeping tomb anchors intact to preserve Go `ListTablesWithSpecialAttribute`
+    /// `lastTableID` dedup). Drops freed `Arc<TableInfo>` outside the write lock and advances
+    /// `resident_gc_clean_ver` only under `read()` when `resident_write_gen` is unchanged.
     // glue: #560 S6a rs-native-opt (departs from Go Data.GCOldVersion pkg/infoschema/infoschema_v2.go:489-510)
     fn gc_old_table_info_resident(&self, schema_version: i64) -> (usize, bool) {
         if schema_version <= self.resident_gc_clean_ver.load(Ordering::Acquire) {
@@ -1651,45 +1644,20 @@ impl Data {
         let (candidates, hit_limit) =
             gc_collect_table_info_resident(&self.table_info_resident, schema_version, 1024);
         let mut removed = 0usize;
-        let mut skipped_orphan = false;
         for batch in candidates.chunks(GC_DELETE_BATCH) {
             let mut dropped: Vec<TableInfoItem> = Vec::with_capacity(batch.len());
             {
                 let mut bt = self.table_info_resident.write();
-                for cand in batch {
-                    match cand {
-                        AuxGcCandidate::Superseded(k) => {
-                            if k.2 < schema_version {
-                                let upper = (k.0.clone(), k.1, schema_version);
-                                let has_anchor = bt
-                                    .range((Bound::Excluded(k), Bound::Included(&upper)))
-                                    .next()
-                                    .is_some();
-                                if has_anchor && let Some(v) = bt.remove(k) {
-                                    dropped.push(v);
-                                    removed += 1;
-                                }
-                            }
-                        }
-                        AuxGcCandidate::OrphanTomb(k) => {
-                            if k.2 <= schema_version && bt.get(k).is_some_and(|v| v.tomb) {
-                                let has_older = if k.2 == i64::MIN {
-                                    false
-                                } else {
-                                    let lower = (k.0.clone(), k.1, i64::MIN);
-                                    bt.range((Bound::Included(&lower), Bound::Excluded(k)))
-                                        .next()
-                                        .is_some()
-                                };
-                                if !has_older {
-                                    if let Some(v) = bt.remove(k) {
-                                        dropped.push(v);
-                                        removed += 1;
-                                    }
-                                } else {
-                                    skipped_orphan = true;
-                                }
-                            }
+                for k in batch {
+                    if k.2 < schema_version {
+                        let upper = (k.0.clone(), k.1, schema_version);
+                        let has_anchor = bt
+                            .range((Bound::Excluded(k), Bound::Included(&upper)))
+                            .next()
+                            .is_some();
+                        if has_anchor && let Some(v) = bt.remove(k) {
+                            dropped.push(v);
+                            removed += 1;
                         }
                     }
                 }
@@ -1697,14 +1665,14 @@ impl Data {
             // Drop freed `Arc<TableInfo>` outside the `table_info_resident` write lock.
             drop(dropped);
         }
-        if !hit_limit && !skipped_orphan {
+        if !hit_limit {
             let _r = self.table_info_resident.read();
             if self.resident_write_gen.load(Ordering::Acquire) == gen_before {
                 self.resident_gc_clean_ver
                     .store(schema_version, Ordering::Release);
             }
         }
-        (removed, hit_limit || skipped_orphan)
+        (removed, hit_limit)
     }
 
     /// Chunked GC for `Data::pid2tid` (#560 S6a, `rs-native-opt`).
@@ -1732,7 +1700,7 @@ impl Data {
             let mut bt = self.pid2tid.write();
             for cand in batch {
                 match cand {
-                    AuxGcCandidate::Superseded(k) => {
+                    PidGcCandidate::Superseded(k) => {
                         if k.1 < schema_version {
                             let upper = (k.0, schema_version);
                             let has_anchor = bt
@@ -1744,7 +1712,7 @@ impl Data {
                             }
                         }
                     }
-                    AuxGcCandidate::OrphanTomb(k) => {
+                    PidGcCandidate::OrphanTomb(k) => {
                         if k.1 <= schema_version && bt.get(k).is_some_and(|v| v.tomb) {
                             let has_older = if k.1 == i64::MIN {
                                 false
@@ -4889,21 +4857,12 @@ mod tests {
             schema_version: 1,
             tomb: false,
         });
-        btree_set(
-            &data.pid2tid,
-            partition_item_key(&PartitionItem {
-                partition_id: 31040,
-                schema_version: 1,
-                table_id: 3104,
-                tomb: false,
-            }),
-            PartitionItem {
-                partition_id: 31040,
-                schema_version: 1,
-                table_id: 3104,
-                tomb: false,
-            },
-        );
+        data.insert_pid2tid(PartitionItem {
+            partition_id: 31040,
+            schema_version: 1,
+            table_id: 3104,
+            tomb: false,
+        });
 
         let s = crate::structure::new_structure(
             Arc::new(RecordingSnap {
@@ -5995,11 +5954,14 @@ mod tests {
             }
 
             if cut_ver == 9 {
-                // Only the 3 live special tables (t1, t2, t3) and 4 live partitions (101,102,201,203) remain.
+                // table_info_resident retains 1 entry per distinct historical (db, tid) group
+                // (3 live: (db1,1), (db1,2), (db2,3) + 2 tomb anchors: (db1,3), (db1,4) = 5 total),
+                // with zero superseded versions and zero per-reload growth; pid2tid drops orphan
+                // tombs too, leaving only the 4 live partitions (101,102,201,203).
                 assert_eq!(
                     data.table_info_resident.read().len(),
-                    3,
-                    "all superseded versions and orphan tombs must be reclaimed at cut_ver=9"
+                    5,
+                    "table_info_resident must keep exactly 1 anchor per historical (db, tid) at cut_ver=9"
                 );
                 assert_eq!(
                     data.pid2tid.read().len(),
@@ -6016,9 +5978,19 @@ mod tests {
                 );
             }
             if cut_ver == 6 {
-                // At cut_ver=6, t1 was dropped at v6 (tomb), reset at v7 (tomb > cut_ver), and
-                // re-added at v8: v1/v2/v4 and the v6 orphan tomb must all be pruned, leaving
-                // only strictly-newer versions [7, 8, 9] for (db1, tid=1).
+                // At cut_ver=6, t1 was dropped at v6 (tomb anchor, retained), reset at v7
+                // (tomb > cut_ver), and re-added at v8: v1/v2/v4 are pruned, leaving [6, 7, 8, 9].
+                let t1_vers: Vec<i64> = data
+                    .table_info_resident
+                    .read()
+                    .range(("db1".to_owned(), 1, i64::MIN)..=("db1".to_owned(), 1, i64::MAX))
+                    .map(|(k, _)| k.2)
+                    .collect();
+                assert_eq!(t1_vers, vec![6, 7, 8, 9]);
+            }
+            if cut_ver == 7 {
+                // At cut_ver=7, v7 is the <= cut_ver tomb anchor (retained) and v6 is pruned,
+                // leaving [7, 8, 9] for (db1, tid=1).
                 let t1_vers: Vec<i64> = data
                     .table_info_resident
                     .read()
@@ -6027,18 +5999,86 @@ mod tests {
                     .collect();
                 assert_eq!(t1_vers, vec![7, 8, 9]);
             }
-            if cut_ver == 7 {
-                // At cut_ver=7, the v7 tomb is now <= cut_ver with nothing older -> pruned too,
-                // leaving only [8, 9] for (db1, tid=1).
-                let t1_vers: Vec<i64> = data
-                    .table_info_resident
-                    .read()
-                    .range(("db1".to_owned(), 1, i64::MIN)..=("db1".to_owned(), 1, i64::MAX))
-                    .map(|(k, _)| k.2)
-                    .collect();
-                assert_eq!(t1_vers, vec![8, 9]);
+        }
+    }
+
+    /// #560 S6a M1 regression test: Go's `ListTablesWithSpecialAttribute` dedups by `lastTableID`
+    /// across the whole `(db_name_l, table_id, ver)` descending scan, so an adjacent `(dbb, 5)`
+    /// tomb suppresses `(dba, 5)`. Retaining tomb anchors in `table_info_resident` keeps pre-GC
+    /// and post-GC output identical, while `pid2tid` (strictly per-`partition_id` lookup) safely
+    /// drops orphan tombs without affecting adjacent partition IDs or re-added partitions.
+    #[test]
+    fn s6a_gc_adjacent_cross_db_rename_roundtrip_and_pid2tid_orphan_tomb() {
+        // 1. table_info_resident adjacent cross-DB rename roundtrip probe: dba.t -> dbb.t -> dba.t
+        let data = new_data();
+        add_tbl(&data, "dba", 1, 1, make_special_table(5, "t", 1, &[], true));
+        drop_tbl(&data, "dba", 1, "t", 5, 2, &[]);
+        add_tbl(&data, "dbb", 2, 2, make_special_table(5, "t", 2, &[], true));
+        drop_tbl(&data, "dbb", 2, "t", 5, 3, &[]);
+        add_tbl(&data, "dba", 1, 3, make_special_table(5, "t", 3, &[], true));
+
+        let before = snapshot_special_tables(&data, 3);
+        // Go v8.5.8 hides dba.t because adjacent (dbb, 5, v3) tomb sets lastTableID=5.
+        assert!(before.is_empty());
+        for _ in 0..4 {
+            let _ = data.gc_old_version(3);
+        }
+        assert_eq!(
+            snapshot_special_tables(&data, 3),
+            before,
+            "GC must not change ListTablesWithSpecialAttribute output on adjacent cross-DB rename"
+        );
+        // Superseded versions (v1, v2) are pruned, leaving 1 anchor per (db, tid) group: (dba,5,v3) and (dbb,5,v3).
+        assert_eq!(data.table_info_resident.read().len(), 2);
+
+        // Repeat with a full reload at v4 to confirm zero per-reload growth for tomb anchors.
+        data.reset_before_full_load(4);
+        add_tbl(&data, "dba", 1, 4, make_special_table(5, "t", 4, &[], true));
+        let before_v4 = snapshot_special_tables(&data, 4);
+        for _ in 0..4 {
+            let _ = data.gc_old_version(4);
+        }
+        assert_eq!(snapshot_special_tables(&data, 4), before_v4);
+        assert_eq!(data.table_info_resident.read().len(), 2);
+
+        // 2. pid2tid equivalent: adjacent partition IDs (500, 501) where 501 is dropped & re-added
+        // across versions and 500 stays live; orphan-tomb removal on 501 never affects 500 or 501.
+        let pdata = new_data();
+        add_tbl(
+            &pdata,
+            "dba",
+            1,
+            1,
+            make_special_table(10, "p_a", 1, &[500], false),
+        );
+        add_tbl(
+            &pdata,
+            "dbb",
+            2,
+            1,
+            make_special_table(11, "p_b", 1, &[501], false),
+        );
+        drop_tbl(&pdata, "dbb", 2, "p_b", 11, 2, &[501]);
+        // Re-add partition 501 on a new table at v4 (after cut_ver=3).
+        add_tbl(
+            &pdata,
+            "dba",
+            1,
+            4,
+            make_special_table(12, "p_c", 4, &[501], false),
+        );
+        let before_v3 = snapshot_pid_map(&pdata, 3, &[500, 501]);
+        let before_v4 = snapshot_pid_map(&pdata, 4, &[500, 501]);
+        loop {
+            let (d, more, _) = pdata.gc_old_version_with_aux(3);
+            if d == 0 && !more {
+                break;
             }
         }
+        assert_eq!(snapshot_pid_map(&pdata, 3, &[500, 501]), before_v3);
+        assert_eq!(snapshot_pid_map(&pdata, 4, &[500, 501]), before_v4);
+        // Partition 501's v1 & v2 orphan tomb are both reclaimed, leaving only (500, v1) and (501, v4).
+        assert_eq!(pdata.pid2tid.read().len(), 2);
     }
 
     /// #560 S6a multi-cycle regression test: repeated full reloads + DDL churn across >1,024
@@ -6082,19 +6122,21 @@ mod tests {
             );
         }
         ver += 1;
-        // Drop all plain tables -> injects 400 orphan tombs into table_info_resident.
+        // Drop all plain tables -> injects 400 tombs into table_info_resident (1 anchor per dropped
+        // table is retained, with zero per-reload growth across subsequent reloads).
         for i in 1..=num_plain {
             let tid = 100_000 + i;
             drop_tbl(&data, "db1", 1, &format!("pl_{i}"), tid, ver, &[]);
         }
 
-        // Run 5 full-reload -> GC-drain cycles and verify entry counts stay flat at exact live counts.
+        // Run 5 full-reload -> GC-drain cycles and verify entry counts stay flat across all cycles.
+        let expected_resident = (num_special + num_plain) as usize;
         for cycle in 1..=5 {
             ver += 1;
             data.reset_before_full_load(ver);
             load_all(&data, ver);
             assert!(
-                data.table_info_resident.read().len() > num_special as usize,
+                data.table_info_resident.read().len() > expected_resident,
                 "cycle {cycle}: reload must accumulate historical entries before GC"
             );
 
@@ -6109,8 +6151,8 @@ mod tests {
             }
             assert_eq!(
                 data.table_info_resident.read().len(),
-                num_special as usize,
-                "cycle {cycle}: table_info_resident must return to exact live count"
+                expected_resident,
+                "cycle {cycle}: table_info_resident must stay flat (1 anchor per live + dropped group)"
             );
             assert_eq!(
                 data.pid2tid.read().len(),
@@ -6132,16 +6174,21 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(
-            data.table_info_resident.read().len(),
-            (num_special - 1) as usize
+        // sp_1's live v7 entry is pruned and its v8 tomb anchor stays; pid2tid drops its 2 orphan tombs.
+        assert_eq!(data.table_info_resident.read().len(), expected_resident);
+        assert!(
+            data.table_info_resident
+                .read()
+                .get(&("db1".to_owned(), 1, ver))
+                .is_some_and(|item| item.tomb)
         );
         assert_eq!(data.pid2tid.read().len(), ((num_special - 1) * 2) as usize);
     }
 
     /// #560 S6a concurrency test: deleting `[v1 (live), v2 (tomb)]` across multiple 64-entry
     /// write batches must never expose `v1` to a concurrent reader at `V = 2` (verifies
-    /// `Superseded` is always removed before `OrphanTomb`).
+    /// `Superseded` is always removed before `OrphanTomb` on `pid2tid`, and tomb anchors stay
+    /// intact on `table_info_resident`).
     #[test]
     fn s6a_gc_concurrent_readers_never_see_resurrected_live_under_orphan_tomb_pruning() {
         let data = new_data();
@@ -6194,7 +6241,15 @@ mod tests {
         for h in readers {
             h.join().expect("reader thread panicked");
         }
-        assert_eq!(data.table_info_resident.read().len(), 0);
+        // table_info_resident retains the 300 v2 tomb anchors (all 300 v1 live TableInfos freed);
+        // pid2tid drops all 300 v1 entries and all 300 v2 orphan tombs -> 0 entries.
+        assert_eq!(data.table_info_resident.read().len(), count as usize);
+        assert!(
+            data.table_info_resident
+                .read()
+                .values()
+                .all(|v| v.tomb && v.table_info.is_none())
+        );
         assert_eq!(data.pid2tid.read().len(), 0);
     }
 }
