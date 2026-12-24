@@ -250,11 +250,12 @@ EOF
 tikv_pid=$!
 wait_tcp "$tikv_port" "tikv-server" 90
 
-cat >"$out/go_tidb.toml" <<'EOF'
+cat >"$out/go_tidb.toml" <<EOF
 lease = "45s"
 [log]
 level = "info"
 slow-threshold = 10000
+slow-query-file = "$out/logs/go_slow.log"
 EOF
 
 "$go_tidb_bin" \
@@ -336,7 +337,8 @@ for eng in "${order_arr[@]}"; do
       --new-stack=strict \
       --lease=45s \
       -L info \
-      --log-file="$log_file" >/dev/null 2>&1 &
+      --log-file="$log_file" \
+      --log-slow-query="$out/logs/target_r${round}_${eng}_slow.log" >/dev/null 2>&1 &
     target_pid=$!
   else
     echo "ERROR: unknown engine '$eng' in --order (expected go|rust)" >&2
