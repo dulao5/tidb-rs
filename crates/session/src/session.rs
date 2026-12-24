@@ -433,6 +433,11 @@ pub(crate) struct StmtPinnedTables {
 }
 
 impl StmtPinnedTables {
+    // glue: fast emptiness check to avoid InfoCache lookup in get_plan_ctx when no tables are pinned
+    fn is_empty(&self) -> bool {
+        self.primary.is_none() && self.pinned.is_empty() && self.domain_pinned.is_none()
+    }
+
     // glue: lookup pinned tables for a txn or stale-read InfoSchema version
     pub(crate) fn for_version(&self, ver: i64) -> Option<Arc<tidb_infoschema::PinnedTables>> {
         if let Some((pv, p)) = &self.primary
@@ -910,7 +915,7 @@ pub fn load_stmt_tables_into(
     } else {
         sctx.domain
             .as_ref()
-            .and_then(|d| d.info_schema())
+            .and_then(|d| d.info_schema_uncounted())
             .filter(|live| live.schema_meta_version() != is.schema_meta_version())
     };
 
@@ -1198,7 +1203,7 @@ fn warm_domain_table_ref(
             .as_ref()
             .map(Arc::clone)
     } else {
-        sctx.domain.as_ref().and_then(|d| d.info_schema())
+        sctx.domain.as_ref().and_then(|d| d.info_schema_uncounted())
     };
     let trace_span = sctx.active_trace_span.clone();
     async move {
@@ -1581,7 +1586,10 @@ async fn handle_sieve_miss_retry(
                 .as_ref()
                 .map(Arc::clone)
         } else {
-            core.sctx.domain.as_ref().and_then(|d| d.info_schema())
+            core.sctx
+                .domain
+                .as_ref()
+                .and_then(|d| d.info_schema_uncounted())
         };
         let target_ver = match &target {
             tidb_planner::core::plan_cache_utils::NotResidentTarget::ByName {
@@ -1702,7 +1710,7 @@ async fn handle_sieve_miss_retry(
                     .sctx
                     .domain
                     .as_ref()
-                    .and_then(|d| d.info_schema())
+                    .and_then(|d| d.info_schema_uncounted())
                     .is_some();
                 if !has_live_is || !core.sctx.nonexistent_domain_tables.insert(tid) {
                     tidb_base::log_warn!(
@@ -2021,6 +2029,13 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
     }
 
+    // glue: delegates to DomainAccessor::note_domain_info_schema_access
+    fn note_domain_info_schema_access(&self) {
+        tidb_sessionctx::context::DomainAccessor::note_domain_info_schema_access(
+            self.inner.as_ref(),
+        );
+    }
+
     // glue: delegates to DomainAccessor::log_slow_query
     fn log_slow_query(&self, query: tidb_sessionctx::context::SlowQueryInfo) {
         tidb_sessionctx::context::DomainAccessor::log_slow_query(self.inner.as_ref(), query);
@@ -2146,6 +2161,13 @@ impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
     // glue: delegates to DomainAccessor::record_binding_cache_hit
     fn record_binding_cache_hit(&self) {
         tidb_sessionctx::context::DomainAccessor::record_binding_cache_hit(self.inner.as_ref());
+    }
+
+    // glue: delegates to DomainAccessor::note_domain_info_schema_access
+    fn note_domain_info_schema_access(&self) {
+        tidb_sessionctx::context::DomainAccessor::note_domain_info_schema_access(
+            self.inner.as_ref(),
+        );
     }
 
     // glue: delegates to DomainAccessor::log_slow_query
@@ -2785,8 +2807,12 @@ impl SessionCtx for SessCtx {
         self.active_trace_span.clone()
     }
     // glue: interface method sessionctx.Context.GetDomainInfoSchema
+    // Calls Domain::info_schema() (InfoCache::get_latest) to match Go `session.GetDomainInfoSchema()`.
     fn get_domain_info_schema(&self) -> InfoSchemaRef {
-        SessCtx::get_domain_info_schema(self)
+        self.domain
+            .as_ref()
+            .and_then(|d| d.info_schema())
+            .unwrap_or_else(|| SessCtx::get_domain_info_schema(self))
     }
     // glue: interface method sessionctx.Context.GetStore
     fn get_store(&self) -> Arc<dyn Storage> {
@@ -4174,14 +4200,17 @@ impl SessionContext for SessionCore {
                 (
                     self.get_domain_info_schema_lookup(),
                     self.get_domain().map(|d| {
-                        let dom_pinned = d.info_schema().and_then(|is| {
-                            let ver = is.schema_meta_version();
-                            self.sctx
-                                .stmt_pinned
-                                .lock()
-                                .for_domain_version(ver)
-                                .map(|p| (ver, p))
-                        });
+                        let dom_pinned = {
+                            let pinned_guard = self.sctx.stmt_pinned.lock();
+                            if pinned_guard.is_empty() {
+                                None
+                            } else {
+                                d.info_schema_uncounted().and_then(|is| {
+                                    let ver = is.schema_meta_version();
+                                    pinned_guard.for_domain_version(ver).map(|p| (ver, p))
+                                })
+                            }
+                        };
                         if self.sctx.nonexistent_domain_tables.is_empty() && dom_pinned.is_none() {
                             Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
                         } else {
@@ -7465,9 +7494,14 @@ impl Session {
         let core = &mut self.core;
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
-            // information schema will do.
-            core.sctx.vars.state.txn_ctx.info_schema =
-                Some(TxnInfoSchema(core.sctx.get_domain_info_schema()));
+            // information schema will do (Go: pkg/session/session.go:2491).
+            let is = core
+                .sctx
+                .domain
+                .as_ref()
+                .and_then(|d| d.info_schema())
+                .unwrap_or_else(|| core.sctx.get_domain_info_schema());
+            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
         }
         core.sctx.load_common_global_variables_if_needed()?;
 

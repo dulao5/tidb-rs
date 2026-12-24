@@ -198,17 +198,30 @@ impl InfoCache {
         }
     }
 
-    /// GetLatest gets the newest information schema.
+    /// GetLatest gets the newest information schema and increments
+    /// `tidb_domain_infocache_counters{type="latest"}` (`get` and `hit`), matching Go
+    /// `InfoCache.GetLatest`.
     // go: InfoCache.GetLatest L1
     pub fn get_latest(&self) -> Option<Arc<InfoSchemaV2>> {
         let m = crate::metrics_vars::metrics_vars();
         m.get_latest_counter.inc();
-        let guard = self.latest.load();
-        let res = guard.as_deref().map(|e| Arc::clone(&e.infoschema));
+        let res = self.get_latest_uncounted();
         if res.is_some() {
             m.hit_latest_counter.inc();
         }
         res
+    }
+
+    /// Reads the newest information schema without incrementing `tidb_domain_infocache_counters`.
+    ///
+    /// Used by `tidb-rs`-only internal plumbing (router admission checks, SIEVE async preloader,
+    /// `PlanCtx` pin checks) that has no Go `InfoCache.GetLatest()` counterpart, so
+    /// `tidb_domain_infocache_counters{type="latest"}` matches Go v8.5.8 counts per statement.
+    // glue: uncounted wait-free latest-schema read for tidb-rs internal plumbing
+    #[inline]
+    pub fn get_latest_uncounted(&self) -> Option<Arc<InfoSchemaV2>> {
+        let guard = self.latest.load();
+        guard.as_deref().map(|e| Arc::clone(&e.infoschema))
     }
 
     /// Len returns the size of the cache

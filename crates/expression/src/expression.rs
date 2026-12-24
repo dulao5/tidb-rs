@@ -259,11 +259,9 @@ pub fn expr_ref_heap_size(
                 | crate::eval::SigExtra::Aes(_)
                 | crate::eval::SigExtra::Values { .. }
                 | crate::eval::SigExtra::Benchmark { .. } => {}
-                crate::eval::SigExtra::Rand { rng } => {
-                    if seen_arcs.insert(Arc::as_ptr(rng) as usize) {
-                        n += std::mem::size_of_val(rng.as_ref()) + ARC_OVERHEAD;
-                    }
-                }
+                // `SigExtra::Rand` borrows the shared `ctx.rng()` handle rather than owning a
+                // per-expression allocation.
+                crate::eval::SigExtra::Rand { .. } => {}
                 crate::eval::SigExtra::In {
                     non_const_args_idx,
                     has_null: _,

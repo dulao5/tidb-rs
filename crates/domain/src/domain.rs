@@ -1252,7 +1252,7 @@ impl Domain {
     pub async fn wait_admissible(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.is_admissible() && self.info_schema().is_some() {
+            if self.is_admissible() && self.info_schema_uncounted().is_some() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1638,6 +1638,13 @@ impl Domain {
     // go: Domain.InfoSchema L1
     pub fn info_schema(&self) -> Option<Arc<InfoSchemaV2>> {
         self.info_cache.get_latest()
+    }
+
+    /// Reads the latest information schema from `InfoCache` without incrementing
+    /// `tidb_domain_infocache_counters` (for `tidb-rs`-only internal plumbing).
+    // glue: uncounted Domain.InfoSchema accessor for tidb-rs internal plumbing
+    pub fn info_schema_uncounted(&self) -> Option<Arc<InfoSchemaV2>> {
+        self.info_cache.get_latest_uncounted()
     }
 
     /// Store gets KV store from domain.
@@ -5247,12 +5254,13 @@ impl Drop for RestoreMdlRx<'_> {
 impl DomainAccessor for Domain {
     // glue: N0 DomainAccessor.latest_schema_version
     fn latest_schema_version(&self) -> Option<i64> {
-        self.info_schema().map(|is| is.schema_meta_version())
+        self.info_schema_uncounted()
+            .map(|is| is.schema_meta_version())
     }
 
     // glue: N0 DomainAccessor.latest_table_by_id_resident
     fn latest_table_by_id_resident(&self, table_id: i64) -> LatestTableLookup {
-        let Some(is) = self.info_schema() else {
+        let Some(is) = self.info_schema_uncounted() else {
             return LatestTableLookup::NotFound;
         };
         let schema_version = is.schema_meta_version();
@@ -5277,7 +5285,7 @@ impl DomainAccessor for Domain {
         schema: &CIStr,
         table: &CIStr,
     ) -> LatestTableByNameLookup {
-        let Some(is) = self.info_schema() else {
+        let Some(is) = self.info_schema_uncounted() else {
             return LatestTableByNameLookup::NotFound;
         };
         let schema_version = is.schema_meta_version();
@@ -5293,7 +5301,8 @@ impl DomainAccessor for Domain {
 
     // glue: N0 DomainAccessor.latest_schema_by_id
     fn latest_schema_by_id(&self, id: i64) -> Option<Arc<tidb_model::DBInfo>> {
-        self.info_schema().and_then(|is| is.schema_by_id(id))
+        self.info_schema_uncounted()
+            .and_then(|is| is.schema_by_id(id))
     }
 
     // glue: D06.5 Part 2d DomainAccessor.check_admission
@@ -5303,7 +5312,7 @@ impl DomainAccessor for Domain {
 
     // glue: D06.5 Part 2d DomainAccessor.incompatible_table_error_by_id
     fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
-        self.info_schema()
+        self.info_schema_uncounted()
             .and_then(|is| is.data().incompatible_error_by_id(table_id))
     }
 
@@ -5341,6 +5350,11 @@ impl DomainAccessor for Domain {
     // glue: D13.2 S4 queue invalid global binding for background soft-deletion
     fn add_invalid_global_binding(&self, entry: Arc<SqlBindingEntry>) {
         Domain::add_invalid_global_binding(self, entry);
+    }
+
+    // glue: Go-parity InfoCache.GetLatest accounting hook on DomainAccessor
+    fn note_domain_info_schema_access(&self) {
+        let _ = self.info_schema();
     }
 
     // glue: N0 DomainAccessor.log_slow_query -> Domain.LogSlowQuery

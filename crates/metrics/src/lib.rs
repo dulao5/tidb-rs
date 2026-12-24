@@ -80,10 +80,10 @@ fn flushing_counter_vec(
     labels: &[&str],
 ) -> FlushingCollector<IntCounterVec> {
     let (ns, sub, name) = ns_sub_name;
-    register(FlushingCollector::new(
-        IntCounterVec::new(Opts::new(name, help).namespace(ns).subsystem(sub), labels)
-            .expect("valid metric"),
-    ))
+    register(FlushingCollector::new(wrapper::new_counter_vec(
+        Opts::new(name, help).namespace(ns).subsystem(sub),
+        labels,
+    )))
 }
 
 fn histogram_vec(
