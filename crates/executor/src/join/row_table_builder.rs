@@ -27,7 +27,8 @@ use tidb_parser::types::FieldType;
 use tidb_types::context::Context as TypeContext;
 
 use super::hash_join_v2_core::{
-    HashTableContext, finalize_current_seg_in, get_current_row_segment_in,
+    HashTableContext, finalize_current_seg_in, generate_partition_index,
+    get_current_row_segment_in, rehash,
 };
 use super::join_row_table::{
     FAKE_ADDR_PLACE_HOLDER, MAX_ROW_TABLE_SEGMENT_BYTE_SIZE, MAX_ROW_TABLE_SEGMENT_SIZE, RowTable,
@@ -57,6 +58,8 @@ pub struct RowTableBuilder {
     pub row_number_in_current_row_table_seg: Vec<usize>,
     /// Maximum rows per segment (defaults to [`MAX_ROW_TABLE_SEGMENT_SIZE`]; overridable in tests).
     pub max_row_table_segment_size: usize,
+    /// Lazily initialized rehash scratch buffer for restore rounds (Go `rehashBuf`).
+    rehash_buf: Option<[u8; 8]>,
 }
 
 /// Creates a worker-private [`RowTableBuilder`].
@@ -85,6 +88,7 @@ pub fn create_row_table_builder(
         null_key_vector: Vec::new(),
         row_number_in_current_row_table_seg: vec![0; partition_number],
         max_row_table_segment_size: MAX_ROW_TABLE_SEGMENT_SIZE,
+        rehash_buf: None,
     }
 }
 
@@ -291,6 +295,115 @@ impl RowTableBuilder {
             .append_remaining_row_locations_in(&mut ht_ctx.row_tables[worker_id], need_used_flag);
     }
 
+    /// Lazily initializes rehash scratch state for restore rounds (Go `rowTableBuilder.initRehashUtil`).
+    // go: rowTableBuilder.initRehashUtil L2 (stack [u8; 8] scratch buffer; FNV-1 64-bit computed via rehash)
+    pub fn init_rehash_util(&mut self) {
+        if self.rehash_buf.is_none() {
+            self.rehash_buf = Some([0u8; 8]);
+        }
+    }
+
+    /// Re-hashes `hash_value` and computes its new partition index for a restore round
+    /// (Go `rowTableBuilder.regenerateHashValueAndPartIndex`).
+    // go: rowTableBuilder.regenerateHashValueAndPartIndex L1
+    #[inline]
+    pub fn regenerate_hash_value_and_part_index(
+        &mut self,
+        hash_value: u64,
+        partition_mask_offset: u32,
+    ) -> (u64, usize) {
+        let new_hash_val = rehash(hash_value);
+        let part_id = generate_partition_index(new_hash_val, partition_mask_offset);
+        (new_hash_val, part_id)
+    }
+
+    /// Re-partitions one restored 3-column build chunk (`[0: UINT64 old_hash, 1: TypeBit valid_key,
+    /// 2: TypeBit row_data]`) into `worker_tables`, rebuilding fresh zeroed `used` bitmaps at
+    /// finalization (Go `rowTableBuilder.processOneRestoredChunk`).
+    // go: rowTableBuilder.processOneRestoredChunk L2 (worker-local tables + A1 TrackedAlloc flush & checkpoint; rebuilds independent zeroed used bitmap on finalize)
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_one_restored_chunk_in(
+        &mut self,
+        chk: &Chunk,
+        partition_mask_offset: u32,
+        partition_number: usize,
+        need_used_flag: bool,
+        worker_tables: &mut [Option<RowTable>],
+        worker_alloc: &TrackedAlloc,
+        killer: &SqlKiller,
+    ) -> Result<(), Error> {
+        self.init_rehash_util();
+        let row_num = chk.num_rows();
+        let first_seg_hint = (((row_num as f64) / (partition_number.max(1) as f64) * 1.2) as usize)
+            .clamp(1, MAX_ROW_TABLE_SEGMENT_SIZE);
+        let max_seg_rows = self.max_row_table_segment_size;
+        let mut fake_part_index = 0u64;
+
+        for i in 0..row_num {
+            if i % 100 == 0 {
+                killer.handle_signal()?;
+            }
+            let row = chk.get_row(i);
+            let old_hash_value = row.get_uint64(0);
+            let valid_join_key = row.get_bytes(1);
+            let row_data = row.get_bytes(2);
+            let has_valid_join_key = valid_join_key.first().copied().unwrap_or(0) != 0;
+
+            let (new_hash_value, part_id) = if has_valid_join_key {
+                self.regenerate_hash_value_and_part_index(old_hash_value, partition_mask_offset)
+            } else {
+                let p = fake_part_index as usize;
+                let h = fake_part_index;
+                fake_part_index = (fake_part_index + 1) % (partition_number as u64);
+                (h, p)
+            };
+
+            if worker_tables[part_id]
+                .as_ref()
+                .and_then(|rt| rt.segments.last())
+                .is_none_or(|seg| seg.finalized)
+            {
+                self.row_number_in_current_row_table_seg[part_id] = 0;
+            }
+
+            // A1 TrackedAlloc charges allocated capacity immediately (unlike Go, which only charges
+            // finalized len). Sizing the first segment hint proportionally to `row_num / P` prevents
+            // empty 1024-slot pre-allocations across `concurrency * P` segments from blowing tight
+            // quotas on restore rounds and causing spurious `Exceed max spill round`.
+            let seg = get_current_row_segment_in(
+                worker_tables,
+                part_id,
+                true,
+                first_seg_hint,
+                None,
+                worker_alloc,
+            );
+            if has_valid_join_key {
+                seg.valid_join_key_pos.push(seg.hash_values.len());
+            }
+            seg.hash_values.push(new_hash_value);
+            self.row_number_in_current_row_table_seg[part_id] += 1;
+            seg.row_start_offset.push(seg.raw_data.len() as u64);
+            seg.raw_data.extend_from_slice(row_data);
+
+            if self.row_number_in_current_row_table_seg[part_id] >= max_seg_rows
+                || seg.raw_data.len() >= MAX_ROW_TABLE_SEGMENT_BYTE_SIZE
+            {
+                finalize_current_seg_in(worker_tables, part_id, self, need_used_flag)?;
+            }
+        }
+
+        // Flush open segment buffers so A1 tracks restored build-side memory promptly.
+        for rt in worker_tables.iter_mut().flatten() {
+            if let Some(last) = rt.segments.last_mut()
+                && !last.finalized
+            {
+                last.flush_alloc();
+            }
+        }
+        worker_alloc.tracker().checkpoint()
+    }
+
     /// Worker-local variant of [`Self::append_remaining_row_locations`] propagating A1 checkpoint
     /// errors (e.g. 8175 OOM quota) back to the build worker.
     // glue: concurrent Phase-1 worker finalizer with A1 checkpoint error propagation
@@ -300,7 +413,13 @@ impl RowTableBuilder {
         need_used_flag: bool,
     ) -> Result<(), Error> {
         for part_id in 0..worker_tables.len() {
-            if self.row_number_in_current_row_table_seg[part_id] > 0 {
+            let has_open_seg = worker_tables[part_id]
+                .as_ref()
+                .and_then(|rt| rt.segments.last())
+                .is_some_and(|seg| !seg.finalized);
+            if !has_open_seg {
+                self.row_number_in_current_row_table_seg[part_id] = 0;
+            } else if self.row_number_in_current_row_table_seg[part_id] > 0 {
                 finalize_current_seg_in(worker_tables, part_id, self, need_used_flag)?;
             }
         }
@@ -394,6 +513,13 @@ impl RowTableBuilder {
             let row = chk.get_row(logical_row_index);
             let part_idx = self.part_idx_vector[logical_row_index];
             let first_hint = self.first_seg_row_size_hint;
+            if worker_tables[part_idx]
+                .as_ref()
+                .and_then(|rt| rt.segments.last())
+                .is_none_or(|seg| seg.finalized)
+            {
+                self.row_number_in_current_row_table_seg[part_idx] = 0;
+            }
 
             let need_seal = {
                 let seg = get_current_row_segment_in(

@@ -16,7 +16,9 @@ use std::hash::Hasher as _;
 use tidb_base::Error;
 use tidb_base::gostd::fnv;
 use tidb_base::mysql;
-use tidb_chunk::chunk::{self, Chunk, InitialCapacity, append_cell_from_raw_data};
+use tidb_chunk::chunk::{
+    self, Chunk, InitialCapacity, append_cell_from_raw_data, new_chunk_with_capacity,
+};
 use tidb_chunk::chunk_util::{copy_selected_rows, copy_selected_rows_with_row_id_func};
 use tidb_codec::codec::serialize_keys;
 use tidb_expression::chunk_executor::vectorized_filter;
@@ -28,7 +30,8 @@ use tidb_parser::types::FieldType;
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_types::context::Context as TypeContext;
 
-use super::hash_join_v2_core::{HashJoinCtxV2Core, generate_partition_index};
+use super::hash_join_spill::spillChunkSize;
+use super::hash_join_v2_core::{HashJoinCtxV2Core, generate_partition_index, rehash};
 use super::hash_table_v2::HashTableV2;
 use super::inner_join_probe::InnerJoinProbe;
 use super::join_row_table::{SIZE_OF_LENGTH_FIELD, SIZE_OF_NEXT_PTR};
@@ -128,8 +131,19 @@ pub struct BaseJoinProbe {
     pub row_index_infos: Vec<MatchedRowInfo>,
     pub selected: Vec<bool>,
 
-    /// Logical row indices routed to spilled partitions in the current chunk (S5 spill seam).
+    /// Logical row indices routed to spilled partitions in the current chunk.
     pub spilled_idx: Vec<usize>,
+    /// Probe spill chunk field types (`[0: UINT64 hash, 1: TypeBit key, 2..: probe cols]`),
+    /// populated by `HashJoinV2Exec::open`.
+    pub probe_spill_field_types: Vec<FieldType>,
+    /// Per-partition in-memory probe spill staging chunks (flushed at `spillChunkSize`).
+    pub spill_tmp_chk: Vec<Chunk>,
+    /// Full staged probe spill chunks awaiting async `BlockingPool` flush by `ProbeWorkerV2`.
+    pub pending_spill_chunks: Vec<(usize, Chunk)>,
+    /// Recycled empty probe spill chunks returned by `ProbeWorkerV2` after disk flush.
+    free_spill_chks: Vec<Chunk>,
+    /// Column indices `[2, 3, ..., col_num - 1]` used by `Chunk::prune` on restored probe chunks.
+    used_col_idx: Option<Vec<usize>>,
 
     pub probe_collision: u64,
 }
@@ -289,8 +303,90 @@ impl BaseJoinProbe {
             row_index_infos,
             selected,
             spilled_idx: Vec::new(),
+            probe_spill_field_types: Vec::new(),
+            spill_tmp_chk: Vec::new(),
+            pending_spill_chunks: Vec::new(),
+            free_spill_chks: Vec::new(),
+            used_col_idx: None,
             probe_collision: 0,
         }
+    }
+
+    /// Configures the `[UINT64 hash, TypeBit serialized_key, probe_cols...]` field types for
+    /// probe-side spill staging chunks (called in `HashJoinV2Exec::open`).
+    // glue: decouples BaseJoinProbe from HashJoinSpillHelper back-pointer
+    pub fn set_probe_spill_field_types(&mut self, types: Vec<FieldType>) {
+        self.probe_spill_field_types = types;
+        self.spill_tmp_chk.clear();
+        self.pending_spill_chunks.clear();
+        self.free_spill_chks.clear();
+    }
+
+    /// Drains full staged probe spill chunks for async `BlockingPool` write in `ProbeWorkerV2`.
+    // glue: Rule-14 sync-Core / async-shell handoff for full probe spill chunks
+    pub fn take_pending_spill_chunks(&mut self) -> Vec<(usize, Chunk)> {
+        std::mem::take(&mut self.pending_spill_chunks)
+    }
+
+    /// Recycles an already-flushed empty probe spill chunk to avoid repeated heap allocation.
+    // glue: chunk buffer reuse after BlockingPool flush
+    pub fn recycle_spill_chunk(&mut self, mut chk: Chunk) {
+        chk.reset();
+        if self.free_spill_chks.len() < self.hash_values.len().max(4) {
+            self.free_spill_chks.push(chk);
+        }
+    }
+
+    // glue: recycle or allocate a probe spill staging chunk of capacity spillChunkSize
+    #[inline]
+    fn alloc_or_reuse_spill_chk(&mut self) -> Chunk {
+        self.free_spill_chks.pop().unwrap_or_else(|| {
+            new_chunk_with_capacity(&self.probe_spill_field_types, spillChunkSize)
+        })
+    }
+
+    // glue: lazily allocate per-partition probe spill staging chunks
+    #[inline]
+    fn ensure_spill_tmp_chks(&mut self, partition_number: usize) {
+        if self.spill_tmp_chk.is_empty() && !self.probe_spill_field_types.is_empty() {
+            self.spill_tmp_chk = (0..partition_number)
+                .map(|_| new_chunk_with_capacity(&self.probe_spill_field_types, spillChunkSize))
+                .collect();
+        }
+    }
+
+    // glue: stage one probe row into spill_tmp_chk[part_index] and queue full chunks for async flush
+    #[inline]
+    fn append_row_to_spill_buf(
+        &mut self,
+        part_index: usize,
+        hash_value: u64,
+        serialized_key: &[u8],
+        row: tidb_chunk::row::Row<'_>,
+    ) -> Result<(), Error> {
+        debug_assert!(
+            part_index < self.spill_tmp_chk.len(),
+            "probe spill buffers not initialized for partition {part_index} (len={})",
+            self.spill_tmp_chk.len()
+        );
+        if part_index >= self.spill_tmp_chk.len() {
+            return Err(Error::plain(
+                "probe spill buffers not initialized for spilled partition",
+            ));
+        }
+        let is_full = {
+            let tmp = &mut self.spill_tmp_chk[part_index];
+            tmp.append_uint64(0, hash_value);
+            tmp.append_bytes(1, serialized_key);
+            tmp.append_partial_row(2, row);
+            tmp.is_full()
+        };
+        if is_full {
+            let fresh = self.alloc_or_reuse_spill_chk();
+            let full = std::mem::replace(&mut self.spill_tmp_chk[part_index], fresh);
+            self.pending_spill_chunks.push((part_index, full));
+        }
+        Ok(())
     }
 
     /// Returns accumulated hash collision count during probe.
@@ -438,9 +534,14 @@ impl BaseJoinProbe {
             )?;
         }
 
+        if spilled_partitions.iter().any(|&s| s) {
+            self.ensure_spill_tmp_chks(ctx.partition_number);
+        }
+
         self.spilled_idx.clear();
         let mut h = fnv::new64();
-        for (logical_row_index, &physical_row_index) in self.used_rows.iter().enumerate() {
+        for logical_row_index in 0..self.used_rows.len() {
+            let physical_row_index = self.used_rows[logical_row_index];
             if (has_probe_filter && !self.filter_vector[physical_row_index])
                 || (self.has_nullable_key && self.null_key_vector[physical_row_index])
             {
@@ -457,6 +558,28 @@ impl BaseJoinProbe {
             self.matched_rows_part_idx[logical_row_index] = part_index;
 
             if spilled_partitions.get(part_index).copied().unwrap_or(false) {
+                debug_assert!(
+                    part_index < self.spill_tmp_chk.len(),
+                    "probe spill buffers not initialized for partition {part_index} (len={})",
+                    self.spill_tmp_chk.len()
+                );
+                if part_index >= self.spill_tmp_chk.len() {
+                    return Err(Error::plain(
+                        "probe spill buffers not initialized for spilled partition",
+                    ));
+                }
+                let is_full = {
+                    let tmp = &mut self.spill_tmp_chk[part_index];
+                    tmp.append_uint64(0, hash_value);
+                    tmp.append_bytes(1, &self.serialized_keys[logical_row_index]);
+                    tmp.append_partial_row(2, chk.get_row(logical_row_index));
+                    tmp.is_full()
+                };
+                if is_full {
+                    let fresh = self.alloc_or_reuse_spill_chk();
+                    let full = std::mem::replace(&mut self.spill_tmp_chk[part_index], fresh);
+                    self.pending_spill_chunks.push((part_index, full));
+                }
                 self.spilled_idx.push(logical_row_index);
                 self.matched_rows_headers[logical_row_index] = RowRef::NIL;
             } else {
@@ -491,6 +614,123 @@ impl BaseJoinProbe {
         Ok(())
     }
 
+    /// Loads a restored `[0: UINT64 old_hash, 1: TypeBit serialized_key, 2..: probe_cols]` chunk,
+    /// re-hashes keys for the current restore round, stages rows landing in re-spilled partitions,
+    /// and probes remaining rows against `ht` (Go `baseJoinProbe.SetRestoredChunkForProbe`).
+    // go: baseJoinProbe.SetRestoredChunkForProbe L2 (asserts chk.sel().is_none(); queues full spill chunks for BlockingPool flush in ProbeWorkerV2)
+    pub fn set_restored_chunk_for_probe(
+        &mut self,
+        chk: &Chunk,
+        ctx: &HashJoinCtxV2Core,
+        ht: &HashTableV2,
+        tag_helper: &TagPtrHelper,
+        spilled_partitions: &[bool],
+    ) -> Result<(), Error> {
+        if self.current_chunk.is_some() && self.current_probe_row < self.chunk_rows {
+            return Err(Error::plain("Previous chunk is not probed yet"));
+        }
+        assert!(chk.sel().is_none(), "chk.Sel() != nil");
+
+        let col_num = chk.num_cols();
+        let used_col_idx = self
+            .used_col_idx
+            .get_or_insert_with(|| (2..col_num).collect());
+        let pruned = chk.prune(used_col_idx);
+
+        let logical_rows = chk.num_rows();
+        self.chunk_rows = logical_rows;
+        if self.sel_rows.len() < logical_rows {
+            self.sel_rows.clear();
+            self.sel_rows.extend(0..logical_rows);
+        }
+        self.used_rows.clear();
+        self.used_rows
+            .extend_from_slice(&self.sel_rows[..logical_rows]);
+
+        resize_slice(&mut self.matched_rows_headers, logical_rows);
+        resize_slice(&mut self.matched_rows_part_idx, logical_rows);
+        resize_slice(&mut self.matched_rows_hash_value, logical_rows);
+        for hv in &mut self.hash_values {
+            hv.clear();
+        }
+        if self.serialized_keys.len() >= logical_rows {
+            self.serialized_keys.truncate(logical_rows);
+            for buf in &mut self.serialized_keys {
+                buf.clear();
+            }
+        } else {
+            for buf in &mut self.serialized_keys {
+                buf.clear();
+            }
+            self.serialized_keys.resize_with(logical_rows, Vec::new);
+        }
+
+        if spilled_partitions.iter().any(|&s| s) {
+            self.ensure_spill_tmp_chks(ctx.partition_number);
+        }
+
+        let hash_value_col = chk.column(0);
+        let serialized_keys_col = chk.column(1);
+        self.spilled_idx.clear();
+
+        for idx in 0..logical_rows {
+            let old_hash_value = hash_value_col.get_uint64(idx);
+            let new_hash_val = rehash(old_hash_value);
+            self.matched_rows_hash_value[idx] = new_hash_val;
+            let part_index = generate_partition_index(new_hash_val, ctx.partition_mask_offset);
+            self.matched_rows_part_idx[idx] = part_index;
+            let serialized_key_bytes = serialized_keys_col.get_bytes(idx);
+
+            if spilled_partitions.get(part_index).copied().unwrap_or(false) {
+                self.append_row_to_spill_buf(
+                    part_index,
+                    new_hash_val,
+                    serialized_key_bytes,
+                    pruned.get_row(idx),
+                )?;
+                self.spilled_idx.push(idx);
+                self.matched_rows_headers[idx] = RowRef::NIL;
+            } else {
+                self.hash_values[part_index].push(PosAndHashValue {
+                    hash_value: new_hash_val,
+                    pos: idx,
+                });
+                self.serialized_keys[idx].extend_from_slice(serialized_key_bytes);
+                let st = ht.tables[part_index]
+                    .as_ref()
+                    .expect("subTable must exist before restore probe lookup");
+                self.matched_rows_headers[idx] = st.lookup(new_hash_val, tag_helper);
+            }
+        }
+
+        let all_spilled = !spilled_partitions.is_empty()
+            && spilled_partitions.len() >= ctx.partition_number
+            && spilled_partitions[..ctx.partition_number]
+                .iter()
+                .all(|&s| s);
+        self.current_probe_row = if all_spilled { logical_rows } else { 0 };
+        self.current_chunk = Some(pruned);
+        Ok(())
+    }
+
+    /// Drains any remaining buffered probe spill rows across all partitions for async flush
+    /// onto `BlockingPool` (Go `baseJoinProbe.SpillRemainingProbeChunks`).
+    // go: baseJoinProbe.SpillRemainingProbeChunks L2 (returns non-empty staged chunks for async BlockingPool write in ProbeWorkerV2)
+    pub fn spill_remaining_probe_chunks(&mut self) -> Vec<(usize, Chunk)> {
+        let mut out = std::mem::take(&mut self.pending_spill_chunks);
+        if self.spill_tmp_chk.is_empty() {
+            return out;
+        }
+        for part_id in 0..self.spill_tmp_chk.len() {
+            if self.spill_tmp_chk[part_id].num_rows() > 0 {
+                let fresh = self.alloc_or_reuse_spill_chk();
+                let chk = std::mem::replace(&mut self.spill_tmp_chk[part_id], fresh);
+                out.push((part_id, chk));
+            }
+        }
+        out
+    }
+
     /// Records the matched count for `current_probe_row` into `offset_and_length_array`.
     // go: baseJoinProbe.finishLookupCurrentProbeRow L1
     #[inline]
@@ -505,10 +745,18 @@ impl BaseJoinProbe {
     }
 
     /// Resets transient probe caches between spill-restore rounds.
-    // go: baseJoinProbe.ResetProbe L2 (reuses slice capacity instead of GC-avoiding realloc; also resets next_cached_build_row_index)
+    // go: baseJoinProbe.ResetProbe L2 (reuses slice capacity instead of GC-avoiding realloc; also resets current chunk/spill staging state)
     pub fn reset_probe(&mut self, has_other_condition: bool) {
         self.cached_build_rows.fill(MatchedRowInfo::default());
         self.next_cached_build_row_index = 0;
+        self.current_chunk = None;
+        self.current_probe_row = 0;
+        self.chunk_rows = 0;
+        self.spilled_idx.clear();
+        self.pending_spill_chunks.clear();
+        for chk in &mut self.spill_tmp_chk {
+            chk.reset();
+        }
         if has_other_condition {
             self.row_index_infos.clear();
         }
@@ -1079,6 +1327,58 @@ impl JoinProbeV2 {
         match self {
             Self::Inner(p) => p.base.reset_probe(has_other_condition),
             Self::Outer(p) => p.reset_probe(has_other_condition),
+        }
+    }
+
+    // glue: configure probe spill field types
+    pub fn set_probe_spill_field_types(&mut self, types: Vec<FieldType>) {
+        match self {
+            Self::Inner(p) => p.base.set_probe_spill_field_types(types),
+            Self::Outer(p) => p.base.set_probe_spill_field_types(types),
+        }
+    }
+
+    // glue: dispatch SetRestoredChunkForProbe
+    pub fn set_restored_chunk_for_probe(
+        &mut self,
+        chk: &Chunk,
+        ctx: &HashJoinCtxV2Core,
+        ht: &HashTableV2,
+        tag_helper: &TagPtrHelper,
+        spilled_partitions: &[bool],
+    ) -> Result<(), Error> {
+        match self {
+            Self::Inner(p) => {
+                p.base
+                    .set_restored_chunk_for_probe(chk, ctx, ht, tag_helper, spilled_partitions)
+            }
+            Self::Outer(p) => {
+                p.set_restored_chunk_for_probe(chk, ctx, ht, tag_helper, spilled_partitions)
+            }
+        }
+    }
+
+    // glue: drain full probe spill chunks staged during SetChunkForProbe / SetRestoredChunkForProbe
+    pub fn take_pending_spill_chunks(&mut self) -> Vec<(usize, Chunk)> {
+        match self {
+            Self::Inner(p) => p.base.take_pending_spill_chunks(),
+            Self::Outer(p) => p.base.take_pending_spill_chunks(),
+        }
+    }
+
+    // glue: recycle flushed probe spill chunk
+    pub fn recycle_spill_chunk(&mut self, chk: Chunk) {
+        match self {
+            Self::Inner(p) => p.base.recycle_spill_chunk(chk),
+            Self::Outer(p) => p.base.recycle_spill_chunk(chk),
+        }
+    }
+
+    // glue: dispatch SpillRemainingProbeChunks
+    pub fn spill_remaining_probe_chunks(&mut self) -> Vec<(usize, Chunk)> {
+        match self {
+            Self::Inner(p) => p.base.spill_remaining_probe_chunks(),
+            Self::Outer(p) => p.base.spill_remaining_probe_chunks(),
         }
     }
 }
