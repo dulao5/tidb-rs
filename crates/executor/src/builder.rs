@@ -6200,6 +6200,11 @@ pub fn collect_column_index_from_expr(
                 );
             }
         }
+        Expr::ScalarSubQuery(_) => {
+            // Go `switch x := expr.(type)` falls into `default: panic("unsupported expression")`
+            // for `*core.ScalarSubQueryExpr` (`pkg/executor/builder.go:1666-1668`).
+            panic!("unsupported expression");
+        }
     }
 }
 
