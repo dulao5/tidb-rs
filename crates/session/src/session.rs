@@ -2807,12 +2807,14 @@ impl SessionCtx for SessCtx {
         self.active_trace_span.clone()
     }
     // glue: interface method sessionctx.Context.GetDomainInfoSchema
-    // Calls Domain::info_schema() (InfoCache::get_latest) to match Go `session.GetDomainInfoSchema()`.
+    // Keeps the statement-start `self.domain_is` snapshot so the transaction, planner,
+    // table preloader, and MDL stay on a single consistent schema version even if a DDL
+    // advances `Domain` mid-statement, while recording the Go-parity `InfoCache.GetLatest` count.
     fn get_domain_info_schema(&self) -> InfoSchemaRef {
-        self.domain
-            .as_ref()
-            .and_then(|d| d.info_schema())
-            .unwrap_or_else(|| SessCtx::get_domain_info_schema(self))
+        if let Some(d) = &self.domain {
+            let _ = d.info_schema();
+        }
+        SessCtx::get_domain_info_schema(self)
     }
     // glue: interface method sessionctx.Context.GetStore
     fn get_store(&self) -> Arc<dyn Storage> {
@@ -7495,13 +7497,13 @@ impl Session {
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
             // information schema will do (Go: pkg/session/session.go:2491).
-            let is = core
-                .sctx
-                .domain
-                .as_ref()
-                .and_then(|d| d.info_schema())
-                .unwrap_or_else(|| core.sctx.get_domain_info_schema());
-            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
+            // Record the Go-parity `InfoCache.GetLatest` count while preserving the
+            // statement-start `domain_is` snapshot so txn and planner stay on one version.
+            if let Some(d) = &core.sctx.domain {
+                let _ = d.info_schema();
+            }
+            core.sctx.vars.state.txn_ctx.info_schema =
+                Some(TxnInfoSchema(core.sctx.get_domain_info_schema()));
         }
         core.sctx.load_common_global_variables_if_needed()?;
 
