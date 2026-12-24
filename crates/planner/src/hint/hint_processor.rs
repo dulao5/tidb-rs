@@ -207,14 +207,114 @@ pub fn restore_index_hint(hint: &IndexHint) -> Result<String, Error> {
 
 // ---------------------------------------------------------------- CollectHint / BindHint
 
+/// Shared AST enter/leave state for Go's `hintProcessor` (`pkg/util/hint/hint_processor.go:214-262`).
+struct HintProcessor<'a> {
+    collect_hs: Option<&'a mut HintsSet>,
+    bind_hs: Option<&'a HintsSet>,
+    table_counter: usize,
+    index_counter: usize,
+    block_counter: usize,
+}
+
+enum HintVisitNode<'a> {
+    SelectRef(&'a SelectStmt),
+    SelectMut(&'a mut SelectStmt),
+    TableNameRef(&'a TableName),
+    TableNameMut(&'a mut TableName),
+}
+
+impl<'a> HintProcessor<'a> {
+    fn new_collector(hs: &'a mut HintsSet) -> Self {
+        Self {
+            collect_hs: Some(hs),
+            bind_hs: None,
+            table_counter: 0,
+            index_counter: 0,
+            block_counter: 0,
+        }
+    }
+
+    fn new_binder(hs: &'a HintsSet) -> Self {
+        Self {
+            collect_hs: None,
+            bind_hs: Some(hs),
+            table_counter: 0,
+            index_counter: 0,
+            block_counter: 0,
+        }
+    }
+
+    /// `hintProcessor.Enter` (`pkg/util/hint/hint_processor.go:223-254`).
+    // go: hintProcessor.Enter L2 (Rust uses typed visitor hooks instead of ast.Node; UPDATE/DELETE not in Rust AST)
+    fn enter(&mut self, node: HintVisitNode<'_>) {
+        match node {
+            HintVisitNode::SelectRef(sel) => {
+                if let Some(hs) = self.collect_hs.as_deref_mut() {
+                    let mut hints: Vec<TableOptimizerHint> = sel
+                        .table_hints
+                        .iter()
+                        .chain(sel.select_stmt_opts.table_hints.iter())
+                        .cloned()
+                        .collect();
+                    if sel.table_hints.is_empty() && sel.select_stmt_opts.table_hints.is_empty() {
+                        hints = Vec::new();
+                    }
+                    hs.table_hints.push(hints);
+                }
+                self.block_counter += 1;
+            }
+            HintVisitNode::SelectMut(sel) => {
+                if let Some(hs) = self.bind_hs {
+                    let hints = hs
+                        .table_hints
+                        .get(self.table_counter)
+                        .cloned()
+                        .unwrap_or_default();
+                    set_table_hints4_select(sel, hints);
+                    self.table_counter += 1;
+                }
+                self.block_counter += 1;
+            }
+            HintVisitNode::TableNameRef(t) => {
+                if self.block_counter > 0
+                    && let Some(hs) = self.collect_hs.as_deref_mut()
+                {
+                    hs.index_hints.push(t.index_hints.clone());
+                }
+            }
+            HintVisitNode::TableNameMut(t) => {
+                if self.block_counter > 0
+                    && let Some(hs) = self.bind_hs
+                {
+                    t.index_hints = hs
+                        .index_hints
+                        .get(self.index_counter)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.index_counter += 1;
+                }
+            }
+        }
+    }
+
+    /// `hintProcessor.Leave` (`pkg/util/hint/hint_processor.go:256-262`).
+    // go: hintProcessor.Leave L2 (Rust uses typed visitor hooks instead of ast.Node; UPDATE/DELETE not in Rust AST)
+    fn leave_select(&mut self) {
+        self.block_counter -= 1;
+    }
+}
+
 /// CollectHint collects hints for a statement in Go `ast.Node.Accept` traversal order.
 // go: CollectHint L1
 pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
-    struct Collector {
-        hs: HintsSet,
-        block_counter: usize,
+    let mut hs = HintsSet {
+        table_hints: Vec::with_capacity(4),
+        index_hints: Vec::with_capacity(4),
+    };
+    struct Collector<'a> {
+        hp: HintProcessor<'a>,
     }
-    impl Collector {
+    impl Collector<'_> {
         fn stmt(&mut self, s: &Stmt) {
             match s {
                 Stmt::Select(sel) => self.select(sel),
@@ -265,17 +365,7 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
             }
         }
         fn select(&mut self, sel: &SelectStmt) {
-            let mut hints: Vec<TableOptimizerHint> = sel
-                .table_hints
-                .iter()
-                .chain(sel.select_stmt_opts.table_hints.iter())
-                .cloned()
-                .collect();
-            if sel.table_hints.is_empty() && sel.select_stmt_opts.table_hints.is_empty() {
-                hints = Vec::new();
-            }
-            self.hs.table_hints.push(hints);
-            self.block_counter += 1;
+            self.hp.enter(HintVisitNode::SelectRef(sel));
 
             if let Some(w) = &sel.with {
                 self.with(w);
@@ -317,7 +407,7 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
                 }
             }
 
-            self.block_counter -= 1;
+            self.hp.leave_select();
         }
         fn set_opr(&mut self, so: &SetOprStmt) {
             if let Some(w) = &so.with {
@@ -371,9 +461,7 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
             }
         }
         fn table_name(&mut self, t: &TableName) {
-            if self.block_counter > 0 {
-                self.hs.index_hints.push(t.index_hints.clone());
-            }
+            self.hp.enter(HintVisitNode::TableNameRef(t));
             if let Some(as_of) = &t.as_of {
                 self.expr(&as_of.ts_expr);
             }
@@ -476,14 +564,10 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
     }
 
     let mut collector = Collector {
-        hs: HintsSet {
-            table_hints: Vec::with_capacity(4),
-            index_hints: Vec::with_capacity(4),
-        },
-        block_counter: 0,
+        hp: HintProcessor::new_collector(&mut hs),
     };
     collector.stmt(in_stmt);
-    collector.hs
+    hs
 }
 
 /// BindHint overwrites `stmt`'s optimizer hints and table index hints in place according to
@@ -491,10 +575,7 @@ pub fn collect_hint(in_stmt: &Stmt) -> HintsSet {
 // go: BindHint L1
 pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
     struct Binder<'a> {
-        hs: &'a HintsSet,
-        table_counter: usize,
-        index_counter: usize,
-        block_counter: usize,
+        hp: HintProcessor<'a>,
     }
     impl Binder<'_> {
         fn stmt(&mut self, s: &mut Stmt) {
@@ -549,15 +630,7 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
             }
         }
         fn select(&mut self, sel: &mut SelectStmt) {
-            let hints = self
-                .hs
-                .table_hints
-                .get(self.table_counter)
-                .cloned()
-                .unwrap_or_default();
-            set_table_hints4_select(sel, hints);
-            self.table_counter += 1;
-            self.block_counter += 1;
+            self.hp.enter(HintVisitNode::SelectMut(sel));
 
             if let Some(w) = &mut sel.with {
                 self.with(w);
@@ -599,7 +672,7 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
                 }
             }
 
-            self.block_counter -= 1;
+            self.hp.leave_select();
         }
         fn set_opr(&mut self, so: &mut SetOprStmt) {
             if let Some(w) = &mut so.with {
@@ -757,15 +830,7 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
             }
         }
         fn table_name(&mut self, t: &mut TableName) {
-            if self.block_counter > 0 {
-                t.index_hints = self
-                    .hs
-                    .index_hints
-                    .get(self.index_counter)
-                    .cloned()
-                    .unwrap_or_default();
-                self.index_counter += 1;
-            }
+            self.hp.enter(HintVisitNode::TableNameMut(t));
             if let Some(as_of) = &mut t.as_of {
                 self.expr(&mut as_of.ts_expr);
             }
@@ -868,10 +933,7 @@ pub fn bind_hint(stmt: &mut Stmt, hints_set: &HintsSet) {
     }
 
     let mut binder = Binder {
-        hs: hints_set,
-        table_counter: 0,
-        index_counter: 0,
-        block_counter: 0,
+        hp: HintProcessor::new_binder(hints_set),
     };
     binder.stmt(stmt);
 }
@@ -972,9 +1034,47 @@ struct BindableChecker {
     tables: std::collections::HashSet<(String, String)>,
 }
 
+enum BindableVisitNode<'a> {
+    Subquery,
+    TableName(&'a TableName),
+}
+
 impl BindableChecker {
+    /// `bindableChecker.Enter` (`pkg/util/hint/hint_processor.go:404-421`).
+    // go: bindableChecker.Enter L1
+    fn enter(&mut self, node: BindableVisitNode<'_>) -> bool {
+        match node {
+            BindableVisitNode::Subquery => {
+                self.complete = false;
+                self.reason = "auto-generated hint for queries with sub queries might not be complete, the plan might change even after creating this binding";
+                true
+            }
+            BindableVisitNode::TableName(tn) => {
+                if !self
+                    .tables
+                    .contains(&(tn.schema.o.clone(), tn.schema.l().to_owned()))
+                {
+                    self.tables
+                        .insert((tn.name.o.clone(), tn.name.l().to_owned()));
+                }
+                if self.tables.len() >= 3 {
+                    self.complete = false;
+                    self.reason = "auto-generated hint for queries with more than 3 table join might not be complete, the plan might change even after creating this binding";
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    /// `bindableChecker.Leave` (`pkg/util/hint/hint_processor.go:424-426`).
+    // go: bindableChecker.Leave L1
+    fn leave(&self) -> bool {
+        self.complete
+    }
+
     fn stmt(&mut self, s: &Stmt) {
-        if !self.complete {
+        if !self.leave() {
             return;
         }
         match s {
@@ -1125,18 +1225,7 @@ impl BindableChecker {
         }
         match rs {
             ResultSetNode::TableName(tn) => {
-                // Match Go `bindableChecker.Enter` (`hint_processor.go:410-418`).
-                if !self
-                    .tables
-                    .contains(&(tn.schema.o.clone(), tn.schema.l().to_owned()))
-                {
-                    self.tables
-                        .insert((tn.name.o.clone(), tn.name.l().to_owned()));
-                }
-                if self.tables.len() >= 3 {
-                    self.complete = false;
-                    self.reason = "auto-generated hint for queries with more than 3 table join might not be complete, the plan might change even after creating this binding";
-                }
+                let _ = self.enter(BindableVisitNode::TableName(tn));
             }
             ResultSetNode::TableSource(ts) => self.result_set(&ts.source),
             ResultSetNode::Join(j) => self.join(j),
@@ -1147,13 +1236,12 @@ impl BindableChecker {
     }
 
     fn expr(&mut self, e: &Expr) {
-        if !self.complete {
+        if !self.leave() {
             return;
         }
         match e {
             Expr::Subquery(_) | Expr::Exists(_) => {
-                self.complete = false;
-                self.reason = "auto-generated hint for queries with sub queries might not be complete, the plan might change even after creating this binding";
+                let _ = self.enter(BindableVisitNode::Subquery);
             }
             Expr::CompareSubquery(cs) => {
                 self.expr(&cs.l);

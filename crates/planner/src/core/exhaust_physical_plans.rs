@@ -4039,6 +4039,17 @@ pub fn exhaust_physical_plans4_logical_aggregation(
     Ok((aggs, !(prefer_stream || prefer_hash)))
 }
 
+/// `GetHashJoin` constructs the inner hash-join skeleton embedded in `PhysicalApply`
+/// (`pkg/planner/core/exhaust_physical_plans.go:2530-2532`).
+// go: GetHashJoin L1 [M-CTX]
+pub(crate) fn get_hash_join_for_apply(
+    la: &crate::logicalop::LogicalApply,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> PhysicalHashJoin {
+    get_hash_join(&la.join, ctx, prop, 1, false)
+}
+
 /// exhaustPhysicalPlans4LogicalApply generates the physical plan for a logical apply.
 // go: exhaustPhysicalPlans4LogicalApply L1 [M-CTX, M-PLAN]
 pub fn exhaust_physical_plans4_logical_apply(
@@ -4061,7 +4072,7 @@ pub fn exhaust_physical_plans4_logical_apply(
         return Ok((Vec::new(), true));
     }
     disable_agg_push_down_to_cop(&mut ctx.arena, child0);
-    let join = get_hash_join(&la.join, ctx, prop, 1, false);
+    let join = get_hash_join_for_apply(la, ctx, prop);
     let columns: Vec<Arc<Column>> = la
         .cor_cols
         .iter()
