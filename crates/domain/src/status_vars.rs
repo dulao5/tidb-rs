@@ -8,7 +8,8 @@
 //! - [`GcStatusProvider`]: reports `tidb_gc_leader_uuid`, `tidb_gc_leader_desc`,
 //!   `tidb_gc_leader_lease`, `tidb_gc_last_run_time`, and `tidb_gc_safe_point` from the domain's
 //!   synced `mysql.tidb` snapshot (refreshed at startup, on `/tidb/sysvars` etcd watch events, and
-//!   every `SYS_VAR_CACHE_PERIOD` = 30s; absent keys are omitted, matching Go `GCWorker.Stats`).
+//!   every `SYS_VAR_CACHE_PERIOD` = 30s; absent keys are emitted as empty strings, matching Go
+//!   `GCWorker.Stats` / `loadValueFromSysTable` returning `("", nil)`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,8 +65,10 @@ impl Statistics for DdlStatusProvider {
         DefaultStatusVarScopeFlag
     }
 
-    // go: pkg/ddl/stat.go ddl.Stats L2 (reads local InfoSchema schema_meta_version instead of opening a KV txn per SHOW STATUS; may trail cluster DDL by up to one schema_lease)
+    // go: pkg/ddl/stat.go ddl.Stats L2 (rs-native-opt: reads local InfoSchema via get_latest_uncounted instead of opening a KV txn per SHOW STATUS; may trail cluster DDL by up to one schema_lease)
     fn stats(&self, _vars: Option<&SessionVars>) -> Result<HashMap<String, StatusValue>, Error> {
+        // Production startup attaches `InfoSyncer` before accepting clients; before that (or in
+        // unit tests without `InfoSyncer`), fall back to `""`.
         let server_id = self
             .info
             .read()
@@ -74,7 +77,7 @@ impl Statistics for DdlStatusProvider {
             .unwrap_or_default();
         let schema_ver = self
             .info_cache
-            .get_latest()
+            .get_latest_uncounted()
             .map(|is| is.schema_meta_version())
             .unwrap_or(0);
         let mut m = HashMap::with_capacity(2);
@@ -109,15 +112,14 @@ impl Statistics for GcStatusProvider {
         DefaultStatusVarScopeFlag
     }
 
-    // go: pkg/store/gcworker/gc_worker.go GCWorker.Stats L2 (reads synced Domain.tidb_table snapshot refreshed every SYS_VAR_CACHE_PERIOD=30s and on /tidb/sysvars watch; omits absent keys)
+    // go: pkg/store/gcworker/gc_worker.go GCWorker.Stats L2 (rs-native-opt: reads synced Domain.tidb_table snapshot refreshed every SYS_VAR_CACHE_PERIOD=30s and on /tidb/sysvars watch; emits empty string for absent keys like Go loadValueFromSysTable)
     fn stats(&self, _vars: Option<&SessionVars>) -> Result<HashMap<String, StatusValue>, Error> {
         let table = Arc::clone(&self.tidb_table.read());
         let rows = table.read();
         let mut m = HashMap::with_capacity(GC_STATUS_KEY_MAP.len());
         for &(sys_key, status_key) in GC_STATUS_KEY_MAP {
-            if let Some(val) = rows.get(sys_key) {
-                m.insert(status_key.to_owned(), StatusValue::Str(val.clone()));
-            }
+            let val = rows.get(sys_key).cloned().unwrap_or_default();
+            m.insert(status_key.to_owned(), StatusValue::Str(val));
         }
         Ok(m)
     }

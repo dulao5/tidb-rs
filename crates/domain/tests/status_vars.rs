@@ -32,7 +32,8 @@ async fn domain_registers_ddl_and_gc_statusvars_and_unregisters_on_close_and_dro
 
     // 1. Before InfoSyncer / InfoSchema / mysql.tidb are populated:
     //    - `server_id` is empty string, `ddl_schema_version` is 0 (both DefaultStatusVarScopeFlag)
-    //    - all 5 `tidb_gc_*` variables are omitted when keys are absent from `mysql.tidb`.
+    //    - all 5 `tidb_gc_*` variables are present with empty strings (matching Go
+    //      `GCWorker.Stats` / `loadValueFromSysTable` returning `("", nil)` on absent rows).
     let initial = get_status_vars(None).unwrap();
     let sid = initial
         .get(STATUS_VAR_SERVER_ID)
@@ -51,10 +52,11 @@ async fn domain_registers_ddl_and_gc_statusvars_and_unregisters_on_close_and_dro
         STATUS_VAR_TIDB_GC_LAST_RUN_TIME,
         STATUS_VAR_TIDB_GC_SAFE_POINT,
     ] {
-        assert!(
-            !initial.contains_key(gc_var),
-            "absent mysql.tidb key must omit {gc_var}"
-        );
+        let sv = initial
+            .get(gc_var)
+            .unwrap_or_else(|| panic!("absent mysql.tidb key must still emit {gc_var}"));
+        assert_eq!(sv.scope, DefaultStatusVarScopeFlag);
+        assert_eq!(sv.value, StatusValue::Str(String::new()));
     }
 
     // 2. Attach InfoSyncer (ddl_id), InfoSchema (schema_meta_version = 42), and partial mysql.tidb.
@@ -88,7 +90,20 @@ async fn domain_registers_ddl_and_gc_statusvars_and_unregisters_on_close_and_dro
     ])));
     domain.set_tidb_table(Arc::clone(&tidb_tbl));
 
+    let m = tidb_infoschema::metrics_vars::metrics_vars();
+    let before_get_latest = m.get_latest_counter.get();
+    let before_hit_latest = m.hit_latest_counter.get();
     let partial = get_status_vars(None).unwrap();
+    assert_eq!(
+        m.get_latest_counter.get(),
+        before_get_latest,
+        "ddl_schema_version must use get_latest_uncounted() and not bump get_latest_counter"
+    );
+    assert_eq!(
+        m.hit_latest_counter.get(),
+        before_hit_latest,
+        "ddl_schema_version must use get_latest_uncounted() and not bump hit_latest_counter"
+    );
     assert_eq!(
         partial.get(STATUS_VAR_SERVER_ID).map(|v| &v.value),
         Some(&StatusValue::Str("test-ddl-uuid-1327".to_owned()))
@@ -113,13 +128,19 @@ async fn domain_registers_ddl_and_gc_statusvars_and_unregisters_on_close_and_dro
         partial.get(STATUS_VAR_TIDB_GC_SAFE_POINT).map(|v| &v.value),
         Some(&StatusValue::Str("20261224-21:00:00.000 +0000".to_owned()))
     );
-    assert!(
-        !partial.contains_key(STATUS_VAR_TIDB_GC_LEADER_LEASE),
-        "missing tikv_gc_leader_lease must stay omitted"
+    assert_eq!(
+        partial
+            .get(STATUS_VAR_TIDB_GC_LEADER_LEASE)
+            .map(|v| &v.value),
+        Some(&StatusValue::Str(String::new())),
+        "missing tikv_gc_leader_lease must report empty string"
     );
-    assert!(
-        !partial.contains_key(STATUS_VAR_TIDB_GC_LAST_RUN_TIME),
-        "missing tikv_gc_last_run_time must stay omitted"
+    assert_eq!(
+        partial
+            .get(STATUS_VAR_TIDB_GC_LAST_RUN_TIME)
+            .map(|v| &v.value),
+        Some(&StatusValue::Str(String::new())),
+        "missing tikv_gc_last_run_time must report empty string"
     );
 
     // 3. Populate remaining 2 mysql.tidb keys live (simulating SysVarSync refresh).

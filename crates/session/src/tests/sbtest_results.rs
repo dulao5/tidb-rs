@@ -9651,11 +9651,13 @@ fn show_status_reports_domain_ddl_and_gc_statusvars() {
     assert_eq!(
         gc_rows,
         vec![
+            vec!["tidb_gc_last_run_time", ""],
             vec!["tidb_gc_leader_desc", "host:127.0.0.1, pid:42"],
+            vec!["tidb_gc_leader_lease", ""],
             vec!["tidb_gc_leader_uuid", "gc-uuid-1327"],
             vec!["tidb_gc_safe_point", "20261224-21:00:00.000 +0000"],
         ],
-        "present mysql.tidb keys must appear and missing tidb_gc_* keys must be omitted"
+        "all five tidb_gc_* keys must appear, with empty strings for absent mysql.tidb rows"
     );
 
     block_on(dom.close());
