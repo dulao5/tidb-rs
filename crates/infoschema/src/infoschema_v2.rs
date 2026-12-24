@@ -321,6 +321,47 @@ const HOT_TABLE_NAME_SLOTS: usize = 64;
 const HOT_TABLE_ID_SLOTS: usize = 64;
 const HOT_SCHEMA_NAME_SLOTS: usize = 16;
 
+#[cfg(test)]
+std::thread_local! {
+    static HOT_SLOT_PRE_PUBLISH_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn invoke_hot_slot_pre_publish_hook() {
+    HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+        let hook = cell.borrow_mut().take();
+        if let Some(mut f) = hook {
+            f();
+            if cell.borrow().is_none() {
+                *cell.borrow_mut() = Some(f);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+struct ScopedHotSlotPrePublishHook;
+
+#[cfg(test)]
+impl ScopedHotSlotPrePublishHook {
+    fn install(f: impl FnMut() + 'static) -> Self {
+        HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedHotSlotPrePublishHook {
+    fn drop(&mut self) {
+        HOT_SLOT_PRE_PUBLISH_HOOK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
 #[inline]
 fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -2582,6 +2623,8 @@ impl InfoSchemaV2 {
         }) else {
             return Ok(f(None));
         };
+        #[cfg(test)]
+        invoke_hot_slot_pre_publish_hook();
         // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
         // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
         // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
@@ -2800,6 +2843,8 @@ impl InfoSchemaV2 {
         }) else {
             return Err(ResidentTableByIdError::NotResident);
         };
+        #[cfg(test)]
+        invoke_hot_slot_pre_publish_hook();
         // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
         // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
         // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
@@ -6709,6 +6754,11 @@ mod tests {
             let stop = Arc::clone(&stop);
             let tracked_tids_shared = Arc::clone(&tracked_tids_shared);
             readers.push(std::thread::spawn(move || {
+                // Widen the lookup->publish window deterministically on reader threads (test-only
+                // hook, zero release overhead) so concurrent same-version writes land inside it.
+                let _hook = ScopedHotSlotPrePublishHook::install(|| {
+                    std::thread::sleep(Duration::from_micros(50));
+                });
                 let mut checks = 0u64;
                 let mut x = (r_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 while !stop.load(Ordering::Relaxed) {
@@ -6967,5 +7017,135 @@ mod tests {
             weak_tbl.upgrade().is_none(),
             "evicted table Arc must be released eagerly once hot slots observe eviction"
         );
+
+        // Deterministic pre-publish race test (catches Mutant C 100% deterministically with zero
+        // timing dependence): inject a same-version `data.remove` + `data.add` INSIDE the exact
+        // lookup->publish window of both `with_table_by_name_resident` and
+        // `with_table_by_id_resident_checked`. The racing fill MUST NOT publish the stale entry
+        // under the post-mutation epoch.
+        for by_id_mode in [false, true] {
+            let race_data = new_data();
+            race_data.add_db_arc(1, make_test_db(1, "test"));
+            let r_name = CIStr::new("det_race_t");
+            let old_tid = 9100i64;
+            let new_tid = 9101i64;
+            race_data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: r_name.clone(),
+                    table_id: old_tid,
+                    schema_version: 5,
+                    tomb: false,
+                },
+                make_versioned_table(1, old_tid, "det_race_t", 10),
+            );
+            let race_snap = make_is_at(&race_data, 5, 500);
+
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_c = Arc::clone(&fired);
+            let data_c = Arc::clone(&race_data);
+            let db_c = db.clone();
+            {
+                let _hook = ScopedHotSlotPrePublishHook::install(move || {
+                    if fired_c.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    if by_id_mode {
+                        // Same-version tombstone of `old_tid` right between lookup and slot publish.
+                        // Keep the old SIEVE entry alive (`data.remove` removes from SIEVE, so
+                        // also verify an index-only mutation via `add` of a renamed same-id entry
+                        // where old SIEVE entry wasn't evicted or via `remove` + `add` at same ver).
+                        data_c.add(
+                            TableItem {
+                                db_name: db_c.clone(),
+                                db_id: 1,
+                                table_name: CIStr::new("det_race_t_v2"),
+                                table_id: old_tid,
+                                schema_version: 5,
+                                tomb: false,
+                            },
+                            make_versioned_table(1, old_tid, "det_race_t_v2", 20),
+                        );
+                        // Also test a pure index-epoch bump: tombstone old_tid in `by_id` without
+                        // relying on `entry.is_evicted()` (simulate a concurrent schema rename/drop
+                        // at `ver = 5` replacing `(old_tid, 5)` with `(new_tid, 5)`).
+                        let tomb = Arc::new(CompactTableItem {
+                            db: data_c.intern_db(1, &db_c),
+                            table_id: old_tid,
+                            schema_version: 5,
+                            table_name_l: Arc::from("det_race_t_v2"),
+                            table_name_o: None,
+                            tomb: true,
+                        });
+                        data_c.insert_compact_item(tomb);
+                    } else {
+                        // Same-version drop+recreate of `r_name` under a brand-new `new_tid`
+                        // WITHOUT evicting `old_tid`'s SIEVE entry: ONLY `epoch_before` guards
+                        // against publishing `old_tid` under the post-mutation epoch!
+                        let replacement = Arc::new(CompactTableItem {
+                            db: data_c.intern_db(1, &db_c),
+                            table_id: new_tid,
+                            schema_version: 5,
+                            table_name_l: Arc::from("det_race_t"),
+                            table_name_o: None,
+                            tomb: false,
+                        });
+                        data_c.insert_compact_item(replacement);
+                        data_c.table_cache.set(
+                            TableCacheKey {
+                                table_id: new_tid,
+                                schema_version: 5,
+                            },
+                            make_versioned_table(1, new_tid, "det_race_t", 20),
+                        );
+                    }
+                });
+
+                // First lookup observes the pre-mutation entry; hook mutates the index BEFORE
+                // the hot-slot publish runs.
+                if by_id_mode {
+                    let first = race_snap
+                        .table_by_id_resident_checked(old_tid)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(first.meta().revision, 10);
+                } else {
+                    let first = race_snap
+                        .table_by_name_resident(&db, &r_name)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(first.meta().id, old_tid);
+                }
+            }
+            assert!(
+                fired.load(Ordering::Acquire),
+                "pre-publish hook must have fired"
+            );
+
+            // Second lookup (now that the mutation is complete): MUST NOT hit a stale hot slot!
+            if by_id_mode {
+                let second = race_snap
+                    .table_by_id_resident_checked(old_tid)
+                    .unwrap()
+                    .map(|t| (t.meta().id, t.meta().revision));
+                assert!(
+                    second.is_none(),
+                    "by_id hot slot must reject pre-publish stale entry (got {second:?})"
+                );
+            } else {
+                let second = race_snap
+                    .table_by_name_resident(&db, &r_name)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    second.meta().id,
+                    new_tid,
+                    "by_name hot slot must reject pre-publish stale entry (got stale tid={})",
+                    second.meta().id
+                );
+                assert_eq!(second.meta().revision, 20);
+            }
+        }
     }
 }
