@@ -4467,8 +4467,9 @@ mod tests {
         let poc2 = StubPoc::new();
         let router2 = Router::new(NewStackMode::Fallback, Box::new(ns_poc), &poc2.values());
         let mut ctx2 = TestDualStackCtx::new(router2, poc2);
-        // Force Route::Poc directly (tidb_snapshot keeps statements on PoC without reparsing).
-        ctx2.as_tidb_session_mut().unwrap().vars_mut().snapshot_ts = 1;
+        // Force Route::Poc directly (explicit PoC txn keeps statements on PoC without reparsing;
+        // `tidb_snapshot` now runs on the new stack per D05.4).
+        ctx2.poc.in_txn = true;
 
         let sql_multi = "SELECT 1; SELECT 1=1";
         let (stmts, _) = ctx2.parse(sql_multi).unwrap();

@@ -56,6 +56,8 @@ use crate::planctx::SessionPlanCtx;
 pub struct PlanCacheStaleRead {
     /// Step 4 ran in an earlier compile of this statement.
     pub forced: bool,
+    /// Prepared `BEGIN` / `START TRANSACTION ... AS OF` stale-read ts has been prefetched.
+    pub begin_prefetched: bool,
     /// The inputs the session evaluated (`None` before); each step 4 run takes a copy.
     pub inputs: Option<tidb_sessiontxn::staleread::StaleReadInputs>,
 }

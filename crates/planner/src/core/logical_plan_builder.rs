@@ -2879,7 +2879,7 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(())
     }
 
-    // go: PlanBuilder.buildSetOpr L2 (WITH / CTE clause is blocked-by:D09.5)
+    // go: PlanBuilder.buildSetOpr L1
     pub fn build_set_opr(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -6756,6 +6756,13 @@ pub fn find_column_name_by_unique_id(
     None
 }
 
+/// `aggColNameResolver.Enter`: stops AST descent at column-name leaves so only the
+/// column reference itself is resolved (`pkg/planner/core/logical_plan_builder.go:4055-4060`).
+// go: aggColNameResolver.Enter L1
+fn agg_col_name_resolver_enter(n: &Expr) -> bool {
+    matches!(n, Expr::Column(_))
+}
+
 /// allColFromAggExprNode collects every outer column name referenced inside `n`.
 // go: allColFromAggExprNode L1 [M-PLAN]
 pub fn all_col_from_agg_expr_node(
@@ -6765,14 +6772,16 @@ pub fn all_col_from_agg_expr_node(
     seen: &mut HashSet<FieldNamePtr>,
     names: &mut Vec<Arc<FieldName>>,
 ) {
-    if let Expr::Column(v) = n {
-        let out_names = names_of(arena, p);
-        if let Ok(idx) = find_field_name(out_names, v)
-            && idx >= 0
-        {
-            let f = &out_names[idx as usize];
-            if seen.insert(field_name_ptr(f)) {
-                names.push(Arc::clone(f));
+    if agg_col_name_resolver_enter(n) {
+        if let Expr::Column(v) = n {
+            let out_names = names_of(arena, p);
+            if let Ok(idx) = find_field_name(out_names, v)
+                && idx >= 0
+            {
+                let f = &out_names[idx as usize];
+                if seen.insert(field_name_ptr(f)) {
+                    names.push(Arc::clone(f));
+                }
             }
         }
         return;

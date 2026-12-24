@@ -467,7 +467,9 @@ impl NewSession {
     }
 
     /// Synchronizes `retained_txn_ts` with the session's active transaction and prunes any
-    /// transient per-statement `StartTsGuard`s.
+    /// transient per-statement `StartTsGuard`s. Also ensures an active stale transaction (which
+    /// activates via `ConstantFuture` without calling `TrackedOracle`) registers a `StartTsGuard`
+    /// in `ts_tracker` so `/tidb/server/minstartts/<id>` protects its `start_ts` until exit.
     fn sync_retained_txn_ts(&self) {
         let vars = self.ctx.session().vars();
         let keep = if vars.in_txn() {
@@ -475,6 +477,16 @@ impl NewSession {
         } else {
             0
         };
+        if keep != 0 {
+            let mut list = self.ts_guards.lock();
+            if !list.iter().any(|(ts, _)| *ts == keep)
+                && let Some(tracker) = self.ts_tracker.lock().clone()
+                && let Some(guard) = tracker.register(keep)
+            {
+                list.push((keep, guard));
+                self.ts_guards_dirty.store(true, Ordering::Release);
+            }
+        }
         let prev = self.retained_txn_ts.swap(keep, Ordering::AcqRel);
         let dirty = self.ts_guards_dirty.swap(false, Ordering::AcqRel);
         if prev != keep || dirty {

@@ -203,12 +203,27 @@ impl BaseTxnContextProvider {
 
     /// GetTxnInfoSchema returns the information schema used by txn.
     ///
-    /// Go first returns `SessionVars.SnapshotInfoschema` when `tidb_snapshot` is set (the
-    /// field comes with D05.2 / D06.5; `tidb_snapshot` statements go to the PoC, VS1 plan
-    /// §4.3), and wraps the schema in `SessionExtendedInfoSchema` (D06.3 part 2, T9).
-    // go: baseTxnContextProvider.GetTxnInfoSchema L2 (no SnapshotInfoschema, no SessionExtendedInfoSchema: see doc)
-    pub fn get_txn_info_schema_base(&mut self) -> Option<InfoSchemaRef> {
+    /// Go first returns `SessionVars.SnapshotInfoschema` when `tidb_snapshot` is set,
+    /// and wraps the schema in `SessionExtendedInfoSchema` (D06.3 part 2, T9).
+    // go: baseTxnContextProvider.GetTxnInfoSchema L2 (SessionExtendedInfoSchema wrapped at planner boundary)
+    pub fn get_txn_info_schema_base(&mut self, sctx: &dyn SessionCtx) -> Option<InfoSchemaRef> {
+        if let Some(is) = &sctx.get_session_vars().state.snapshot_infoschema
+            && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
+        {
+            return Some(is);
+        }
         self.info_schema.clone()
+    }
+
+    /// `funcFuture.Wait` (`pkg/sessiontxn/isolation/base.go:664`): awaits the deferred
+    /// transaction `start_ts` closure used by `PessimisticRCTxnContextProvider`'s
+    /// `StmtTsFuture::UseStartTs` arm (`M-GOCTX`).
+    // go: funcFuture.Wait L2 (closure enum arm StmtTsFuture::UseStartTs for p.getTxnStartTS)
+    pub(crate) async fn wait_func_future(
+        &mut self,
+        sctx: &mut dyn SessionCtx,
+    ) -> Result<u64, Error> {
+        self.get_txn_start_ts(sctx).await
     }
 
     /// GetTxnScope returns the current txn scope
@@ -788,7 +803,7 @@ impl TxnContextProvider for BaseTxnContextProvider {
     // glue: dispatch (baseTxnContextProvider.GetTxnInfoSchema)
     fn get_txn_info_schema(&mut self, sctx: &mut dyn SessionCtx) -> Option<InfoSchemaRef> {
         sctx.external_info_schema()
-            .or_else(|| self.get_txn_info_schema_base())
+            .or_else(|| self.get_txn_info_schema_base(sctx))
     }
 
     // glue: external read-TS explicit-txn schema update (no Go counterpart)
