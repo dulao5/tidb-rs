@@ -34,8 +34,8 @@ use tidb_model::{ColumnInfo, ExtraHandleID, IndexInfo, TableInfo};
 use tidb_parser::types::FieldType;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_tablecodec::rowcodec::{
-    BytesDecoder, ChunkDecoder, ColInfo, DefBytesFn, field_type_from_model_column, is_new_format,
-    new_byte_decoder,
+    BytesDecoder, ChunkDecoder, ChunkDecoderMeta, ColInfo, DefBytesFn,
+    field_type_from_model_column, is_new_format, new_byte_decoder,
 };
 use tidb_tablecodec::tablecodec::{
     HandleStatus, append_table_record_prefix, cut_row_new, decode_column_value,
@@ -46,9 +46,11 @@ use tidb_types::datum::Datum;
 use tidb_types::etc::need_restored_data;
 use tidb_types::field_type::new_field_type;
 
-use crate::builder::{get_physical_table_id, new_row_decoder};
+use crate::builder::{
+    chunk_decoder_meta_matches, get_physical_table_id, new_mem_row_decoder_with_meta,
+};
 use crate::distsql::{IndexLookUpExecutor, IndexReaderExecutor, KvRangesWithPhysicalTblID};
-use crate::internal::exec::executor::{self as exec, Executor};
+use crate::internal::exec::executor::{self as exec, Executor, RetFieldTypes};
 use crate::union_scan::{CompareExec, UnionScanExec};
 use tidb_sessionctx::exprctx::ExprContextRef;
 
@@ -110,6 +112,103 @@ impl MemRowsIter for DefaultRowsIter {
     fn close(&mut self) {
         self.data.clear();
         self.pos = 0;
+    }
+}
+
+/// Pre-sorted [`Chunk`]-backed row iterator for `MemTableReader` / `MemIndexLookUpReader`
+/// when `keep_order && need_extra_sorting` (`#658` Item 3, `rs-native-opt`).
+///
+/// Decodes row-v2 directly into a single `Chunk` via `ChunkDecoder` (with lazy row-v1 fallback),
+/// sorts a lightweight `order: Vec<usize>` via [`CompareExec::compare_rows`], and streams batches
+/// into `req` — taking an O(1) `req.swap_columns` fast path only when already in identity order
+/// and `total_rows <= batch_size.min(req.required_rows())`.
+struct SortedChunkRowsIter {
+    chk: Chunk,
+    order: Vec<usize>,
+    is_identity_order: bool,
+    total_rows: usize,
+    pos: usize,
+    ret_field_types: RetFieldTypes,
+    ret_field_types_val: Vec<FieldType>,
+    datum_row: Vec<Datum>,
+}
+
+impl MemRowsIter for SortedChunkRowsIter {
+    // glue: M-IFACE (fallback for virtual columns / post-virtual predicates)
+    fn next(&mut self, _eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
+        if self.pos >= self.total_rows {
+            return Ok(None);
+        }
+        let row_idx = if self.is_identity_order {
+            self.pos
+        } else {
+            self.order[self.pos]
+        };
+        self.pos += 1;
+        if self.ret_field_types_val.is_empty() && !self.ret_field_types.is_empty() {
+            self.ret_field_types_val = self
+                .ret_field_types
+                .iter()
+                .map(|ft| (**ft).clone())
+                .collect();
+        }
+        if self.datum_row.len() != self.ret_field_types_val.len() {
+            self.datum_row
+                .resize(self.ret_field_types_val.len(), Datum::default());
+        }
+        let out = self
+            .chk
+            .get_row(row_idx)
+            .get_datum_row_with_buffer(&self.ret_field_types_val, &mut self.datum_row);
+        Ok(Some(out.to_vec()))
+    }
+
+    // glue: M-IFACE (zero-Datum direct batch path with LIMIT/required_rows-safe swap_columns)
+    fn next_batch(
+        &mut self,
+        _eval_ctx: &dyn EvalContext,
+        req: &mut Chunk,
+        batch_size: usize,
+    ) -> Result<bool, Error> {
+        if req.num_cols() != self.ret_field_types.len() {
+            return Ok(false);
+        }
+        if self.pos >= self.total_rows {
+            return Ok(true);
+        }
+        let limit = batch_size.min(req.required_rows());
+        if limit == 0 {
+            return Ok(true);
+        }
+        if self.is_identity_order
+            && self.pos == 0
+            && req.num_rows() == 0
+            && self.total_rows <= limit
+            && req.num_cols() == self.chk.num_cols()
+        {
+            req.swap_columns(&mut self.chk);
+            self.pos = self.total_rows;
+            return Ok(true);
+        }
+        while self.pos < self.total_rows && req.num_rows() < limit {
+            let row_idx = if self.is_identity_order {
+                self.pos
+            } else {
+                self.order[self.pos]
+            };
+            self.pos += 1;
+            req.append_row(self.chk.get_row(row_idx));
+        }
+        Ok(true)
+    }
+
+    // glue: M-IFACE
+    fn close(&mut self) {
+        self.chk.reset();
+        self.order.clear();
+        self.total_rows = 0;
+        self.pos = 0;
+        self.datum_row.clear();
     }
 }
 
@@ -798,7 +897,7 @@ pub struct MemTableReader {
     kv_ranges: Vec<KeyRange>,
     conditions: Vec<ExprRef>,
     added_rows: Vec<Vec<Datum>>,
-    ret_field_types: Vec<Arc<FieldType>>,
+    ret_field_types: RetFieldTypes,
     ret_field_types_val: Vec<FieldType>,
     old_fmt: Option<OldFormatDecoder>,
     cd: ChunkDecoder,
@@ -858,12 +957,25 @@ pub(crate) fn build_mem_table_reader(
     mut kv_ranges: Vec<KeyRange>,
 ) -> MemTableReader {
     let tbl_meta = Arc::clone(us.table.as_ref().expect("UnionScan table").meta());
-    let us_schema = us.schema();
-    let cd = new_row_decoder(&us.expr_ctx, Arc::clone(&us.loc), &us_schema, &tbl_meta);
+    let ret_field_types = Arc::clone(us.base.base.meta.ret_field_types_arc());
+    let cd = new_mem_row_decoder_with_meta(
+        &us.expr_ctx,
+        Arc::clone(&us.loc),
+        || {
+            us.base
+                .base
+                .meta
+                .get_schema()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(us.schema()))
+        },
+        &tbl_meta,
+        ret_field_types.len(),
+        us.row_decoder_meta.clone(),
+    );
     if us.compare_exec.desc {
         kv_ranges.reverse();
     }
-    let ret_field_types = exec::ret_types(us).to_vec();
     MemTableReader {
         expr_ctx: Arc::clone(&us.expr_ctx),
         stmt_ctx: Arc::clone(&us.stmt_ctx),
@@ -928,8 +1040,11 @@ impl MemTableReader {
         eval_ctx: &dyn EvalContext,
     ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
         if self.keep_order && self.compare_exec.need_extra_sorting {
-            let data = self.get_mem_rows(eval_ctx)?;
-            return Ok(Box::new(DefaultRowsIter::new(data)));
+            if self.ret_field_types.is_empty() {
+                let data = self.get_mem_rows(eval_ctx)?;
+                return Ok(Box::new(DefaultRowsIter::new(data)));
+            }
+            return self.get_mem_chunk_iter(eval_ctx);
         }
         let kv_iter = TableCacheIter::Range(CacheRangeIter::new(
             self.cache_table.as_ref().map(Arc::clone),
@@ -949,16 +1064,20 @@ impl MemTableReader {
     }
 
     /// Streams rows from pre-resolved [`ImmutableKvCache`] entry indices (D16.1 Item 2,
-    /// `rs-native-opt`), preserving the `keep_order && need_extra_sorting` merge-sort path.
-    // glue: MemTableReader iterator over pre-resolved batch lookup indices (D16.1 Item 2)
+    /// `rs-native-opt`), using [`SortedChunkRowsIter`] on the `keep_order && need_extra_sorting`
+    /// path (`#658` Item 3, `rs-native-opt`).
+    // glue: MemTableReader iterator over pre-resolved batch lookup indices (D16.1 Item 2 / #658 Item 3)
     fn get_mem_rows_iter_from_indices(
         mut self,
         eval_ctx: &dyn EvalContext,
         indices: Vec<usize>,
     ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
         if self.keep_order && self.compare_exec.need_extra_sorting {
-            let data = self.get_mem_rows_from_indices(eval_ctx, &indices)?;
-            return Ok(Box::new(DefaultRowsIter::new(data)));
+            if self.ret_field_types.is_empty() {
+                let data = self.get_mem_rows_from_indices(eval_ctx, &indices)?;
+                return Ok(Box::new(DefaultRowsIter::new(data)));
+            }
+            return self.get_mem_chunk_iter_from_indices(eval_ctx, &indices);
         }
         let kv_iter = TableCacheIter::Indices(CacheIndexIter::new(
             self.cache_table.as_ref().map(Arc::clone),
@@ -974,6 +1093,168 @@ impl MemTableReader {
             tried_single_row_direct: false,
             reader: self,
         }))
+    }
+
+    /// Direct row-v2-to-`Chunk` decode, filter, and index-order merge-sort path for
+    /// `keep_order && need_extra_sorting` (`#658` Item 3, `rs-native-opt`), departing from
+    /// Go `memTableReader.getMemRows` (`pkg/executor/mem_reader.go:303-336`) by avoiding
+    /// `BytesDecoder`, `Vec<Vec<u8>>`, `Vec<Vec<Datum>>`, and per-row `MutRow` round-trips.
+    // glue: direct Chunk decode + CompareExec::compare_rows sort for keep_order && need_extra_sorting (#658 Item 3, rs-native-opt)
+    fn collect_mem_chunk_with<F>(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+        hint_rows: Option<usize>,
+        visit: F,
+    ) -> Result<Box<dyn MemRowsIter + Send>, Error>
+    where
+        F: FnOnce(&mut dyn FnMut(&[u8], &[u8]) -> Result<(), Error>) -> Result<(), Error>,
+    {
+        let init_cap = hint_rows.unwrap_or(32).clamp(1, FILTER_BATCH_SIZE);
+        let mut out_chk = chunk::new(&self.ret_field_types, init_cap, init_cap);
+        let mut scratch_chk: Option<Chunk> = None;
+        let mut old_fmt_mr: Option<MutRow> = None;
+        let mut datum_row: Vec<Datum> = Vec::new();
+        let eval_state = EvalState::new();
+        let mut selected: Vec<bool> = Vec::new();
+        let mut rpn = RpnState::default();
+        let has_conditions = !self.conditions.is_empty();
+        let tc = has_conditions.then(|| eval_ctx.type_ctx_ref());
+
+        let mut push_entry = |key: &[u8], value: &[u8]| -> Result<(), Error> {
+            let handle = decode_row_key(key)?;
+            if !is_new_format(value) {
+                if let Some(ref mut scratch) = scratch_chk {
+                    flush_filtered_chunk(
+                        eval_ctx,
+                        &eval_state,
+                        tc.as_ref().expect("tc present when scratch_chk used"),
+                        &mut rpn,
+                        self.enable_vectorized_expression,
+                        &self.conditions,
+                        scratch,
+                        &mut selected,
+                        &mut out_chk,
+                    )?;
+                }
+                if datum_row.len() != self.columns.len() {
+                    datum_row.resize(self.columns.len(), Datum::default());
+                }
+                self.decode_row_data(&handle, value, &mut datum_row)?;
+                let ret_fts = self.ensure_ret_field_types_val();
+                let mr = old_fmt_mr.get_or_insert_with(|| mut_row_from_types(ret_fts));
+                mr.set_datums(&datum_row);
+                let row = mr.to_row();
+                if let Some(ref tc) = tc {
+                    let (matched, _) =
+                        eval_bool_with_type_ctx(eval_ctx, &eval_state, tc, &self.conditions, row)?;
+                    if !matched {
+                        return Ok(());
+                    }
+                }
+                out_chk.append_row(row);
+                return Ok(());
+            }
+            if !has_conditions {
+                self.cd
+                    .decode_to_chunk(value, 0, Some(&handle), &mut out_chk)?;
+            } else {
+                let scratch = scratch_chk
+                    .get_or_insert_with(|| chunk::new(&self.ret_field_types, init_cap, init_cap));
+                self.cd.decode_to_chunk(value, 0, Some(&handle), scratch)?;
+                if scratch.num_rows() >= FILTER_BATCH_SIZE {
+                    flush_filtered_chunk(
+                        eval_ctx,
+                        &eval_state,
+                        tc.as_ref().expect("tc present when has_conditions"),
+                        &mut rpn,
+                        self.enable_vectorized_expression,
+                        &self.conditions,
+                        scratch,
+                        &mut selected,
+                        &mut out_chk,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        visit(&mut push_entry)?;
+
+        if let Some(ref mut scratch) = scratch_chk {
+            flush_filtered_chunk(
+                eval_ctx,
+                &eval_state,
+                tc.as_ref().expect("tc present when scratch_chk used"),
+                &mut rpn,
+                self.enable_vectorized_expression,
+                &self.conditions,
+                scratch,
+                &mut selected,
+                &mut out_chk,
+            )?;
+        }
+
+        let total_rows = out_chk.num_rows();
+        if total_rows == 0 {
+            return Ok(Box::new(DefaultRowsIter::empty()));
+        }
+
+        let mut order: Vec<usize> = (0..total_rows).collect();
+        if self.keep_order && self.compare_exec.need_extra_sorting && total_rows > 1 {
+            let stmt_ctx = &self.stmt_ctx;
+            let ce = &self.compare_exec;
+            let ret_types = &self.ret_field_types;
+            fallible_merge_sort(&mut order, &mut |&a, &b| {
+                ce.compare_rows(stmt_ctx, ret_types, out_chk.get_row(a), out_chk.get_row(b))
+            })?;
+        }
+        let is_identity_order = order.iter().enumerate().all(|(i, &idx)| i == idx);
+        if is_identity_order {
+            order = Vec::new();
+        }
+        Ok(Box::new(SortedChunkRowsIter {
+            chk: out_chk,
+            order,
+            is_identity_order,
+            total_rows,
+            pos: 0,
+            ret_field_types: Arc::clone(&self.ret_field_types),
+            ret_field_types_val: Vec::new(),
+            datum_row: Vec::new(),
+        }))
+    }
+
+    // glue: direct Chunk decode/sort over KV ranges (#658 Item 3, rs-native-opt)
+    fn get_mem_chunk_iter(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+    ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
+        let cache = self.cache_table.as_ref().map(Arc::clone);
+        let kv_ranges = self.kv_ranges.clone();
+        let desc = self.compare_exec.desc;
+        self.collect_mem_chunk_with(eval_ctx, None, |push_entry| {
+            iter_cache_kv_ranges(cache.as_ref(), &kv_ranges, desc, push_entry)
+        })
+    }
+
+    // glue: direct Chunk decode/sort over pre-resolved cache indices (#658 Item 3, rs-native-opt)
+    fn get_mem_chunk_iter_from_indices(
+        &mut self,
+        eval_ctx: &dyn EvalContext,
+        indices: &[usize],
+    ) -> Result<Box<dyn MemRowsIter + Send>, Error> {
+        let cache = self.cache_table.as_ref().map(Arc::clone);
+        self.collect_mem_chunk_with(eval_ctx, Some(indices.len()), |push_entry| {
+            if let Some(cache) = cache {
+                for &idx in indices {
+                    let Some((key, value)) = cache.entry_at(idx) else {
+                        continue;
+                    };
+                    debug_assert!(!value.is_empty(), "pre-filtered indices exclude tombstones");
+                    push_entry(key, value)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     // glue: shared decode/filter/sort body for get_mem_rows and get_mem_rows_from_indices
@@ -1475,8 +1756,11 @@ pub struct MemIndexLookUpReader {
     columns: tidb_model::ColInfos,
     table: TableRef,
     conditions: Vec<ExprRef>,
-    ret_field_types: Vec<Arc<FieldType>>,
-    schema: Schema,
+    ret_field_types: RetFieldTypes,
+    row_decoder_meta: Option<Arc<ChunkDecoderMeta>>,
+    /// Lazily populated only when `row_decoder_meta` is absent or fails schema identity validation
+    /// (`#658` Item 3, `rs-native-opt`), avoiding a wide-table `Schema` clone per query.
+    schema: Option<Schema>,
     idx_reader: MemIndexReader,
     grouped_kv_ranges: Vec<KvRangesWithPhysicalTblID>,
     cache_table: Option<Arc<ImmutableKvCache>>,
@@ -1492,7 +1776,17 @@ pub(crate) fn build_mem_index_look_up_reader(
 ) -> MemIndexLookUpReader {
     let table = Arc::clone(idx_lookup.table.as_ref().expect("IndexLookUp table"));
     let idx_cols_len = idx_lookup.index.columns.as_deref().map_or(0, |c| c.len());
-    let ret_field_types = exec::ret_types(us).to_vec();
+    let ret_field_types = Arc::clone(us.base.base.meta.ret_field_types_arc());
+    let row_decoder_meta = us
+        .row_decoder_meta
+        .as_ref()
+        .filter(|m| chunk_decoder_meta_matches(m, table.meta(), ret_field_types.len()))
+        .cloned();
+    let schema = if row_decoder_meta.is_some() {
+        None
+    } else {
+        Some(us.schema())
+    };
     // Note: Go leaves memIdxReader.desc = false (zero value of compareExec) so handles are read
     // in ascending index order and then tblKVRanges is reversed when m.desc is true.
     // `mem_idx_reader` only runs `get_mem_rows_handle()`, so `ret_field_types_val` stays empty (#1415).
@@ -1521,7 +1815,8 @@ pub(crate) fn build_mem_index_look_up_reader(
         table,
         conditions: us.conditions.clone(),
         ret_field_types,
-        schema: us.schema(),
+        row_decoder_meta,
+        schema,
         idx_reader: mem_idx_reader,
         grouped_kv_ranges: idx_lookup.grouped_kv_ranges.clone(),
         cache_table: us.cache_table.as_ref().map(Arc::clone),
@@ -1657,11 +1952,14 @@ impl MemIndexLookUpReader {
         }
 
         let tbl_meta = Arc::clone(self.table.meta());
-        let cd = new_row_decoder(
+        let fallback_schema = self.schema;
+        let cd = new_mem_row_decoder_with_meta(
             &self.expr_ctx,
             Arc::clone(&self.loc),
-            &self.schema,
+            || Cow::Owned(fallback_schema.expect("schema populated when row_decoder_meta absent")),
             &tbl_meta,
+            self.ret_field_types.len(),
+            self.row_decoder_meta,
         );
         let mem_tbl_reader = MemTableReader {
             expr_ctx: self.expr_ctx,

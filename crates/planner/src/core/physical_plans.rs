@@ -4179,8 +4179,66 @@ pub struct PhysicalUnionScan {
     pub handle_cols: Option<HandleCols>,
 }
 
+impl PhysicalUnionScan {
+    /// Returns the frozen [`tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta`] if populated
+    /// (`rs-native-opt`).
+    // glue: lock-free post-planning ChunkDecoderMeta accessor (rs-native-opt)
+    #[inline]
+    pub fn sealed_row_decoder_meta(
+        &self,
+    ) -> Option<&Arc<tidb_tablecodec::rowcodec::decoder::ChunkDecoderMeta>> {
+        self.base.sealed_row_decoder_meta()
+    }
+
+    /// Resolves the logical [`TableInfo`] underneath this `PhysicalUnionScan` when its child
+    /// (unwrapping optional `PhysicalUnionAll` for static-pruned partitions and optional
+    /// `PhysicalSelection`) is a `PhysicalTableReader` or `PhysicalIndexLookUpReader` backed by a
+    /// `PhysicalTableScan` (`rs-native-opt`).
+    // glue: TableInfo lookup for PhysicalUnionScan::seal_exec_meta (rs-native-opt)
+    fn underlying_table_info(&self) -> Option<&TableInfo> {
+        let mut cur: &dyn PhysicalPlan = self.base.children().first()?.as_ref();
+        if let Some(ua) = cur.as_any().downcast_ref::<PhysicalUnionAll>() {
+            cur = ua.sp.base.children().first()?.as_ref();
+        }
+        if let Some(sel) = cur.as_any().downcast_ref::<PhysicalSelection>() {
+            cur = sel.base.children().first()?.as_ref();
+        }
+        if let Some(tr) = cur.as_any().downcast_ref::<PhysicalTableReader>() {
+            let ts = tr
+                .table_plans
+                .first()?
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()?;
+            return Some(ts.table.as_ref());
+        }
+        if let Some(il) = cur.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
+            let ts = il
+                .table_plans
+                .first()?
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()?;
+            return Some(ts.table.as_ref());
+        }
+        None
+    }
+}
+
 impl PhysicalPlan for PhysicalUnionScan {
     crate::physical_plan_boilerplate!(UnionScan);
+
+    /// Freezes both `sealed_ret_field_types` and `ChunkDecoderMeta` once after planning
+    /// (`rs-native-opt`) so cached-table `UnionScanExec` / `MemTableReader` / `MemIndexLookUpReader`
+    /// reuse a shared `Arc<ChunkDecoderMeta>` across queries without rebuilding per-column metadata.
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        let schema = self.schema();
+        self.base.seal_ret_field_types(schema);
+        if let Some(tbl) = self.underlying_table_info() {
+            self.base.seal_row_decoder_meta(|| {
+                crate::core::point_get_plan::build_chunk_decoder_meta(schema, tbl)
+            });
+        }
+    }
 
     /// ResolveIndices implements Plan interface.
     // glue: dispatch (Go PhysicalUnionScan.ResolveIndices, ported in core/resolve_indices.rs)

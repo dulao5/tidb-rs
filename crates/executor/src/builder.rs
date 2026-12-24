@@ -36,7 +36,9 @@ use tidb_expression::expression::EvalState;
 use tidb_expression::util::extract_cor_columns;
 use tidb_expression::{Column, Expr, ExprRef, Schema};
 use tidb_infoschema::infoschema_v2::Ctx as IsCtx;
-use tidb_infoschema::table::column::get_col_origin_default_value;
+use tidb_infoschema::table::column::{
+    get_col_origin_default_value, get_col_origin_default_value_without_strict_sql_mode,
+};
 use tidb_infoschema::table::{
     ErrNoPartitionForGivenValue, PartitionedTable, PhysicalTable, TableRef,
 };
@@ -3730,10 +3732,11 @@ impl ExecutorBuilder {
             }
         };
         let vars = sctx.get_session_vars();
-        let base = new_base_executor_v2(
+        let base = new_base_executor_v2_with_ret_types(
             vars,
             &sctx.sql_killer(),
             Some(v.schema().clone()),
+            v.sealed_ret_field_types().cloned(),
             v.id() as isize,
             Vec::new(),
         );
@@ -3899,6 +3902,7 @@ fn build_union_scan_from_reader_inner(
             handle_cols: v.handle_cols.clone(),
         },
         enable_vectorized_expression,
+        row_decoder_meta: v.sealed_row_decoder_meta().cloned(),
     };
 
     // Unwrap optional SelectionExec to inspect/mutate the underlying data source reader.
@@ -3984,9 +3988,11 @@ fn build_union_scan_from_reader_inner(
         us.columns = x.columns.clone();
         us.table = x.table.as_ref().map(Arc::clone);
         us.partition_id_map = x.partition_id_map.clone();
-        let us_schema = us.schema();
-        us.virtual_column_index =
-            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        us.virtual_column_index = if let Some(us_schema) = us.base.base.meta.get_schema() {
+            crate::table_reader::build_virtual_column_index(us_schema, &us.columns)
+        } else {
+            Vec::new()
+        };
         if let Some(pre) = pre_resolved_cache {
             us.cache_table = pre;
         } else if let Some(tbl) = x.table.as_ref().map(Arc::clone) {
@@ -4004,9 +4010,11 @@ fn build_union_scan_from_reader_inner(
         us.partition_id_map = x.partition_id_map.clone();
         us.columns = x.columns.clone();
         us.table = Some(Arc::clone(&x.table));
-        let us_schema = us.schema();
-        us.virtual_column_index =
-            crate::table_reader::build_virtual_column_index(&us_schema, &us.columns);
+        us.virtual_column_index = if let Some(us_schema) = us.base.base.meta.get_schema() {
+            crate::table_reader::build_virtual_column_index(us_schema, &us.columns)
+        } else {
+            Vec::new()
+        };
         // Go `builder.go:1517`: IndexMerge does NOT call handleCachedTable; reads TiKV directly.
     } else {
         return Err(Error::plain("unexpected operator under UnionScan"));
@@ -5851,7 +5859,14 @@ pub fn new_row_decoder_with_meta(
         None
     };
     let meta = match sealed_meta {
-        Some(meta) if meta.columns.len() == schema.columns.len() => meta,
+        Some(meta)
+            if meta.columns.len() == schema.columns.len()
+                && meta.table_id == tbl.id
+                && meta.table_revision == tbl.revision
+                && meta.table_update_ts == tbl.update_ts =>
+        {
+            meta
+        }
         _ => Arc::new(tidb_planner::core::point_get_plan::build_chunk_decoder_meta(schema, tbl)),
     };
     // The closure captures the shared immutable `ChunkDecoderMeta` (no `Vec<i64>` allocation),
@@ -5872,6 +5887,71 @@ pub fn new_row_decoder_with_meta(
         // Go dereferences the nil column info of an ID the table does not have (a panic).
         let ci = ci.expect("NewRowDecoder: column info of a schema column");
         let d = get_col_origin_default_value(&*expr_ctx, &ci)?;
+        chk.append_datum(i, &d);
+        Ok(())
+    });
+    new_chunk_decoder_with_meta(meta, Some(def_val), Some(loc))
+}
+
+/// Checks whether a pre-sealed [`ChunkDecoderMeta`] matches `tbl` (logical table ID, revision,
+/// `update_ts`) and `cols_len` (`#658` Item 3, `rs-native-opt`).
+// glue: schema identity check for cached ChunkDecoderMeta reuse (#658 Item 3, rs-native-opt)
+#[inline]
+pub(crate) fn chunk_decoder_meta_matches(
+    meta: &ChunkDecoderMeta,
+    tbl: &TableInfo,
+    cols_len: usize,
+) -> bool {
+    meta.columns.len() == cols_len
+        && meta.table_id == tbl.id
+        && meta.table_revision == tbl.revision
+        && meta.table_update_ts == tbl.update_ts
+}
+
+/// Like [`new_row_decoder_with_meta`] for `MemTableReader` / `MemIndexLookUpReader`
+/// (`#658` Item 3, `rs-native-opt`):
+/// - Reuses `sealed_meta` without calling `schema_fn` (zero `Schema` clone) when logical
+///   `table_id`, `table_revision`, `table_update_ts`, and column count match `tbl`.
+/// - Always binds the per-query `loc` and `expr_ctx` (so `SET time_zone` switches take effect
+///   immediately).
+/// - Uses `get_col_origin_default_value_without_strict_sql_mode` to match Go `mem_reader.go:285,1171`
+///   and `build_col_id_and_byte_decoder` default-value semantics.
+// glue: zero-clone ChunkDecoderMeta builder for MemTableReader / MemIndexLookUpReader (#658 Item 3, rs-native-opt)
+pub fn new_mem_row_decoder_with_meta<'a>(
+    expr_ctx: &ExprContextRef,
+    loc: Arc<tidb_base::gostd::time::Location>,
+    schema_fn: impl FnOnce() -> std::borrow::Cow<'a, Schema>,
+    tbl: &Arc<TableInfo>,
+    cols_len: usize,
+    sealed_meta: Option<Arc<ChunkDecoderMeta>>,
+) -> ChunkDecoder {
+    let get_col_info_by_id = |tbl: &TableInfo, col_id: i64| -> Option<Arc<ColumnInfo>> {
+        for col in tbl.columns.iter().flatten() {
+            if col.id == col_id {
+                return Some(Arc::clone(col));
+            }
+        }
+        None
+    };
+    let meta = match sealed_meta {
+        Some(meta) if chunk_decoder_meta_matches(&meta, tbl, cols_len) => meta,
+        _ => {
+            let schema = schema_fn();
+            Arc::new(tidb_planner::core::point_get_plan::build_chunk_decoder_meta(&schema, tbl))
+        }
+    };
+    let def_meta = Arc::clone(&meta);
+    let tbl = Arc::clone(tbl);
+    let expr_ctx = Arc::clone(expr_ctx);
+    let def_val: DefDatumFn = Box::new(move |i: usize, chk: &mut Chunk| -> Result<(), Error> {
+        let col_id = def_meta.columns[i].id;
+        if col_id < 0 {
+            chk.append_null(i);
+            return Ok(());
+        }
+        let ci = get_col_info_by_id(&tbl, col_id)
+            .expect("new_mem_row_decoder_with_meta: column info of a schema column");
+        let d = get_col_origin_default_value_without_strict_sql_mode(&*expr_ctx, &ci)?;
         chk.append_datum(i, &d);
         Ok(())
     });

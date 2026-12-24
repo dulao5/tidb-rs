@@ -258,14 +258,21 @@ pub type DefDatumFn = Box<dyn Fn(usize, &mut Chunk) -> Result<(), Error> + Send 
 
 /// Immutable shared column and handle metadata for [`ChunkDecoder`] (`rs-native-opt`).
 ///
-/// Built once when a `PointGetPlan` / `BatchPointGetPlan` is finalized and shared via `Arc`
-/// across concurrent `PointGetExecutor::init` / `BatchPointGetExec::new` builds, eliminating
-/// per-column `Arc<FieldType>` refcount contention on wide tables.
+/// Built once when a `PointGetPlan` / `BatchPointGetPlan` / `PhysicalUnionScan` is finalized and
+/// shared via `Arc` across concurrent executor builds, eliminating per-column `Arc<FieldType>`
+/// refcount contention on wide tables.
+///
+/// `table_id` is the logical [`tidb_model::TableInfo::id`] (for partitioned tables, all partitions
+/// share the same logical table ID and column schema; physical partition IDs live only in KV keys
+/// and `PartitionHandle`).
 // glue: shared immutable ChunkDecoder column/handle metadata (rs-native-opt)
 #[derive(Clone, Debug, Default)]
 pub struct ChunkDecoderMeta {
     pub columns: Box<[ColInfo]>,
     pub handle_col_ids: Box<[i64]>,
+    pub table_id: i64,
+    pub table_revision: u64,
+    pub table_update_ts: u64,
 }
 
 /// ChunkDecoder decodes the row to chunk.Chunk.
@@ -287,6 +294,7 @@ pub fn new_chunk_decoder(
         Arc::new(ChunkDecoderMeta {
             columns: columns.into_boxed_slice(),
             handle_col_ids: handle_col_ids.into_boxed_slice(),
+            ..ChunkDecoderMeta::default()
         }),
         def_datum,
         loc,
