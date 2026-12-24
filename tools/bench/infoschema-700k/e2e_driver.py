@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -48,20 +49,54 @@ def connect(host, port, user="root", db=None, timeout=60):
     )
 
 
-def count_cpu_list(cpu_spec):
+def parse_cpu_set(cpu_spec):
     if not cpu_spec:
-        return os.cpu_count() or 1
-    total = 0
-    for part in cpu_spec.split(","):
+        return set()
+    out = set()
+    for part in str(cpu_spec).split(","):
         part = part.strip()
         if not part:
             continue
         if "-" in part:
             lo, hi = part.split("-", 1)
-            total += int(hi) - int(lo) + 1
+            out.update(range(int(lo), int(hi) + 1))
         else:
-            total += 1
-    return max(1, total)
+            out.add(int(part))
+    return out
+
+
+def count_cpu_list(cpu_spec):
+    if not cpu_spec:
+        return os.cpu_count() or 1
+    return max(1, len(parse_cpu_set(cpu_spec)))
+
+
+def read_proc_cpus_allowed(pid):
+    if not pid or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Cpus_allowed_list:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def verify_proc_affinity(label, actual_spec, expected_spec):
+    if not expected_spec:
+        return
+    if not actual_spec:
+        raise RuntimeError(
+            f"CPU pinning verification failed for {label}: expected '{expected_spec}', "
+            "but could not read Cpus_allowed_list"
+        )
+    if parse_cpu_set(actual_spec) != parse_cpu_set(expected_spec):
+        raise RuntimeError(
+            f"CPU pinning mismatch for {label}: actual Cpus_allowed_list='{actual_spec}' "
+            f"!= configured '{expected_spec}'"
+        )
 
 
 def read_cgroup_info(pid):
@@ -147,14 +182,14 @@ def scrape_metrics(status_port):
             continue
 
         if name == "tidb_domain_load_schema_duration_seconds_count":
-            if 'type="load-all"' in labels:
+            if 'action="load-all"' in labels or 'type="load-all"' in labels:
                 out["load_all_count"] = val
-            elif 'type="load-diff"' in labels:
+            elif 'action="load-diff"' in labels or 'type="load-diff"' in labels:
                 out["load_diff_count"] = val
         elif name == "tidb_domain_load_schema_duration_seconds_sum":
-            if 'type="load-all"' in labels:
+            if 'action="load-all"' in labels or 'type="load-all"' in labels:
                 out["load_all_sum"] = val
-            elif 'type="load-diff"' in labels:
+            elif 'action="load-diff"' in labels or 'type="load-diff"' in labels:
                 out["load_diff_sum"] = val
         elif name in ("tidb_domain_infoschema_v2_cache", "tidb_domain_infocache_counters"):
             tm = RE_TYPE_LABEL.search(labels)
@@ -239,7 +274,7 @@ def parse_duration_ms(val_str, unit):
     return v
 
 
-def scan_server_log(log_path, start_offset):
+def scan_server_log(log_path, start_offset, complete_lines_only=False):
     if not log_path or not os.path.exists(log_path):
         return {
             "full_loads": 0,
@@ -255,7 +290,18 @@ def scan_server_log(log_path, start_offset):
     with open(log_path, "rb") as f:
         f.seek(start_offset)
         raw = f.read()
-        end_offset = f.tell()
+    if complete_lines_only:
+        last_nl = raw.rfind(b"\n")
+        if last_nl < 0:
+            return {
+                "full_loads": 0,
+                "diff_loads": 0,
+                "full_load_ms": [],
+                "max_needed_ver": 0,
+                "end_offset": start_offset,
+            }
+        raw = raw[: last_nl + 1]
+    end_offset = start_offset + len(raw)
     for line in raw.decode("utf-8", errors="replace").splitlines():
         if RE_FULL_LOAD.search(line):
             full_loads += 1
@@ -278,6 +324,10 @@ def scan_server_log(log_path, start_offset):
 
 def taskset_prefix(cpus):
     if cpus:
+        if shutil.which("taskset") is None:
+            raise RuntimeError(
+                f"CPU pinning requested ('{cpus}'), but 'taskset' is not installed"
+            )
         return ["taskset", "-c", cpus]
     return []
 
@@ -444,6 +494,8 @@ def cmd_verify(args):
 
     rss_mb, hwm_mb = parse_proc_status_mb(args.pid)
     cg_rel, cg_mem_max = read_cgroup_info(args.pid)
+    target_cpus_allowed = read_proc_cpus_allowed(args.pid)
+    verify_proc_affinity("target", target_cpus_allowed, args.target_cpus)
     log_info = scan_server_log(args.log_file, 0)
     startup_full_load_ms = log_info["full_load_ms"][0] if log_info["full_load_ms"] else None
     cur.close()
@@ -458,6 +510,7 @@ def cmd_verify(args):
         "sample_db_tables_seen": sample_db_tables,
         "schema_cache_size": cache_size,
         "target_cpus": args.target_cpus,
+        "target_cpus_allowed": target_cpus_allowed,
         "target_cores": count_cpu_list(args.target_cpus),
         "other_cpus": args.other_cpus,
         "other_cores": count_cpu_list(args.other_cpus),
@@ -616,9 +669,11 @@ def run_single_regime(args, regime):
                     applied = False
                     deadline = t_wait + max(30.0, args.reload_interval_s * 4.0)
                     while time.perf_counter() < deadline:
-                        scan = scan_server_log(args.log_file, cur_log_off)
+                        scan = scan_server_log(
+                            args.log_file, cur_log_off, complete_lines_only=True
+                        )
+                        cur_log_off = scan["end_offset"]
                         if scan["full_loads"] > 0 and scan["max_needed_ver"] >= trig_ver:
-                            cur_log_off = scan["end_offset"]
                             applied = True
                             break
                         if bg_stop.is_set():
@@ -715,7 +770,7 @@ def run_single_regime(args, regime):
                     raise RuntimeError("timed out waiting for load-client ready barrier")
                 time.sleep(0.01)
 
-            # Snapshot metrics, log offset, RSS, and per-process CPU strictly BEFORE first measured query.
+            # Snapshot metrics, log offset, RSS, per-process CPU, and allowed CPUs strictly BEFORE first measured query.
             log_offset_start = (
                 os.path.getsize(args.log_file)
                 if (args.log_file and os.path.exists(args.log_file))
@@ -724,6 +779,13 @@ def run_single_regime(args, regime):
             metrics_before = scrape_metrics(args.status_port)
             rss_start, _ = parse_proc_status_mb(args.pid)
             cpu_before = {k: read_proc_cpu_s(p) for k, p in tracked_pids.items()}
+            proc_cpus_allowed = {
+                k: read_proc_cpus_allowed(p) for k, p in tracked_pids.items()
+            }
+            for k, actual_cpus in proc_cpus_allowed.items():
+                if tracked_pids[k]:
+                    exp = args.target_cpus if k == "target" else args.other_cpus
+                    verify_proc_affinity(k, actual_cpus, exp)
 
             # Release load-client into measurement phase and wait for its exact t0 timestamp.
             with open(go_file, "w", encoding="utf-8") as f:
@@ -812,6 +874,10 @@ def run_single_regime(args, regime):
         else 0.0,
     }
 
+    client_cpus_allowed = load_res.get("cpus_allowed") or None
+    verify_proc_affinity("load_client", client_cpus_allowed, args.other_cpus)
+    proc_cpus_allowed["load_client"] = client_cpus_allowed
+
     # Build 100ms throughput windows [-1.0s .. +3.0s] around each reload trigger.
     timeline = load_res.get("timeline_100ms") or []
     reload_windows = []
@@ -846,9 +912,16 @@ def run_single_regime(args, regime):
     # Approximate working set size of N seeded tables (~4.8 KiB/table observed in Go v8.5.8 SIEVE cache).
     est_working_set_mb = round((args.tables * 4.8) / 1024.0, 2)
 
+    metric_load_all = mdelta("load_all_count")
+    metric_load_diff = mdelta("load_diff_count")
     reload_parity_ok = None
     if regime == "concurrent_reload_ddl":
-        reload_parity_ok = reload_stats["triggers"] == log_delta["full_loads"]
+        log_ok = reload_stats["triggers"] == log_delta["full_loads"]
+        metric_ok = (
+            metric_load_all is not None
+            and reload_stats["triggers"] == int(round(metric_load_all))
+        )
+        reload_parity_ok = log_ok and metric_ok
 
     cg_rel, cg_mem_max = read_cgroup_info(args.pid)
 
@@ -866,6 +939,7 @@ def run_single_regime(args, regime):
         "target_cores": target_cores,
         "other_cpus": args.other_cpus,
         "other_cores": other_cores,
+        "proc_cpus_allowed": proc_cpus_allowed,
         "cgroup": cg_rel,
         "cgroup_memory_max": cg_mem_max,
         "restarted_before_regime": bool(args.restarted_before_regime),
@@ -898,8 +972,8 @@ def run_single_regime(args, regime):
         "log_full_loads": log_delta["full_loads"],
         "log_diff_loads": log_delta["diff_loads"],
         "log_full_load_ms": log_delta["full_load_ms"],
-        "metric_load_all_count": mdelta("load_all_count"),
-        "metric_load_diff_count": mdelta("load_diff_count"),
+        "metric_load_all_count": metric_load_all,
+        "metric_load_diff_count": metric_load_diff,
         "go_gc_count": mdelta("go_gc_count"),
         "go_gc_sum_s": mdelta("go_gc_sum"),
         "ddl": ddl_stats if regime in ("concurrent_ddl", "concurrent_reload_ddl") else None,

@@ -950,11 +950,12 @@ fn main() {
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         );
-        // When persistent statements summary v2 is enabled without TLS, also wait for the initial
-        // `mysql.global_variables` load before serving queries so persisted `tidb_stmt_summary_*`
-        // globals are applied to `GlobalStmtSummary` before the first statement runs (matching Go
+        // Wait for the initial `mysql.global_variables` load attempt when running with
+        // `--schema-sync` or persistent statements summary v2 (without TLS, which waits below)
+        // so persisted cluster globals such as `tidb_schema_cache_size` and `tidb_stmt_summary_*`
+        // take effect before initial schema load and query serving (matching Go
         // `BootstrapSession` -> `loadGlobalVariables` in `cmd/tidb-server/main.go:323`).
-        if server_tls_paths.is_none() && stmt_summary_enable_persistent {
+        if server_tls_paths.is_none() && (args.schema_sync || stmt_summary_enable_persistent) {
             sys_vars.wait_initial_load(Duration::from_secs(5)).await;
         }
         // Wait for the initial `mysql.global_variables` load attempt so persisted

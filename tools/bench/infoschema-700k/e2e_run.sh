@@ -109,10 +109,15 @@ if [ -z "$target_cpus" ] && [ -z "$other_cpus" ]; then
   fi
 fi
 
+if { [ -n "$target_cpus" ] || [ -n "$other_cpus" ]; } && ! command -v taskset >/dev/null 2>&1; then
+  echo "ERROR: CPU pinning requested (target_cpus='$target_cpus', other_cpus='$other_cpus'), but 'taskset' is not installed" >&2
+  exit 1
+fi
+
 run_pinned() {
   local cpus="$1"
   shift
-  if [ -n "$cpus" ] && command -v taskset >/dev/null 2>&1; then
+  if [ -n "$cpus" ]; then
     taskset -c "$cpus" "$@"
   else
     "$@"
@@ -125,7 +130,7 @@ spawn_pinned() {
   local out_var="$1"
   local cpus="$2"
   shift 2
-  if [ -n "$cpus" ] && command -v taskset >/dev/null 2>&1; then
+  if [ -n "$cpus" ]; then
     taskset -c "$cpus" "$@" >/dev/null 2>&1 &
   else
     "$@" >/dev/null 2>&1 &

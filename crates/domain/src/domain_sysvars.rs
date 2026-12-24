@@ -269,6 +269,18 @@ impl Domain {
             info_cache.data.set_cache_capacity(size);
             Ok(())
         }));
+        // Reconcile the live InfoCache capacity with `SchemaCacheSize` in case `SysVarSync`
+        // already applied a persisted `tidb_schema_cache_size` before this Domain registered
+        // its hook.
+        let current_schema_cache_size =
+            tidb_sessionctx::variable::tidb_vars::SchemaCacheSize.load(Ordering::SeqCst);
+        if self.info_cache.data.cache_capacity()
+            != tidb_infoschema::infoschema_v2::schema_cache_capacity(current_schema_cache_size)
+        {
+            self.info_cache
+                .data
+                .set_cache_capacity(current_schema_cache_size);
+        }
 
         *hook_state::ChangePDMetadataCircuitBreakerErrorRateThresholdRatio.write() = Some(
             Arc::new(change_pd_metadata_circuit_breaker_error_rate_threshold_ratio),
@@ -385,6 +397,178 @@ mod tests {
             .expect("ChangeSchemaCacheSize hook registered");
         hook(8192).expect("hook succeeds");
         assert_eq!(dom.info_cache().data.cache_capacity(), 8192);
+    }
+
+    #[test]
+    fn schema_cache_size_sync_reconciles_startup_and_updates_domain_info_cache() {
+        let _hook_guard = super::DOMAIN_SYSVAR_HOOK_LOCK.lock();
+        type SchemaCacheHook =
+            std::sync::Arc<dyn Fn(u64) -> Result<(), tidb_base::errors::Error> + Send + Sync>;
+        struct Restore {
+            prev_size: u64,
+            prev_text: String,
+            prev_hook: Option<SchemaCacheHook>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                tidb_vars::SchemaCacheSize.store(self.prev_size, Ordering::SeqCst);
+                tidb_vars::SchemaCacheSizeOriginText.store(self.prev_text.clone());
+                *hook_state::ChangeSchemaCacheSize.write() = self.prev_hook.take();
+            }
+        }
+        let _restore = Restore {
+            prev_size: tidb_vars::SchemaCacheSize.load(Ordering::SeqCst),
+            prev_text: tidb_vars::SchemaCacheSizeOriginText.load(),
+            prev_hook: hook_state::ChangeSchemaCacheSize.read().clone(),
+        };
+
+        // 1. Persisted value loaded BEFORE Domain creation: `Domain::init_domain_sys_vars`
+        //    must reconcile `info_cache.data` capacity immediately to 64 MiB.
+        *hook_state::ChangeSchemaCacheSize.write() = None;
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MB".to_owned())
+        });
+        let dom = mock_test_domain();
+        assert_eq!(
+            dom.info_cache().data.cache_capacity(),
+            64 << 20,
+            "Domain startup must reconcile InfoCache capacity with pre-loaded SchemaCacheSize"
+        );
+
+        // 2. Runtime remote SET GLOBAL synced via `sync_readonly_memory_globals` updates both
+        //    `SchemaCacheSize` and `dom.info_cache().data` without writing TiKV meta.
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "128MB".to_owned())
+        });
+        assert_eq!(dom.info_cache().data.cache_capacity(), 128 << 20);
+        assert_eq!(tidb_vars::SchemaCacheSize.load(Ordering::SeqCst), 128 << 20);
+
+        // 3. Shrinking back to 64MB updates InfoCache capacity and Prometheus limit gauge.
+        tidb_metrics::registry::register_metrics();
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "64MB".to_owned())
+        });
+        assert_eq!(dom.info_cache().data.cache_capacity(), 64 << 20);
+        let limit_val: f64 = tidb_metrics::gather_text()
+            .lines()
+            .find_map(|l| l.strip_prefix("tidb_domain_infoschema_v2_cache_limit "))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .expect("tidb_domain_infoschema_v2_cache_limit gauge present");
+        assert_eq!(
+            limit_val,
+            (64 << 20) as f64,
+            "Prometheus cache_limit gauge must reflect 64 MiB after sync"
+        );
+
+        // 4. Value 0 maps to unbounded (`u64::MAX`) without writing TiKV meta.
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            (name == "tidb_schema_cache_size").then(|| "0".to_owned())
+        });
+        assert_eq!(dom.info_cache().data.cache_capacity(), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn shrinking_schema_cache_size_via_domain_hook_evicts_resident_tables() {
+        use std::sync::Arc;
+        use tidb_infoschema::new_builder;
+        use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+        use tidb_parser::model::CIStr;
+
+        let _hook_guard = super::DOMAIN_SYSVAR_HOOK_LOCK.lock();
+        type SchemaCacheHook =
+            std::sync::Arc<dyn Fn(u64) -> Result<(), tidb_base::errors::Error> + Send + Sync>;
+        struct Restore {
+            prev_size: u64,
+            prev_text: String,
+            prev_hook: Option<SchemaCacheHook>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                tidb_vars::SchemaCacheSize.store(self.prev_size, Ordering::SeqCst);
+                tidb_vars::SchemaCacheSizeOriginText.store(self.prev_text.clone());
+                *hook_state::ChangeSchemaCacheSize.write() = self.prev_hook.take();
+            }
+        }
+        let _restore = Restore {
+            prev_size: tidb_vars::SchemaCacheSize.load(Ordering::SeqCst),
+            prev_text: tidb_vars::SchemaCacheSizeOriginText.load(),
+            prev_hook: hook_state::ChangeSchemaCacheSize.read().clone(),
+        };
+
+        tidb_metrics::registry::register_metrics();
+        let read_evict_counter = || -> f64 {
+            tidb_metrics::gather_text()
+                .lines()
+                .find_map(|l| l.strip_prefix("tidb_domain_infoschema_v2_cache{type=\"evict\"} "))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+
+        let dom = mock_test_domain();
+        let data = Arc::clone(&dom.info_cache().data);
+        data.set_cache_capacity(512 << 20);
+
+        let mut tables = Vec::new();
+        for i in 1..=8_i64 {
+            let tbl = Arc::new(TableInfo {
+                id: 1000 + i,
+                name: CIStr::new(&format!("t_{i}")),
+                columns: Some(vec![Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("id"),
+                    state: StatePublic,
+                    ..Default::default()
+                })]),
+                state: StatePublic,
+                ..Default::default()
+            });
+            tables.push(tbl);
+        }
+        let mut db = DBInfo {
+            id: 100,
+            name: CIStr::new("evict_db"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(tables);
+
+        let mut b = new_builder(None, None, Arc::clone(&data));
+        b.init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+            .await
+            .expect("init_with_db_infos");
+        let _is = b.build(1).await;
+
+        let initial_len = data.cache_len();
+        let initial_size = data.cache_size();
+        assert!(initial_len >= 8);
+        assert!(initial_size > 0);
+        let half_cap = initial_size / 2;
+        let evict_before = read_evict_counter();
+
+        // Invoke the registered ChangeSchemaCacheSize hook (same hook called by SysVarSync /
+        // SetGlobal) to shrink capacity to half the current resident size.
+        let hook = hook_state::ChangeSchemaCacheSize
+            .read()
+            .clone()
+            .expect("ChangeSchemaCacheSize hook registered");
+        hook(half_cap).expect("shrink succeeds");
+
+        assert_eq!(data.cache_capacity(), half_cap);
+        assert!(
+            data.cache_size() <= half_cap,
+            "cache_size ({}) must shrink to <= new capacity ({half_cap})",
+            data.cache_size()
+        );
+        assert!(
+            data.cache_len() < initial_len,
+            "shrinking capacity must evict resident tables (before {initial_len}, after {})",
+            data.cache_len()
+        );
+        let evict_after = read_evict_counter();
+        assert!(
+            evict_after > evict_before,
+            "Prometheus evict counter must increase on shrink (before={evict_before}, after={evict_after})"
+        );
     }
 
     #[test]

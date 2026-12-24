@@ -422,7 +422,9 @@ impl Inner {
                     if self.stopped() {
                         return;
                     }
-                    if let Err(e) = self.reload(&all_event).await {
+                    let res = self.reload(&all_event).await;
+                    tidb_metrics::load_privilege_inc(res.is_ok());
+                    if let Err(e) = res {
                         let err_str = e.to_string();
                         tidb_base::log_warn!(
                             "periodic privilege reload failed; keeping previous snapshot",
@@ -608,7 +610,9 @@ impl Inner {
                         "all" => batched.all,
                         "users" => batched.user_list.len() as u64,
                     );
-                    if let Err(e) = self.reload(&batched).await {
+                    let res = self.reload(&batched).await;
+                    tidb_metrics::load_privilege_inc(res.is_ok());
+                    if let Err(e) = res {
                         let err_str = e.to_string();
                         tidb_base::log_warn!(
                             "privilege reload on etcd notification failed; keeping previous snapshot",

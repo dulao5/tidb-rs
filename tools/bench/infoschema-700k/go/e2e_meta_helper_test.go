@@ -618,6 +618,19 @@ func seededTableRef(idx, numDBs int) string {
 	return fmt.Sprintf("e2e_db_%03d.tbl_%06d", d, idx)
 }
 
+func readSelfCPUsAllowed() string {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "Cpus_allowed_list:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+		}
+	}
+	return ""
+}
+
 func runLoadClient(t *testing.T) {
 	t.Helper()
 	host := envStr("IS_E2E_HOST", "127.0.0.1")
@@ -960,6 +973,7 @@ func runLoadClient(t *testing.T) {
 		"cmd":                              "load-client",
 		"regime":                           regime,
 		"pid":                              os.Getpid(),
+		"cpus_allowed":                     readSelfCPUsAllowed(),
 		"readers":                          readers,
 		"start_unix_ns":                    t0.UnixNano(),
 		"duration_s":                       math.Round(elapsedS*1000) / 1000,
