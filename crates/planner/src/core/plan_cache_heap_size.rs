@@ -510,7 +510,8 @@ impl HeapSizer {
             | PhysicalKind::Window
             | PhysicalKind::Expand
             | PhysicalKind::Shuffle
-            | PhysicalKind::ShuffleReceiverStub => {}
+            | PhysicalKind::ShuffleReceiverStub
+            | PhysicalKind::ScalarSubQuery => {}
         }
     }
 
@@ -806,6 +807,9 @@ impl HeapSizer {
                 if let Some(d) = &c.deferred_expr {
                     self.expr(d);
                 }
+            }
+            Expr::ScalarSubQuery(s) => {
+                self.field_type_heap(&s.constant.ret_type);
             }
             Expr::ScalarFunction(f) => {
                 self.cistr(&f.func_name);

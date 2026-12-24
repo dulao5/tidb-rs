@@ -82,10 +82,10 @@ async fn select_impl(
         return Err(blocked("DEF.MPP", "distsql.Select with StoreType::TiFlash"));
     }
 
-    let _select_region =
-        tidb_execdetails::tracing::util::start_region(ctx.trace_span(), "distsql.Select");
+    let (_select_region, select_span) =
+        tidb_execdetails::tracing::util::start_region_ex(ctx.trace_span(), "distsql.Select");
     let ctx_with_span;
-    let ctx_ref = if let Some(span) = _select_region.span_cloned() {
+    let ctx_ref = if let Some(span) = select_span {
         ctx_with_span = ctx.with_trace_span(Some(span));
         &ctx_with_span
     } else {
