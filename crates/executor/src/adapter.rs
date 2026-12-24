@@ -72,7 +72,7 @@ use tidb_planner::core::flat_plan::{
 /// must notice a statement that did not finish and do the missing finish before it runs the
 /// next statement (Go always runs `Close` through `defer` in the protocol layer).
 pub struct RecordSet {
-    fields: Vec<ResultField>,
+    fields: Option<Arc<[ResultField]>>,
     executor: Option<Box<dyn Executor>>,
     /// The `Fields` method may be called after `Close`, and the executor is cleared in the
     /// `Close` function. Therefore, we need to store the schema in `recordSet` to avoid a null
@@ -87,6 +87,10 @@ pub struct RecordSet {
     /// The prepared statement whose cache gets the point get executor back when the record
     /// set finishes (Go caches the executor pointer while it runs, `ExecStmt.PointGet`).
     point_get_cache: Option<PlanCacheStmtRef>,
+    /// Optional per-`PlanCacheValue` server column-metadata & wire-packet cache slot
+    /// (`rs-native-opt`, #658). `None` for uncached queries, `SHOW`, `EXPLAIN`, or any
+    /// execution with dynamic `show_widened_flens`.
+    plan_cache_col_slot: Option<Arc<tidb_sessionctx::stmtctx::PlanCacheColSlot>>,
 }
 
 impl RecordSet {
@@ -104,15 +108,36 @@ impl RecordSet {
 
     // go: recordSet.Fields L2 (the statement and the session are passed in)
     pub fn fields(&mut self, stmt: &ExecStmt, sctx: &dyn SessionContext) -> &[ResultField] {
-        if self.fields.is_empty() {
+        if self.fields.is_none() {
             let schema = self.live_schema();
-            self.fields = col_names2_result_fields(
-                &schema,
-                &stmt.output_names,
-                &sctx.get_session_vars().current_db,
+            self.fields = Some(
+                col_names2_result_fields(
+                    &schema,
+                    &stmt.output_names,
+                    &sctx.get_session_vars().current_db,
+                )
+                .into(),
             );
         }
-        &self.fields
+        self.fields.as_deref().unwrap_or(&[])
+    }
+
+    /// Returns the result fields as a shared `Arc<[ResultField]>` without deep-cloning
+    /// (`rs-native-opt`, #658).
+    // glue: zero-clone Arc accessor for RecordSet::fields
+    pub fn fields_arc(&mut self, stmt: &ExecStmt, sctx: &dyn SessionContext) -> Arc<[ResultField]> {
+        let _ = self.fields(stmt, sctx);
+        self.fields
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from([]))
+    }
+
+    /// Returns the per-`PlanCacheValue` server column-metadata cache slot when this record set
+    /// came from a sealed cached plan without dynamic `ShowExec` flen widening (`#658`).
+    // glue: accessor for PlanCacheColSlot attached to cached-plan RecordSet
+    pub fn plan_cache_col_slot(&self) -> Option<Arc<tidb_sessionctx::stmtctx::PlanCacheColSlot>> {
+        self.plan_cache_col_slot.as_ref().map(Arc::clone)
     }
 
     /// Next use uses recordSet's executor to get next available chunk for later usage.
@@ -205,11 +230,19 @@ impl RecordSet {
         let mut result = Ok(());
         if !self.finished {
             self.finished = true;
-            let live = self.live_schema();
+            // Cached plans never contain `ShowExec` (dynamic VARCHAR flen widening), so skip
+            // the redundant `runtime_schema()` executor-tree walk + Schema clone (`#658`).
+            let live = if self.plan_cache_col_slot.is_none() {
+                Some(self.live_schema())
+            } else {
+                None
+            };
             if let Some(e) = self.executor.as_deref_mut() {
                 result = exec::close(e).await;
             }
-            self.schema = live;
+            if let Some(live) = live {
+                self.schema = live;
+            }
             if let Err(cte_err) = reset_cte_storage_map(sctx).await {
                 tidb_base::log_error!(
                     "got error when reset cte storage, should check if the spill disk file deleted or not",
@@ -678,9 +711,10 @@ impl ExecStmt {
             sctx.get_session_vars().stmt_ctx().set_stmt_type(label);
         }
 
+        let plan_cache_col_slot = self.eligible_plan_cache_col_slot(sctx, Some(&ctx));
         let schema = executor.schema();
         Ok(RecordSet {
-            fields: Vec::new(),
+            fields: None,
             executor: Some(executor),
             schema,
             last_errs: Vec::new(),
@@ -688,7 +722,32 @@ impl ExecStmt {
             finished: false,
             exec_ctx: Some(ctx),
             point_get_cache,
+            plan_cache_col_slot,
         })
+    }
+
+    /// Returns the statement's [`PlanCacheColSlot`] iff this execution is safe to share
+    /// server-side column metadata and wire packets across executions of the same
+    /// `PlanCacheValue`: no dynamic `ShowExec` flen widening, not `EXPLAIN`/`SHOW`, and
+    /// `output_names` matches the `PlanCacheValue` that created the slot (`#658`).
+    // glue: eligibility check before attaching PlanCacheColSlot to RecordSet
+    fn eligible_plan_cache_col_slot(
+        &self,
+        sctx: &dyn SessionContext,
+        exec_ctx: Option<&ExecCtx>,
+    ) -> Option<Arc<tidb_sessionctx::stmtctx::PlanCacheColSlot>> {
+        if exec_ctx.is_some_and(|c| c.show_widened_flens.is_some()) {
+            return None;
+        }
+        if matches!(
+            self.stmt_node.as_deref(),
+            Some(ast::Stmt::Explain(_) | ast::Stmt::Show(_))
+        ) {
+            return None;
+        }
+        let slot = sctx.get_session_vars().stmt_ctx().plan_cache_col_slot()?;
+        slot.matches_output_names(&self.output_names)
+            .then_some(slot)
     }
 
     /// OriginText returns original statement as a string.
@@ -922,9 +981,10 @@ impl ExecStmt {
             }
         };
 
+        let plan_cache_col_slot = self.eligible_plan_cache_col_slot(sctx, ctx.as_ref());
         let schema = e.schema();
         Ok(Some(RecordSet {
-            fields: Vec::new(),
+            fields: None,
             executor: Some(e),
             schema,
             last_errs: Vec::new(),
@@ -932,6 +992,7 @@ impl ExecStmt {
             finished: false,
             exec_ctx: ctx,
             point_get_cache: None,
+            plan_cache_col_slot,
         }))
     }
 

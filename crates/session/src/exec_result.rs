@@ -146,6 +146,12 @@ impl ExecStmtResult {
     /// is finished.
     // glue: delegation to recordSet.Fields (embedded RecordSet)
     pub fn fields(&mut self, se: &Session) -> Result<Vec<ResultField>, Error> {
+        Ok(self.fields_arc(se)?.to_vec())
+    }
+
+    /// `Fields()` as a shared `Arc<[ResultField]>` without deep-cloning (`rs-native-opt`, #658).
+    // glue: zero-clone Arc delegation to RecordSet::fields_arc
+    pub fn fields_arc(&mut self, se: &Session) -> Result<Arc<[ResultField]>, Error> {
         let run = se
             .running
             .as_ref()
@@ -153,7 +159,39 @@ impl ExecStmtResult {
             .ok_or_else(closed_error)?;
         let mut slot = self.slot.lock();
         let rs = slot.as_mut().ok_or_else(closed_error)?;
-        Ok(rs.fields(&run.stmt, &se.core).to_vec())
+        Ok(rs.fields_arc(&run.stmt, &se.core))
+    }
+
+    /// Returns the per-`PlanCacheValue` server column-metadata cache slot for this result set,
+    /// if eligible (`rs-native-opt`, #658).
+    // glue: delegation to RecordSet::plan_cache_col_slot
+    pub fn plan_cache_col_slot(
+        &self,
+        se: &Session,
+    ) -> Result<Option<Arc<tidb_sessionctx::stmtctx::PlanCacheColSlot>>, Error> {
+        if !self.is_current(se) {
+            return Err(closed_error());
+        }
+        let slot = self.slot.lock();
+        let rs = slot.as_ref().ok_or_else(closed_error)?;
+        Ok(rs.plan_cache_col_slot())
+    }
+
+    /// Reports whether any output column name of this running statement has an empty `db_name`
+    /// with a non-empty `tbl_name` (meaning `col_names2_result_fields` falls back to
+    /// `current_db`, so cached column metadata must check `default_db == current_db`).
+    // glue: one-time check on CachedColumnMeta construction (#658)
+    pub fn output_names_depend_on_default_db(&self, se: &Session) -> Result<bool, Error> {
+        let run = se
+            .running
+            .as_ref()
+            .filter(|r| r.seq == self.seq)
+            .ok_or_else(closed_error)?;
+        Ok(run
+            .stmt
+            .output_names
+            .iter()
+            .any(|n| n.db_name.l.is_empty() && !n.tbl_name.l.is_empty()))
     }
 
     /// `Next(ctx, chk)`. The error is also kept for a finish after a drop.

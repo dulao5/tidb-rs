@@ -5,8 +5,9 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
+use arc_swap::ArcSwap;
 use tidb_base::Error;
 use tidb_base::dbterror::ClassServer;
 use tidb_base::errno;
@@ -381,4 +382,190 @@ pub fn dump_binary_row(
         }
     }
     Ok(())
+}
+
+/// Maximum number of distinct `@@character_set_results` wire encodings cached per
+/// [`CachedColumnMeta`] (bounds per-plan memory on wide tables to a single primary charset; any
+/// additional rare charsets are serialized on the fly without evicting the cached entry).
+pub const MAX_CACHED_WIRE_CHARSETS: usize = 1;
+
+/// Pre-serialized MySQL column-count + `ColumnDefinition41` wire packets for a single
+/// `@@character_set_results` value (`rs-native-opt`, #658).
+#[derive(Debug)]
+pub struct CachedColumnWire {
+    /// Exact `@@character_set_results` name (`""` for NULL, `"binary"`, `"utf8mb4"`, `"gbk"`, ...).
+    pub charset_name: String,
+    /// Concatenated framed MySQL packets (`[col_count][col_0]...[col_{N-1}]`) with 4-byte headers
+    /// pre-populated for starting sequence number `1` (`seq = 1, 2, ..., (N+1) mod 256`).
+    pub framed_bytes: Box<[u8]>,
+    /// Byte offset of each packet's 4-byte header inside `framed_bytes` (`len == columns.len() + 1`).
+    pub packet_offsets: Box<[u32]>,
+}
+
+impl CachedColumnWire {
+    /// Builds pre-framed column-count + `ColumnDefinition41` wire bytes using the exact same
+    /// [`Info::dump`] encoding as [`crate::conn::ClientConn::write_column_info`].
+    ///
+    /// Returns `None` if any individual packet payload reaches `MaxPayloadLen` (`0xffffff`) or
+    /// the combined buffer exceeds `u32::MAX`, falling back to the uncached packet loop.
+    // glue: pre-serialize column-count + ColumnDefinition41 wire packets (#658)
+    pub fn build(columns: &[Info], mut encoder: Option<&mut ResultEncoder>) -> Option<Self> {
+        let charset_name = encoder
+            .as_deref()
+            .map_or(CharsetUTF8MB4, ResultEncoder::charset_name)
+            .to_owned();
+        let max_payload = MaxPayloadLen as usize;
+        let mut buf = Vec::with_capacity(16 + columns.len().saturating_mul(64));
+        let mut offsets = Vec::with_capacity(columns.len() + 1);
+
+        // Packet 0: length-encoded column count, sequence = 1.
+        offsets.push(0u32);
+        buf.extend_from_slice(&[0u8; 4]);
+        dump::length_encoded_int(&mut buf, columns.len() as u64);
+        let count_len = buf.len() - 4;
+        if count_len >= max_payload {
+            return None;
+        }
+        buf[0] = (count_len & 0xff) as u8;
+        buf[1] = ((count_len >> 8) & 0xff) as u8;
+        buf[2] = ((count_len >> 16) & 0xff) as u8;
+        buf[3] = 1u8;
+
+        // Packets 1..=N: one ColumnDefinition41 packet per column.
+        for (idx, col) in columns.iter().enumerate() {
+            let off = buf.len();
+            let off_u32 = u32::try_from(off).ok()?;
+            offsets.push(off_u32);
+            buf.extend_from_slice(&[0u8; 4]);
+            col.dump(&mut buf, encoder.as_deref_mut());
+            let payload_len = buf.len() - (off + 4);
+            if payload_len >= max_payload {
+                return None;
+            }
+            buf[off] = (payload_len & 0xff) as u8;
+            buf[off + 1] = ((payload_len >> 8) & 0xff) as u8;
+            buf[off + 2] = ((payload_len >> 16) & 0xff) as u8;
+            buf[off + 3] = 1u8.wrapping_add((idx + 1) as u8);
+        }
+
+        Some(Self {
+            charset_name,
+            framed_bytes: buf.into_boxed_slice(),
+            packet_offsets: offsets.into_boxed_slice(),
+        })
+    }
+}
+
+/// Shared immutable protocol column definitions + lock-free per-charset wire-packet cache
+/// stored inside a `PlanCacheValue`'s [`tidb_sessionctx::stmtctx::PlanCacheColSlot`]
+/// (`rs-native-opt`, #658).
+#[derive(Debug)]
+pub struct CachedColumnMeta {
+    /// Exact `current_db` used when `columns` was derived from `ResultField`s.
+    pub default_db: String,
+    /// `true` iff any output column name had an empty `db_name` with a non-empty `tbl_name`
+    /// (requiring `default_db == current_db` on cache hits).
+    pub depends_on_default_db: bool,
+    /// Shared immutable protocol column definitions (`ResultSet::columns` & row encoders).
+    pub columns: Arc<Vec<Info>>,
+    /// Wait-free per-`@@character_set_results` wire cache (capped at `MAX_CACHED_WIRE_CHARSETS`).
+    wire_cache: ArcSwap<Vec<Arc<CachedColumnWire>>>,
+}
+
+impl CachedColumnMeta {
+    /// Constructs a new [`CachedColumnMeta`] from converted protocol column infos.
+    // glue: constructor for per-PlanCacheValue CachedColumnMeta (#658)
+    pub fn new(default_db: String, depends_on_default_db: bool, columns: Arc<Vec<Info>>) -> Self {
+        Self {
+            default_db,
+            depends_on_default_db,
+            columns,
+            wire_cache: ArcSwap::from_pointee(Vec::new()),
+        }
+    }
+
+    /// Returns `true` iff this cached metadata is valid for a session with `current_db`.
+    // glue: explicit default_db invalidation check for CachedColumnMeta
+    #[inline]
+    pub fn matches_default_db(&self, current_db: &str) -> bool {
+        !self.depends_on_default_db || self.default_db == current_db
+    }
+
+    /// Returns the number of charset wire buffers currently cached.
+    #[doc(hidden)]
+    // glue: wire cache slot-count introspection for tests (#658)
+    pub fn cached_wire_count(&self) -> usize {
+        self.wire_cache.load().len()
+    }
+
+    /// Returns the approximate heap bytes currently held by this [`CachedColumnMeta`] and all
+    /// populated [`CachedColumnWire`] entries (for plan-cache memory-accounting verification).
+    #[doc(hidden)]
+    // glue: memory usage introspection for CachedColumnMeta (#658)
+    pub fn actual_memory_usage(&self) -> i64 {
+        let mut bytes = std::mem::size_of::<Self>() as i64 + 16 + self.default_db.capacity() as i64;
+        bytes += std::mem::size_of::<Vec<Info>>() as i64
+            + 16
+            + (self.columns.capacity() * std::mem::size_of::<Info>()) as i64;
+        for col in self.columns.iter() {
+            bytes += (col.schema.capacity()
+                + col.table.capacity()
+                + col.org_table.capacity()
+                + col.name.capacity()
+                + col.org_name.capacity()
+                + col.raw_name.as_ref().map_or(0, Vec::capacity)
+                + col.default_value.as_ref().map_or(0, String::capacity))
+                as i64;
+        }
+        let wires = self.wire_cache.load();
+        bytes += 16 + (wires.capacity() * std::mem::size_of::<Arc<CachedColumnWire>>()) as i64;
+        for w in wires.iter() {
+            bytes += std::mem::size_of::<CachedColumnWire>() as i64
+                + 16
+                + w.charset_name.capacity() as i64
+                + w.framed_bytes.len() as i64
+                + (w.packet_offsets.len() * std::mem::size_of::<u32>()) as i64;
+        }
+        bytes
+    }
+
+    /// Looks up or builds the pre-serialized [`CachedColumnWire`] for `encoder`'s exact
+    /// `@@character_set_results` charset.
+    ///
+    /// At most [`MAX_CACHED_WIRE_CHARSETS`] distinct charsets are retained in `wire_cache`; once
+    /// the cap is reached, additional charsets are serialized on the fly and returned without
+    /// evicting already-cached entries or exceeding the cap under concurrent inserts.
+    // glue: lock-free per-charset lookup/insert for CachedColumnWire (#658)
+    pub fn get_or_build_wire(
+        &self,
+        encoder: Option<&mut ResultEncoder>,
+    ) -> Option<Arc<CachedColumnWire>> {
+        let chs_name = encoder
+            .as_deref()
+            .map_or(CharsetUTF8MB4, ResultEncoder::charset_name);
+        let guard = self.wire_cache.load();
+        if let Some(found) = guard.iter().find(|w| w.charset_name == chs_name) {
+            return Some(Arc::clone(found));
+        }
+        let at_cap = guard.len() >= MAX_CACHED_WIRE_CHARSETS;
+        drop(guard);
+        let built = Arc::new(CachedColumnWire::build(&self.columns, encoder)?);
+        if at_cap {
+            return Some(built);
+        }
+        let built_for_rcu = Arc::clone(&built);
+        self.wire_cache.rcu(move |old| {
+            if old.len() >= MAX_CACHED_WIRE_CHARSETS
+                || old
+                    .iter()
+                    .any(|w| w.charset_name == built_for_rcu.charset_name)
+            {
+                return Arc::clone(old);
+            }
+            let mut next = (**old).clone();
+            next.push(Arc::clone(&built_for_rcu));
+            Arc::new(next)
+        });
+        Some(built)
+    }
 }
