@@ -6468,6 +6468,21 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
         assert!(placement_rs.rows.is_empty());
 
+        // TIMESTAMP column with expression default (`t_ts_expr`, D09.2) now evaluates via
+        // `eval_simple_ast` on the new stack.
+        for (sql, expected_rows) in [
+            ("SHOW CREATE TABLE t_ts_expr", 1usize),
+            ("SHOW COLUMNS FROM t_ts_expr", 2),
+            ("DESC t_ts_expr", 2),
+        ] {
+            let res = block_on(r.query(&mut p, sql)).unwrap();
+            let Response::Encoded(rs) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
+            };
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}`");
+            assert_eq!(rs.rows.len(), expected_rows, "`{sql}`");
+        }
+
         // AUTO_ID_CACHE=1 (`t_cache1`, D06.2) now runs on the new stack via SinglePointAlloc
         // N=0 peek for both `SHOW CREATE TABLE` and `SHOW TABLE ... NEXT_ROW_ID`.
         let Ok(Response::Encoded(cache1_create)) =
@@ -6495,16 +6510,11 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "expected AUTO_INCREMENT next id 42 in SHOW TABLE t_cache1 NEXT_ROW_ID"
         );
 
-        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + build-time blocked
-        // SHOW CREATE TABLE / SHOW COLUMNS / DESC dependencies
-        // (TIMESTAMP default expr D09.2) must all stop BEFORE Executor::open (`executed_stmts`
-        // unchanged) in Strict mode.
+        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + unsupported virtual table must stop
+        // BEFORE Executor::open (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
             ("SHOW BACKUPS", "blocked-by:X"),
-            ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
-            ("DESC t_ts_expr", "blocked-by:D09.2"),
             (
                 "SELECT * FROM information_schema.tidb_index_usage",
                 "blocked-by:X",
@@ -6525,22 +6535,15 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
     }
 
-    // 2. Fallback mode: unported SHOW BACKUPS AND build-time blocked SHOW CREATE TABLE /
-    //    SHOW COLUMNS / DESC cases (`t_ts_expr` D09.2) all stop before Executor::open
-    //    (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack (rolling back
-    //    plan_id / plan_column_id / session state), and delegate cleanly to PoC (returning PoC's
+    // 2. Fallback mode: unported SHOW BACKUPS stops before Executor::open
+    //    (`executed_stmts` unchanged), restores StmtCheckpoint on the new stack (rolling back
+    //    plan_id / plan_column_id / session state), and delegates cleanly to PoC (returning PoC's
     //    unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
-        const POC_EXPLAIN: &str =
-            "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
-        for (sql, expected_poc_msg) in [
-            ("SHOW BACKUPS", POC_SHOW),
-            ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
-            ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
-            ("DESC t_ts_expr", POC_EXPLAIN),
-        ] {
+        let (sql, expected_poc_msg) = ("SHOW BACKUPS", POC_SHOW);
+        {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = make_router(NewStackMode::Fallback, &p);
@@ -7835,7 +7838,7 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
     use tidb_sessionctx::exprctx::UserVarsReader as _;
 
     // 1. Pre-open Blocked in real NewSession (both Fallback and Strict modes):
-    //    `SET @a = 99, @b = 1 + DEFAULT(id)` and `SELECT @a := 'str', DEFAULT(id)` hit D09.15
+    //    `SET @a = 99, @b = 1 + VALUES(id)` and `SELECT @a := 'str', VALUES(id)` hit D09.15
     //    before open; rollback preserves @a = 10 (Int) and leaves @b unset.
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
@@ -7859,8 +7862,8 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
         assert_eq!(orig_val.get_int64(), 10);
 
         for sql in [
-            "SET @a = 99, @b = 1 + DEFAULT(id)",
-            "SELECT @a := 'str', DEFAULT(id)",
+            "SET @a = 99, @b = 1 + VALUES(id)",
+            "SELECT @a := 'str', VALUES(id)",
         ] {
             let _ = block_on(r.query(&mut p, sql));
             if mode == NewStackMode::Fallback {

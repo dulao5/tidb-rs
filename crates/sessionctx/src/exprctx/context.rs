@@ -122,6 +122,13 @@ pub trait EvalContext: WarnHandler + ParamValues + Send + Sync {
         &self,
         key: OptionalEvalPropKey,
     ) -> Option<OptionalEvalPropProviderRef>;
+    /// Detaches a session-backed `EvalContext` into an independent static snapshot
+    /// (`(*sessionexpr.EvalContext).IntoStatic()` in Go `pkg/executor/detach.go`).
+    /// Implementations that are already static return `None` so callers keep the current `Arc`.
+    // glue: M-IFACE hook for Go `(*sessionexpr.EvalContext).IntoStatic()` in detach.go
+    fn detach_into_static(&self) -> Option<EvalContextRef> {
+        None
+    }
 }
 
 /// A shared `exprctx.EvalContext` interface value.

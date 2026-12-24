@@ -6633,7 +6633,9 @@ mod tests {
         assert_eq!(rows[0][3].get_string(), b"c_bad_ts");
         assert_eq!(rows[0][5].get_string(), b"not-a-timestamp");
 
-        // Selecting t_pf_expr propagates blocked-by:D09.2 before open().
+        // Selecting t_pf_expr evaluates the `now()` expression default via D09.2
+        // `eval_simple_ast` (no longer blocked).
+        tidb_planner::register_expression_hooks();
         let mut ex_expr = InfoSchemaColumnsExtractor::new();
         ex_expr.base.col_predicates.insert(
             "table_schema".to_owned(),
@@ -6643,7 +6645,7 @@ mod tests {
             "table_name".to_owned(),
             ["t_pf_expr".to_owned()].into_iter().collect(),
         );
-        let err = HugeMemTableRetriever::build(
+        let mut r_expr = HugeMemTableRetriever::build(
             meta,
             cols,
             Some(Box::new(ex_expr)),
@@ -6656,9 +6658,14 @@ mod tests {
             ParseOptions::default(),
         )
         .await
-        .err()
-        .expect("expected blocked-by:D09.2");
-        assert_eq!(blocked_by(&err), Some("D09.2"));
+        .expect("t_pf_expr should build cleanly with D09.2 eval_simple_ast");
+        let rows_expr = r_expr.retrieve(&exec_ctx).unwrap();
+        assert_eq!(rows_expr.len(), 1);
+        assert_eq!(rows_expr[0][3].get_string(), b"c_expr_ts");
+        assert!(
+            !rows_expr[0][5].is_null(),
+            "expected evaluated timestamp default for c_expr_ts"
+        );
     }
 
     #[tokio::test]

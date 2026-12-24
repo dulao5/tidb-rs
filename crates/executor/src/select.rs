@@ -562,6 +562,23 @@ impl Executor for SelectionExec {
             self.input_row = iter_begin(child_result);
         }
     }
+
+    // glue: Go interface method Executor.Detach
+    fn detach(&self) -> Option<Box<dyn Executor>> {
+        crate::detach::selection_exec_detach(self)
+    }
+
+    // glue: 2-phase detachability check for SelectionExec
+    fn can_detach(&self) -> bool {
+        self.filters.iter().all(|expr| {
+            tidb_expression::evaluator::get_optional_eval_props_for_expr(expr).is_empty()
+        })
+    }
+
+    // glue: 2-phase opened-state transfer for SelectionExec
+    fn detach_opened(&mut self) -> Option<Box<dyn Executor>> {
+        crate::detach::selection_exec_detach_opened(self)
+    }
 }
 
 impl SelectionExec {
@@ -652,6 +669,114 @@ impl SelectionExec {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Callback interface mirroring Go's local `tableIter` interface inside
+/// `TableScanExec.nextChunk4InfoSchema` (`pkg/executor/select.go:841-843`).
+// glue: Go local tableIter interface for TableScanExec
+pub trait RecordIterTable: Send + Sync {
+    /// Iterates virtual table rows, calling `f` with each row's datums until EOF or `f`
+    /// returns `Ok(false)`.
+    fn iter_records(
+        &self,
+        cols: &[tidb_model::ColumnInfo],
+        f: &mut dyn FnMut(&[tidb_types::datum::Datum]) -> Result<bool, Error>,
+    ) -> Result<(), Error>;
+}
+
+/// TableScanExec is a table scan executor without result fields (`pkg/executor/select.go:818-869`).
+pub struct TableScanExec {
+    pub(crate) base: BaseExecutor,
+
+    pub(crate) t: Arc<dyn RecordIterTable>,
+    pub(crate) columns: Vec<tidb_model::ColumnInfo>,
+    pub(crate) virtual_table_chunk_list: Option<tidb_chunk::list::List>,
+    pub(crate) virtual_table_chunk_idx: usize,
+}
+
+/// Constructs a [`TableScanExec`].
+// glue: Go struct literal TableScanExec{BaseExecutor: ..., t: ..., columns: ...}
+pub fn new_table_scan_exec(
+    base: BaseExecutor,
+    t: Arc<dyn RecordIterTable>,
+    columns: Vec<tidb_model::ColumnInfo>,
+) -> TableScanExec {
+    TableScanExec {
+        base,
+        t,
+        columns,
+        virtual_table_chunk_list: None,
+        virtual_table_chunk_idx: 0,
+    }
+}
+
+#[async_trait]
+impl Executor for TableScanExec {
+    // glue: Go reflect.TypeOf(e).String() for Next tracing span name
+    fn go_type_name(&self) -> &'static str {
+        "*executor.TableScanExec"
+    }
+
+    // glue: M-SELF
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base.base
+    }
+
+    // glue: M-SELF
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base.base
+    }
+
+    /// Open implements the Executor Open interface.
+    // go: TableScanExec.Open L1
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.virtual_table_chunk_list = None;
+        Ok(())
+    }
+
+    /// Next implements the Executor Next interface.
+    // go: TableScanExec.Next L1
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.grow_and_reset(self.max_chunk_size().max(0) as usize);
+        self.next_chunk_4_info_schema(ctx, req)
+    }
+}
+
+impl TableScanExec {
+    // go: TableScanExec.nextChunk4InfoSchema L2 (RecordIterTable trait replaces Go type assertion to local tableIter)
+    fn next_chunk_4_info_schema(&mut self, _ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
+        chk.grow_and_reset(self.max_chunk_size().max(0) as usize);
+        if self.virtual_table_chunk_list.is_none() {
+            let ret_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(self)
+                .iter()
+                .map(|t| (**t).clone())
+                .collect();
+            let mut list = tidb_chunk::list::new_list(
+                ret_types.clone(),
+                self.init_cap().max(0) as usize,
+                self.max_chunk_size().max(0) as usize,
+            );
+            let mut mutable_row = tidb_chunk::mutrow::mut_row_from_types(&ret_types);
+            self.t.iter_records(&self.columns, &mut |rec| {
+                mutable_row.set_datums(rec);
+                list.append_row(mutable_row.to_row())?;
+                Ok(true)
+            })?;
+            self.virtual_table_chunk_list = Some(list);
+        }
+        let list = self
+            .virtual_table_chunk_list
+            .as_mut()
+            .expect("virtual_table_chunk_list initialized above");
+        // no more data.
+        if self.virtual_table_chunk_idx >= list.num_chunks() {
+            return Ok(());
+        }
+        let virtual_table_chunk = list.get_chunk_mut(self.virtual_table_chunk_idx);
+        self.virtual_table_chunk_idx += 1;
+        chk.swap_columns(virtual_table_chunk);
+        Ok(())
     }
 }
 
@@ -1176,14 +1301,14 @@ pub use tidb_planner::planctx::{
     is_subquery_needs_read_ts,
 };
 
-/// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:597-643`): builds and executes an
+/// `plannercore.EvalSubqueryFirstRow` (`pkg/executor/select.go:593-644`): builds and executes an
 /// uncorrelated subquery's physical plan during optimization, returning its first row (or `None`
 /// if empty).
 ///
 /// Enforces `Fix43817`, records `SetSkipPlanCache` + `RewritePhaseInfo` (`PreprocessSubQueries`,
 /// `DurationPreprocessSubQuery`), and drops all executor handles (and `ExecCtx` clones of
 /// `stmt_ctx`) before returning so the outer planner retains exclusive access to `stmt_ctx_mut`.
-// go: EvalSubqueryFirstRow L1 [M-CTX, M-DEFER]
+// go: init L2 (registers plannercore.EvalSubqueryFirstRow; called explicitly by Session::build_eval_subquery_first_row under N2)
 pub async fn eval_subquery_first_row(
     sctx: &mut dyn crate::glue::SessionContext,
     p: &tidb_planner::PhysicalPlanRef,

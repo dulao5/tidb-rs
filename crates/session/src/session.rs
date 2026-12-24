@@ -5746,6 +5746,156 @@ impl Session {
         self.core.sctx.vars.port = port.to_owned();
     }
 
+    /// `MatchIdentity` resolves `(user, host)` against the privilege table into `(auth_user, auth_host)`
+    /// (Go `session.MatchIdentity`, `pkg/session/session.go:3241`).
+    // go: session.MatchIdentity L2 (explicit privilege Handle)
+    pub fn match_identity(
+        &self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &str,
+        host: &str,
+    ) -> Result<(String, String), Error> {
+        let Some(handle) = priv_handle else {
+            return Ok((user.to_owned(), host.to_owned()));
+        };
+        let up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(handle));
+        up.match_identity(user, host, true)
+            .ok_or_else(|| tidb_base::errors::new("user not found"))
+    }
+
+    /// `AuthPluginForUser` returns the configured authentication plugin for `(auth_user, auth_host)`
+    /// (Go `session.AuthPluginForUser`, `pkg/session/session.go:2902`).
+    // go: session.AuthPluginForUser L2 (explicit privilege Handle)
+    pub fn auth_plugin_for_user(
+        &self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        auth_user: &str,
+        auth_host: &str,
+    ) -> Result<String, Error> {
+        let Some(handle) = priv_handle else {
+            return Ok(tidb_base::mysql::AuthNativePassword.to_owned());
+        };
+        let up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(handle));
+        up.get_auth_plugin_for_connection(auth_user, auth_host)
+    }
+
+    /// `Auth` authenticates a client connection, attaches the session's `PrivilegeManager`, and
+    /// populates `SessionVars.user`, `active_roles`, and `resource_group_name`
+    /// (Go `session.Auth`, `pkg/session/session.go:2914`).
+    // go: session.Auth L2 (explicit privilege Handle; no failedLoginTracking/passwordLocking write path or sandbox mode per D03.1-D1(a)/D04.1)
+    pub async fn auth(
+        &mut self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &tidb_parser::auth::UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error> {
+        let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+        let Some(handle) = priv_handle.map(Arc::clone) else {
+            // Fail closed when no privilege handle is attached.
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+
+        let mut up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
+        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
+        else {
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+
+        let tls_state = self
+            .core
+            .sctx
+            .vars
+            .tls_connection_state
+            .as_ref()
+            .map(Arc::clone);
+        let info = up
+            .connection_verification_async(
+                user,
+                &auth_user,
+                &auth_host,
+                auth_data,
+                salt,
+                tls_state.as_deref(),
+                is_unix_socket,
+                None,
+            )
+            .await?;
+        up.auth_success(&auth_user, &auth_host);
+        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
+        self.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.vars_mut();
+        vars.user = Some(tidb_parser::auth::UserIdentity {
+            username: user.username.clone(),
+            hostname: user.hostname.clone(),
+            current_user: false,
+            auth_username: auth_user,
+            auth_hostname: auth_host,
+            auth_plugin: user.auth_plugin.clone(),
+        });
+        vars.active_roles = default_roles;
+        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !info.resource_group_name.is_empty()
+        {
+            vars.resource_group_name = info.resource_group_name;
+        }
+        Ok(())
+    }
+
+    /// `AuthWithoutVerification` attaches user identity and default roles without password
+    /// verification (Go `session.AuthWithoutVerification`, `pkg/session/session.go:3259`).
+    // go: session.AuthWithoutVerification L2 (explicit privilege Handle)
+    pub fn auth_without_verification(
+        &mut self,
+        priv_handle: Option<&Arc<tidb_privilege::Handle>>,
+        user: &tidb_parser::auth::UserIdentity,
+    ) -> bool {
+        let Some(handle) = priv_handle.map(Arc::clone) else {
+            self.vars_mut().user = Some(user.clone());
+            return true;
+        };
+        let mut up = tidb_privilege::UserPrivileges::new("", "", Arc::clone(&handle));
+        up.is_metric_table = Some(Arc::new(|t: &str| {
+            tidb_infoschema::metrics_schema::is_metric_table(&t.to_ascii_lowercase())
+        }));
+        let auth_user = if user.auth_username.is_empty() {
+            user.username.as_str()
+        } else {
+            user.auth_username.as_str()
+        };
+        let auth_host = if user.auth_hostname.is_empty() {
+            user.hostname.as_str()
+        } else {
+            user.auth_hostname.as_str()
+        };
+        if !up.get_auth_without_verification(auth_user, auth_host) {
+            return false;
+        }
+        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
+        self.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.vars_mut();
+        vars.user = Some(user.clone());
+        vars.active_roles = default_roles;
+        true
+    }
+
     /// Returns whether this TiDB instance is the DDL owner (`SessionCore::is_ddl_owner`).
     // glue: delegator to SessionCore::is_ddl_owner
     pub fn is_ddl_owner(&self) -> bool {

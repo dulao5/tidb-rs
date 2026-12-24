@@ -130,7 +130,7 @@ impl UnionExec {
     /// Joins all worker tasks and restores all children into `self.base.meta` in original
     /// index order, updating `self.opened_children`. Safe to call multiple times (no-op once
     /// workers have been joined and `child_queue` drained).
-    // glue: M-WG child restoration so `all_children()` and `Close` see every child
+    // go: UnionExec.waitAllFinished L2 (M-WG: joins worker handles and restores children; dropping result_tx closes result_rx once all workers exit)
     async fn join_and_restore_children(&mut self) {
         if self.worker_handles.is_empty() && self.child_queue.is_none() {
             return;
