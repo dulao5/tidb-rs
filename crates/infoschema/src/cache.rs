@@ -195,8 +195,14 @@ impl InfoCache {
     /// GetLatest gets the newest information schema.
     // go: InfoCache.GetLatest L1
     pub fn get_latest(&self) -> Option<Arc<InfoSchemaV2>> {
+        let m = crate::metrics_vars::metrics_vars();
+        m.get_latest_counter.inc();
         let guard = self.latest.load();
-        guard.as_deref().map(|e| Arc::clone(&e.infoschema))
+        let res = guard.as_deref().map(|e| Arc::clone(&e.infoschema));
+        if res.is_some() {
+            m.hit_latest_counter.inc();
+        }
+        res
     }
 
     /// Len returns the size of the cache
@@ -268,8 +274,14 @@ impl InfoCache {
     /// is not loaded.
     // go: InfoCache.GetByVersion L1
     pub fn get_by_version(&self, version: i64) -> Option<Arc<InfoSchemaV2>> {
+        let m = crate::metrics_vars::metrics_vars();
+        m.get_version_counter.inc();
         let h = self.mu.read();
-        Self::get_by_version_no_lock(&h, version)
+        let res = Self::get_by_version_no_lock(&h, version);
+        if res.is_some() {
+            m.hit_version_counter.inc();
+        }
+        res
     }
 
     // go: InfoCache.getByVersionNoLock L1
@@ -304,8 +316,14 @@ impl InfoCache {
     /// creates the schema diff.
     // go: InfoCache.GetBySnapshotTS L1
     pub fn get_by_snapshot_ts(&self, snapshot_ts: u64) -> Option<Arc<InfoSchemaV2>> {
+        let m = crate::metrics_vars::metrics_vars();
+        m.get_ts_counter.inc();
         let h = self.mu.read();
-        Self::get_schema_by_timestamp_no_lock(&h, snapshot_ts)
+        let res = Self::get_schema_by_timestamp_no_lock(&h, snapshot_ts);
+        if res.is_some() {
+            m.hit_ts_counter.inc();
+        }
+        res
     }
 
     /// Returns the commit timestamp (`schema_ts`) of the latest cached schema, or `0` if empty or
@@ -1267,5 +1285,79 @@ mod tests {
         }
         assert_eq!(ic.get_latest().unwrap().schema_meta_version(), 199);
         assert_eq!(ic.latest_schema_ts(), 19900);
+    }
+
+    #[test]
+    fn infocache_counters_match_go_get_and_hit_semantics() {
+        let m = crate::metrics_vars::metrics_vars();
+        let snap = || {
+            (
+                m.get_latest_counter.get(),
+                m.hit_latest_counter.get(),
+                m.get_version_counter.get(),
+                m.hit_version_counter.get(),
+                m.get_ts_counter.get(),
+                m.hit_ts_counter.get(),
+            )
+        };
+
+        let ic = new_cache(None, 4);
+
+        // Empty cache: get increments, hit does not.
+        let b = snap();
+        assert!(ic.get_latest().is_none());
+        assert!(ic.get_by_version(1).is_none());
+        assert!(ic.get_by_snapshot_ts(100).is_none());
+        let a = snap();
+        assert_eq!(
+            (
+                a.0 - b.0,
+                a.1 - b.1,
+                a.2 - b.2,
+                a.3 - b.3,
+                a.4 - b.4,
+                a.5 - b.5
+            ),
+            (1, 0, 1, 0, 1, 0)
+        );
+
+        // Populated cache: hit increments both get and hit; missing version/ts increments get only.
+        assert!(ic.insert(mock(5), 100));
+        let b = snap();
+        assert!(ic.get_latest().is_some());
+        assert!(ic.get_by_version(5).is_some());
+        assert!(ic.get_by_version(99).is_none());
+        assert!(ic.get_by_snapshot_ts(150).is_some());
+        assert!(ic.get_by_snapshot_ts(50).is_none());
+        let a = snap();
+        assert_eq!(
+            (
+                a.0 - b.0,
+                a.1 - b.1,
+                a.2 - b.2,
+                a.3 - b.3,
+                a.4 - b.4,
+                a.5 - b.5
+            ),
+            (1, 1, 2, 1, 2, 1)
+        );
+
+        // Prometheus scrape flushes striped latest counters and exports all 6 labeled series.
+        let text = tidb_metrics::gather_text();
+        for (action, typ) in [
+            ("get", "latest"),
+            ("hit", "latest"),
+            ("get", "version"),
+            ("hit", "version"),
+            ("get", "ts"),
+            ("hit", "ts"),
+        ] {
+            let needle =
+                format!(r#"tidb_domain_infocache_counters{{action="{action}",type="{typ}"}}"#);
+            assert!(
+                text.contains(&needle),
+                "missing `{needle}` in Prometheus scrape"
+            );
+        }
     }
 }

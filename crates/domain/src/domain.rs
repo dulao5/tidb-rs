@@ -1662,8 +1662,11 @@ impl Domain {
         if let Some(is) = self.info_cache.get_by_snapshot_ts(snapshot_ts) {
             return Ok(is);
         }
-        let (is, _, _, _) = self.load_info_schema(snapshot_ts, true).await?;
-        Ok(is)
+        let res = self.load_info_schema(snapshot_ts, true).await;
+        tidb_infoschema::metrics_vars::metrics_vars()
+            .load_schema_counter_snapshot
+            .inc();
+        res.map(|(is, _, _, _)| is)
     }
 
     /// loadInfoSchema loads infoschema at startTS.
