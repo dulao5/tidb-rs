@@ -3036,6 +3036,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "poc-executor",
  "poc-kv",
+ "rcgen",
  "sha1 0.10.7",
  "tidb-base",
  "tidb-chunk",
@@ -5143,6 +5144,7 @@ dependencies = [
 name = "tidb-store"
 version = "0.0.0"
 dependencies = [
+ "arc-swap 1.9.3",
  "async-trait",
  "bytes",
  "etcd-client",

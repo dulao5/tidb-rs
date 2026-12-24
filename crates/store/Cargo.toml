@@ -43,6 +43,7 @@ protobuf = { workspace = true }
 # conflict message, the snapshot's option lock (M-LOCK), json.Unmarshal of a lock key.
 tidb-model = { workspace = true }
 tidb-tablecodec = { workspace = true }
+arc-swap = "1"
 parking_lot = "0.12"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
