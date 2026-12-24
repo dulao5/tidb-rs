@@ -462,18 +462,19 @@ pub fn encode_unique_index_values_for_key(
 }
 
 /// tableHasDirtyContent: whether the transaction wrote the table (or a partition of it).
-/// The session's dirty-table check is handed over through the planning context; without
-/// it this is a boundary stub (`blocked-by:D09.13`, the optimizer driver that sets up the
-/// planning context, VS1-24).
-// go: tableHasDirtyContent L2 (the session's dirty check comes through PlanCtx)
+/// The session's dirty-table check is handed over through the planning context; `Session::get_plan_ctx`
+/// supplies `Some(NO_DIRTY_CONTENT)` for every read-only, inactive, or pipelined transaction.
+/// `None` is only reached for a write transaction with a dirty membuffer, which does not exist on
+/// the read-only compute node (`blocked-by:X`).
+// go: tableHasDirtyContent L2 (the session's dirty check comes through PlanCtx; write-txn membuffer is X)
 pub fn table_has_dirty_content(
     ctx: &crate::planctx::PlanCtx<'_>,
     table_info: &tidb_model::TableInfo,
 ) -> Result<bool, Error> {
     let Some(has_dirty_content) = &ctx.has_dirty_content else {
-        // glue: blocked-by:D09.13 (the session's HasDirtyContent, handed over with the planning context)
+        // glue: blocked-by:X (write-transaction membuffer dirty-table check; read-only sessions always supply Some(NO_DIRTY_CONTENT))
         return Err(blocked(
-            "D09.13",
+            "X",
             "the transaction's dirty tables of the planning context (HasDirtyContent)",
         ));
     };
