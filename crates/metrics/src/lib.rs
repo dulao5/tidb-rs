@@ -22,6 +22,7 @@ pub mod wrapper;
 
 pub use prometheus::{Gauge, Histogram, IntCounter};
 pub use registry::toggle_simplified_mode;
+pub use striped::StripedIntCounter;
 pub use wrapper::{SummaryObserver, SummaryVec};
 
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::striped::{FlushingCollector, StripedIntCounter};
+use crate::striped::FlushingCollector;
 use prometheus::HistogramOpts;
 use prometheus::HistogramVec;
 use prometheus::IntCounterVec;
@@ -461,11 +462,11 @@ pub fn ongoing_txn_duration_sample_count(internal: bool) -> u64 {
 pub(crate) static PLAN_CACHE_TOTAL: LazyLock<FlushingCollector<IntCounterVec>> =
     LazyLock::new(|| {
         flushing_counter_vec(
-        ("tidb", "server", "plan_cache_total"),
-        "Counter of query using plan cache.",
-        &["type"],
-    )
-});
+            ("tidb", "server", "plan_cache_total"),
+            "Counter of query using plan cache.",
+            &["type"],
+        )
+    });
 pub(crate) static PLAN_CACHE_MISS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidb", "server", "plan_cache_miss_total"),
@@ -945,11 +946,11 @@ impl Default for InfoSchemaMetrics {
 pub(crate) static INFOSCHEMA_V2_CACHE: LazyLock<FlushingCollector<IntCounterVec>> =
     LazyLock::new(|| {
         flushing_counter_vec(
-        ("tidb", "domain", "infoschema_v2_cache"),
-        "infoschema cache v2 hit, evict and miss number",
-        &["type"],
-    )
-});
+            ("tidb", "domain", "infoschema_v2_cache"),
+            "infoschema cache v2 hit, evict and miss number",
+            &["type"],
+        )
+    });
 static INFOSCHEMA_V2_CACHE_HIT: LazyLock<Arc<StripedIntCounter>> =
     LazyLock::new(|| INFOSCHEMA_V2_CACHE.striped_child(&["hit"]));
 pub(crate) static INFOSCHEMA_V2_CACHE_SIZE: LazyLock<Gauge> = LazyLock::new(|| {
@@ -1184,11 +1185,11 @@ static DISTSQL_DAG_COMMON: LazyLock<Histogram> =
 pub(crate) static DISTSQL_COPR_CACHE: LazyLock<FlushingCollector<IntCounterVec>> =
     LazyLock::new(|| {
         flushing_counter_vec(
-        ("tidb", "distsql", "copr_cache"),
-        "coprocessor cache hit, evict and miss number",
-        &["type"],
-    )
-});
+            ("tidb", "distsql", "copr_cache"),
+            "coprocessor cache hit, evict and miss number",
+            &["type"],
+        )
+    });
 static COPR_CACHE_EVICT: LazyLock<IntCounter> =
     LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["evict"]));
 static COPR_CACHE_HIT: LazyLock<Arc<StripedIntCounter>> =
@@ -2783,11 +2784,11 @@ pub fn rc_check_ts_conflict_counter(typ: &str) -> IntCounter {
 }
 
 /// Returns `tidb_server_plan_cache_total{type}` (`"prepared"` or `"non-prepared"`).
-pub fn plan_cache_hit_counter(is_non_prepared: bool) -> IntCounter {
+pub fn plan_cache_hit_counter(is_non_prepared: bool) -> Arc<StripedIntCounter> {
     if is_non_prepared {
-        PLAN_CACHE_HIT_NON_PREPARED.clone()
+        Arc::clone(&PLAN_CACHE_HIT_NON_PREPARED)
     } else {
-        PLAN_CACHE_HIT_PREPARED.clone()
+        Arc::clone(&PLAN_CACHE_HIT_PREPARED)
     }
 }
 
