@@ -333,6 +333,20 @@ impl HashTableV2 {
         }
     }
 
+    /// Creates a lifetime-free [`RowIterCursor`] spanning global row ordinals `[start, end)` so
+    /// probe workers (`OuterJoinProbe`) can remain `'static + Send` while borrowing `&HashTableV2`
+    /// only during `scan_row_table`.
+    // glue: lifetime-free cursor form of HashTableV2::create_row_iter for OuterJoinProbe
+    pub fn create_row_iter_cursor(&self, mut start: u64, end: u64) -> RowIterCursor {
+        if start > end {
+            start = end;
+        }
+        RowIterCursor {
+            current_pos: self.create_row_pos(start),
+            end_pos: self.create_row_pos(end),
+        }
+    }
+
     /// Returns true if every partition's hash table has zero valid keys.
     // go: hashTableV2.isHashTableEmpty L1
     pub fn is_hash_table_empty(&self) -> bool {
@@ -375,6 +389,87 @@ pub struct RowPos {
     pub sub_table_index: usize,
     pub row_segment_index: usize,
     pub row_index: u64,
+}
+
+/// Lifetime-free cursor over a half-open range `[start, end)` of rows in a [`HashTableV2`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowIterCursor {
+    pub current_pos: RowPos,
+    pub end_pos: RowPos,
+}
+
+impl RowIterCursor {
+    /// Returns true when the cursor has reached or passed `end_pos`.
+    // glue: mirrors RowIter::is_end for lifetime-free cursor
+    #[inline]
+    pub const fn is_end(&self) -> bool {
+        if self.current_pos.sub_table_index != self.end_pos.sub_table_index {
+            return self.current_pos.sub_table_index > self.end_pos.sub_table_index;
+        }
+        if self.current_pos.row_segment_index != self.end_pos.row_segment_index {
+            return self.current_pos.row_segment_index > self.end_pos.row_segment_index;
+        }
+        self.current_pos.row_index >= self.end_pos.row_index
+    }
+
+    /// Returns `(sub_table_index, seg_idx, row_idx)` for the current row.
+    // glue: current row identity for OuterJoinProbe::scan_row_table
+    #[inline]
+    pub const fn current_location(&self) -> (usize, usize, usize) {
+        (
+            self.current_pos.sub_table_index,
+            self.current_pos.row_segment_index,
+            self.current_pos.row_index as usize,
+        )
+    }
+
+    /// Returns `(sub_table_index, &RowTableSegment, row_idx)` for the current row.
+    // glue: segment lookup for independent used-bitmap check in OuterJoinProbe::scan_row_table
+    #[inline]
+    pub fn current_seg_and_row<'a>(
+        &self,
+        table: &'a HashTableV2,
+    ) -> (usize, &'a RowTableSegment, usize) {
+        let st = table.tables[self.current_pos.sub_table_index]
+            .as_ref()
+            .expect("RowIterCursor points to uninitialized subTable");
+        (
+            self.current_pos.sub_table_index,
+            &st.row_data.segments[self.current_pos.row_segment_index],
+            self.current_pos.row_index as usize,
+        )
+    }
+
+    /// Advances the cursor by one row.
+    // glue: mirrors RowIter::next_row for lifetime-free cursor
+    #[inline]
+    pub fn next_row(&mut self, table: &HashTableV2) {
+        self.current_pos.row_index += 1;
+        let seg_rows = table.tables[self.current_pos.sub_table_index]
+            .as_ref()
+            .unwrap()
+            .row_data
+            .segments[self.current_pos.row_segment_index]
+            .row_count() as u64;
+        if self.current_pos.row_index == seg_rows {
+            self.current_pos.row_segment_index += 1;
+            self.current_pos.row_index = 0;
+            while self.current_pos.row_segment_index
+                == table.tables[self.current_pos.sub_table_index]
+                    .as_ref()
+                    .unwrap()
+                    .row_data
+                    .segments
+                    .len()
+            {
+                self.current_pos.sub_table_index += 1;
+                self.current_pos.row_segment_index = 0;
+                if self.current_pos.sub_table_index == table.partition_number {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Iterator over a half-open range `[start, end)` of rows in a [`HashTableV2`].

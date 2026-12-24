@@ -5,10 +5,12 @@
 //! and parallel Apply executors (block D12.6 / D12.10; spec `specs/D12.10-apply/spec.md`).
 //! Hash join v2 (spec `specs/D12.6-hash-join/v2-spec.md`) is ported in slices: S1 provides
 //! `tagged_ptr`, `join_table_meta`, `join_row_table`, `row_table_builder`, `hash_table_v2`,
-//! and `hash_join_v2_core`.
+//! and `hash_join_v2_core`; S2 adds `base_join_probe`, `inner_join_probe`, and
+//! `outer_join_probe`.
 
 pub mod apply_join;
 pub mod apply_join_core;
+pub mod base_join_probe;
 pub mod concurrent_map;
 pub mod hash_join_base;
 pub mod hash_join_v1;
@@ -21,11 +23,13 @@ pub mod index_lookup_hash_join_core;
 pub mod index_lookup_join;
 pub mod index_lookup_join_core;
 pub mod index_lookup_merge_join;
+pub mod inner_join_probe;
 pub mod join_row_table;
 pub mod join_table_meta;
 pub mod joiner;
 pub mod merge_join;
 pub mod merge_join_core;
+pub mod outer_join_probe;
 pub mod parallel_apply;
 pub mod row_table_builder;
 pub mod tagged_ptr;
@@ -34,6 +38,8 @@ pub mod tagged_ptr;
 mod apply_join_tests;
 #[cfg(test)]
 mod hash_join_v2_s1_tests;
+#[cfg(test)]
+mod hash_join_v2_s2_tests;
 #[cfg(test)]
 mod index_join_tests;
 #[cfg(test)]
