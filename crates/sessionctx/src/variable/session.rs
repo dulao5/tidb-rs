@@ -1095,7 +1095,7 @@ pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 40] = [
     // InfoSchema v2 SIEVE table cache capacity (local InfoCache only; never writes TiKV meta).
     super::names::TiDBSchemaCacheSize,
     // Per-store in-flight request limit (local client-rust StoreLimiter fan-out, #1602).
-    super::names::TiDBStoreLimit,
+    "tidb_store_limit",
 ];
 
 pub(super) struct DefaultOnlyGlobalAccessor;
@@ -1729,6 +1729,7 @@ pub(super) mod readonly_global_sync_tests {
 
     #[test]
     fn sync_readonly_memory_globals_syncs_tidb_store_limit() {
+        use crate::variable::hook_state;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, AtomicUsize};
 

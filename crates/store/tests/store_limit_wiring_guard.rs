@@ -14,10 +14,8 @@ use tidb_store::driver::TiKVDriver;
 
 /// Production files allowed to construct `tikv_client::TransactionClient` / `RawClient`, each
 /// verified to register the created client with `register_store_limit_client`.
-const REGISTERED_CLIENT_CONSTRUCTORS: &[&str] = &[
-    "crates/poc/kv/src/lib.rs",
-    "crates/store/src/driver/mod.rs",
-];
+const REGISTERED_CLIENT_CONSTRUCTORS: &[&str] =
+    &["crates/poc/kv/src/lib.rs", "crates/store/src/driver/mod.rs"];
 
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -28,7 +26,10 @@ fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if matches!(name_str.as_ref(), "tests" | "benches" | "spike" | "target") {
+            if matches!(
+                name_str.as_ref(),
+                "tests" | "benches" | "examples" | "spike" | "target"
+            ) {
                 continue;
             }
             collect_prod_rs_files(&path, out);
@@ -122,7 +123,7 @@ fn tikv_driver_propagates_config_store_limit() {
             tidb_base::config::update_global_config(|c| *c = old);
         }
     }
-    let _guard = Restore(prev);
+    let _guard = Restore((**prev).clone());
 
     tidb_base::config::update_global_config(|c| c.tikv_client.store_limit = 64);
     let driver = TiKVDriver::from_global_defaults_with_options([]);
