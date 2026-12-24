@@ -289,7 +289,7 @@ impl LogicalPlan for LogicalProjection {
                         );
                     }
                 }
-                Expr::CorrelatedColumn(_) => {
+                Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
                     // t1(a,b,c), t2(m,n)
                     // select a, (select c from t2 where m=b) from t1;
                     // take c as constant column here.

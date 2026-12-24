@@ -300,7 +300,10 @@ fn ad_desc(ctx: &dyn BuildContext, s: &Value) -> Result<AggFuncDesc, Error> {
 fn ad_arg(e: &Expr) -> Value {
     match e {
         Expr::Column(c) => json!(["col", c.unique_id, c.index, ft_out(&c.ret_type)]),
-        Expr::Constant(c) => json!(["const", datum_out(&c.value), ft_out(&c.ret_type)]),
+        Expr::Constant(c)
+        | Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery { constant: c, .. }) => {
+            json!(["const", datum_out(&c.value), ft_out(&c.ret_type)])
+        }
         Expr::ScalarFunction(f) => {
             let args: Vec<Value> = f.get_args().iter().map(|a| ad_arg(a)).collect();
             json!(["f", f.func_name.l, ft_out(f.ret_type()), args])

@@ -116,7 +116,7 @@ fn arg_type_arc(ctx: &dyn EvalContext, e: &Expr) -> Arc<FieldType> {
         Expr::Column(c) => Arc::clone(&c.ret_type),
         Expr::CorrelatedColumn(c) => Arc::clone(&c.column.ret_type),
         Expr::ScalarFunction(f) => Arc::clone(&f.function.tp),
-        Expr::Constant(_) => Arc::new(e.get_type(ctx).into_owned()),
+        Expr::Constant(_) | Expr::ScalarSubQuery(_) => Arc::new(e.get_type(ctx).into_owned()),
     }
 }
 

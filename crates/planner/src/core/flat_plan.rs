@@ -147,10 +147,21 @@ struct OperatorCtx {
 }
 
 /// FlattenPhysicalPlan generates a FlatPhysicalPlan from a PhysicalPlan (or Explain).
-// go: FlattenPhysicalPlan L2 (MapScalarSubQ flattening comes with scalar subquery eval ctx)
+// go: FlattenPhysicalPlan L1 [M-CTX]
 pub fn flatten_physical_plan(
     p: Option<&PhysicalPlanRef>,
     build_side_first: bool,
+) -> Option<FlatPhysicalPlan> {
+    flatten_physical_plan_with_vars(p, build_side_first, None)
+}
+
+/// FlattenPhysicalPlan with session variables so `MapScalarSubQ` scalar subqueries registered
+/// during `EXPLAIN` (`ExplainNonEvaledSubQuery`) are flattened into `scalar_sub_queries`.
+// glue: FlattenPhysicalPlan with SessionVars (M-CTX: plan nodes do not hold SCtx)
+pub fn flatten_physical_plan_with_vars(
+    p: Option<&PhysicalPlanRef>,
+    build_side_first: bool,
+    vars: Option<&tidb_sessionctx::variable::session::SessionVars>,
 ) -> Option<FlatPhysicalPlan> {
     let p = p?;
     let mut res = FlatPhysicalPlan {
@@ -170,6 +181,17 @@ pub fn flatten_physical_plan(
     res.flatten_recursively(p, &init_info, &mut target);
     res.main = target;
     res.flatten_queued_ctes(&init_info);
+    if let Some(vars) = vars {
+        for scalar_sub_q in &vars.state.map_scalar_sub_q {
+            if let Ok(casted) = Arc::clone(scalar_sub_q)
+                .downcast::<crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx>(
+            ) {
+                let mut sub_q_tree = FlatPlanTree::default();
+                res.flatten_scalar_sub_q_recursively(&casted, &init_info, &mut sub_q_tree);
+                res.scalar_sub_queries.push(sub_q_tree);
+            }
+        }
+    }
     Some(res)
 }
 
@@ -301,6 +323,7 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::ShowSlow
                 | PhysicalKind::SQLBindPlan
                 | PhysicalKind::CTEDefinition
+                | PhysicalKind::ScalarSubQuery
         );
         Some(FlatOperator {
             origin: Arc::clone(p),
@@ -568,5 +591,40 @@ impl FlatPhysicalPlan {
             target.0[flat_idx].children_end_idx = target.0.len() - 1;
         }
         idx
+    }
+
+    // go: FlatPhysicalPlan.flattenScalarSubQRecursively L1
+    fn flatten_scalar_sub_q_recursively(
+        &mut self,
+        scalar_sub_q: &Arc<crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx>,
+        info: &OperatorCtx,
+        target: &mut FlatPlanTree,
+    ) {
+        let plan_ref: PhysicalPlanRef = Arc::clone(scalar_sub_q) as PhysicalPlanRef;
+        let flat = self.flatten_single(&plan_ref, info);
+        let flat_idx = flat.map(|f| {
+            let i = target.0.len();
+            target.0.push(f);
+            i
+        });
+        let child_info = OperatorCtx {
+            depth: info.depth + 1,
+            label: OperatorLabel::Empty,
+            is_root: true,
+            store_type: kv::TiDB,
+            req_type: Cop,
+            indent: indent4_child(&info.indent, info.is_last_child),
+            is_last_child: true,
+        };
+        let mut child_idxs = Vec::new();
+        if let Some(child_idx) =
+            self.flatten_recursively(&scalar_sub_q.scalar_sub_query, &child_info, target)
+        {
+            child_idxs.push(child_idx);
+        }
+        if let Some(idx) = flat_idx {
+            target.0[idx].children_idx = child_idxs;
+            target.0[idx].children_end_idx = target.0.len() - 1;
+        }
     }
 }

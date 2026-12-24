@@ -1589,10 +1589,12 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
                 as_type,
             },
         }),
-        Expr::Constant(_) | Expr::CorrelatedColumn(_) => nodes.push(RpnNode::Constant {
-            expr: Arc::clone(e),
-            as_type,
-        }),
+        Expr::Constant(_) | Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
+            nodes.push(RpnNode::Constant {
+                expr: Arc::clone(e),
+                as_type,
+            })
+        }
         // Go builtin_cast_vec.go:951, 1680: CastStringAsInt / CastStringAsReal delegate
         // CanImplicitEvalInt / CanImplicitEvalReal (DAYNAME, D08.7 spec §12.1) directly to
         // args[0].VecEvalInt / VecEvalReal without running string-to-number conversion.
@@ -1890,6 +1892,7 @@ fn static_eval_type(e: &Expr) -> EvalType {
         Expr::CorrelatedColumn(c) => c.column.ret_type.eval_type(),
         Expr::Constant(c) => c.ret_type.eval_type(),
         Expr::ScalarFunction(f) => f.ret_type().eval_type(),
+        Expr::ScalarSubQuery(s) => s.constant.ret_type.eval_type(),
     }
 }
 
