@@ -523,6 +523,12 @@ impl NewSession {
             ts_guards_dirty,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_domain_for_test(&mut self, domain: Arc<tidb_domain::Domain>) {
+        self.ctx.session_mut().set_domain(Some(Arc::clone(&domain)));
+        self.domain = Some(domain);
+    }
 }
 
 #[cfg(test)]
@@ -950,7 +956,7 @@ impl NewStack for NewSession {
     }
 
     fn refresh_info_schema(&mut self) {
-        if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema()) {
+        if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema_uncounted()) {
             self.ctx.session_mut().set_domain_info_schema(is);
         }
     }

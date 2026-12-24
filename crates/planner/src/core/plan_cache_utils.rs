@@ -2283,6 +2283,10 @@ pub fn new_plan_cache_key(
         // In Rc or ForUpdateRead, we should check if the information schema has been changed since
         // last time. If it changed, we should rebuild the plan. Here, we use a different and more
         // up-to-date schema version which can lead plan cache miss and thus, the plan will be rebuilt.
+        // Go: pkg/planner/core/plan_cache_utils.go:270 (`domain.GetDomain(sctx).InfoSchema()`)
+        if let Some(accessor) = env.domain_accessor {
+            accessor.note_domain_info_schema_access();
+        }
         latest_schema_version = env.domain_is.map_or(0, |is| is.schema_meta_version());
     }
 

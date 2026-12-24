@@ -208,9 +208,7 @@ async fn setup_with_inner(
     );
     let kv = KvClient::connect(vec![pd.clone()]).await.unwrap();
     let schema = SchemaCache::new(kv.clone());
-    let new_collation = poc_session::detect_new_collation(&kv, &schema)
-        .await
-        .unwrap();
+    let new_collation = poc_session::detect_new_collation(&kv).await.unwrap();
     let dag = DagContext {
         new_collation_enabled: new_collation,
         ..DagContext::select_utc()

@@ -17005,6 +17005,127 @@ fn pr_a_load_stmt_tables_cache_hit_miss_parity() {
     s.sctx().stmt_pinned.lock().clear();
 }
 
+#[test]
+fn mid_statement_ddl_keeps_txn_and_planner_on_statement_start_schema_version() {
+    use tidb_executor::glue::SessionContext as _;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = MockStore::new(100);
+    let is_v1 = sbtest_info_schema_at(10);
+    let is_v2 = sbtest_info_schema_at(11);
+    assert_eq!(is_v1.schema_meta_version(), 10);
+    assert_eq!(is_v2.schema_meta_version(), 11);
+
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>
+    ));
+    domain.info_cache().insert(Arc::clone(&is_v1), 100);
+
+    // 1. Statement-execution path (`SessionCtx::get_domain_info_schema` / `on_initialize_base`):
+    //    session starts with v1 (`refresh_info_schema`), then a DDL advances Domain to v2 before
+    //    the transaction initializes. Both txn and planner must stay on v1 while still recording
+    //    the Go-parity `InfoCache.GetLatest` count.
+    let mut s = session(&store);
+    s.set_domain(Some(Arc::clone(&domain)));
+    s.set_domain_info_schema(Arc::clone(&is_v1));
+    s.vars_mut().current_db = "test".to_owned();
+
+    // Advance Domain to v2 after statement start.
+    domain.info_cache().insert(Arc::clone(&is_v2), 200);
+    assert_eq!(
+        domain
+            .info_schema_uncounted()
+            .unwrap()
+            .schema_meta_version(),
+        11
+    );
+
+    let m = tidb_infoschema::metrics_vars::metrics_vars();
+    let get_before = m.get_latest_counter.get();
+    let hit_before = m.hit_latest_counter.get();
+
+    // Direct trait call used by `sessiontxn::isolation::base::on_initialize_base`:
+    let txn_is = tidb_sessiontxn::sctx::SessionCtx::get_domain_info_schema(s.sctx());
+    let plan_is = s
+        .core
+        .get_plan_ctx()
+        .domain_info_schema
+        .expect("planner domain_info_schema");
+    assert_eq!(
+        txn_is.schema_meta_version(),
+        10,
+        "txn must keep statement-start schema v1 even after Domain advances to v2"
+    );
+    assert_eq!(
+        plan_is.schema_meta_version(),
+        txn_is.schema_meta_version(),
+        "planner and txn must observe the exact same schema version"
+    );
+    assert!(
+        m.get_latest_counter.get() > get_before && m.hit_latest_counter.get() > hit_before,
+        "SessionCtx::get_domain_info_schema must still record InfoCache.GetLatest counter"
+    );
+
+    // Full `execute_stmt` path: txn_ctx.info_schema and planner domain_info_schema both stay v1.
+    let rs = rt
+        .block_on(s.execute_stmt(
+            parse("SELECT id FROM sbtest1 WHERE id = 1"),
+            "SELECT id FROM sbtest1 WHERE id = 1",
+        ))
+        .unwrap();
+    if let Some(rs) = rs {
+        rt.block_on(rs.close(&mut s)).unwrap();
+    }
+    assert_eq!(
+        s.sctx().get_info_schema().schema_meta_version(),
+        10,
+        "execute_stmt txn_ctx.info_schema must remain on v1"
+    );
+    assert_eq!(
+        s.core
+            .get_plan_ctx()
+            .domain_info_schema
+            .expect("planner domain_info_schema")
+            .schema_meta_version(),
+        10,
+        "execute_stmt planner domain_info_schema must remain on v1"
+    );
+
+    // 2. `prepare_stmt` path when `txn_ctx.info_schema` is `None`: must also pin v1 (matching
+    //    planner `domain_info_schema`) and increment `get_latest_counter`.
+    let mut s_prep = session(&store);
+    s_prep.set_domain(Some(Arc::clone(&domain)));
+    s_prep.set_domain_info_schema(Arc::clone(&is_v1));
+    s_prep.vars_mut().current_db = "test".to_owned();
+    assert!(s_prep.vars().state.txn_ctx.info_schema.is_none());
+
+    let prep_get_before = m.get_latest_counter.get();
+    rt.block_on(s_prep.prepare_stmt("SELECT id FROM sbtest1 WHERE id = ?"))
+        .unwrap();
+    let prep_txn_ver = s_prep.sctx().get_info_schema().schema_meta_version();
+    let prep_plan_ver = s_prep
+        .core
+        .get_plan_ctx()
+        .domain_info_schema
+        .expect("planner domain_info_schema")
+        .schema_meta_version();
+    assert_eq!(
+        prep_txn_ver, 10,
+        "prepare_stmt txn_ctx.info_schema must remain on statement-start v1"
+    );
+    assert_eq!(
+        prep_plan_ver, prep_txn_ver,
+        "prepare_stmt planner and txn must observe the same schema version"
+    );
+    assert!(
+        m.get_latest_counter.get() > prep_get_before,
+        "prepare_stmt must still record InfoCache.GetLatest counter"
+    );
+}
+
 #[tokio::test]
 async fn pr_c_lazy_optional_props_and_invalidation_matrix() {
     use tidb_base::mysql::{PrivilegeType, SelectPriv};

@@ -239,16 +239,56 @@ pub fn expr_ref_heap_size(
             for arg in &sf.function.args {
                 n += expr_ref_heap_size(arg, seen_arcs);
             }
-            if let crate::eval::SigExtra::In {
-                non_const_args_idx,
-                hash_set,
-                ..
-            } = &sf.function.extra
-            {
-                n += non_const_args_idx.capacity() * size_of::<usize>();
-                if seen_arcs.insert(Arc::as_ptr(hash_set) as usize) {
-                    n += size_of::<crate::builtin_other::InHashSet>() + ARC_OVERHEAD;
+            // Exhaustive match (no wildcard) so any newly added `SigExtra` variant fails to
+            // compile until its owned heap bytes are accounted for here.
+            match &sf.function.extra {
+                crate::eval::SigExtra::None
+                | crate::eval::SigExtra::Cast { .. }
+                | crate::eval::SigExtra::FromBinary { .. }
+                | crate::eval::SigExtra::IsTrueOrFalse { .. }
+                | crate::eval::SigExtra::UnaryMinusDecimal { .. }
+                | crate::eval::SigExtra::Extremum { .. }
+                | crate::eval::SigExtra::IntervalInt { .. }
+                | crate::eval::SigExtra::IntervalReal { .. }
+                | crate::eval::SigExtra::DateArith(_)
+                | crate::eval::SigExtra::TimeLiteral(_)
+                | crate::eval::SigExtra::DurationLiteral(_)
+                | crate::eval::SigExtra::Timestamp { .. }
+                | crate::eval::SigExtra::MaxAllowedPacket { .. }
+                | crate::eval::SigExtra::WeightString { .. }
+                | crate::eval::SigExtra::Aes(_)
+                | crate::eval::SigExtra::Values { .. }
+                | crate::eval::SigExtra::Benchmark { .. } => {}
+                // `SigExtra::Rand` borrows the shared `ctx.rng()` handle rather than owning a
+                // per-expression allocation.
+                crate::eval::SigExtra::Rand { .. } => {}
+                crate::eval::SigExtra::In {
+                    non_const_args_idx,
+                    has_null: _,
+                    hash_set,
+                } => {
+                    n += non_const_args_idx.capacity() * size_of::<usize>();
+                    if seen_arcs.insert(Arc::as_ptr(hash_set) as usize) {
+                        n += size_of::<crate::builtin_other::InHashSet>()
+                            + ARC_OVERHEAD
+                            + hash_set.heap_size();
+                    }
                 }
+                crate::eval::SigExtra::JsonPathCache(cache) => {
+                    if seen_arcs.insert(Arc::as_ptr(cache) as usize) {
+                        n += size_of::<crate::builtin_json::JsonPathCache>()
+                            + ARC_OVERHEAD
+                            + cache.heap_size();
+                    }
+                }
+                crate::eval::SigExtra::Grouping(meta) => {
+                    n += meta.heap_size();
+                }
+                // Lazy per-execution caches (`BuiltinFuncCache`) are empty when constructed or
+                // cloned and only hold transient evaluation state.
+                crate::eval::SigExtra::JsonSchemaCache(_)
+                | crate::eval::SigExtra::RegexpCache(_)
+                | crate::eval::SigExtra::RegexpReplaceCache { .. } => {}
             }
         }
         Expr::ScalarSubQuery(sq) => {
@@ -1758,4 +1798,83 @@ pub struct VarAssignment {
     pub is_global: bool,
     pub is_system: bool,
     pub extend_value: Option<crate::constant::Constant>,
+}
+
+#[cfg(test)]
+mod mem_size_tests {
+    use super::*;
+    use crate::builtin_other::InHashSet;
+    use crate::eval::{ArgsFallback, BuiltinFunc, SigDesc, SigDrivers, SigExtra};
+    use std::collections::{HashMap, HashSet};
+    use tidb_base::mysql;
+
+    static TEST_IN_SIG: SigDesc = SigDesc {
+        name: "builtinInStringSig",
+        pb_code: 0,
+        vectorized: false,
+        drivers: SigDrivers::None,
+        args_fallback: ArgsFallback::None,
+    };
+
+    #[test]
+    fn expr_ref_heap_size_accounts_for_in_hash_set_contents() {
+        let mut int_map = HashMap::with_capacity(64);
+        for i in 0..64i64 {
+            int_map.insert(i, false);
+        }
+        let int_set = Arc::new(InHashSet::Int(int_map));
+        assert!(
+            int_set.heap_size() >= 64 * std::mem::size_of::<(i64, bool)>(),
+            "int InHashSet heap_size too small: {}",
+            int_set.heap_size()
+        );
+
+        let mut str_set_inner = HashSet::with_capacity(32);
+        let mut expected_bytes = 0usize;
+        for i in 0..32u32 {
+            let v = format!("partition_value_{i:04}").into_bytes();
+            expected_bytes += v.capacity();
+            str_set_inner.insert(v);
+        }
+        let str_set = Arc::new(InHashSet::String(str_set_inner));
+        assert!(
+            str_set.heap_size() > expected_bytes,
+            "string InHashSet heap_size ({}) must include Vec<u8> buffers ({expected_bytes}) + hash table",
+            str_set.heap_size()
+        );
+
+        let tp = Arc::new(new_field_type(mysql::TypeLonglong));
+        let mut empty_fn = BuiltinFunc::new(&TEST_IN_SIG, Vec::new(), Arc::clone(&tp), "", "");
+        empty_fn.extra = SigExtra::In {
+            non_const_args_idx: Vec::new(),
+            has_null: false,
+            hash_set: Arc::new(InHashSet::String(HashSet::new())),
+        };
+        let empty_in = Arc::new(Expr::ScalarFunction(ScalarFunction {
+            func_name: CIStr::new("in"),
+            function: empty_fn,
+            hashcode: OnceLock::new(),
+            canonicalhashcode: OnceLock::new(),
+        }));
+        let mut pop_fn = BuiltinFunc::new(&TEST_IN_SIG, Vec::new(), tp, "", "");
+        pop_fn.extra = SigExtra::In {
+            non_const_args_idx: vec![0, 1],
+            has_null: false,
+            hash_set: Arc::clone(&str_set),
+        };
+        let populated_in = Arc::new(Expr::ScalarFunction(ScalarFunction {
+            func_name: CIStr::new("in"),
+            function: pop_fn,
+            hashcode: OnceLock::new(),
+            canonicalhashcode: OnceLock::new(),
+        }));
+
+        let empty_sz = expr_ref_heap_size(&empty_in, &mut HashSet::new());
+        let pop_sz = expr_ref_heap_size(&populated_in, &mut HashSet::new());
+        assert!(
+            pop_sz >= empty_sz + str_set.heap_size(),
+            "populated IN expr ({pop_sz}) must exceed empty ({empty_sz}) by at least hash_set.heap_size() ({})",
+            str_set.heap_size()
+        );
+    }
 }

@@ -80,10 +80,10 @@ fn flushing_counter_vec(
     labels: &[&str],
 ) -> FlushingCollector<IntCounterVec> {
     let (ns, sub, name) = ns_sub_name;
-    register(FlushingCollector::new(
-        IntCounterVec::new(Opts::new(name, help).namespace(ns).subsystem(sub), labels)
-            .expect("valid metric"),
-    ))
+    register(FlushingCollector::new(wrapper::new_counter_vec(
+        Opts::new(name, help).namespace(ns).subsystem(sub),
+        labels,
+    )))
 }
 
 fn histogram_vec(
@@ -877,13 +877,18 @@ pub(crate) static LOAD_SCHEMA_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
     )
 });
 
-pub(crate) static INFO_CACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    counter_vec(
-        ("tidb", "domain", "infocache_counters"),
-        "Counters of infoCache: get/hit.",
-        &["action", "type"],
-    )
-});
+pub(crate) static INFO_CACHE_COUNTERS: LazyLock<FlushingCollector<IntCounterVec>> =
+    LazyLock::new(|| {
+        flushing_counter_vec(
+            ("tidb", "domain", "infocache_counters"),
+            "Counters of infoCache: get/hit.",
+            &["action", "type"],
+        )
+    });
+static INFO_CACHE_GET_LATEST: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| INFO_CACHE_COUNTERS.striped_child(&["get", "latest"]));
+static INFO_CACHE_HIT_LATEST: LazyLock<Arc<StripedIntCounter>> =
+    LazyLock::new(|| INFO_CACHE_COUNTERS.striped_child(&["hit", "latest"]));
 
 /// Go `metrics.LoadPrivilegeCounter` (`pkg/metrics/domain.go:90`).
 pub(crate) static LOAD_PRIVILEGE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -907,10 +912,10 @@ pub(crate) static LOAD_SYSVAR_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::n
 /// (Go `pkg/infoschema/metrics/metrics.go:23-58`).
 #[derive(Clone)]
 pub struct InfoSchemaMetrics {
-    pub get_latest_counter: IntCounter,
+    pub get_latest_counter: Arc<StripedIntCounter>,
     pub get_ts_counter: IntCounter,
     pub get_version_counter: IntCounter,
-    pub hit_latest_counter: IntCounter,
+    pub hit_latest_counter: Arc<StripedIntCounter>,
     pub hit_ts_counter: IntCounter,
     pub hit_version_counter: IntCounter,
     pub load_schema_counter_snapshot: IntCounter,
@@ -923,10 +928,10 @@ impl InfoSchemaMetrics {
     /// Initializes all 10 infoschema metric children matching Go `InitMetricsVars`.
     pub fn new() -> Self {
         Self {
-            get_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "latest"]),
+            get_latest_counter: Arc::clone(&INFO_CACHE_GET_LATEST),
             get_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "ts"]),
             get_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["get", "version"]),
-            hit_latest_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "latest"]),
+            hit_latest_counter: Arc::clone(&INFO_CACHE_HIT_LATEST),
             hit_ts_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "ts"]),
             hit_version_counter: INFO_CACHE_COUNTERS.with_label_values(&["hit", "version"]),
             load_schema_counter_snapshot: LOAD_SCHEMA_COUNTER.with_label_values(&["snapshot"]),
@@ -1490,6 +1495,7 @@ pub(crate) fn register_all_eager_children() {
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
     }
+    LazyLock::force(&POC_SCHEMA_FULL_LOAD_TOTAL);
     LazyLock::force(&RUNAWAY_CHECKER_COUNTER);
     LazyLock::force(&RUNAWAY_SYNCER_DURATION_SYNC);
     LazyLock::force(&RUNAWAY_SYNCER_INTERVAL_SYNC);
@@ -1696,6 +1702,32 @@ static SYSVAR_CACHE_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
 /// The sysvar cache was built (`true`) or not yet (`false`).
 pub fn sysvar_cache_loaded(loaded: bool) {
     SYSVAR_CACHE_LOADED.set(i64::from(loaded));
+}
+
+/// `tidbrs_poc_schema_full_load_total`: legacy PoC `tidb_meta::InfoSchema::load` full-catalog
+/// scans triggered by `SchemaCache` (#1612). Must stay 0 for ported workloads so large catalogs
+/// (e.g. 700k tables) never trigger a full TiKV schema scan.
+static POC_SCHEMA_FULL_LOAD_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "poc_schema_full_load_total",
+                "Legacy PoC InfoSchema::load full-catalog scans triggered by SchemaCache.",
+            )
+            .namespace("tidbrs"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Records one legacy PoC full-catalog schema load (`tidbrs_poc_schema_full_load_total`).
+pub fn inc_poc_schema_full_load() {
+    POC_SCHEMA_FULL_LOAD_TOTAL.inc();
+}
+
+/// Current value of `tidbrs_poc_schema_full_load_total` (for tests).
+pub fn poc_schema_full_load_total() -> u64 {
+    POC_SCHEMA_FULL_LOAD_TOTAL.get()
 }
 
 /// Labels for `tidbrs_unknown_metadata{kind}` (D06.5 Part 2d mixed-cluster rolling upgrade).
@@ -2257,28 +2289,6 @@ pub fn plan_cache_miss_prepared() {
     PLAN_CACHE_MISS_PREPARED.inc();
 }
 
-/// A prepared statement used a cached plan (Go `plan_cache.go`: `GetPlanCacheHitCounter`).
-pub fn plan_cache_hit_prepared() {
-    PLAN_CACHE_HIT_PREPARED.inc();
-}
-
-/// A non-prepared statement was executed without a cached plan (Go `plan_cache.go`:
-/// `GetPlanCacheMissCounter(true)`).
-pub fn plan_cache_miss_non_prepared() {
-    PLAN_CACHE_MISS_NON_PREPARED.inc();
-}
-
-/// A non-prepared statement used a cached plan (Go `plan_cache.go`: `GetPlanCacheHitCounter(true)`).
-pub fn plan_cache_hit_non_prepared() {
-    PLAN_CACHE_HIT_NON_PREPARED.inc();
-}
-
-/// A non-prepared statement was rejected during `NonPreparedPlanCacheableWithCtx`'s AST walk
-/// (Go `plan_cacheable_checker.go:297`: `GetNonPrepPlanCacheUnsupportedCounter().Inc()`).
-pub fn plan_cache_miss_non_prepared_unsupported() {
-    PLAN_CACHE_MISS_NON_PREPARED_UNSUPPORTED.inc();
-}
-
 /// Current value of `tidb_server_plan_cache_total{type="non-prepared"}`.
 pub fn plan_cache_hit_non_prepared_total() -> u64 {
     PLAN_CACHE_HIT_NON_PREPARED.get()
@@ -2434,15 +2444,6 @@ pub fn stats_cache_op_inc(typ: &str) {
     }
 }
 
-/// Add `v` to `tidb_statistics_stats_cache_op{type}`.
-pub fn stats_cache_op_add(typ: &str, v: u64) {
-    if typ == "hit" {
-        STATS_CACHE_HIT_COUNTER.inc_by(v);
-    } else {
-        STATS_CACHE_COUNTER.with_label_values(&[typ]).inc_by(v);
-    }
-}
-
 /// Current value of `tidb_statistics_stats_cache_op{type}` (tests).
 pub fn stats_cache_op_total(typ: &str) -> u64 {
     if typ == "hit" {
@@ -2482,11 +2483,6 @@ pub fn historical_stats_inc(typ: &str, result: &str) {
 /// Observe `tidb_statistics_stats_delta_load_duration_seconds` (Go `metrics.StatsDeltaLoadHistogram`).
 pub fn stats_delta_load_observe(secs: f64) {
     STATS_DELTA_LOAD_HISTOGRAM.observe(secs);
-}
-
-/// Increment `tidb_statistics_pseudo_estimation_total{type}` (`"nodata"` or `"outdate"`).
-pub fn pseudo_estimation_inc(typ: &str) {
-    PSEUDO_ESTIMATION_COUNTER.with_label_values(&[typ]).inc();
 }
 
 /// Current value of `tidb_statistics_pseudo_estimation_total{type}` (tests).

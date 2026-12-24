@@ -336,6 +336,12 @@ pub trait DomainAccessor: Send + Sync {
     // glue: D13.2 S4 invalid global binding queue hook
     fn add_invalid_global_binding(&self, _entry: std::sync::Arc<SqlBindingEntry>) {}
 
+    /// Records a Go-equivalent `Domain.InfoSchema()` (`InfoCache.GetLatest`) read when the
+    /// planner consults its pre-fetched `domain_info_schema` handle at a Go
+    /// `GetDomainInfoSchema()` / `dom.InfoSchema()` call site.
+    // glue: Go-parity InfoCache.GetLatest accounting hook on DomainAccessor
+    fn note_domain_info_schema_access(&self) {}
+
     /// Records a slow query in the domain's in-memory top-N / recent lists (`ADMIN SHOW SLOW`).
     // glue: N0 interface inversion for domain.Domain.LogSlowQuery
     fn log_slow_query(&self, _query: SlowQueryInfo) {}
