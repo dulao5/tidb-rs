@@ -40,7 +40,8 @@ use std::sync::{Arc, LazyLock};
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::ErrDerivedMustHaveAlias;
 use tidb_base::dbterror::plannererrors::{
-    ErrInternal, ErrNoDB, ErrNonUniqTable, ErrTableaccessDenied, ErrWrongArguments, ErrWrongUsage,
+    ErrInternal, ErrNoDB, ErrNonUniqTable, ErrTableaccessDenied, ErrUnknownTable,
+    ErrWrongArguments, ErrWrongUsage,
 };
 use tidb_base::go_args;
 use tidb_base::gofmt::Arg;
@@ -66,7 +67,7 @@ use tidb_types::errors::{ErrMBiggerThanD, ErrTooBigPrecision, ErrTooBigScale};
 use tidb_types::fsp::MaxFsp;
 
 use super::plan_cache_utils::{InfoSchemaLookup, PlanCacheStmtRef, get_prepared_stmt};
-use super::resolve::{ContextRef, NodeW, TableNameW, table_name_key};
+use super::resolve::{ContextRef, NodeW, TableNameKey, TableNameW, table_name_key};
 
 /// `parser.ErrSyntax` (`pkg/parser/yy_parser.go`: `terror.ClassParser.NewStd(mysql.ErrSyntax)`).
 #[allow(non_upper_case_globals)]
@@ -201,6 +202,7 @@ pub fn preprocess(
         show_tp: ast::ShowStmtType::None,
         table_alias_in_join: Vec::new(),
         preprocess_with: PreprocessWith::default(),
+        lock_select_ctx_stack: Vec::new(),
         stale_read_processor: new_stale_read_processor(StaleReadInputs::default()),
         vars_mutable: HashSet::new(),
         vars_readonly: HashSet::new(),
@@ -369,6 +371,71 @@ impl PreprocessWith {
     }
 }
 
+/// Records the FROM table and its alias (if any) for lock-clause name resolution.
+#[derive(Clone, Debug)]
+struct LockRef {
+    table_key: TableNameKey,
+    table_name_l: String,
+    alias: ast::CIStr,
+}
+
+#[derive(Default)]
+struct LockSelectCtx {
+    /// `TableName` keys syntactically belonging to this SELECT's locking clause.
+    /// They skip `handle_table_name` because they are resolved later against the FROM clause.
+    lock_clause_tables: HashSet<TableNameKey>,
+    alias_map: HashMap<String, LockRef>,
+    qualified_map: HashMap<String, LockRef>,
+    /// Preserves the left-to-right FROM order for unqualified OF fallback.
+    ordered_refs: Vec<LockRef>,
+}
+
+// go: newLockSelectCtx L1
+fn new_lock_select_ctx(lock_tables: &[TableName]) -> LockSelectCtx {
+    let mut lock_clause_tables = HashSet::with_capacity(lock_tables.len());
+    for tn in lock_tables {
+        lock_clause_tables.insert(table_name_key(tn));
+    }
+    LockSelectCtx {
+        lock_clause_tables,
+        alias_map: HashMap::new(),
+        qualified_map: HashMap::new(),
+        ordered_refs: Vec::new(),
+    }
+}
+
+impl LockSelectCtx {
+    // go: lockSelectCtx.collect L1
+    fn collect(&mut self, table_name: &TableName, as_name: &ast::CIStr) {
+        let as_l = as_name.l();
+        let name_l = table_name.name.l();
+        let schema_l = table_name.schema.l();
+        let r = LockRef {
+            table_key: table_name_key(table_name),
+            table_name_l: name_l.clone(),
+            alias: as_name.clone(),
+        };
+        if !as_l.is_empty() {
+            self.alias_map.insert(as_l.clone(), r.clone());
+        }
+        if !schema_l.is_empty() {
+            let qualified_key = format!("{schema_l}.{name_l}");
+            // Prefer an exact unaliased `schema.table` entry. If only aliased references exist in
+            // FROM, keep one as the backward-compatibility fallback for `OF schema.table`.
+            if as_l.is_empty() || !self.qualified_map.contains_key(&qualified_key) {
+                self.qualified_map.insert(qualified_key, r.clone());
+            }
+            if !as_l.is_empty() {
+                // Keep backward compatibility for `OF schema.table` while also supporting
+                // `OF schema.alias`.
+                self.qualified_map
+                    .insert(format!("{schema_l}.{as_l}"), r.clone());
+            }
+        }
+        self.ordered_refs.push(r);
+    }
+}
+
 /// preprocessor is an ast.Visitor that preprocess
 /// ast Nodes parsed from parser.
 pub struct Preprocessor<'a> {
@@ -381,6 +448,8 @@ pub struct Preprocessor<'a> {
     /// len(tableAliasInJoin) may bigger than 1 because the left/right child of join may be subquery that contains `JOIN`
     table_alias_in_join: Vec<HashSet<String>>,
     preprocess_with: PreprocessWith,
+    /// Tracks lock-clause resolution state for each SELECT (`Enter` pushes, `Leave` binds & pops).
+    lock_select_ctx_stack: Vec<LockSelectCtx>,
     stale_read_processor: StaleReadProcessor,
 
     vars_mutable: HashSet<String>,
@@ -403,7 +472,7 @@ pub struct Preprocessor<'a> {
 
 /// A node the walker hands to `Enter` / `Leave` (Go: `ast.Node`).
 enum PNode<'n> {
-    Select(&'n SelectStmt),
+    Select(&'n mut SelectStmt),
     SetOpr(&'n SetOprStmt),
     SetOprList(&'n SetOprSelectList),
     Join(&'n Join),
@@ -493,7 +562,10 @@ impl Preprocessor<'_> {
                     self.preprocess_with.push_with(with);
                 }
                 self.check_select_noop_funcs(node);
-                // pushLockSelectCtx: the lock clause belongs to buildSelectLock (outside VS1-10).
+                // SelectStmt.Accept visits FROM before LockInfo, so one per-SELECT context can
+                // collect FROM table refs during traversal and later bind LockInfo targets without
+                // re-walking the FROM tree.
+                self.push_lock_select_ctx(node);
             }
             PNode::SetOpr(node) => {
                 if let Some(with) = &node.with {
@@ -622,9 +694,23 @@ impl Preprocessor<'_> {
                 }
             }
             PNode::TableName(x) => {
-                // Skip resolving TableName nodes that come from locking clauses: the lock clause
-                // is buildSelectLock's (outside VS1-10), so none is skipped here.
+                // Skip resolving TableName nodes that come from locking clauses; they are bound
+                // later against FROM aliases.
+                let key = table_name_key(x);
+                if self
+                    .get_lock_select_ctx_stack_top()
+                    .is_some_and(|ctx| ctx.lock_clause_tables.contains(&key))
+                {
+                    return self.err.is_none();
+                }
                 self.handle_table_name(x);
+            }
+            PNode::TableSource(x) => {
+                if let Some(lock_ctx) = self.get_lock_select_ctx_stack_top()
+                    && let ResultSetNode::TableName(v) = &x.source
+                {
+                    lock_ctx.collect(v, &x.as_name);
+                }
             }
             PNode::Join(_) => {
                 self.table_alias_in_join.pop();
@@ -676,8 +762,13 @@ impl Preprocessor<'_> {
                     with.cte_can_used.push(cte_node.name.l());
                 }
             }
-            PNode::Select(x) if x.with.is_some() => {
-                self.preprocess_with.cte_stack.pop();
+            PNode::Select(x) => {
+                if x.with.is_some() {
+                    self.preprocess_with.cte_stack.pop();
+                }
+                if let Some(lock_ctx) = self.pop_lock_select_ctx() {
+                    self.check_lock_clause_tables(x, Some(&lock_ctx));
+                }
             }
             PNode::SetOpr(x) if x.with.is_some() => {
                 self.preprocess_with.cte_stack.pop();
@@ -1320,6 +1411,136 @@ impl Preprocessor<'_> {
         // because it's a batch process and will do both DML and DDL.
         // skip lock mdl for ANALYZE statement.
         self.flag & IN_IMPORT_INTO > 0 || self.flag & IN_ANALYZE > 0
+    }
+
+    // go: preprocessor.pushLockSelectCtx L1
+    fn push_lock_select_ctx(&mut self, sel: &SelectStmt) {
+        let lock_tables: &[TableName] = sel
+            .lock_info
+            .as_ref()
+            .map_or(&[], |li| li.tables.as_slice());
+        self.lock_select_ctx_stack
+            .push(new_lock_select_ctx(lock_tables));
+    }
+
+    // go: preprocessor.getLockSelectCtxStackTop L1
+    fn get_lock_select_ctx_stack_top(&mut self) -> Option<&mut LockSelectCtx> {
+        self.lock_select_ctx_stack.last_mut()
+    }
+
+    // go: preprocessor.popLockSelectCtx L1
+    fn pop_lock_select_ctx(&mut self) -> Option<LockSelectCtx> {
+        self.lock_select_ctx_stack.pop()
+    }
+
+    /// Validates and attaches tables referenced by `SELECT ... FOR UPDATE/LOCK IN SHARE MODE`.
+    /// Binds lock targets to the tables in FROM and keeps backward compatibility by accepting
+    /// base-table names even when aliases exist, with a warning to guide users to explicit aliases.
+    // go: preprocessor.checkLockClauseTables L1
+    fn check_lock_clause_tables(
+        &mut self,
+        stmt: &mut SelectStmt,
+        lock_ctx: Option<&LockSelectCtx>,
+    ) {
+        let Some(lock_info) = stmt.lock_info.as_mut() else {
+            return;
+        };
+        if lock_info.lock_type == SelectLockType::None || lock_info.tables.is_empty() {
+            return;
+        }
+        let empty_ctx;
+        let lock_ctx = match lock_ctx {
+            Some(ctx) => ctx,
+            None => {
+                empty_ctx = new_lock_select_ctx(&[]);
+                &empty_ctx
+            }
+        };
+        let mut warned_compat_refs: HashSet<String> = HashSet::new();
+
+        for lock_ref in &mut lock_info.tables {
+            let mut matched: Option<&LockRef> = None;
+            let mut matched_by_alias = false;
+            let ref_schema_l = lock_ref.schema.l();
+            let ref_name_l = lock_ref.name.l();
+
+            if !ref_schema_l.is_empty() {
+                let name = format!("{ref_schema_l}.{ref_name_l}");
+                if let Some(m) = lock_ctx.qualified_map.get(&name) {
+                    matched = Some(m);
+                    let m_alias_l = m.alias.l();
+                    matched_by_alias = !m_alias_l.is_empty() && ref_name_l == m_alias_l;
+                    if matched_by_alias {
+                        lock_ref.is_alias = true;
+                    }
+                }
+            } else if let Some(t) = lock_ctx.alias_map.get(&ref_name_l) {
+                lock_ref.is_alias = true;
+                matched = Some(t);
+                matched_by_alias = true;
+            }
+
+            // If still not found and the lock clause is unqualified, first try an exact unaliased
+            // match. Only if no unaliased entry exists do we fall back to aliased entries for
+            // backward compatibility. `ordered_refs` preserves left-to-right FROM order.
+            if matched.is_none() && ref_schema_l.is_empty() {
+                for tbl_ref in &lock_ctx.ordered_refs {
+                    if tbl_ref.alias.l().is_empty() && tbl_ref.table_name_l == ref_name_l {
+                        matched = Some(tbl_ref);
+                        break;
+                    }
+                }
+                if matched.is_none() {
+                    for tbl_ref in &lock_ctx.ordered_refs {
+                        if !tbl_ref.alias.l().is_empty() && tbl_ref.table_name_l == ref_name_l {
+                            matched = Some(tbl_ref);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let Some(matched) = matched else {
+                let err_name = if !ref_schema_l.is_empty() {
+                    format!("{}.{}", lock_ref.schema.o, lock_ref.name.o)
+                } else {
+                    lock_ref.name.o.clone()
+                };
+                self.err = Some(ErrUnknownTable.gen_with_stack_by_args(vec![
+                    Arg::go_string(err_name.into_bytes()),
+                    Arg::from("locking clause"),
+                ]));
+                break;
+            };
+
+            // Keep backward compatibility: if an aliased table is referenced by its base name
+            // in OF, accept it and emit a warning to guide users to the alias form.
+            let matched_alias_l = matched.alias.l();
+            if !matched_by_alias && !matched_alias_l.is_empty() {
+                let warn_key = format!("{ref_schema_l}.{ref_name_l}->{matched_alias_l}");
+                if warned_compat_refs.insert(warn_key) {
+                    self.vars.stmt_ctx().append_warning(Error::plain(format!(
+                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{}' in OF to make the lock target explicit.",
+                        matched.alias.o
+                    )));
+                }
+            }
+
+            let resolved = {
+                let ctx = self.resolve_ctx.lock();
+                ctx.get_table_names().get(&matched.table_key).cloned()
+            };
+            let Some(t_name_w) = resolved else {
+                // CTE has no resolved TableNameW; skip it.
+                continue;
+            };
+
+            self.resolve_ctx.lock().add_table_name(TableNameW {
+                table_name: table_name_key(lock_ref),
+                db_info: t_name_w.db_info,
+                table_info: t_name_w.table_info,
+            });
+        }
     }
 }
 
