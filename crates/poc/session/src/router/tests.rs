@@ -2016,7 +2016,7 @@ fn route_trace_records_each_statement() {
 
 /// The real session: a text-protocol candidate is handed over to `Compile` (D05.3 spec §9.2)
 /// and planned; on the stand-in store (no coprocessor client) the fast plan's push-down check
-/// stops (`blocked-by:D09.13`). `fallback` falls back with the session unchanged and the PoC
+/// stops (`blocked-by:X`). `fallback` falls back with the session unchanged and the PoC
 /// runs a new parse of the text; `strict` returns the 1235 error. Without a database the
 /// preprocessor answers Go's 1046 itself (a Go error, no fallback).
 #[test]
@@ -2040,7 +2040,7 @@ fn phase0_session_falls_back_or_reports_1235() {
     let mut r = real(NewStackMode::Strict, &p);
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("blocked-by:D09.13"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:X"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
     // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
@@ -2061,7 +2061,7 @@ const POC_DERIVED: &str =
 const POC_JOIN: &str = "This version of TiDB doesn't yet support 'joins'";
 
 /// Derived tables pass the precheck and go to the real new session (VSJ-12). Where the new
-/// stack stops (here every table read: the router's session has no store client, D09.13)
+/// stack stops (here every table read: the router's session has no store client, `blocked-by:X`)
 /// it stops before anything ran, so fallback mode hands the statement to the prototype with
 /// the new session as if the statement never ran there (the prototype has no derived
 /// tables: it answers its own 1235), and strict mode answers the new stack's 1235. A derived
@@ -2115,11 +2115,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
         let mut r = real(NewStackMode::Strict, &p);
         let e = block_on(r.query(&mut p, sql)).unwrap_err();
         assert_eq!(e.code, 1235, "{sql}: {e:?}");
-        assert!(
-            e.message.contains("blocked-by:D09.13"),
-            "{sql}: {}",
-            e.message
-        );
+        assert!(e.message.contains("blocked-by:X"), "{sql}: {}", e.message);
         assert!(!p.log.iter().any(|l| l.starts_with("run")), "{sql}");
         assert_eq!(r.new.session().executed_stmts(), 0, "{sql}");
         assert!(r.new.session().is_idle(), "{sql}");
@@ -3192,9 +3188,9 @@ fn real_prepare_builds_the_plan_and_execute_falls_back() {
 /// Where a real EXECUTE of [`POINT`] stops on the new session: the session hands the
 /// statement to `ExecuteStmt` as an EXECUTE node, `ResetContextOfStmt` reads the prepared
 /// statement, and `Compile` runs `planner.Optimize`, whose fast plan needs the store client
-/// of the planning context (the push down checks, D09.13): the router's session runs over
-/// the stand-in store, which has none.
-const REAL_EXECUTE_BLOCK: &str = "D09.13";
+/// of the planning context (the push down checks): the router's test session runs over the
+/// stand-in store, which has none (`blocked-by:X`).
+const REAL_EXECUTE_BLOCK: &str = "X";
 
 /// The real new session's `ExecutePreparedStmt` / `DropPreparedStmt` of an id it never
 /// prepared: Go's `ErrStmtNotFound` (8111), not a boundary stub; with no plan cache
