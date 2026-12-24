@@ -5143,6 +5143,7 @@ dependencies = [
 name = "tidb-store"
 version = "0.0.0"
 dependencies = [
+ "arc-swap 1.9.3",
  "async-trait",
  "bytes",
  "etcd-client",
