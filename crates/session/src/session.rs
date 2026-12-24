@@ -7121,7 +7121,7 @@ impl Session {
             .start_time
             .map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.core.sctx.vars.duration_compile = dur_compile.as_nanos() as i64;
-        // SessionExecuteCompileDuration{Internal,General}.Observe: D14.1.
+        tidb_metrics::compile_duration_scoped(dur_compile, self.core.sctx.is_internal());
         self.core.sctx.last_executed_plan = stmt
             .plan
             .clone()

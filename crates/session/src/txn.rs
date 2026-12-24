@@ -209,21 +209,25 @@ impl LazyTxn {
     }
 
     /// call this under lock!
-    ///
-    /// The duration histogram and the state counter are `txninfo` metrics (D05.4 part 2).
-    // go: LazyTxn.updateState L2 (txninfo metrics are D05.4 part 2)
+    // go: LazyTxn.updateState L1
     fn update_state(info: &mut TxnInfo, state: TxnRunningState) {
         if info.state != state {
+            let last_state = info.state;
+            let now = Instant::now();
+            if let Some(last_change) = info.last_state_change_time {
+                let dur = now.saturating_duration_since(last_change).as_secs_f64();
+                tidb_sessionctx::txninfo::txn_duration_histogram(last_state as i32, false)
+                    .observe(dur);
+            }
             info.state = state;
-            info.last_state_change_time = Some(Instant::now());
-            // txninfo.TxnDurationHistogram(lastState, hasLockLbl).Observe(...),
-            // txninfo.TxnStatusEnteringCounter(state).Inc(): D05.4 part 2.
+            info.last_state_change_time = Some(now);
+            tidb_sessionctx::txninfo::txn_status_entering_counter(state as i32).inc();
         }
     }
 
     /// resetTxnInfo resets the transaction info.
     /// Note: call it under lock!
-    // go: LazyTxn.resetTxnInfo L2 (txninfo metrics are D05.4 part 2; Recorder.OnTrxEnd is wired)
+    // go: LazyTxn.resetTxnInfo L1
     fn reset_txn_info(
         info: &mut TxnInfo,
         start_ts: u64,
@@ -235,10 +239,10 @@ impl LazyTxn {
         if info.start_ts != 0 {
             tidb_sessionctx::txninfo::RECORDER.on_trx_end(info.start_ts, &info.all_sql_digests);
         }
+        tidb_sessionctx::txninfo::txn_status_entering_counter(state as i32).inc();
         *info = TxnInfo {
             start_ts,
             state,
-            // txninfo.TxnStatusEnteringCounter(state).Inc(): D05.4 part 2.
             last_state_change_time: Some(Instant::now()),
             entries_count,
             current_sql_digest,

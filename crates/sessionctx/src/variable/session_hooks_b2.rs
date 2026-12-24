@@ -651,8 +651,8 @@ pub(super) fn sg_tidb_enable_paging(s: &mut SessionVars, val: &str) -> Result<()
 }
 
 // go-part: defaultSysVars (sysvar.go:L2785 tidb_simplified_metrics SetGlobal closure) L1
-pub(super) fn sg_tidb_simplified_metrics(_vars: &mut SessionVars, _s: &str) -> Result<(), Error> {
-    // metrics.ToggleSimplifiedMode(TiDBOptOn(s)): the Go metrics registry [runtime-only].
+pub(super) fn sg_tidb_simplified_metrics(_vars: &mut SessionVars, s: &str) -> Result<(), Error> {
+    tidb_metrics::toggle_simplified_mode(tidb_opt_on(s));
     Ok(())
 }
 

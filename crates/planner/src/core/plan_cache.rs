@@ -580,11 +580,7 @@ fn adjust_cached_plan(
         // We're using binding, set this to true.
         vars.found_in_binding = true;
     }
-    if !is_non_prepared {
-        tidb_metrics::plan_cache_hit_prepared();
-    } else {
-        tidb_metrics::plan_cache_hit_non_prepared();
-    }
+    super::metrics::get_plan_cache_hit_counter(is_non_prepared).inc();
     if stmt.plan_digest.is_some() {
         vars.stmt_ctx_mut()
             .set_plan_digest(stmt.normalized_plan.clone(), stmt.plan_digest.clone());
@@ -644,11 +640,7 @@ fn generate_new_plan_with_privs(
     param_types: &[FieldType],
     optimize_ast_node: OptimizeAstNodeWithPrivsFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
-    if !is_non_prepared {
-        tidb_metrics::plan_cache_miss_prepared();
-    } else {
-        tidb_metrics::plan_cache_miss_non_prepared();
-    }
+    super::metrics::get_plan_cache_miss_counter(is_non_prepared).inc();
     let flush_gen = instance_plan_cache(parts).map(|c| c.flush_generation());
     vars.stmt_ctx_mut().in_prepared_plan_building = true;
     let resolve_ctx = std::sync::Arc::clone(&stmt.resolve_ctx);

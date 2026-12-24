@@ -11668,7 +11668,7 @@ pub fn get_stats_table(
             if debug_trace {
                 traced_stats_tbl = Some(stats_tbl);
             }
-            tidb_metrics::pseudo_estimation_inc("nodata");
+            super::metrics::pseudo_estimation_not_available().inc();
             return Ok(tidb_statistics::table::pseudo_table(
                 tbl_info,
                 allow_pseudo_tbl_trigger_loading,
@@ -11683,9 +11683,9 @@ pub fn get_stats_table(
         if pseudo_stats_for_uninitialized || pseudo_stats_for_outdated {
             stats_tbl.hist_coll.pseudo = true;
             if pseudo_stats_for_uninitialized {
-                tidb_metrics::pseudo_estimation_inc("nodata");
+                super::metrics::pseudo_estimation_not_available().inc();
             } else {
-                tidb_metrics::pseudo_estimation_inc("outdate");
+                super::metrics::pseudo_estimation_outdate().inc();
             }
         }
 

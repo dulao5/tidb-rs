@@ -5096,6 +5096,7 @@ dependencies = [
  "tidb-expression",
  "tidb-infoschema",
  "tidb-kv",
+ "tidb-metrics",
  "tidb-parser",
  "tidb-sessionctx",
  "tidb-types",
