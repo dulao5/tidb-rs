@@ -381,6 +381,37 @@ pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
     crate::tables::mock_table_from_meta(tbl_info)
 }
 
+/// Conservative heap estimate for a `std::collections::BTreeMap<K, V>`'s internal node
+/// allocations (B=6: max 11 entries per leaf, min 5 after splits, 16-byte node header, and
+/// 12 child pointers on internal nodes).
+// glue: A3 (BTreeMap node heap upper-bound estimate)
+#[inline]
+pub(crate) fn btree_map_nodes_heap<K, V>(len: usize) -> usize {
+    use std::mem::size_of;
+    if len == 0 {
+        return 0;
+    }
+    const MAX_KEYS: usize = 11;
+    const MIN_KEYS: usize = 5;
+    const MIN_CHILDREN: usize = 6;
+    const MAX_CHILDREN: usize = 12;
+
+    let leaf_size = 16 + MAX_KEYS * (size_of::<K>() + size_of::<V>());
+    if len <= MAX_KEYS {
+        return leaf_size;
+    }
+    let internal_size = leaf_size + MAX_CHILDREN * size_of::<usize>();
+    let leaves = len.div_ceil(MIN_KEYS);
+    let mut total = leaves * leaf_size;
+    let mut level = leaves;
+    while level > 1 {
+        let parents = level.div_ceil(MIN_CHILDREN);
+        total += parents * internal_size;
+        level = parents;
+    }
+    total
+}
+
 /// The estimated heap size of a table info (exception A3, D06.3 spec §5.3 & part2-560-spec.md
 /// §5.1): the struct, `Arc` control blocks, column/index/partition/FK/constraint/view/sequence
 /// metadata, `FieldType` strings/enums, and backing `Vec`/`String` capacities charged against
@@ -400,13 +431,27 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
         str_heap(&c.o, c.o.capacity()) + str_heap(&c.l, c.l.capacity())
     }
     #[inline]
+    fn json_val_heap(v: &tidb_base::gostd::json::Value) -> usize {
+        use tidb_base::gostd::json::Value;
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) => 0,
+            Value::String(s) => str_heap(s, s.capacity()),
+            Value::Array(a) => {
+                a.capacity() * size_of::<Value>() + a.iter().map(json_val_heap).sum::<usize>()
+            }
+            Value::Object(m) => {
+                btree_map_nodes_heap::<String, Value>(m.len())
+                    + m.iter()
+                        .map(|(k, v)| str_heap(k, k.capacity()) + json_val_heap(v))
+                        .sum::<usize>()
+            }
+        }
+    }
+    #[inline]
     fn any_val_heap(v: &tidb_model::AnyValue) -> usize {
         match v {
-            tidb_model::AnyValue::Value(tidb_base::gostd::json::Value::String(s)) => {
-                str_heap(s, s.capacity())
-            }
-            tidb_model::AnyValue::Value(_) => 16,
-            _ => 0,
+            tidb_model::AnyValue::Value(val) => json_val_heap(val),
+            tidb_model::AnyValue::GoString(b) => b.capacity(),
         }
     }
 
@@ -421,13 +466,13 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
     if let Some(cols) = &t.columns {
         n += cols.capacity() * size_of::<Arc<tidb_model::ColumnInfo>>();
         for c in cols {
+            // `FieldType.charset` and `FieldType.collate` are globally interned `&'static str`
+            // (zero per-table heap allocation; `crates/parser/src/types/field_type.rs`).
             n += size_of::<tidb_model::ColumnInfo>()
                 + ARC_OVERHEAD
                 + cistr_heap(&c.name)
                 + str_heap(&c.comment, c.comment.capacity())
                 + str_heap(&c.generated_expr_string, c.generated_expr_string.capacity())
-                + c.field_type.get_charset().len()
-                + c.field_type.get_collate().len()
                 + any_val_heap(&c.origin_default_value)
                 + any_val_heap(&c.default_value);
             if let Some(elems) = c.field_type.get_elems() {
@@ -461,14 +506,47 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
             }
         }
     }
+    #[inline]
+    fn policy_ref_heap(p: &Option<Box<tidb_model::PolicyRefInfo>>) -> usize {
+        if let Some(pr) = p {
+            size_of::<tidb_model::PolicyRefInfo>() + cistr_heap(&pr.name)
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn partition_defs_heap(defs: &Option<Vec<tidb_model::PartitionDefinition>>) -> usize {
+        let Some(defs) = defs else {
+            return 0;
+        };
+        let mut bytes = defs.capacity() * size_of::<tidb_model::PartitionDefinition>();
+        for d in defs {
+            bytes += cistr_heap(&d.name)
+                + str_heap(&d.comment, d.comment.capacity())
+                + policy_ref_heap(&d.placement_policy_ref);
+            if let Some(lt) = &d.less_than {
+                bytes += lt.capacity() * size_of::<String>();
+                for s in lt {
+                    bytes += str_heap(s, s.capacity());
+                }
+            }
+            if let Some(in_vals) = &d.in_values {
+                bytes += in_vals.capacity() * size_of::<Option<Vec<String>>>();
+                for group in in_vals.iter().flatten() {
+                    bytes += group.capacity() * size_of::<String>();
+                    for s in group {
+                        bytes += str_heap(s, s.capacity());
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
     if let Some(fks) = &t.foreign_keys {
-        n += fks.capacity() * size_of::<Arc<tidb_model::FKInfo>>();
+        n += fks.capacity() * size_of::<tidb_model::FKInfo>();
         for f in fks {
-            n += size_of::<tidb_model::FKInfo>()
-                + ARC_OVERHEAD
-                + cistr_heap(&f.name)
-                + cistr_heap(&f.ref_schema)
-                + cistr_heap(&f.ref_table);
+            n += cistr_heap(&f.name) + cistr_heap(&f.ref_schema) + cistr_heap(&f.ref_table);
             if let Some(cols) = &f.cols {
                 n += cols.capacity() * size_of::<CIStr>();
                 for c in cols {
@@ -484,29 +562,41 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
         }
     }
     if let Some(constraints) = &t.constraints {
-        n += constraints.capacity() * size_of::<Arc<tidb_model::ConstraintInfo>>();
+        n += constraints.capacity() * size_of::<tidb_model::ConstraintInfo>();
         for c in constraints {
-            n += size_of::<tidb_model::ConstraintInfo>()
-                + ARC_OVERHEAD
-                + cistr_heap(&c.name)
-                + str_heap(&c.expr_string, c.expr_string.capacity());
+            n += cistr_heap(&c.name) + str_heap(&c.expr_string, c.expr_string.capacity());
         }
     }
     if let Some(p) = &t.partition {
-        n += size_of::<tidb_model::PartitionInfo>() + str_heap(&p.expr, p.expr.capacity());
-        if let Some(defs) = &p.definitions {
-            n += defs.capacity() * size_of::<tidb_model::PartitionDefinition>();
-            for d in defs {
-                n += cistr_heap(&d.name) + str_heap(&d.comment, d.comment.capacity());
-                if let Some(lt) = &d.less_than {
-                    n += lt.capacity() * size_of::<String>();
-                    for s in lt {
-                        n += str_heap(s, s.capacity());
-                    }
-                }
+        n += size_of::<tidb_model::PartitionInfo>()
+            + str_heap(&p.expr, p.expr.capacity())
+            + str_heap(&p.ddl_expr, p.ddl_expr.capacity())
+            + partition_defs_heap(&p.definitions)
+            + partition_defs_heap(&p.adding_definitions)
+            + partition_defs_heap(&p.dropping_definitions);
+        if let Some(cols) = &p.columns {
+            n += cols.capacity() * size_of::<CIStr>();
+            for c in cols {
+                n += cistr_heap(c);
             }
         }
+        if let Some(cols) = &p.ddl_columns {
+            n += cols.capacity() * size_of::<CIStr>();
+            for c in cols {
+                n += cistr_heap(c);
+            }
+        }
+        if let Some(ids) = &p.new_partition_ids {
+            n += ids.capacity() * size_of::<i64>();
+        }
+        if let Some(ids) = &p.original_partition_ids_order {
+            n += ids.capacity() * size_of::<i64>();
+        }
+        if let Some(states) = &p.states {
+            n += states.capacity() * size_of::<tidb_model::PartitionState>();
+        }
     }
+    n += policy_ref_heap(&t.placement_policy_ref);
     if let Some(v) = &t.view {
         n += size_of::<tidb_model::ViewInfo>() + str_heap(&v.select_stmt, v.select_stmt.capacity());
     }
@@ -519,8 +609,20 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
     if t.tiflash_replica.is_some() {
         n += size_of::<tidb_model::TiFlashReplicaInfo>();
     }
+    if t.stats_options.is_some() {
+        n += size_of::<tidb_model::StatsOptions>();
+    }
+    if t.exchange_partition_info.is_some() {
+        n += size_of::<tidb_model::ExchangePartitionInfo>();
+    }
     if t.ttl_info.is_some() {
         n += size_of::<tidb_model::TTLInfo>();
+    }
+    if t.affinity.is_some() {
+        n += size_of::<tidb_model::TableAffinityInfo>();
+    }
+    if t.softdelete_info.is_some() {
+        n += size_of::<tidb_model::SoftdeleteInfo>();
     }
     n as u64
 }

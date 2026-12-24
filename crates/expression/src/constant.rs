@@ -199,6 +199,11 @@ impl Constant {
         }
     }
 
+    // glue: A3 (cached hashcode buffer capacity for mem_size accounting)
+    pub(crate) fn hashcode_capacity(&self) -> usize {
+        self.hashcode.get().map_or(0, Vec::capacity)
+    }
+
     /// StringWithCtx implements Expression interface.
     // go: Constant.StringWithCtx L1
     pub fn string_with_ctx(&self, ctx: &dyn ParamValues, redact: &str) -> Vec<u8> {

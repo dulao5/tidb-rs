@@ -137,6 +137,125 @@ impl ScalarSubQuery {
             buf
         })
     }
+
+    // glue: A3 (cached hashcode buffer capacity for mem_size accounting)
+    pub(crate) fn hashcode_capacity(&self) -> usize {
+        self.hashcode.get().map_or(0, Vec::capacity)
+    }
+}
+
+/// Owned heap bytes of an `Arc<FieldType>` counted at most once per `seen_arcs` set.
+// glue: A3 (deduplicated Arc<FieldType> heap accounting)
+fn field_type_elems_heap(ft: &tidb_types::etc::FieldType) -> usize {
+    use std::mem::size_of;
+    ft.get_elems().map_or(0, |elems| {
+        elems.len() * (size_of::<Vec<u8>>() + size_of::<bool>())
+            + elems.iter().map(Vec::capacity).sum::<usize>()
+    })
+}
+
+// glue: A3 (deduplicated Arc<FieldType> heap accounting)
+fn arc_field_type_heap(
+    ft: &Arc<tidb_types::etc::FieldType>,
+    seen_arcs: &mut std::collections::HashSet<usize>,
+) -> usize {
+    const ARC_OVERHEAD: usize = 16;
+    if !seen_arcs.insert(Arc::as_ptr(ft) as usize) {
+        return 0;
+    }
+    std::mem::size_of::<tidb_types::etc::FieldType>() + ARC_OVERHEAD + field_type_elems_heap(ft)
+}
+
+/// Owned heap bytes of an `Arc<Column>` (including its `Arc` allocation and deduplicated child
+/// `Arc`s), counted at most once per `seen_arcs` set.
+// glue: A3 (deduplicated Column heap accounting for PartitionExpr mem_size)
+pub fn column_ref_heap_size(
+    col: &Arc<Column>,
+    seen_arcs: &mut std::collections::HashSet<usize>,
+) -> usize {
+    const ARC_OVERHEAD: usize = 16;
+    if !seen_arcs.insert(Arc::as_ptr(col) as usize) {
+        return 0;
+    }
+    std::mem::size_of::<Column>() + ARC_OVERHEAD + column_owned_heap_size(col, seen_arcs)
+}
+
+// glue: A3 (owned heap inside a Column value)
+fn column_owned_heap_size(col: &Column, seen_arcs: &mut std::collections::HashSet<usize>) -> usize {
+    let mut n = arc_field_type_heap(&col.ret_type, seen_arcs)
+        + col.orig_name.capacity()
+        + col.collation_info.charset.capacity()
+        + col.collation_info.collation.capacity()
+        + col.hashcode.get().map_or(0, Vec::capacity);
+    if let Some(ve) = &col.virtual_expr {
+        n += expr_ref_heap_size(ve, seen_arcs);
+    }
+    n
+}
+
+// glue: A3 (owned heap inside a Constant value)
+fn constant_owned_heap_size(
+    c: &Constant,
+    seen_arcs: &mut std::collections::HashSet<usize>,
+) -> usize {
+    let mut n = c.value.heap_size()
+        + field_type_elems_heap(&c.ret_type)
+        + c.collation_info.charset.capacity()
+        + c.collation_info.collation.capacity()
+        + c.hashcode_capacity();
+    if let Some(de) = &c.deferred_expr {
+        n += expr_ref_heap_size(de, seen_arcs);
+    }
+    n
+}
+
+/// Owned heap bytes of an `ExprRef` (`Arc<Expr>`) and its entire reachable expression tree,
+/// deduplicating shared `Arc` pointers via `seen_arcs`.
+// glue: A3 (recursive Expr tree heap accounting for PartitionExpr mem_size)
+pub fn expr_ref_heap_size(
+    expr: &ExprRef,
+    seen_arcs: &mut std::collections::HashSet<usize>,
+) -> usize {
+    use std::mem::size_of;
+    const ARC_OVERHEAD: usize = 16;
+
+    if !seen_arcs.insert(Arc::as_ptr(expr) as usize) {
+        return 0;
+    }
+    let mut n = size_of::<Expr>() + ARC_OVERHEAD;
+    match expr.as_ref() {
+        Expr::Column(c) => n += column_owned_heap_size(c, seen_arcs),
+        Expr::CorrelatedColumn(cc) => n += column_owned_heap_size(&cc.column, seen_arcs),
+        Expr::Constant(c) => n += constant_owned_heap_size(c, seen_arcs),
+        Expr::ScalarFunction(sf) => {
+            n += sf.func_name.o.capacity()
+                + sf.func_name.l.capacity()
+                + sf.hashcode.get().map_or(0, Vec::capacity)
+                + sf.canonicalhashcode.get().map_or(0, Vec::capacity)
+                + arc_field_type_heap(&sf.function.tp, seen_arcs)
+                + sf.function.collation_info.charset.capacity()
+                + sf.function.collation_info.collation.capacity()
+                + sf.function.args.capacity() * size_of::<ExprRef>();
+            for arg in &sf.function.args {
+                n += expr_ref_heap_size(arg, seen_arcs);
+            }
+            if let crate::eval::SigExtra::In {
+                non_const_args_idx,
+                hash_set,
+                ..
+            } = &sf.function.extra
+            {
+                n += non_const_args_idx.capacity() * size_of::<usize>();
+                if seen_arcs.insert(Arc::as_ptr(hash_set) as usize) {
+                    n += size_of::<crate::builtin_other::InHashSet>() + ARC_OVERHEAD;
+                }
+            }
+        }
+        Expr::ScalarSubQuery(sq) => {
+            n += constant_owned_heap_size(&sq.constant, seen_arcs) + sq.hashcode_capacity();
+        }
+    }
+    n
 }
 
 /// Expression represents all scalar expression in SQL.
