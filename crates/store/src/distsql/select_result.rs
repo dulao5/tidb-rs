@@ -59,6 +59,7 @@ impl CheckpointHook for KillCheckHook<'_> {
     type Error = Error;
 
     #[inline]
+    // glue: the SQL killer / KILL handle check the coprocessor loop runs at each checkpoint (M-KILL)
     fn check(&self) -> Result<(), Error> {
         if let Some(killer) = self.sql_killer {
             return killer.handle_signal();

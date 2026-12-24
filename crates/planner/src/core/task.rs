@@ -298,7 +298,7 @@ pub fn get_avg_row_size(stats: &StatsInfo, cols: &[Arc<Column>]) -> f64 {
 // go: getProj L1 [M-CTX]
 pub fn get_proj(ctx: &PlanCtx<'_>, p: PhysicalPlanRef) -> PhysicalProjection {
     let mut proj = PhysicalProjection {
-        exprs: Vec::with_capacity(p.schema().columns.len()),
+        exprs: tidb_types::CowVec::with_capacity(p.schema().columns.len()),
         ..Default::default()
     }
     .init(
@@ -687,7 +687,7 @@ pub(crate) fn build_index_look_up_task(ctx: &PlanCtx<'_>, t: &CopTask) -> RootTa
             .expect("runtime error: invalid memory address or nil pointer dereference");
         let p_stats = p.stats_info().map(Arc::clone);
         let mut proj = PhysicalProjection {
-            exprs: tidb_expression::column2_exprs(&schema.columns),
+            exprs: tidb_expression::column2_exprs(&schema.columns).into(),
             ..Default::default()
         }
         .init(ctx, p_stats, qb_offset, Vec::new());
@@ -802,7 +802,7 @@ fn sink_into_index_look_up(ctx: &PlanCtx<'_>, limit: &PhysicalLimit, t: &mut Tas
             }
             ts.set_stats(Some(Arc::new(new_stats)));
         }
-        reader.table_plans = crate::core::initialize::flatten_list_push_down_plan(tp);
+        reader.table_plans = crate::core::initialize::flatten_list_push_down_plan(tp).into();
         reader.set_stats(limit_stats.clone());
     };
 
@@ -818,7 +818,7 @@ fn sink_into_index_look_up(ctx: &PlanCtx<'_>, limit: &PhysicalLimit, t: &mut Tas
     if need_extra_proj {
         let limit_schema = limit.schema().clone_schema();
         let mut extra_proj = PhysicalProjection {
-            exprs: tidb_expression::column2_exprs(&limit_schema.columns),
+            exprs: tidb_expression::column2_exprs(&limit_schema.columns).into(),
             ..Default::default()
         }
         .init(ctx, limit_stats, limit.query_block_offset(), Vec::new());
@@ -942,7 +942,7 @@ fn sink_into_index_merge(ctx: &PlanCtx<'_>, limit: &PhysicalLimit, t: &mut Task)
     if need_proj {
         let limit_schema = limit.schema().clone_schema();
         let mut extra_proj = PhysicalProjection {
-            exprs: tidb_expression::column2_exprs(&limit_schema.columns),
+            exprs: tidb_expression::column2_exprs(&limit_schema.columns).into(),
             ..Default::default()
         }
         .init(

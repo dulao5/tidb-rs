@@ -105,11 +105,13 @@ pub fn get_plan_cost_impl(
 /// { return p.PlanCostVer2, nil }`.
 // glue: the memo read of every GetPlanCostVer2 (M-LOCK, see the module doc)
 fn cached_cost(base: &BasePhysicalPlan, option: &PlanCostOption) -> Option<CostVer2> {
-    let c = base.cost.lock();
-    if c.plan_cost_init && !has_cost_flag(option.cost_flag, CostFlagRecalculate) {
-        return Some(c.plan_cost_ver2.clone());
-    }
-    None
+    base.with_cost(|c| {
+        if c.plan_cost_init && !has_cost_flag(option.cost_flag, CostFlagRecalculate) {
+            Some(c.plan_cost_ver2.clone())
+        } else {
+            None
+        }
+    })
 }
 
 /// `p.PlanCostVer2 = cost; p.PlanCostInit = true; return p.PlanCostVer2, nil`.

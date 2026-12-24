@@ -301,7 +301,7 @@ pub struct PointGetExecutor {
     lock_wait_time: i64,
     row_decoder: Option<ChunkDecoder>,
 
-    columns: Vec<Arc<ColumnInfo>>,
+    columns: tidb_model::ColInfos,
     /// virtualColumnIndex records all the indices of virtual columns and sort them in
     /// definition to make sure we can compute the virtual column in right order.
     virtual_column_index: Vec<usize>,
@@ -391,7 +391,7 @@ impl PointGetExecutor {
             lock: false,
             lock_wait_time: 0,
             row_decoder: None,
-            columns: Vec::new(),
+            columns: tidb_model::ColInfos::new(),
             virtual_column_index: Vec::new(),
             virtual_column_ret_field_types: Vec::new(),
             stats: None,

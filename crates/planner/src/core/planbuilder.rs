@@ -662,7 +662,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         proj.sp
-            .set_output_names(vec![EmptyName.clone(); v.exprs.len()]);
+            .set_output_names(vec![EmptyName.clone(); v.exprs.len()].into());
         let mut schema = new_schema(Vec::with_capacity(v.exprs.len()));
 
         // Since DO statement only contains an expression list and may contain aggFunc, detect
@@ -1546,7 +1546,7 @@ impl<'ast> PlanBuilder<'ast> {
 
 /// `ast.HasWindowFlag`: whether a window function is in `e`, outside subqueries (the parser
 /// sets `FlagHasWindowFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasWindowFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasWindowFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub fn has_window_flag(e: &Expr) -> bool {
     match e {
         Expr::Window(_) => true,
@@ -2195,7 +2195,7 @@ fn is_sys_db(db_lower_name: &str) -> bool {
 
 /// `ast.HasAggFlag`: whether an aggregate function is in `e`, outside subqueries (the parser
 /// sets `FlagHasAggregateFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasAggFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasAggFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub(crate) fn has_agg_flag(e: &Expr) -> bool {
     match e {
         Expr::Aggregate(_) => true,
@@ -2416,7 +2416,7 @@ struct ColumnsWithNames {
 fn new_columns_with_names(_cap: usize) -> ColumnsWithNames {
     ColumnsWithNames {
         cols: Vec::with_capacity(2),
-        names: Vec::with_capacity(2),
+        names: NameSlice::with_capacity(2),
     }
 }
 
@@ -3166,7 +3166,7 @@ pub fn convert2_output_schemas_and_names(
             ..Default::default()
         }));
     }
-    (tidb_expression::new_schema(cols), output_names)
+    (tidb_expression::new_schema(cols), output_names.into())
 }
 
 /// buildShowSchema builds column info for ShowStmt including column name and type.
@@ -3916,7 +3916,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpFlushBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3927,7 +3927,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpCaptureBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3948,7 +3948,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpEvolveBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3960,7 +3960,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpReloadBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -4020,7 +4020,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: vec![SQLBindOpDetail {
@@ -4166,7 +4166,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: op_details,
@@ -4217,7 +4217,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDrop,
                 is_global: v.global_scope,
                 details: vec![detail],
@@ -4237,7 +4237,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDropByDigest,
                 is_global: v.global_scope,
                 details,
@@ -4305,7 +4305,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op,
             is_global: true,
             details: vec![detail],

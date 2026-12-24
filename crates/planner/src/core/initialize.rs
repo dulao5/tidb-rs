@@ -563,7 +563,8 @@ impl PhysicalIndexLookUpReader {
             self.table_plan
                 .as_ref()
                 .expect("runtime error: invalid memory address or nil pointer dereference"),
-        );
+        )
+        .into();
         let (index_plans, uno) = flatten_tree_push_down_plan(
             self.index_plan
                 .as_ref()
@@ -716,18 +717,15 @@ impl crate::core::point_get_plan::PointGetPlan {
         self.base.plan =
             crate::baseimpl::new_base_plan(ctx, crate::core::point_get_plan::TypePointGet, offset);
         self.base.plan.set_stats(stats);
-        let tbl_columns: Vec<Arc<tidb_model::ColumnInfo>> = self
-            .tbl_info
-            .columns
-            .iter()
-            .flatten()
-            .map(Arc::clone)
-            .collect();
-        self.columns = crate::core::physical_plans::expand_virtual_column(
-            &self.columns,
-            &mut self.schema,
-            &tbl_columns,
-        );
+        if self.schema.columns.iter().any(|c| c.virtual_expr.is_some()) {
+            let tbl_columns = self.tbl_info.columns.as_deref().unwrap_or(&[]);
+            self.columns =
+                tidb_model::ColInfos::from(crate::core::physical_plans::expand_virtual_column(
+                    &self.columns,
+                    &mut self.schema,
+                    tbl_columns,
+                ));
+        }
         self
     }
 }
@@ -752,18 +750,15 @@ impl crate::core::point_get_plan::BatchPointGetPlan {
         self.schema = schema;
         self.names = names;
         self.base.plan.set_stats(stats);
-        let tbl_columns: Vec<Arc<tidb_model::ColumnInfo>> = self
-            .tbl_info
-            .columns
-            .iter()
-            .flatten()
-            .map(Arc::clone)
-            .collect();
-        self.columns = crate::core::physical_plans::expand_virtual_column(
-            &self.columns,
-            &mut self.schema,
-            &tbl_columns,
-        );
+        if self.schema.columns.iter().any(|c| c.virtual_expr.is_some()) {
+            let tbl_columns = self.tbl_info.columns.as_deref().unwrap_or(&[]);
+            self.columns =
+                tidb_model::ColInfos::from(crate::core::physical_plans::expand_virtual_column(
+                    &self.columns,
+                    &mut self.schema,
+                    tbl_columns,
+                ));
+        }
         self
     }
 }

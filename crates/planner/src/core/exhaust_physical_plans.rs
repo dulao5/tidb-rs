@@ -1908,7 +1908,7 @@ fn construct_inner_proj(
         return nil_task(child);
     };
     let mut physical_proj = PhysicalProjection {
-        exprs: proj.exprs.clone(),
+        exprs: proj.exprs.clone().into(),
         calculate_no_delay: proj.calculate_no_delay,
         ..Default::default()
     }
@@ -2060,8 +2060,8 @@ fn construct_inner_index_scan_task(
                     .as_ref()
                     .expect("runtime error: invalid memory address or nil pointer dereference"),
             ),
-            idx_cols: path.idx_cols.clone(),
-            idx_col_lens: path.idx_col_lens.clone(),
+            idx_cols: path.idx_cols.clone().into(),
+            idx_col_lens: path.idx_col_lens.clone().into(),
             data_source_schema: Some(ds.schema(&ctx.arena).clone_schema()),
             keep_order,
             ranges: ranges.to_vec(),
@@ -3018,7 +3018,7 @@ pub fn exhaust_physical_plans4_logical_projection(
     let mut ret: Vec<PhysicalPlanRef> = Vec::with_capacity(new_props.len());
     for new_prop in new_props {
         let mut proj = PhysicalProjection {
-            exprs: p.exprs.clone(),
+            exprs: p.exprs.clone().into(),
             calculate_no_delay: p.calculate_no_delay,
             ..Default::default()
         }
