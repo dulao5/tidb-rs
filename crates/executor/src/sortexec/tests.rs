@@ -1597,7 +1597,7 @@ fn assert_zeroed_and_detached(stmt_tracker: &Arc<Tracker>, sort: &Arc<Tracker>) 
 async fn parallel_sort_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
     let mut vars = vars(32);
     vars.executor_concurrency = 4;
-    let (child, gate, watch) = watched_data_source(&vars, gen_data(4096, false), Some(1));
+    let (child, gate, watch) = watched_data_source(&vars, gen_data(4096, false), Some(3));
     let alive = child.alive;
     let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
     let (ctx, stmt_tracker) = exec_ctx();
@@ -1780,7 +1780,9 @@ async fn parallel_sort_every_task_holds_a_share_of_the_final_detach() {
 #[test]
 fn parallel_sort_without_a_runtime() {
     let vars = vars(32);
-    let child = data_source(&vars, gen_data(10, false));
+    // >1 chunk (64 rows / max_chunk_size 32 = 2 chunks) promotes to parallel sort, which
+    // requires a tokio runtime or ExecPool.
+    let child = data_source(&vars, gen_data(64, false));
     let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
     let (ctx, _) = exec_ctx();
     futures::executor::block_on(async {

@@ -715,6 +715,60 @@ impl SortPartition {
         }
     }
 
+    /// Batch-appends sorted rows into `req` until `req.is_full()` or the partition is exhausted.
+    ///
+    /// When the partition is still in memory (`in_disk.is_none()`), acquires `storage.write()`
+    /// once per output chunk and copies directly from `&st.chunks[ptr.chk_idx]` without per-row
+    /// `RwLock` acquisitions or `Arc<Chunk>` clones (`rs-native-opt`, #658). Falls back to
+    /// [`Self::next_sorted_row_async`] when spilled to disk so Tokio workers never block on I/O.
+    // glue: batch fast path of SortExec.onePartitionSorting (Rule 14: keeps storage state in SortPartition)
+    pub async fn append_sorted_rows_async(
+        &mut self,
+        ctx: &ExecCtx,
+        req: &mut Chunk,
+    ) -> Result<(), Error> {
+        if self.interrupted {
+            return Err(tidb_base::errors::new(
+                "SortPartition read after interrupted disk reload",
+            ));
+        }
+        let fell_back_to_disk = {
+            let mut st = self.core.storage.write();
+            if let Some(err) = &st.spill_error {
+                return Err(err.clone());
+            }
+            if st.in_disk.is_some() {
+                true
+            } else {
+                let l = st.saved_rows.len();
+                let mut it = st
+                    .slice_iter
+                    .expect("invalid memory address or nil pointer dereference");
+                while !req.is_full() {
+                    if it >= l {
+                        it = l + 1;
+                        break;
+                    }
+                    let ptr = st.saved_rows[it];
+                    let chk = &st.chunks[ptr.chk_idx as usize];
+                    req.append_row(chk.get_row(ptr.row_idx as usize));
+                    it += 1;
+                }
+                st.slice_iter = Some(it);
+                false
+            }
+        };
+        if fell_back_to_disk {
+            while !req.is_full() {
+                let Some(row) = self.next_sorted_row_async(ctx).await? else {
+                    return Ok(());
+                };
+                req.append_row(row.row());
+            }
+        }
+        Ok(())
+    }
+
     /// The next sorted row; `None` (Go's empty row) once all rows have been returned.
     ///
     /// Checks `spill_error` before reading (`D01.10 §3.4(2)`), never holds `storage` across disk

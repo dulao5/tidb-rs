@@ -73,71 +73,62 @@ impl SortPartitionSpillDiskAction {
 
     // go: sortPartitionSpillDiskAction.executeAction L2 (two-phase Write flag + ReadOnly try_spawn_blocking offload; never blocks on Condvar or holds locks across I/O)
     fn execute_action(&self, t: &Arc<Tracker>) -> Option<ActionRef> {
+        if self.execute_action_wants_fallback(t) {
+            self.get_fallback()
+        } else {
+            None
+        }
+    }
+
+    /// Runs the two-phase spill logic without calling `self.get_fallback()`, returning `true`
+    /// iff the caller should delegate to the next fallback action in the chain.
+    // go-part: sortPartitionSpillDiskAction.executeAction
+    pub(crate) fn execute_action_wants_fallback(&self, t: &Arc<Tracker>) -> bool {
         if self.is_finished() {
-            return None;
+            return false;
         }
 
         let cur_status = {
             let st = self.partition.state_mu.lock();
             if SortPartitionCore::get_is_spilling_no_lock(&st) {
-                return None;
+                return false;
             }
             st.spill_status
         };
 
         if cur_status == spillTriggered {
-            return if t.check_exceed() {
-                self.get_fallback()
-            } else {
-                None
-            };
+            return t.check_exceed();
         }
 
         let phase = self.partition.storage.read().phase;
         match phase {
             PartitionPhase::Closed => {
-                return if t.check_exceed() {
-                    self.get_fallback()
-                } else {
-                    None
-                };
+                return t.check_exceed();
             }
             PartitionPhase::Write => {
                 if cur_status == needSpill {
-                    return None;
+                    return false;
                 }
                 if !self.partition.has_enough_data_to_spill() {
-                    return if t.check_exceed() {
-                        self.get_fallback()
-                    } else {
-                        None
-                    };
+                    return t.check_exceed();
                 }
                 let mut st = self.partition.state_mu.lock();
                 if st.spill_status == notSpilled {
                     st.spill_status = needSpill;
-                    return None;
+                    return false;
                 }
                 if st.spill_status == needSpill || SortPartitionCore::get_is_spilling_no_lock(&st) {
-                    return None;
+                    return false;
                 }
                 drop(st);
-                return if t.check_exceed() {
-                    self.get_fallback()
-                } else {
-                    None
-                };
+                return t.check_exceed();
             }
             PartitionPhase::ReadOnly => {}
         }
 
         // ReadOnly phase: check 10% threshold and capture immutable snapshot under nanosecond read lock.
         if !self.partition.has_enough_data_to_spill() {
-            return if t.check_exceed() {
-                self.get_fallback()
-            } else {
-                None
-            };
+            return t.check_exceed();
         }
 
         let snapshot = {
@@ -164,26 +155,18 @@ impl SortPartitionSpillDiskAction {
         let Some((snap_gen, snap_chunks, snap_rows, start_idx, blocking_handle, final_detach)) =
             snapshot
         else {
-            return if t.check_exceed() {
-                self.get_fallback()
-            } else {
-                None
-            };
+            return t.check_exceed();
         };
 
         // Transition NoSpill/NeedSpill -> InSpilling under nanosecond state_mu.
         {
             let mut st = self.partition.state_mu.lock();
             if SortPartitionCore::get_is_spilling_no_lock(&st) {
-                return None;
+                return false;
             }
             if SortPartitionCore::is_spill_triggered_no_lock(&st) {
                 drop(st);
-                return if t.check_exceed() {
-                    self.get_fallback()
-                } else {
-                    None
-                };
+                return t.check_exceed();
             }
             st.spill_status = inSpilling;
             st.active_spill_gen = Some(snap_gen);
@@ -251,7 +234,7 @@ impl SortPartitionSpillDiskAction {
 
         if let Some((pool, handle)) = blocking_handle {
             match pool.try_spawn_blocking(&handle, BlockingKind::Spill, job) {
-                Ok(_join_handle) => return None,
+                Ok(_join_handle) => return false,
                 Err(queued_job) => {
                     // All 256 BlockingKind::Spill permits busy: queue an async waiter on `handle`
                     // rather than running disk I/O synchronously inside `Tracker::try_action`
@@ -259,24 +242,21 @@ impl SortPartitionSpillDiskAction {
                     handle.spawn(async move {
                         let _ = pool.spawn_blocking(BlockingKind::Spill, queued_job).await;
                     });
-                    return None;
+                    return false;
                 }
             }
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // Async test without an explicit ExecPool: offload onto Tokio's blocking pool so
             // `Tracker::try_action` is never held across disk I/O.
             handle.spawn_blocking(job);
-            return None;
+            return false;
         } else {
             // Pure synchronous test with no Tokio runtime: inline fallback with identical
             // generation validation.
             job();
         }
 
-        if !t.check_exceed() {
-            return None;
-        }
-        self.get_fallback()
+        t.check_exceed()
     }
 }
 
@@ -406,4 +386,118 @@ pub fn has_enough_data_to_spill(
     passed_in_tracker: &Arc<Tracker>,
 ) -> bool {
     sort_tracker.bytes_consumed() >= passed_in_tracker.get_bytes_limit() / 10
+}
+
+#[derive(Clone)]
+enum SortSpillTarget {
+    Partition(Arc<SortPartitionSpillDiskAction>),
+    Parallel(Arc<ParallelSortSpillAction>),
+}
+
+/// Lightweight `ActionOnExceed` slot registered in `SortExec::open` **before** opening its
+/// child (matching Go `sortexec/sort.go:181-183` so `reArrangeFallback` keeps equal-priority
+/// child spill actions such as `HashJoin` ahead of `Sort`), while allowing channels, workers,
+/// and spill helpers to stay deferred until `next()` decides between the inline fast path and
+/// parallel execution (`rs-native-opt`, #658).
+// glue: open-time ActionOnExceed slot preserving Go fallback-chain registration order
+pub(crate) struct SortSpillSlot {
+    base: BaseOOMAction,
+    target: parking_lot::Mutex<Option<SortSpillTarget>>,
+}
+
+impl SortSpillSlot {
+    // glue: constructor
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: BaseOOMAction::default(),
+            target: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// Binds an inline `SortPartitionSpillDiskAction` without re-registering on the session
+    /// tracker, preserving the slot's `Open`-time position in the fallback chain.
+    // glue: bind inline SortPartition spill action into Open-registered slot
+    pub(crate) fn bind_partition(&self, action: Arc<SortPartitionSpillDiskAction>) {
+        if self.is_finished() {
+            action.set_finished();
+            return;
+        }
+        *self.target.lock() = Some(SortSpillTarget::Partition(action));
+    }
+
+    /// Binds a `ParallelSortSpillAction` without re-registering on the session tracker,
+    /// preserving the slot's `Open`-time position in the fallback chain.
+    // glue: bind parallel sort spill action into Open-registered slot
+    pub(crate) fn bind_parallel(&self, action: Arc<ParallelSortSpillAction>) {
+        if self.is_finished() {
+            action.set_finished();
+            return;
+        }
+        *self.target.lock() = Some(SortSpillTarget::Parallel(action));
+    }
+}
+
+impl ActionOnExceed for SortSpillSlot {
+    // glue: delegates to bound inline/parallel sort spill action or forwards fallback when Sort has 0 buffered bytes
+    fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+        if self.is_finished() {
+            return Ok(());
+        }
+        let target = self.target.lock().clone();
+        match target {
+            None => {
+                if t.check_exceed() {
+                    return self.base.trigger_fall_back_action(t);
+                }
+                Ok(())
+            }
+            Some(SortSpillTarget::Partition(act)) => {
+                if act.execute_action_wants_fallback(t) {
+                    return self.base.trigger_fall_back_action(t);
+                }
+                Ok(())
+            }
+            Some(SortSpillTarget::Parallel(act)) => {
+                if act.action_impl(t) {
+                    return Ok(());
+                }
+                if t.check_exceed() && !has_enough_data_to_spill(act.spill_helper.mem_tracker(), t)
+                {
+                    return self.base.trigger_fall_back_action(t);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // glue: forwards SetFallback to BaseOOMAction
+    fn set_fallback(&self, a: Option<ActionRef>) {
+        self.base.set_fallback(a)
+    }
+
+    // glue: forwards GetFallback to BaseOOMAction
+    fn get_fallback(&self) -> Option<ActionRef> {
+        self.base.get_fallback()
+    }
+
+    // glue: matches ParallelSortSpillAction / SortPartitionSpillDiskAction priority (DefSpillPriority)
+    fn get_priority(&self) -> i64 {
+        DefSpillPriority
+    }
+
+    // glue: marks slot and any bound inner action finished
+    fn set_finished(&self) {
+        self.base.set_finished();
+        if let Some(target) = self.target.lock().as_ref() {
+            match target {
+                SortSpillTarget::Partition(a) => a.set_finished(),
+                SortSpillTarget::Parallel(a) => a.set_finished(),
+            }
+        }
+    }
+
+    // glue: forwards IsFinished to BaseOOMAction
+    fn is_finished(&self) -> bool {
+        self.base.is_finished()
+    }
 }
