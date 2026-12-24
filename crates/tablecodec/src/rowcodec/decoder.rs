@@ -256,9 +256,22 @@ impl DatumMapDecoder {
 /// The `defDatum` callback of a [`ChunkDecoder`].
 pub type DefDatumFn = Box<dyn Fn(usize, &mut Chunk) -> Result<(), Error> + Send + Sync>;
 
+/// Immutable shared column and handle metadata for [`ChunkDecoder`] (`rs-native-opt`).
+///
+/// Built once when a `PointGetPlan` / `BatchPointGetPlan` is finalized and shared via `Arc`
+/// across concurrent `PointGetExecutor::init` / `BatchPointGetExec::new` builds, eliminating
+/// per-column `Arc<FieldType>` refcount contention on wide tables.
+// glue: shared immutable ChunkDecoder column/handle metadata (rs-native-opt)
+#[derive(Clone, Debug, Default)]
+pub struct ChunkDecoderMeta {
+    pub columns: Box<[ColInfo]>,
+    pub handle_col_ids: Box<[i64]>,
+}
+
 /// ChunkDecoder decodes the row to chunk.Chunk.
 pub struct ChunkDecoder {
-    decoder: Decoder,
+    meta: Arc<ChunkDecoderMeta>,
+    loc: Option<Arc<Location>>,
     def_datum: Option<DefDatumFn>,
 }
 
@@ -270,12 +283,26 @@ pub fn new_chunk_decoder(
     def_datum: Option<DefDatumFn>,
     loc: Option<Arc<Location>>,
 ) -> ChunkDecoder {
+    new_chunk_decoder_with_meta(
+        Arc::new(ChunkDecoderMeta {
+            columns: columns.into_boxed_slice(),
+            handle_col_ids: handle_col_ids.into_boxed_slice(),
+        }),
+        def_datum,
+        loc,
+    )
+}
+
+/// Creates a [`ChunkDecoder`] sharing pre-built immutable [`ChunkDecoderMeta`] (`rs-native-opt`).
+// glue: zero-clone ChunkDecoder constructor sharing ChunkDecoderMeta (rs-native-opt)
+pub fn new_chunk_decoder_with_meta(
+    meta: Arc<ChunkDecoderMeta>,
+    def_datum: Option<DefDatumFn>,
+    loc: Option<Arc<Location>>,
+) -> ChunkDecoder {
     ChunkDecoder {
-        decoder: Decoder {
-            columns,
-            handle_col_ids,
-            loc,
-        },
+        meta,
+        loc,
         def_datum,
     }
 }
@@ -293,7 +320,7 @@ impl ChunkDecoder {
         let mut r = Row::default();
         r.from_bytes(row_data)?;
 
-        for (col_idx, col) in self.decoder.columns.iter().enumerate() {
+        for (col_idx, col) in self.meta.columns.iter().enumerate() {
             if col.id == ExtraCommitTSID as i64 {
                 // intest.Assert(commitTS > 0, ...) is a test-build assertion only.
                 if commit_ts > 0 {
@@ -353,16 +380,16 @@ impl ChunkDecoder {
         let Some(handle) = handle else {
             return false;
         };
-        if handle.is_int() && col.id == self.decoder.handle_col_ids[0] {
+        if handle.is_int() && col.id == self.meta.handle_col_ids[0] {
             chk.append_int64(col_idx, handle.int_value());
             return true;
         }
-        for (i, &id) in self.decoder.handle_col_ids.iter().enumerate() {
+        for (i, &id) in self.meta.handle_col_ids.iter().enumerate() {
             if col.id == id {
                 if need_restored_data(&col.ft) {
                     return false;
                 }
-                let loc = self.decoder.loc.clone().unwrap_or_else(utc);
+                let loc = self.loc.clone().unwrap_or_else(utc);
                 let mut coder = new_decoder(chk, loc);
                 let encoded_col = handle.encoded_col(i as isize);
                 return coder.decode_one(&encoded_col, col_idx, &col.ft).is_ok();
@@ -428,7 +455,7 @@ impl ChunkDecoder {
                 t.set_fsp(col.ft.get_decimal());
                 t.from_packed_uint(decode_uint(col_data))?;
                 if col.ft.get_type() == mysql::TypeTimestamp
-                    && let Some(loc) = &self.decoder.loc
+                    && let Some(loc) = &self.loc
                     && !t.is_zero()
                 {
                     t.convert_time_zone(utc_ref(), loc)?;

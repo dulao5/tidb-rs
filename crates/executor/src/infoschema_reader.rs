@@ -1,5 +1,6 @@
 //! go-file: pkg/executor/infoschema_reader.go
 //! go-file: pkg/planner/core/memtable_infoschema_extractor.go
+//! go-file: pkg/executor/internal/pdhelper/pd.go
 //!
 //! Execution-time `INFORMATION_SCHEMA` retrievers (`MemTableRetriever`, `HugeMemTableRetriever`)
 //! and asynchronous schema/table enumeration (`D12.13`, `specs/D12.13-infoschema-reader/spec.md`
@@ -3148,10 +3149,26 @@ impl ApproximateTableCountCache {
     }
 }
 
+// go: pkg/executor/internal/pdhelper/pd.go defaultPDHelper L2 (30s TTL / 1MiB-entry cache with lazy expiry on lookup/insert instead of jellydator/ttlcache background goroutine)
+fn default_pd_helper() -> ApproximateTableCountCache {
+    ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
+}
+
 static APPROX_TABLE_COUNT_CACHE: std::sync::LazyLock<ApproximateTableCountCache> =
-    std::sync::LazyLock::new(|| {
-        ApproximateTableCountCache::new(APPROX_TABLE_COUNT_TTL, APPROX_TABLE_COUNT_CAP)
-    });
+    std::sync::LazyLock::new(default_pd_helper);
+
+/// Starts the approximate table count helper (Go `PDHelper.Start`).
+///
+/// No-op in Rust: `ApproximateTableCountCache` evicts expired entries lazily on lookup and on
+/// capacity insertion, so no background eviction goroutine is needed.
+// go: pkg/executor/internal/pdhelper/pd.go PDHelper.Start L2 (no-op: ApproximateTableCountCache uses lazy TTL expiry on lookup/insert instead of a background eviction goroutine)
+pub(crate) fn pd_helper_start() {}
+
+/// Stops the approximate table count helper (Go `PDHelper.Stop`).
+///
+/// No-op in Rust: `ApproximateTableCountCache` uses lazy TTL expiry with no background goroutine.
+// go: pkg/executor/internal/pdhelper/pd.go PDHelper.Stop L2 (no-op: ApproximateTableCountCache uses lazy TTL expiry on lookup/insert instead of a background eviction goroutine)
+pub(crate) fn pd_helper_stop() {}
 
 /// Fetches all PD region-label rules for `INFORMATION_SCHEMA.ATTRIBUTES`
 /// (`pkg/domain/infosync/label_manager.go` `PDLabelManager.GetAllLabelRules`).
@@ -3233,7 +3250,7 @@ async fn get_approximate_table_count_with_cache(
 /// Approximates table row count from PD region stats (when `region_count > 2`) or by scanning
 /// record keys across `physical_ids` on a fresh TSO snapshot for small tables (`<= 2` regions),
 /// matching Go `pdhelper.getApproximateTableCountFromStorage` (`pd.go:87-128`) without internal SQL.
-// glue: Go pdhelper.getApproximateTableCountFromStorage fallback for ANALYZE_STATUS
+// go: pkg/executor/internal/pdhelper/pd.go getApproximateTableCountFromStorage L2 (uses PD region-stats + direct KV snapshot record scan for <=2 regions instead of internal COUNT(*), N2; failpoint not ported)
 async fn compute_approximate_table_count_from_storage(
     store: Option<&Arc<dyn tidb_kv::kv::Storage>>,
     tid: i64,
