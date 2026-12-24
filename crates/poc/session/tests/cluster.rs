@@ -74,9 +74,7 @@ async fn first_statement_after_ddl_takes_the_checked_path() {
     );
     let kv = KvClient::connect(vec![pd]).await.unwrap();
     let schema = SchemaCache::new(kv.clone());
-    let new_collation = poc_session::detect_new_collation(&kv, &schema)
-        .await
-        .unwrap();
+    let new_collation = poc_session::detect_new_collation(&kv).await.unwrap();
     let factory = Factory::new(Shared {
         kv,
         schema,
@@ -186,9 +184,7 @@ async fn cluster_privilege_sync_auth_and_etcd_watch() {
 
     let kv = KvClient::connect(vec![pd.clone()]).await.unwrap();
     let schema = SchemaCache::new(kv.clone());
-    let new_collation = poc_session::detect_new_collation(&kv, &schema)
-        .await
-        .unwrap();
+    let new_collation = poc_session::detect_new_collation(&kv).await.unwrap();
     let kv_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
         std::sync::Arc::new(kv.store_driver().unwrap());
     let priv_sync = tidb_domain::PrivilegeSync::start_on_with_guard(

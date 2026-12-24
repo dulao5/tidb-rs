@@ -208,9 +208,7 @@ async fn setup_with_inner(
     );
     let kv = KvClient::connect(vec![pd.clone()]).await.unwrap();
     let schema = SchemaCache::new(kv.clone());
-    let new_collation = poc_session::detect_new_collation(&kv, &schema)
-        .await
-        .unwrap();
+    let new_collation = poc_session::detect_new_collation(&kv).await.unwrap();
     let dag = DagContext {
         new_collation_enabled: new_collation,
         ..DagContext::select_utc()
@@ -222,6 +220,7 @@ async fn setup_with_inner(
     cfg.max_staleness = Duration::from_secs(5);
     customize(&mut cfg);
     let storage: Arc<dyn tidb_kv::kv::Storage> = Arc::new(kv.store_driver().unwrap());
+    tidb_planner::bindinfo::register_binding_hint_preparer();
     let domain = Domain::start_cluster(storage, cfg).await.unwrap();
     assert!(
         domain.wait_admissible(Duration::from_secs(15)).await,

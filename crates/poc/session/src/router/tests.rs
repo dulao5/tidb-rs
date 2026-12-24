@@ -1270,20 +1270,37 @@ fn stale_read_state_conditions() {
     assert_eq!(r.stale_read_state(), Some("stale read transaction"));
 }
 
-/// Step 0: the InfoSchema versions must be equal; lagging and leading both go to the PoC.
+/// Step 0: once initial sync completed and both the session snapshot (`v`) and domain (`pv`)
+/// are initialized (`> 0`), a concurrent DDL advancing the domain (`v < pv`) or any positive
+/// version pair stays on the new stack (#1612). Uninitialized (`0`) still reports
+/// `Reason::SchemaVersion`, and an unadmissible lease (`None`) reports `Reason::SchemaLease`.
 #[test]
-fn step0_schema_versions_must_be_equal() {
+fn step0_schema_check_admits_positive_versions_and_gates_uninitialized_or_lease() {
     let p = poc();
     let (r, script) = scripted(NewStackMode::Fallback, &p);
     for (v, want) in [
         (None, Route::New),
         (Some(1), Route::New),
         (Some(0), Route::Poc(Reason::SchemaVersion)),
-        (Some(2), Route::Poc(Reason::SchemaVersion)),
+        (Some(2), Route::New),
     ] {
         script.lock().unwrap().version = v;
         assert_eq!(r.route(&parse(POINT), &p, false), want, "{v:?}");
     }
+    // Domain advanced ahead of the statement's start snapshot (DDL between refresh & check):
+    // must stay on Route::New instead of diverting to legacy PoC.
+    let mut p_ahead = poc();
+    p_ahead.schema_version = Some(2);
+    script.lock().unwrap().version = Some(1);
+    assert_eq!(r.route(&parse(POINT), &p_ahead, false), Route::New);
+    // Domain version 0 (uninitialized): Reason::SchemaVersion.
+    let mut p_zero = poc();
+    p_zero.schema_version = Some(0);
+    script.lock().unwrap().version = Some(1);
+    assert_eq!(
+        r.route(&parse(POINT), &p_zero, false),
+        Route::Poc(Reason::SchemaVersion)
+    );
     // No admissible schema lease: the PoC, with its own reason.
     let mut p = poc();
     p.schema_version = None;
@@ -3345,16 +3362,25 @@ fn execute_starts_the_statement_once() {
     }
 }
 
-/// PREPARE while the InfoSchema versions differ stays on the PoC (the new stack's column
-/// definitions would come from another version).
+/// PREPARE while the session's InfoSchema is uninitialized (`v == 0`) stays on the PoC;
+/// once initialized (`v > 0` and `pv > 0`), a concurrent DDL advancing the domain (`v != pv`)
+/// stays on the new stack (#1612).
 #[test]
-fn prepare_with_unequal_schema_versions_is_poc_owned() {
+fn prepare_with_uninitialized_schema_is_poc_owned_and_concurrent_ddl_stays_new() {
     let mut p = poc();
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
-    script.lock().unwrap().version = Some(2);
+    script.lock().unwrap().version = Some(0);
     block_on(r.prepare(&mut p, 1, POINT)).unwrap();
     assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::SchemaVersion)));
     assert!(script.lock().unwrap().log.is_empty());
+
+    // Concurrent DDL advanced Domain to v=2 while statement snapshot is v=1: stays on new stack.
+    p.schema_version = Some(2);
+    script.lock().unwrap().version = Some(1);
+    script.lock().unwrap().prepare = Some(Answer::Rows);
+    block_on(r.prepare(&mut p, 2, POINT)).unwrap();
+    assert!(matches!(r.owner(2), Some(Owner::Both { .. })));
+    assert!(!script.lock().unwrap().log.is_empty());
 }
 
 /// Prepared statements: without an admissible schema lease, PREPARE stays on the PoC, an
@@ -5802,12 +5828,20 @@ fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
         block_on(r.prepare(&mut p, 1, POINT)).unwrap();
         assert!(matches!(r.owner(1), Some(Owner::Both { .. })));
 
-        // Outside an active txn, version lag (Domain v=2, PoC pv=1) returns Reason::SchemaVersion.
-        script.lock().unwrap().version = Some(2);
+        // Both autocommit and active new-stack transactions keep Route::New when both sides
+        // have positive initialized schema versions (#1612), while uninitialized version 0 still
+        // reports Reason::SchemaVersion.
+        script.lock().unwrap().version = Some(0);
         assert_eq!(
             r.route(&parse(POINT), &p, false),
             Route::Poc(Reason::SchemaVersion),
-            "mode={mode:?}: autocommit must still require pv == v"
+            "mode={mode:?}: uninitialized v=0 must still report Reason::SchemaVersion"
+        );
+        script.lock().unwrap().version = Some(2);
+        assert_eq!(
+            r.route(&parse(POINT), &p, false),
+            Route::New,
+            "mode={mode:?}: autocommit with positive v=2 and pv=1 must stay Route::New (#1612)"
         );
 
         // Enter an active new-stack explicit transaction (`vars.in_txn() == true`).
@@ -11396,6 +11430,512 @@ fn execute_streaming_owner_new_and_both_blocked_and_not_idle_start_statement_onc
             vec!["start_new Select"],
             "Owner::Both streaming NotIdle (shadow=true): {:?}",
             p.log
+        );
+    }
+}
+
+/// Deterministic regression test for `#1612`:
+/// Injects a DDL advancing a real `Domain` from schema version `v` to `v + 1` deterministically
+/// *inside* `NewStack::refresh_info_schema()` (after the session pins statement-start `v`, before
+/// `Router::schema_check()` reads `PocRegistry::new_stack_schema_version()`).
+///
+/// Asserts across both `NewStackMode::Strict` and `NewStackMode::Fallback` that `SELECT`, `USE`,
+/// `COM_STMT_PREPARE`, and `COM_STMT_EXECUTE`:
+/// 1. Stay on `Engine::New` (never falling back to PoC with `Reason::SchemaVersion`).
+/// 2. Route `COM_STMT_PREPARE` through `prepare_standby` (not full PoC `prepare`).
+/// 3. Keep `tidbrs_poc_schema_full_load_total` delta == 0.
+#[test]
+fn issue_1612_concurrent_ddl_between_refresh_and_schema_check_stays_on_new_stack_with_zero_poc_full_loads()
+ {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tidb_domain::{DomainInitConfig, GlobalVersionEvent, InfoSyncer, SchemaSyncer, ServerInfo};
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    use tokio::sync::watch;
+
+    struct DummySyncer {
+        done_tx: watch::Sender<bool>,
+    }
+    impl DummySyncer {
+        fn new() -> Arc<Self> {
+            let (done_tx, _) = watch::channel(false);
+            Arc::new(Self { done_tx })
+        }
+    }
+    impl SchemaSyncer for DummySyncer {
+        fn init(&self) -> BoxFut<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_global_version(&self) -> BoxFut<'_, GlobalVersionEvent> {
+            Box::pin(std::future::pending())
+        }
+        fn watch_global_schema_ver(&self) {}
+        fn update_self_version(&self, _: i64, _: i64) -> BoxFut<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn done(&self) -> watch::Receiver<bool> {
+            self.done_tx.subscribe()
+        }
+        fn restart(&self) -> BoxFut<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_self_version_path(&self) -> BoxFut<'_, Result<(), tidb_base::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn revoke_session(&self) -> BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+        fn close(&self) -> BoxFut<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn build_is(rt: &tokio::runtime::Runtime, version: i64) -> Arc<tidb_infoschema::InfoSchemaV2> {
+        let mut id_ft = FieldType::new(tidb_base::mysql::TypeLonglong);
+        id_ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+        let t = TableInfo {
+            id: 110,
+            dbid: 2,
+            name: CIStr::new("sbtest1"),
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: id_ft,
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 5,
+            max_column_id: 1,
+            ..Default::default()
+        };
+        let mut db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::new(t)]);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        rt.block_on(b.init_with_db_infos(vec![db], vec![], vec![], version))
+            .unwrap();
+        Arc::new(rt.block_on(b.build(version as u64)))
+    }
+
+    /// Wrapper that deterministically advances `domain` by +1 version immediately *after*
+    /// `inner.refresh_info_schema()` pins statement-start version `N`, so `Router::schema_check`
+    /// always sees `self.new.info_schema_version() == Some(N)` while
+    /// `poc.admissible_schema_version() == Some(N + 1)`.
+    struct DdlOnRefreshNewStack {
+        inner: NewSession,
+        domain: Arc<tidb_domain::Domain>,
+        next_ver: Arc<AtomicI64>,
+        next_ts: Arc<std::sync::atomic::AtomicU64>,
+        injected_ddls: Arc<AtomicUsize>,
+    }
+
+    impl NewStack for DdlOnRefreshNewStack {
+        fn session(&self) -> &tidb_session::Session {
+            self.inner.session()
+        }
+        fn session_mut(&mut self) -> &mut tidb_session::Session {
+            self.inner.session_mut()
+        }
+        fn info_schema_version(&self) -> Option<i64> {
+            self.inner.info_schema_version()
+        }
+        fn refresh_info_schema(&mut self) {
+            self.inner.refresh_info_schema();
+            let v = self.next_ver.fetch_add(1, Ordering::SeqCst);
+            let ts = self.next_ts.fetch_add(1 << 18, Ordering::SeqCst);
+            // Build an InfoSchemaV2 at version `v` and publish it to `domain` right before
+            // `Router::schema_check()` runs.
+            let mut id_ft = FieldType::new(tidb_base::mysql::TypeLonglong);
+            id_ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+            let t = TableInfo {
+                id: 110,
+                dbid: 2,
+                name: CIStr::new("sbtest1"),
+                columns: Some(vec![Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("id"),
+                    offset: 0,
+                    field_type: id_ft,
+                    state: StatePublic,
+                    ..Default::default()
+                })]),
+                pk_is_handle: true,
+                state: StatePublic,
+                version: 5,
+                max_column_id: 1,
+                ..Default::default()
+            };
+            let mut db = DBInfo {
+                id: 2,
+                name: CIStr::new("test"),
+                charset: "utf8mb4".to_owned(),
+                collate: "utf8mb4_bin".to_owned(),
+                state: StatePublic,
+                ..Default::default()
+            };
+            db.deprecated.tables = Some(vec![Arc::new(t)]);
+            let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+            let is = futures::executor::block_on(async {
+                b.init_with_db_infos(vec![db], vec![], vec![], v)
+                    .await
+                    .unwrap();
+                Arc::new(b.build(v as u64).await)
+            });
+            self.domain.info_cache().insert(is, ts);
+            self.domain.schema_validator().update(ts, v - 1, v, None);
+            self.injected_ddls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn can_prepare(&self) -> bool {
+            self.inner.can_prepare()
+        }
+        fn execute<'a>(
+            &'a mut self,
+            stmt: tidb_parser::ast::Stmt,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.inner.execute(stmt, sql)
+        }
+        fn prepare<'a>(
+            &'a mut self,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<NewPrepared, tidb_base::Error>> {
+            self.inner.prepare(sql)
+        }
+        fn execute_prepared<'a>(
+            &'a mut self,
+            stmt_id: u32,
+            params: &'a [Param],
+            raw: &'a RawParams,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.inner.execute_prepared(stmt_id, params, raw)
+        }
+        fn close(&mut self, stmt_id: u32) {
+            self.inner.close(stmt_id);
+        }
+    }
+
+    struct TrackingPoc {
+        inner: FakePoc,
+        standby_prepares: usize,
+        full_prepares: usize,
+        poc_runs: usize,
+        poc_executes: usize,
+    }
+    impl PocEngine for TrackingPoc {
+        fn admissible_schema_version(&self) -> Option<i64> {
+            self.inner.admissible_schema_version()
+        }
+        fn in_txn(&self) -> bool {
+            self.inner.in_txn()
+        }
+        fn values(&self) -> PocValues {
+            self.inner.values()
+        }
+        fn set_applied(&self) -> usize {
+            self.inner.set_applied()
+        }
+        fn begin_command(&mut self) {
+            self.inner.begin_command();
+        }
+        fn start_statement(&mut self, kind: StmtType, parse: Duration) {
+            self.inner.start_statement(kind, parse);
+        }
+        fn start_new_stack_statement(&mut self, kind: StmtType, parse: Duration) {
+            self.inner.start_new_stack_statement(kind, parse);
+        }
+        fn start_fallback_statement(&mut self, kind: StmtType, parse: Duration, s: bool, c: bool) {
+            self.inner.start_fallback_statement(kind, parse, s, c);
+        }
+        fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
+            self.poc_runs += 1;
+            self.inner.run(lowered)
+        }
+        fn prepare(
+            &mut self,
+            stmt_id: u32,
+            lowered: Lowered,
+        ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+            self.full_prepares += 1;
+            self.inner.prepare(stmt_id, lowered)
+        }
+        fn prepare_standby(
+            &mut self,
+            stmt_id: u32,
+            lowered: Lowered,
+        ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+            self.standby_prepares += 1;
+            self.inner.prepare(stmt_id, lowered)
+        }
+        fn execute(
+            &mut self,
+            stmt_id: u32,
+            params: Vec<Param>,
+        ) -> BoxFut<'_, Result<Response, SqlError>> {
+            self.poc_executes += 1;
+            self.inner.execute(stmt_id, params)
+        }
+        fn close(&mut self, stmt_id: u32) {
+            self.inner.close(stmt_id);
+        }
+        fn clear_warnings(&mut self) {
+            self.inner.clear_warnings();
+        }
+        fn warning_count(&self) -> i64 {
+            self.inner.warning_count()
+        }
+        fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
+            self.inner.set_cacheability(stmt_id, c);
+        }
+        fn set_db_from_new(&mut self, db: Option<String>, collation: Option<String>) {
+            self.inner.set_db_from_new(db, collation);
+        }
+        fn set_session_values_from_new(&mut self, changed: &[(String, String)]) -> Vec<String> {
+            self.inner.set_session_values_from_new(changed)
+        }
+        fn set_prev_stmt(&mut self, last: &LastStmtInfo) {
+            self.inner.set_prev_stmt(last);
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    struct EmptyIter(tidb_kv::Key);
+    impl tidb_kv::kv::Iterator for EmptyIter {
+        fn valid(&self) -> bool {
+            false
+        }
+        fn key(&self) -> &tidb_kv::Key {
+            &self.0
+        }
+        fn value(&self) -> &[u8] {
+            &[]
+        }
+        fn next(&mut self) -> tidb_kv::kv::KvFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&mut self) {}
+    }
+
+    struct EmptyMetaSnap;
+    impl tidb_kv::kv::Getter for EmptyMetaSnap {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+        }
+    }
+    impl tidb_kv::kv::Retriever for EmptyMetaSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async {
+                Ok(Box::new(EmptyIter(tidb_kv::Key::from(Vec::new())))
+                    as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async {
+                Ok(Box::new(EmptyIter(tidb_kv::Key::from(Vec::new())))
+                    as Box<dyn tidb_kv::kv::Iterator + 'a>)
+            })
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for EmptyMetaSnap {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+    }
+    impl tidb_kv::kv::Snapshot for EmptyMetaSnap {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+
+    struct EmptyMetaStorage(Arc<dyn tidb_kv::kv::Storage>);
+    impl tidb_kv::kv::Storage for EmptyMetaStorage {
+        fn begin<'a>(
+            &'a self,
+            opts: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            self.0.begin(opts)
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(EmptyMetaSnap)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            self.0.get_client()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            self.0.close()
+        }
+        fn uuid(&self) -> String {
+            self.0.uuid()
+        }
+        fn current_version<'a>(
+            &'a self,
+            scope: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            self.0.current_version(scope)
+        }
+        fn name(&self) -> String {
+            self.0.name()
+        }
+        fn describe(&self) -> String {
+            self.0.describe()
+        }
+        fn get_min_safe_ts(&self, scope: &str) -> u64 {
+            self.0.get_min_safe_ts(scope)
+        }
+    }
+
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut new_sess = NewSession::new_with_empty_store(compiled_defaults_cache());
+        let storage = Arc::new(EmptyMetaStorage(new_sess.session().sctx().get_store()));
+        let domain = Arc::new(tidb_domain::new_domain_with_lease(
+            storage,
+            Duration::from_secs(45),
+        ));
+        let _ = rt.block_on(domain.init(DomainInitConfig {
+            info_syncer: Some(InfoSyncer::new_unregistered(
+                ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080),
+                None,
+                None,
+                None,
+            )),
+            schema_syncer: Some(DummySyncer::new()),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        }));
+        rt.block_on(domain.reload()).unwrap();
+        assert!(domain.ever_synced());
+
+        let base_ts = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64)
+            << 18;
+        let is_v1 = build_is(&rt, 1);
+        domain.info_cache().insert(Arc::clone(&is_v1), base_ts);
+        domain.schema_validator().update(base_ts, 0, 1, None);
+        let registry = crate::poc_registry::PocRegistry::attach(Arc::clone(&domain));
+        assert_eq!(registry.new_stack_schema_version(), Ok(1));
+
+        let mut base_poc = poc();
+        base_poc.values.current_db = Some("test".into());
+        base_poc.registry = Some(Arc::clone(&registry));
+        let mut p = TrackingPoc {
+            inner: base_poc,
+            standby_prepares: 0,
+            full_prepares: 0,
+            poc_runs: 0,
+            poc_executes: 0,
+        };
+
+        new_sess.set_domain_for_test(Arc::clone(&domain));
+        new_sess.session_mut().set_domain_info_schema(is_v1);
+        new_sess.session_mut().vars_mut().current_db = "test".to_owned();
+
+        let injected_ddls = Arc::new(AtomicUsize::new(0));
+        let wrapper = DdlOnRefreshNewStack {
+            inner: new_sess,
+            domain: Arc::clone(&domain),
+            next_ver: Arc::new(AtomicI64::new(2)),
+            next_ts: Arc::new(std::sync::atomic::AtomicU64::new(base_ts + (1 << 18))),
+            injected_ddls: Arc::clone(&injected_ddls),
+        };
+        let mut r = Router::new(mode, Box::new(wrapper), &p.values());
+        let loads_before = tidb_metrics::poc_schema_full_load_total();
+
+        // 1. SELECT with concurrent DDL advancing Domain between refresh and schema_check.
+        rt.block_on(r.query(&mut p, "SELECT id FROM sbtest1 WHERE id = 1"))
+            .unwrap_or_else(|e| panic!("mode={mode:?}: SELECT failed: {e:?}"));
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}: SELECT");
+        assert_eq!(
+            p.poc_runs, 0,
+            "mode={mode:?}: SELECT must not fall back to PoC"
+        );
+
+        // 2. USE with concurrent DDL advancing Domain between refresh and schema_check.
+        rt.block_on(r.query(&mut p, "USE test"))
+            .unwrap_or_else(|e| panic!("mode={mode:?}: USE failed: {e:?}"));
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}: USE");
+        assert_eq!(
+            p.poc_runs, 0,
+            "mode={mode:?}: USE must not fall back to PoC"
+        );
+
+        // 3. COM_STMT_PREPARE with concurrent DDL advancing Domain between refresh and schema_check.
+        rt.block_on(r.prepare(&mut p, 1, "SELECT id FROM sbtest1 WHERE id = ?"))
+            .unwrap_or_else(|e| panic!("mode={mode:?}: PREPARE failed: {e:?}"));
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}: PREPARE");
+        assert_eq!(
+            p.full_prepares, 0,
+            "mode={mode:?}: PREPARE on ported query must not call full PoC prepare"
+        );
+        assert_eq!(
+            p.standby_prepares, 1,
+            "mode={mode:?}: PREPARE must use standby prepare path"
+        );
+
+        // 4. COM_STMT_EXECUTE with concurrent DDL advancing Domain between refresh and schema_check.
+        r.set_execute_raw_params(RawParams {
+            null_bitmap: vec![0],
+            param_types: vec![tidb_base::mysql::TypeLonglong, 0],
+            param_values: 1i64.to_le_bytes().to_vec(),
+            bound: vec![None],
+        });
+        rt.block_on(r.execute(
+            &mut p,
+            1,
+            vec![Param {
+                ty: tidb_mysql_protocol::ColumnType::LongLong,
+                unsigned: false,
+                value: tidb_mysql_protocol::Value::Int(1),
+            }],
+        ))
+        .unwrap_or_else(|e| panic!("mode={mode:?}: EXECUTE failed: {e:?}"));
+        assert_eq!(r.last_stmt().engine, Engine::New, "mode={mode:?}: EXECUTE");
+        assert_eq!(
+            p.poc_executes, 0,
+            "mode={mode:?}: EXECUTE must not fall back to PoC"
+        );
+
+        assert!(
+            injected_ddls.load(Ordering::SeqCst) >= 4,
+            "mode={mode:?}: test must have injected a DDL on every statement"
+        );
+        assert_eq!(
+            tidb_metrics::poc_schema_full_load_total(),
+            loads_before,
+            "mode={mode:?}: tidbrs_poc_schema_full_load_total must remain unchanged"
         );
     }
 }

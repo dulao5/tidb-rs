@@ -85,8 +85,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::bind_info::{
-    BindInfoCache, DEFAULT_BIND_INFO_LEASE, count_enabled_bindings_in_storage,
-    load_bind_info_entries_for_digest, load_bind_info_snapshot_with_loc, parse_bind_info_lease,
+    BindInfoCache, DEFAULT_BIND_INFO_LEASE, PrepareBindingHintsFn,
+    count_enabled_bindings_in_storage, global_prepare_binding_hints,
+    load_bind_info_entries_for_digest_validated, load_bind_info_snapshot_validated,
+    parse_bind_info_lease, warn_missing_binding_validator_once,
 };
 use crate::bind_info_write::{
     BindInfoStore, GlobalBindingSpec, InvalidBindingCache, create_global_binding_in_storage,
@@ -365,14 +367,14 @@ impl From<Error> for DiffLoadFailure {
     }
 }
 
+/// Result cached by [`BindInfoSingleflight`]: `(valid_entries, validated_schema_version)`.
+type BindInfoSingleflightResult = Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), String>;
+
 /// Per-`(cache_generation, sql_digest)` singleflight map deduplicating concurrent
 /// `LoadBindingsFromStorage` calls without allowing a post-reload caller to reuse a stale in-flight
 /// load started under an earlier cache generation.
-type BindInfoSingleflight = Arc<
-    Mutex<
-        HashMap<(u64, String), watch::Receiver<Option<Result<Vec<Arc<SqlBindingEntry>>, String>>>>,
-    >,
->;
+type BindInfoSingleflight =
+    Arc<Mutex<HashMap<(u64, String), watch::Receiver<Option<BindInfoSingleflightResult>>>>>;
 
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
@@ -485,6 +487,11 @@ pub struct Domain {
     /// `N11` §4.1 so read-only `tidb-rs` nodes never run owner-only `GCGlobalBinding` in mixed
     /// Go+rs clusters (pure `tidb-rs` `/tidb/bindinfo/owner` election is tracked in `#1373`).
     bindinfo_owner_fn: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// When `true` (enforced by `Domain::start_cluster_on`), `reload_bind_info*` fails fast if
+    /// no binding validator hook is registered instead of silently skipping validation (`#1329`).
+    require_binding_validator: AtomicBool,
+    /// Optional per-domain override for the binding validator hook (primarily for isolated tests).
+    binding_validator_override: RwLock<Option<Option<PrepareBindingHintsFn>>>,
     /// Background task handle for periodic dump-file GC (`DumpFileGcChecker`, 10m lease / 1h retention).
     dump_file_gc_handle: Mutex<Option<JoinHandle<()>>>,
     /// In-memory top-N and recent slow query lists (`do.slowQuery` in Go, `ADMIN SHOW SLOW`).
@@ -830,6 +837,8 @@ pub fn new_domain_with_lease_and_guard(
         bind_info_store: RwLock::new(None),
         invalid_bindings: Arc::new(new_invalid_binding_cache()),
         bindinfo_owner_fn: RwLock::new(None),
+        require_binding_validator: AtomicBool::new(false),
+        binding_validator_override: RwLock::new(None),
         dump_file_gc_handle: Mutex::new(None),
         slow_query: Arc::new(crate::topn_slow_query::TopNSlowQueries::new(
             config::get_global_config()
@@ -3443,15 +3452,63 @@ impl Domain {
         }))
     }
 
+    /// Configures whether [`Self::reload_bind_info`] / [`Self::reload_bind_info_full`] must fail
+    /// fast when no binding validator hook is registered (`#1329`).
+    // glue: strict validator-registration invariant setter
+    pub fn set_require_binding_validator(&self, require: bool) {
+        self.require_binding_validator
+            .store(require, Ordering::Release);
+    }
+
+    /// Overrides the binding validator hook for this [`Domain`] instance (for isolated tests).
+    /// Pass `None` to restore the process-global hook; `Some(None)` forces unregistered mode.
+    // glue: per-domain binding validator hook override for tests
+    pub fn set_binding_validator_override(&self, validator: Option<Option<PrepareBindingHintsFn>>) {
+        *self.binding_validator_override.write() = validator;
+    }
+
+    // glue: resolve active binding validator hook and enforce registration invariant (#1329)
+    fn resolve_binding_validator(&self) -> Result<Option<PrepareBindingHintsFn>, Error> {
+        let resolved = match *self.binding_validator_override.read() {
+            Some(overridden) => overridden,
+            None => global_prepare_binding_hints(),
+        };
+        if resolved.is_none() {
+            if self.require_binding_validator.load(Ordering::Acquire) {
+                return Err(tidb_base::errors::new(
+                    "binding validator hook is not registered before bind_info load",
+                ));
+            }
+            warn_missing_binding_validator_once();
+        }
+        Ok(resolved)
+    }
+
     /// Refreshes [`Self::bind_info_cache`] from `mysql.bind_info` via a direct KV snapshot scan,
-    /// preserving the active LRU cache when the snapshot fingerprint is unchanged (steady-state
-    /// `bind_info_lease` reload).
+    /// matching Go `LoadFromStorageToCache(false)` (full validated load when unloaded or
+    /// `last_update_time` is zero; incremental 10s-window load preserving already-cached bindings
+    /// on steady-state `bind_info_lease` ticks).
     // glue: D13.2 steady-state mysql.bind_info reload
     pub async fn reload_bind_info(&self) -> Result<(), Error> {
+        let validator = self.resolve_binding_validator()?;
         let policy = self.meta_read_policy();
         let loc = self.bind_info_time_zone_location();
-        if let Some(snapshot) =
-            load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
+        let is_loaded = self.bind_info_cache.is_loaded();
+        let prev_snap = is_loaded.then(|| self.bind_info_cache.load());
+        let prev_last = self.bind_info_cache.get_last_update_time();
+        let full_load = !is_loaded || prev_last.is_zero();
+        let prev = prev_snap.as_deref().map(|s| (s, prev_last));
+        if let Some(snapshot) = load_bind_info_snapshot_validated(
+            &self.store,
+            &self.info_cache,
+            &policy,
+            &loc,
+            prev,
+            full_load,
+            validator,
+            Some(self.bind_info_cache.transient_failure_tracker()),
+        )
+        .await?
         {
             self.bind_info_cache.store(snapshot);
         }
@@ -3463,10 +3520,20 @@ impl Domain {
     /// `LoadFromStorageToCache(true)`).
     // glue: D13.2 S3 forced full mysql.bind_info reload for ADMIN RELOAD BINDINGS
     pub async fn reload_bind_info_full(&self) -> Result<(), Error> {
+        let validator = self.resolve_binding_validator()?;
         let policy = self.meta_read_policy();
         let loc = self.bind_info_time_zone_location();
-        if let Some(snapshot) =
-            load_bind_info_snapshot_with_loc(&self.store, &self.info_cache, &policy, &loc).await?
+        if let Some(snapshot) = load_bind_info_snapshot_validated(
+            &self.store,
+            &self.info_cache,
+            &policy,
+            &loc,
+            None,
+            true,
+            validator,
+            Some(self.bind_info_cache.transient_failure_tracker()),
+        )
+        .await?
         {
             self.bind_info_cache.store_full(snapshot);
         }
@@ -3490,12 +3557,14 @@ impl Domain {
         sql_digest: &str,
         timeout_ms: u64,
     ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
-        self.load_bindings_from_storage_for_gen(
-            self.bind_info_cache.generation(),
-            sql_digest,
-            timeout_ms,
-        )
-        .await
+        let (entries, _) = self
+            .load_bindings_from_storage_for_gen(
+                self.bind_info_cache.generation(),
+                sql_digest,
+                timeout_ms,
+            )
+            .await?;
+        Ok(entries)
     }
 
     // glue: generation-scoped singleflight loader so post-reload callers never inherit a pre-reload scan
@@ -3504,15 +3573,16 @@ impl Domain {
         cache_gen: u64,
         sql_digest: &str,
         timeout_ms: u64,
-    ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
+    ) -> Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), Error> {
         if sql_digest.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let effective_ms = if timeout_ms == 0 {
             DefTiDBLoadBindingTimeout as u64
         } else {
             timeout_ms
         };
+        let validator = self.resolve_binding_validator()?;
         let sf_key = (cache_gen, sql_digest.to_owned());
         let mut rx = {
             let mut map = self.bind_info_singleflight.lock();
@@ -3545,6 +3615,7 @@ impl Domain {
                         &policy,
                         &loc,
                         &digest_owned,
+                        validator,
                     )
                     .await
                     .map_err(|e| e.to_string());
@@ -3587,8 +3658,13 @@ impl Domain {
         fuzzy_digest: &str,
         timeout_ms: u64,
     ) -> Option<String> {
+        let current_schema_ver = self
+            .info_cache
+            .get_latest_uncounted()
+            .map(|is| is.schema_meta_version());
         let (cache_gen, target_cache) = self.bind_info_cache.fuzzy_cache_with_gen();
-        let missing = target_cache.missing_sql_digests(fuzzy_digest);
+        let missing =
+            target_cache.missing_sql_digests_at_schema_version(fuzzy_digest, current_schema_ver);
         if missing.is_empty() {
             return None;
         }
@@ -3602,12 +3678,14 @@ impl Domain {
                 .load_bindings_from_storage_for_gen(cache_gen, &sql_digest, timeout_ms)
                 .await
             {
-                Ok(bindings) => {
-                    self.bind_info_cache.merge_loaded_bindings_into(
-                        &target_cache,
-                        &sql_digest,
-                        bindings,
-                    );
+                Ok((bindings, validated_schema_ver)) => {
+                    self.bind_info_cache
+                        .merge_loaded_bindings_into_at_schema_version(
+                            &target_cache,
+                            &sql_digest,
+                            bindings,
+                            validated_schema_ver,
+                        );
                 }
                 Err(err) => {
                     tidb_base::log_warn!(
@@ -5412,8 +5490,12 @@ async fn load_bindings_from_storage_internal(
     policy: &MetaReadPolicy,
     loc: &Arc<tidb_base::gostd::time::Location>,
     sql_digest: &str,
-) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
-    load_bind_info_entries_for_digest(store, info_cache, policy, loc, sql_digest).await
+    validator: Option<PrepareBindingHintsFn>,
+) -> Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), Error> {
+    load_bind_info_entries_for_digest_validated(
+        store, info_cache, policy, loc, sql_digest, validator,
+    )
+    .await
 }
 
 /// Structural diff failures (`RegenerateSchemaMap` or missing baseline schema) should fall

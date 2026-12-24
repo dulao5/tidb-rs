@@ -1404,6 +1404,7 @@ mod tests {
         let mut cfg = tidb_domain::ClusterDomainConfig::new(vec![pd], server_info);
         cfg.acquire_server_id = true;
         cfg.enable_32bits_conn_id = true;
+        tidb_planner::bindinfo::register_binding_hint_preparer();
         let domain = tidb_domain::Domain::start_cluster(storage, cfg)
             .await
             .expect("Domain::start_cluster");

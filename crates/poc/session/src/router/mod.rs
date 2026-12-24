@@ -372,6 +372,16 @@ pub trait PocEngine: Send {
         stmt_id: u32,
         lowered: Lowered,
     ) -> BoxFut<'_, Result<PreparedInfo, SqlError>>;
+    /// Standby `COM_STMT_PREPARE` when the new stack already prepared and validated the statement.
+    /// Real `PocState` skips legacy `SchemaCache` full-catalog loads while in synced mode so
+    /// preparing a ported statement never triggers `tidb_meta::InfoSchema::load` (#1612).
+    fn prepare_standby(
+        &mut self,
+        stmt_id: u32,
+        lowered: Lowered,
+    ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+        self.prepare(stmt_id, lowered)
+    }
     /// `COM_STMT_EXECUTE` (starts the statement itself).
     fn execute(
         &mut self,
@@ -1124,24 +1134,23 @@ impl Router {
     }
 
     /// Step 0: the new stack may plan with its InfoSchema. The new stack gets it from the
-    /// ported domain that the PoC domain's sync loop reloads (§4.1); a session without a
-    /// domain (no schema sync) has none, and its planner returns `Blocked`, so the check
-    /// passes. Otherwise initial schema sync must have completed and the ported domain must
-    /// not have diverged on reload ([`Reason::SchemaLease`]), and the versions must be equal
-    /// ([`Reason::SchemaVersion`]). Per owner decision (2026-12-02), schema lease expiry after
-    /// initial sync does not fall back to the PoC/TSO path, matching Go v8.5.8's read path.
+    /// ported `Domain` (`refresh_info_schema()`); a session without a domain (no schema sync)
+    /// has none, and its planner returns `Blocked`, so the check passes. Otherwise initial
+    /// schema sync must have completed and the ported domain must still be admissible
+    /// ([`Reason::SchemaLease`]), and both the session's snapshot and the domain must hold an
+    /// initialized schema version (`> 0`, [`Reason::SchemaVersion`]). A concurrent DDL advancing
+    /// `Domain` from `N` to `N+1` between `refresh_info_schema()` and `schema_check()` does NOT
+    /// divert the statement to the legacy PoC (which would trigger a full-catalog `SchemaCache`
+    /// scan): matching Go v8.5.8, the statement stays on its statement-start `InfoSchema` `N` and
+    /// MDL re-checks live `Domain` schema when locking tables (#1612).
     fn schema_check(&self, poc: &dyn PocEngine) -> Result<(), Reason> {
         let Some(v) = self.new.info_schema_version() else {
             return Ok(());
         };
         match poc.admissible_schema_version() {
             None => Err(Reason::SchemaLease),
-            Some(pv) if pv == v => Ok(()),
-            // Inside an active new-stack transaction (where PoC fallback is forbidden), legacy
-            // `poc-domain` full-scan lagging behind `Domain`'s incremental `SchemaDiff` reload by
-            // ~10ms during concurrent DDLs must not divert or 1235-reject transaction statements.
-            Some(_) if self.new.session().vars().in_txn() => Ok(()),
-            Some(_) => Err(Reason::SchemaVersion),
+            Some(pv) if v <= 0 || pv <= 0 => Err(Reason::SchemaVersion),
+            Some(_) => Ok(()),
         }
     }
 
@@ -2933,7 +2942,11 @@ impl Router {
                 } else {
                     self.poc_ts_reads.remove(&stmt_id);
                 }
-                poc.prepare(stmt_id, lowered).await
+                if matches!(new, Ok(Ok(_))) {
+                    poc.prepare_standby(stmt_id, lowered).await
+                } else {
+                    poc.prepare(stmt_id, lowered).await
+                }
             }
             Err(e) => {
                 // Go would have started the PREPARE: the PoC's older warnings go.

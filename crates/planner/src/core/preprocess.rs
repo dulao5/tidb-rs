@@ -1866,17 +1866,20 @@ fn try_lock_mdl_inner(
     if let Some(accessor) = domain_accessor {
         accessor.note_domain_info_schema_access();
     }
-    let (domain_schema_ver, mut tbl, orig_tbl_ref) = if let Some(domain_schema) = domain_is {
-        let ver = domain_schema.schema_meta_version();
-        let (t, r) = match domain_schema.full_table_by_name(db_name, &table_info.name)? {
-            Some(r) => (Arc::clone(r.meta()), Some(r)),
-            None => (
-                domain_schema.table_by_name(db_name, &table_info.name)?,
-                None,
-            ),
-        };
-        (ver, t, r)
-    } else if let Some(accessor) = domain_accessor {
+    // Go (`pkg/planner/core/preprocess.go:2118-2133`) reads `domain.GetDomain(sctx).InfoSchema()`
+    // *after* writing `0` into `relatedTableForMDL`. When a concurrent DDL has already advanced
+    // `Domain` past the statement-start `domain_is` (`live_ver > domain_is.schema_meta_version()`),
+    // consult `domain_accessor` (live `Domain`) so MDL locks the latest schema version and runs
+    // `check_table_change` against it (#1612).
+    let use_live_domain = domain_accessor.is_some_and(|accessor| {
+        match (accessor.latest_schema_version(), domain_is) {
+            (Some(live_ver), Some(domain_schema)) => live_ver > domain_schema.schema_meta_version(),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    });
+    let (domain_schema_ver, mut tbl, orig_tbl_ref) = if use_live_domain {
+        let accessor = domain_accessor.expect("checked above");
         let ver = accessor
             .latest_schema_version()
             .ok_or_else(|| tidb_base::errors::new("domain not found for ctx"))?;
@@ -1900,6 +1903,16 @@ fn try_lock_mdl_inner(
                 return Err(err);
             }
         }
+    } else if let Some(domain_schema) = domain_is {
+        let ver = domain_schema.schema_meta_version();
+        let (t, r) = match domain_schema.full_table_by_name(db_name, &table_info.name)? {
+            Some(r) => (Arc::clone(r.meta()), Some(r)),
+            None => (
+                domain_schema.table_by_name(db_name, &table_info.name)?,
+                None,
+            ),
+        };
+        (ver, t, r)
     } else {
         return Err(tidb_base::errors::new("domain not found for ctx"));
     };

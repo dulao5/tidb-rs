@@ -1043,13 +1043,16 @@ pub fn build_simple_expr(
 }
 
 /// Registers planner-side expression hooks in `tidb-expression` (Go's `pkg/planner/core`
-/// `init()` assignments to `expression.BuildSimpleExpr` and `expression.EvalSimpleAst`). Idempotent.
+/// `init()` assignments to `expression.BuildSimpleExpr` and `expression.EvalSimpleAst`) as well
+/// as the `mysql.bind_info` load-time validator (`register_binding_hint_preparer`), which
+/// `poc-server` relies on before starting `Domain`. Idempotent.
 // glue: pkg/planner/core init() registration of expression.BuildSimpleExpr and expression.EvalSimpleAst
 pub fn register_expression_hooks() {
     tidb_expression::simple_rewriter::register_simple_expr_builder(Box::new(build_simple_expr));
     tidb_expression::simple_rewriter::register_eval_simple_ast(Box::new(eval_ast_expr));
     tidb_expression::simple_rewriter::register_eval_simple_unary_ast(Box::new(eval_unary_ast_expr));
     crate::core::expression_codec_fn::register_codec_hooks();
+    crate::bindinfo::register_binding_hint_preparer();
     tidb_expression::builtin_info::register_decode_plan_hook(Arc::new(
         tidb_observe::plancodec::codec::decode_plan,
     ));

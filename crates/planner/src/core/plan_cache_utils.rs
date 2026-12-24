@@ -293,13 +293,32 @@ pub fn is_table_not_resident(mut err: &Error) -> Option<NotResidentTarget> {
 pub struct PreloadedInfoSchema {
     inner: Arc<dyn InfoSchemaLookup>,
     pinned: Arc<PinnedTables>,
+    force_no_temp_tables: bool,
 }
 
 impl PreloadedInfoSchema {
     /// Wraps `inner` with statement-local `pinned` tables.
     // glue: PreloadedInfoSchema constructor (D06.3 §2.3)
     pub fn new(inner: Arc<dyn InfoSchemaLookup>, pinned: Arc<PinnedTables>) -> Self {
-        Self { inner, pinned }
+        Self {
+            inner,
+            pinned,
+            force_no_temp_tables: false,
+        }
+    }
+
+    /// Wraps `inner` with statement-local `pinned` tables while reporting
+    /// `has_temporary_table() == false` (used by isolated `mysql.bind_info` load validation).
+    // glue: PreloadedInfoSchema constructor disabling temporary-table checks (#1329)
+    pub fn new_without_temp_tables(
+        inner: Arc<dyn InfoSchemaLookup>,
+        pinned: Arc<PinnedTables>,
+    ) -> Self {
+        Self {
+            inner,
+            pinned,
+            force_no_temp_tables: true,
+        }
     }
 }
 
@@ -395,7 +414,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
 
     // glue: InfoSchemaLookup delegation
     fn has_temporary_table(&self) -> bool {
-        self.inner.has_temporary_table()
+        !self.force_no_temp_tables && self.inner.has_temporary_table()
     }
 
     // glue: InfoSchemaLookup delegation
@@ -422,6 +441,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
         Arc::new(Self {
             inner: self.inner.snapshot(),
             pinned: Arc::clone(&self.pinned),
+            force_no_temp_tables: self.force_no_temp_tables,
         })
     }
 }

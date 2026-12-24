@@ -354,6 +354,25 @@ fn table_cache_metrics_match_go_names_and_increment() {
 }
 
 #[test]
+fn poc_schema_full_load_counter_is_registered_and_increments() {
+    let _guard = SHARED_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    init(&facts());
+    let before = poc_schema_full_load_total();
+    inc_poc_schema_full_load();
+    assert_eq!(poc_schema_full_load_total(), before + 1);
+    let text = gather_text();
+    for want in [
+        "# HELP tidbrs_poc_schema_full_load_total",
+        "# TYPE tidbrs_poc_schema_full_load_total counter",
+        "tidbrs_poc_schema_full_load_total",
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}
+
+#[test]
 fn topsql_metrics_match_go() {
     topsql::init_topsql_metrics();
     topsql::ignored_counter()
