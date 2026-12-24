@@ -1434,6 +1434,13 @@ pub(crate) mod tests {
         tidb_metrics::command_finished(0x03, tidb_metrics::StmtType::Select, d, Some("unknown"));
         tidb_metrics::observe_query_rpc_count("general", "", 1.0);
         tidb_metrics::observe_query_processed_keys("general", "", 1.0);
+        tidb_metrics::pd_api_execution_observe("get_member", d);
+        tidb_metrics::pd_api_request_inc("get_member", "200 OK");
+        tidb_metrics::load_privilege_inc(true);
+        tidb_metrics::load_sysvar_cache_inc(true);
+        tidb_metrics::meta_operation_duration(tidb_metrics::META_GET_SCHEMA_DIFF, true, d);
+        tidb_metrics::distsql_copr_closest_read_inc("hit");
+        tidb_metrics::distsql_copr_resp_body_size_observe("127.0.0.1:20160", 1.0);
         let metrics = get(addr, "/metrics").await;
         assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
         assert!(metrics.contains("text/plain; version=0.0.4"), "{metrics}");

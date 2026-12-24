@@ -979,7 +979,8 @@ impl Server {
     }
 
     /// Exports `token-limit` and `max_connections` to `tidb_config_status{type}` and populates
-    /// `tidb_server_memory_quota_bytes` from `tidb_memory::meminfo::mem_total()`.
+    /// `tidb_server_memory_quota_bytes` matching Go `cgmon.refreshCgroupMemory`
+    /// (`min(cgroup::get_memory_limit(), virtual_memory().total)`).
     // go: Server.reportConfig L1
     pub fn report_config(&self) {
         tidb_metrics::config_status_set("token-limit", self.cfg.token_limit as f64);
@@ -987,7 +988,11 @@ impl Server {
             "max_connections",
             f64::from(self.effective_max_connections()),
         );
-        if let Ok(mem_limit) = tidb_memory::meminfo::mem_total() {
+        if let Ok(vmem) = tidb_memory::meminfo::virtual_memory() {
+            let mem_limit = match tidb_memory::cgroup::get_memory_limit() {
+                Ok(cg_limit) if cg_limit > 0 => cg_limit.min(vmem.total),
+                _ => vmem.total,
+            };
             tidb_metrics::memory_limit_set(mem_limit as f64);
         }
     }

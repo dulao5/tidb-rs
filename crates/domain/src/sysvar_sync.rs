@@ -406,11 +406,6 @@ async fn run_async(
             .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
         tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly
             .store(restricted_read_only, Ordering::SeqCst);
-        let simplified_metrics = cache
-            .global_var("tidb_simplified_metrics")
-            .ok()
-            .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
-        tidb_metrics::toggle_simplified_mode(simplified_metrics);
         let tso_interval_ms = cache
             .global_var("tidb_low_resolution_tso_update_interval")
             .ok()
@@ -474,8 +469,9 @@ async fn run_async(
 
     let mut warned = false;
     loop {
+        // Go `LoadSysVarCacheLoop` (`domain.go:2036`): initial rebuild does not increment
+        // `LoadSysVarCacheCounter`; only watch/tick reloads inside the loop (`domain.go:2086`) do.
         let res = rebuild().await;
-        tidb_metrics::load_sysvar_cache_inc(res.is_ok());
         match res {
             Ok(()) => break,
             Err(e) => {
@@ -510,9 +506,7 @@ async fn run_async(
                         break;
                     }
                 }
-                let res = rebuild().await;
-                tidb_metrics::load_sysvar_cache_inc(res.is_ok());
-                if let Err(e) = res {
+                if let Err(e) = rebuild().await {
                     tidb_base::log_warn!("LoadSysVarCacheLoop failed", "error" => &e);
                 }
                 continue;

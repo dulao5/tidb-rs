@@ -5942,10 +5942,9 @@ impl ExecutorBuilder {
     /// (`!EnableTmpStorageOnOOM || partition_number <= 1`), falling back to v1 otherwise until
     /// S5 lands full v2 spill/restore. The session values the executor reads are taken here (N2);
     /// Go's `ChunkAllocPool = e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
-    /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
-    /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
+    /// (`HashJoinV1Exec::ctx_base`). Go's `defaultValues == nil` is an empty `DefaultValues` (the
     /// planner never sets an empty non-nil slice), as for the merge join.
-    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics)
     pub async fn build_hash_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6674,7 +6673,7 @@ impl ExecutorBuilder {
     }
 
     /// Builds a [`crate::join::hash_join_v2::HashJoinV2Exec`] from `v` (`tidb_hash_join_version = optimized`).
-    // go: executorBuilder.buildHashJoinV2 L2 (session values taken here [M-CTX]; executor counter not ported)
+    // go: executorBuilder.buildHashJoinV2 L2 (session values taken here [M-CTX])
     pub async fn build_hash_join_v2(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6876,6 +6875,7 @@ impl ExecutorBuilder {
             v.id() as isize,
             vec![left_exec, right_exec],
         );
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::HashJoin);
         Some(crate::join::hash_join_v2::new_hash_join_v2_exec(base, cfg))
     }
 }
