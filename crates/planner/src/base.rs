@@ -196,6 +196,8 @@ pub enum PhysicalKind {
     Shuffle,
     /// `*PhysicalShuffleReceiverStub`.
     ShuffleReceiverStub,
+    /// `*ScalarSubqueryEvalCtx`.
+    ScalarSubQuery,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →

@@ -1082,22 +1082,6 @@ impl Router {
                 return Some("autocommit=0");
             }
         }
-        if vars.snapshot_ts != 0 {
-            return Some("tidb_snapshot");
-        }
-        if vars.read_staleness != 0 {
-            return Some("tidb_read_staleness");
-        }
-        // Go's `tx_read_ts` hook keeps a `TxnReadTS` with ts 0 when the variable is empty
-        // (its default, set when the global values are loaded): only a read ts counts.
-        if vars
-            .state
-            .txn_read_ts
-            .as_ref()
-            .is_some_and(|t| t.peak_txn_read_ts() != 0)
-        {
-            return Some("tx_read_ts");
-        }
         if !self.diverged.is_empty() {
             return Some("variable unknown to the new session");
         }
@@ -1161,13 +1145,7 @@ impl Router {
             return precheck::ast_precheck(q, allow_params);
         }
         match stmt {
-            ast::Stmt::Begin(b) => {
-                if b.as_of.is_some() {
-                    Err(precheck::Reject::reason(Reason::Ast("AS OF")))
-                } else {
-                    Ok(())
-                }
-            }
+            ast::Stmt::Begin(_) => Ok(()),
             ast::Stmt::Commit(_) => Ok(()),
             ast::Stmt::Rollback(r) => {
                 if !r.savepoint_name.is_empty() {
@@ -1768,6 +1746,22 @@ impl Router {
             };
         }
 
+        // Stale-read write/locking check runs before N11 D8's 1792 so staleness transactions,
+        // `tx_read_ts`, and `tidb_enable_external_ts_read` return Go's verbatim 1105 error
+        // (`staleread-spec.md` §2.3 / §7.2 Decision 1A).
+        if let Err(err) = tidb_session::session::validate_statement_read_only_in_staleness(
+            self.new.session().vars(),
+            &stmt,
+        ) {
+            let sqle = sql_error(&err);
+            let _ = self.fail(poc, sqle.clone());
+            return if streaming {
+                QueryCoreOutcome::StreamingError(err)
+            } else {
+                QueryCoreOutcome::Buffered(Err(sqle))
+            };
+        }
+
         if let Some(e) = self.new_stack_txn_write_error(poc, &stmt) {
             let _ = self.fail(poc, e.clone());
             return if streaming {
@@ -1886,9 +1880,12 @@ impl Router {
                 let stmt_type = Self::ast_stmt_type(&stmt);
                 poc.start_statement(stmt_type, parse);
                 started = true;
-                // A statement-level stale read never falls back (spec §4 SR3).
+                // Statement-level or session-level stale reads never fall back to the PoC,
+                // which ignores stale/snapshot timestamps and would silently read latest data
+                // (`staleread-spec.md` §4 SR3-SR6, §6 #5).
                 let fallback = self.mode != NewStackMode::Strict
                     && !in_new_txn
+                    && self.stale_read_state().is_none()
                     && !self.stale_read_as_of(&stmt);
                 // D06.5 §8.4.3: if the session holds a PoC-unfit sysvar value, fail closed on a
                 // real new-stack `Blocked(<owner>, <what>)` error instead of falling back to PoC
@@ -1993,6 +1990,7 @@ impl Router {
                 if let Reason::Blocked(ref block) = reason
                     && (self.mode == NewStackMode::Strict
                         || in_new_txn
+                        || self.stale_read_state().is_some()
                         || (!matches!(stmt, ast::Stmt::Set(_))
                             && !Self::is_show_warnings_stmt(&stmt)
                             && self.poc_unfit_error(poc).is_some()))
@@ -3280,8 +3278,11 @@ impl Router {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
-                    let can_fallback =
-                        !external_shadow && self.mode != NewStackMode::Strict && !in_new_txn;
+                    let in_stale_read = self.stale_read_state().is_some();
+                    let can_fallback = !external_shadow
+                        && self.mode != NewStackMode::Strict
+                        && !in_new_txn
+                        && !in_stale_read;
                     let poc_unfit = can_fallback && self.poc_unfit_error(poc).is_some();
                     let fallback = can_fallback && !poc_unfit;
                     let (new_res, fallback_exec) = match exec_params {
@@ -3337,6 +3338,7 @@ impl Router {
                             if self.mode == NewStackMode::Strict
                                 || external_shadow
                                 || in_new_txn
+                                || in_stale_read
                                 || poc_unfit =>
                         {
                             poc.start_statement(stmt_type, Duration::ZERO);
@@ -3344,6 +3346,7 @@ impl Router {
                             let err = if self.mode == NewStackMode::Strict
                                 || external_shadow
                                 || in_new_txn
+                                || in_stale_read
                             {
                                 tidb_base::blocked::blocked(
                                     &block,

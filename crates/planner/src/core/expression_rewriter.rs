@@ -12,7 +12,8 @@
 //! - The AST-node-keyed maps (`aggMapper`, `windowMapper`, `colMapper`) key by
 //!   [`ByAddr`]: the node's identity, borrowed so that a key cannot outlive its node
 //!   (spec §3 item 4).
-//! - Subqueries are boundary stubs `blocked-by:D09.6` (spec §4).
+//! - Subqueries (correlated `Apply`, uncorrelated `EvalSubqueryFirstRow`, and
+//!   `ExplainNonEvaledSubQuery` placeholders) are rewritten here (D09.6).
 
 #![allow(non_upper_case_globals)]
 
@@ -903,13 +904,70 @@ pub fn eval_ast_expr_with_plan_ctx(
     new_expr.eval(&*sctx.get_eval_ctx(), &EvalState::new(), Row::default())
 }
 
-/// evalAstExpr evaluates ast expression directly (through `buildSimpleExpr`).
-// glue: stub of evalAstExpr, blocked-by:D09.2 (part 2: the plan-less rewriter buildSimpleExpr)
-pub fn eval_ast_expr() -> Result<(), Error> {
-    Err(blocked(
-        "D09.2",
-        "evalAstExpr (the plan-less rewriter buildSimpleExpr)",
-    ))
+/// evalAstExpr evaluates ast expression directly.
+// go: evalAstExpr L1
+pub fn eval_ast_expr(
+    ctx: &dyn BuildContext,
+    expr: &AstExpr,
+) -> Result<tidb_types::datum::Datum, Error> {
+    if let AstExpr::Value(val) = expr {
+        return Ok(value_expr_datum(val));
+    }
+    let mut rewriter = ExpressionRewriter {
+        ctx_stack: Vec::new(),
+        ctx_name_stk: Vec::new(),
+        schema: Some(Cow::Owned(new_schema(Vec::new()))),
+        names: Some(Cow::Borrowed(&[])),
+        source_plan: None,
+        name_index: None,
+        readonly_arena: None,
+        sctx: ctx,
+        as_scalar: true,
+        allow_build_cast_array: false,
+        source_table: None,
+        disable_fold_counter: 0,
+        try_fold_counter: 0,
+        col_replacements: None,
+        plan_ctx: None,
+    };
+    let new_expr = rewrite_expr_node(&mut rewriter, expr, true)?
+        .ok_or_else(|| tidb_base::errors::new("expression node should be present"))?;
+    new_expr.eval(&*ctx.get_eval_ctx(), &EvalState::new(), Row::default())
+}
+
+/// Evaluates a borrowed `*ast.UnaryOperationExpr` through the same plan-less rewriter as
+/// [`eval_ast_expr`] (used by `expression::helper::get_time_value`).
+// glue: borrowed-UnaryOperationExpr entry to evalAstExpr
+fn eval_unary_ast_expr(
+    ctx: &dyn BuildContext,
+    unary: &ast::UnaryOperationExpr,
+) -> Result<tidb_types::datum::Datum, Error> {
+    let mut rewriter = ExpressionRewriter {
+        ctx_stack: Vec::new(),
+        ctx_name_stk: Vec::new(),
+        schema: Some(Cow::Owned(new_schema(Vec::new()))),
+        names: Some(Cow::Borrowed(&[])),
+        source_plan: None,
+        name_index: None,
+        readonly_arena: None,
+        sctx: ctx,
+        as_scalar: true,
+        allow_build_cast_array: false,
+        source_table: None,
+        disable_fold_counter: 0,
+        try_fold_counter: 0,
+        col_replacements: None,
+        plan_ctx: None,
+    };
+    let inner = rewrite_expr_node(&mut rewriter, &unary.v, true)?
+        .ok_or_else(|| tidb_base::errors::new("expression node should be present"))?;
+    rewriter.ctx_stack_append(inner, empty_name());
+    rewriter.unary_op_to_expression(unary)?;
+    let new_expr = rewriter
+        .ctx_stack
+        .pop()
+        .ok_or_else(|| tidb_base::errors::new("expression node should be present"))?;
+    new_expr.eval(&*ctx.get_eval_ctx(), &EvalState::new(), Row::default())
 }
 
 /// buildSimpleExpr builds a simple expression from an AST node without a logical plan
@@ -985,10 +1043,12 @@ pub fn build_simple_expr(
 }
 
 /// Registers planner-side expression hooks in `tidb-expression` (Go's `pkg/planner/core`
-/// `init()` assignments to `expression.BuildSimpleExpr`). Idempotent.
-// glue: pkg/planner/core init() registration of expression.BuildSimpleExpr
+/// `init()` assignments to `expression.BuildSimpleExpr` and `expression.EvalSimpleAst`). Idempotent.
+// glue: pkg/planner/core init() registration of expression.BuildSimpleExpr and expression.EvalSimpleAst
 pub fn register_expression_hooks() {
     tidb_expression::simple_rewriter::register_simple_expr_builder(Box::new(build_simple_expr));
+    tidb_expression::simple_rewriter::register_eval_simple_ast(Box::new(eval_ast_expr));
+    tidb_expression::simple_rewriter::register_eval_simple_unary_ast(Box::new(eval_unary_ast_expr));
     crate::core::expression_codec_fn::register_codec_hooks();
     tidb_expression::builtin_info::register_decode_plan_hook(Arc::new(
         tidb_observe::plancodec::codec::decode_plan,
@@ -1015,23 +1075,6 @@ pub fn register_expression_hooks() {
             Ok(Some(built))
         },
     ));
-}
-
-/// The DEFAULT(col) helpers of the rewriter read column default values; DEFAULT() is a
-/// boundary stub (spec §4).
-// glue: stub of expressionRewriter.evalDefaultExprForTable, blocked-by:D09.15 (column default values)
-pub fn eval_default_expr_for_table() -> Result<(), Error> {
-    Err(blocked("D09.15", "DEFAULT(col) (column default values)"))
-}
-
-// glue: stub of expressionRewriter.evalFieldDefaultValue, blocked-by:D09.15 (column default values)
-pub fn eval_field_default_value() -> Result<(), Error> {
-    Err(blocked("D09.15", "DEFAULT(col) (column default values)"))
-}
-
-// glue: stub of hasCurrentDatetimeDefault, blocked-by:D09.15 (column default values)
-pub fn has_current_datetime_default() -> Result<(), Error> {
-    Err(blocked("D09.15", "DEFAULT(col) (column default values)"))
 }
 
 /// Standalone `rewriteAstExprWithPlanCtx` wrapper for callers without a mutable `PlanCtx`
@@ -1219,6 +1262,7 @@ fn set_coercibility(e: &Expr, c: Coercibility) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_coercibility(c),
         Expr::Constant(v) => v.collation_info.set_coercibility(c),
         Expr::ScalarFunction(v) => v.set_coercibility(c),
+        Expr::ScalarSubQuery(v) => v.constant.collation_info.set_coercibility(c),
     }
 }
 
@@ -1231,6 +1275,7 @@ fn set_repertoire(e: &mut ExprRef, r: Repertoire) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_repertoire(r),
         Expr::Constant(v) => v.collation_info.set_repertoire(r),
         Expr::ScalarFunction(v) => v.set_repertoire(r),
+        Expr::ScalarSubQuery(v) => v.constant.collation_info.set_repertoire(r),
     }
 }
 
@@ -1242,6 +1287,10 @@ fn set_charset_and_collation(e: &mut ExprRef, chs: &str, coll: &str) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_charset_and_collation(chs, coll),
         Expr::Constant(v) => v.collation_info.set_charset_and_collation(chs, coll),
         Expr::ScalarFunction(v) => v.set_charset_and_collation(chs, coll),
+        Expr::ScalarSubQuery(v) => v
+            .constant
+            .collation_info
+            .set_charset_and_collation(chs, coll),
     }
 }
 
@@ -2039,18 +2088,18 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             }
             AstExpr::IsNull(v) => self.is_null_to_expression(v)?,
             AstExpr::IsTruth(v) => self.is_true_to_scalar_func(v)?,
-            AstExpr::Default(_) => {
-                if self.plan_ctx.is_none() && self.source_table.is_none() {
-                    return Err(go_errorf(
-                        "Unsupported expr %s when source table not provided",
-                        go_args!["*ast.DefaultExpr"],
-                    ));
+            AstExpr::Default(v) => {
+                if self.plan_ctx.is_none() {
+                    let Some(src_tbl) = self.source_table else {
+                        return Err(go_errorf(
+                            "Unsupported expr %s when source table not provided",
+                            go_args!["*ast.DefaultExpr"],
+                        ));
+                    };
+                    self.eval_default_expr_for_table(v, src_tbl)?;
+                } else {
+                    self.eval_default_expr_with_plan_ctx(v)?;
                 }
-                // glue: stub of expressionRewriter.evalDefaultExprWithPlanCtx, blocked-by:D09.15 (column default values)
-                return Err(blocked(
-                    "D09.15",
-                    "DEFAULT(col) in an expression (reading a column's default value)",
-                ));
             }
             // TODO: Perhaps we don't need to transcode these back to generic integers/strings
             AstExpr::TrimDirection(d) => {
@@ -4067,19 +4116,53 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
             && pctx.vars.explain_non_evaled_sub_query
         {
-            // glue: blocked-by:D09.6 (ExplainNonEvaledSubQuery: ScalarSubQueryExpr in EXPLAIN)
-            return Err(blocked(
-                "D09.6",
-                "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
-            ));
+            let new_col_id = pctx.vars.alloc_plan_column_id();
+            let np_offset = pctx.arena.get(np).query_block_offset();
+            let (ret_tp, coercibility) = pctx
+                .arena
+                .get(np)
+                .schema(&pctx.arena)
+                .columns
+                .first()
+                .map(|c| ((*c.ret_type).clone(), c.collation_info.coercibility()))
+                .unwrap_or_else(|| {
+                    (
+                        new_field_type(TypeTiny),
+                        tidb_expression::CoercibilityNumeric,
+                    )
+                });
+            let subquery_ctx = Arc::new(
+                crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx::new(
+                    physical_plan,
+                    pc.builder.is.clone(),
+                    vec![new_col_id],
+                )
+                .init(pctx, np_offset),
+            );
+            pctx.vars
+                .register_scalar_sub_q(Arc::clone(&subquery_ctx) as _);
+            let scalar_sub_q = Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
+                new_col_id,
+                ret_tp,
+                coercibility,
+            ))
+            .into_ref();
+            if v.not {
+                let not_wrapped = new_function(
+                    self.sctx,
+                    fnames::UnaryNot,
+                    new_field_type(TypeTiny),
+                    vec![scalar_sub_q],
+                )?;
+                self.ctx_stack_append(not_wrapped, empty_name());
+            } else {
+                self.ctx_stack_append(scalar_sub_q, empty_name());
+            }
+            return Ok(true);
         }
 
         let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
-            // glue: blocked-by:D09.6 (EvalSubqueryFirstRow executor callback)
-            blocked(
-                "D09.6",
-                "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
-            )
+            tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
         })?;
         let row = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?;
         if (row.is_some() && !v.not) || (row.is_none() && v.not) {
@@ -4284,6 +4367,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             ApplyMulti(Vec<ExprRef>),
             EvalSingle(Box<Constant>),
             EvalMulti(Vec<ExprRef>),
+            ExplainNonEvaledSingle(ExprRef),
+            ExplainNonEvaledMulti(Vec<ExprRef>),
         }
 
         let outcome = {
@@ -4342,45 +4427,71 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
                     && pctx.vars.explain_non_evaled_sub_query
                 {
-                    return Err(blocked(
-                        "D09.6",
-                        "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
-                    ));
-                }
-
-                let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
-                    blocked(
-                        "D09.6",
-                        "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
-                    )
-                })?;
-                let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
-                    .unwrap_or_default()
-                    .into_iter();
-                let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
-                if np_cols.len() > 1 {
-                    let mut new_cols = Vec::with_capacity(np_cols.len());
+                    let np_offset = pctx.arena.get(np).query_block_offset();
+                    let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                    let mut new_col_ids = Vec::with_capacity(np_cols.len());
+                    let mut new_exprs = Vec::with_capacity(np_cols.len());
                     for col in &np_cols {
-                        let data = row_iter.next().unwrap_or_default();
-                        let c = Constant::new(data, (*col.ret_type).clone());
-                        c.collation_info
-                            .set_coercibility(col.collation_info.coercibility());
-                        new_cols.push(Expr::Constant(c).into_ref());
+                        let new_col_id = pctx.vars.alloc_plan_column_id();
+                        new_col_ids.push(new_col_id);
+                        new_exprs.push(
+                            Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
+                                new_col_id,
+                                (*col.ret_type).clone(),
+                                col.collation_info.coercibility(),
+                            ))
+                            .into_ref(),
+                        );
                     }
-                    ScalarOutcome::EvalMulti(new_cols)
+                    let subquery_ctx = Arc::new(
+                        crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx::new(
+                            physical_plan,
+                            pc.builder.is.clone(),
+                            new_col_ids,
+                        )
+                        .init(pctx, np_offset),
+                    );
+                    pctx.vars
+                        .register_scalar_sub_q(Arc::clone(&subquery_ctx) as _);
+                    if new_exprs.len() == 1 {
+                        ScalarOutcome::ExplainNonEvaledSingle(new_exprs.remove(0))
+                    } else {
+                        ScalarOutcome::ExplainNonEvaledMulti(new_exprs)
+                    }
                 } else {
-                    let datum = row_iter.next().unwrap_or_default();
-                    let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
-                    c.collation_info
-                        .set_coercibility(np_cols[0].collation_info.coercibility());
-                    ScalarOutcome::EvalSingle(Box::new(c))
+                    let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
+                        tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
+                    })?;
+                    let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
+                        .unwrap_or_default()
+                        .into_iter();
+                    let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                    if np_cols.len() > 1 {
+                        let mut new_cols = Vec::with_capacity(np_cols.len());
+                        for col in &np_cols {
+                            let data = row_iter.next().unwrap_or_default();
+                            let c = Constant::new(data, (*col.ret_type).clone());
+                            c.collation_info
+                                .set_coercibility(col.collation_info.coercibility());
+                            new_cols.push(Expr::Constant(c).into_ref());
+                        }
+                        ScalarOutcome::EvalMulti(new_cols)
+                    } else {
+                        let datum = row_iter.next().unwrap_or_default();
+                        let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
+                        c.collation_info
+                            .set_coercibility(np_cols[0].collation_info.coercibility());
+                        ScalarOutcome::EvalSingle(Box::new(c))
+                    }
                 }
             }
         };
 
         match outcome {
             ScalarOutcome::ApplySingle(col, name) => self.ctx_stack_append(col, name),
-            ScalarOutcome::ApplyMulti(new_cols) | ScalarOutcome::EvalMulti(new_cols) => {
+            ScalarOutcome::ApplyMulti(new_cols)
+            | ScalarOutcome::EvalMulti(new_cols)
+            | ScalarOutcome::ExplainNonEvaledMulti(new_cols) => {
                 let ret_tp = new_cols[0].get_type(&*eval_ctx).into_owned();
                 let row_expr = self.new_function(fnames::RowFunc, ret_tp, new_cols)?;
                 self.ctx_stack_append(row_expr, empty_name());
@@ -4388,8 +4499,144 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             ScalarOutcome::EvalSingle(c) => {
                 self.ctx_stack_append(Expr::Constant(*c).into_ref(), empty_name());
             }
+            ScalarOutcome::ExplainNonEvaledSingle(expr) => {
+                self.ctx_stack_append(expr, empty_name());
+            }
         }
         Ok(true)
+    }
+
+    // go: expressionRewriter.evalDefaultExprForTable L1
+    fn eval_default_expr_for_table(
+        &mut self,
+        v: &ast::DefaultExpr,
+        tbl: &tidb_model::TableInfo,
+    ) -> Result<(), Error> {
+        let Some(col_name) = v.name.as_deref() else {
+            return Err(go_errorf(
+                "Unsupported expr %s",
+                go_args!["*ast.DefaultExpr"],
+            ));
+        };
+        let idx = find_field_name(self.names_ref(), col_name)?;
+        if idx < 0 {
+            return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
+                column_name_orig_col_name(col_name),
+                "field list"
+            ]));
+        }
+        let name = Arc::clone(&self.names_ref()[idx as usize]);
+        self.eval_field_default_value(&name, tbl)
+    }
+
+    // go: expressionRewriter.evalDefaultExprWithPlanCtx L1 [M-CTX]
+    fn eval_default_expr_with_plan_ctx(&mut self, v: &ast::DefaultExpr) -> Result<(), Error> {
+        let Some(col_name) = v.name.as_deref() else {
+            return Err(go_errorf(
+                "Unsupported expr %s",
+                go_args!["*ast.DefaultExpr"],
+            ));
+        };
+        let mut found: Option<Arc<FieldName>> = None;
+        if let Some(pc) = self.plan_ctx.as_ref() {
+            for names in pc.builder.all_names.iter().rev() {
+                let idx = find_field_name(names, col_name)?;
+                if idx >= 0 {
+                    found = Some(Arc::clone(&names[idx as usize]));
+                    break;
+                }
+            }
+        }
+        let name = match found {
+            Some(n) => n,
+            None => {
+                let idx = find_field_name(self.names_ref(), col_name)?;
+                if idx < 0 {
+                    return Err(ErrUnknownColumn.gen_with_stack_by_args(go_args![
+                        column_name_orig_col_name(col_name),
+                        "field list"
+                    ]));
+                }
+                Arc::clone(&self.names_ref()[idx as usize])
+            }
+        };
+
+        let mut db_name = name.db_name.clone();
+        if db_name.o.is_empty() {
+            let current_db = self
+                .plan_ctx
+                .as_ref()
+                .and_then(|pc| {
+                    pc.pctx
+                        .as_ref()
+                        .map(|p| p.vars.current_db.as_str())
+                        .or_else(|| pc.vars.as_ref().map(|v| v.current_db.as_str()))
+                })
+                .unwrap_or("");
+            db_name = tidb_parser::model::CIStr::new(current_db);
+        }
+        if name.orig_tbl_name.o.is_empty() {
+            return Err(tidb_infoschema::table::ErrNoDefaultValue
+                .gen_with_stack_by_args(go_args![name.col_name.o.clone()]));
+        }
+        let tbl_meta = match self.plan_ctx.as_ref().and_then(|pc| pc.builder.is.as_ref()) {
+            Some(is) => is.0.table_by_name(&db_name, &name.orig_tbl_name)?,
+            None => {
+                return Err(tidb_infoschema::error::ErrTableNotExists
+                    .fast_gen_by_args(go_args![db_name.o, name.orig_tbl_name.o.clone()]));
+            }
+        };
+        self.eval_field_default_value(&name, &tbl_meta)
+    }
+
+    // go: expressionRewriter.evalFieldDefaultValue L1
+    fn eval_field_default_value(
+        &mut self,
+        field: &FieldName,
+        tbl_info: &tidb_model::TableInfo,
+    ) -> Result<(), Error> {
+        let col_name = if field.orig_col_name.l.is_empty() {
+            field.col_name.l.as_str()
+        } else {
+            field.orig_col_name.l.as_str()
+        };
+        let Some(col) = tbl_info.find_public_column_by_name(col_name) else {
+            return Err(ErrUnknownColumn
+                .gen_with_stack_by_args(go_args![col_name.to_owned(), "field_list"]));
+        };
+        let is_current_timestamp = has_current_datetime_default(col);
+        let col_tp = col.field_type.get_type();
+        let val = if is_current_timestamp
+            && (col_tp == TypeDatetime || col_tp == tidb_base::mysql::TypeTimestamp)
+        {
+            let Ok(t) = tidb_expression::helper::get_time_value(
+                self.sctx,
+                tidb_expression::helper::TimeValueArg::Str(ast::funcs::CurrentTimestamp),
+                col_tp,
+                col.field_type.get_decimal(),
+                None,
+            ) else {
+                // Go expression_rewriter.go:2765-2767 returns early without setting er.err.
+                return Ok(());
+            };
+            Constant::new(t, new_field_type(col_tp))
+        } else {
+            let d = tidb_infoschema::table::column::get_col_default_value(self.sctx, col)?;
+            Constant::new(d, col.field_type.clone())
+        };
+        self.ctx_stack_append(Expr::Constant(val).into_ref(), empty_name());
+        Ok(())
+    }
+}
+
+/// hasCurrentDatetimeDefault checks if column has current_timestamp default value.
+// go: hasCurrentDatetimeDefault L1
+pub fn has_current_datetime_default(col: &tidb_model::ColumnInfo) -> bool {
+    match col.get_default_value() {
+        tidb_model::DefaultValueRef::Value(tidb_model::AnyValue::Value(
+            tidb_base::gostd::json::Value::String(s),
+        )) => s.to_lowercase() == ast::funcs::CurrentTimestamp,
+        _ => false,
     }
 }
 
@@ -4511,6 +4758,7 @@ fn set_type_collate(e: &mut ExprRef, collate: &str) {
             }
         }
         Expr::ScalarFunction(sf) => sf.ret_type_mut().set_collate(collate),
+        Expr::ScalarSubQuery(s) => s.constant.ret_type.set_collate(collate),
     }
 }
 
@@ -5108,5 +5356,170 @@ mod tests {
             }
         };
         assert_eq!(star_fast, star_slow, "SELECT * fast vs slow mismatch");
+    }
+
+    #[test]
+    fn d092_eval_ast_expr_time_unary_col_default_and_default_func() {
+        use std::sync::Arc;
+        use tidb_base::gostd::json::Value;
+        use tidb_base::mysql::{TypeDatetime, TypeLong, TypeLonglong, TypeTimestamp, TypeVarchar};
+        use tidb_chunk::Row;
+        use tidb_expression::EvalState;
+        use tidb_expression::helper::{TimeValueArg, get_time_value};
+        use tidb_expression::simple_rewriter::{BuildOptions, parse_simple_expr};
+        use tidb_infoschema::table::column::{eval_col_default_expr, get_col_default_value};
+        use tidb_model::{AnyValue, ColumnInfo, StatePublic, TableInfo};
+        use tidb_parser::model::CIStr;
+        use tidb_parser::{ParseOptions, ast, parse};
+        use tidb_sessionctx::exprctx::BuildContext;
+        use tidb_types::field_type::new_field_type;
+
+        super::register_expression_hooks();
+        let expr_ctx = es::new_expr_context(Vec::new());
+
+        // 1. eval_ast_expr: literal fast-path + unary + arithmetic + function call
+        let parse_expr = |e: &str| -> ast::Expr {
+            let mut out = parse(&format!("SELECT {e}"), &ParseOptions::default()).unwrap();
+            let ast::Stmt::Select(sel) = out.stmts.remove(0) else {
+                panic!("expected select");
+            };
+            sel.fields.fields.into_iter().next().unwrap().expr.unwrap()
+        };
+
+        let d_lit = super::eval_ast_expr(&*expr_ctx, &parse_expr("42")).unwrap();
+        assert_eq!(d_lit.get_int64(), 42);
+
+        let d_arith = super::eval_ast_expr(&*expr_ctx, &parse_expr("1 + 2 * 3")).unwrap();
+        assert_eq!(d_arith.get_int64(), 7);
+
+        let d_neg = super::eval_ast_expr(&*expr_ctx, &parse_expr("-1")).unwrap();
+        assert_eq!(d_neg.get_int64(), -1);
+
+        // 2. GetTimeValue with TimeValueArg::UnaryOperation (`+20200101` -> 2020-01-01; `-1` -> invalid time error, NOT blocked-by:D09.2)
+        let ast::Expr::Unary(u_valid) = parse_expr("+20200101") else {
+            panic!("expected unary expr");
+        };
+        let d_valid = get_time_value(
+            &*expr_ctx,
+            TimeValueArg::UnaryOperation(&u_valid),
+            TypeDatetime,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(d_valid.get_mysql_time().year(), 2020);
+        assert_eq!(d_valid.get_mysql_time().month(), 1);
+        assert_eq!(d_valid.get_mysql_time().day(), 1);
+
+        let ast::Expr::Unary(u_neg1) = parse_expr("-1") else {
+            panic!("expected unary expr");
+        };
+        let err_neg1 = get_time_value(
+            &*expr_ctx,
+            TimeValueArg::UnaryOperation(&u_neg1),
+            TypeDatetime,
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            tidb_base::blocked::blocked_by(&err_neg1).is_none(),
+            "unexpected blocked error: {err_neg1:?}"
+        );
+
+        // 3. eval_col_default_expr & get_col_default_value (default_is_expr = true)
+        let expr_int_col = ColumnInfo {
+            id: 1,
+            offset: 0,
+            name: CIStr::new("c_expr_int"),
+            state: StatePublic,
+            field_type: new_field_type(TypeLonglong),
+            default_is_expr: true,
+            default_value: AnyValue::Value(Value::String("10 + 32".to_owned())),
+            ..ColumnInfo::default()
+        };
+        let d_def = get_col_default_value(&*expr_ctx, &expr_int_col).unwrap();
+        assert_eq!(d_def.get_int64(), 42);
+
+        let d_eval_expr =
+            eval_col_default_expr(&*expr_ctx, &expr_int_col, &parse_expr("100 - 1")).unwrap();
+        assert_eq!(d_eval_expr.get_int64(), 99);
+
+        let ts_expr_col = ColumnInfo {
+            id: 2,
+            offset: 1,
+            name: CIStr::new("c_ts"),
+            state: StatePublic,
+            field_type: new_field_type(TypeTimestamp),
+            default_is_expr: true,
+            default_value: AnyValue::Value(Value::String(
+                "str_to_date('1980-01-01','%Y-%m-%d')".to_owned(),
+            )),
+            ..ColumnInfo::default()
+        };
+        let d_ts = get_col_default_value(&*expr_ctx, &ts_expr_col).unwrap();
+        assert_eq!(d_ts.get_mysql_time().year(), 1980);
+        assert_eq!(d_ts.get_mysql_time().month(), 1);
+        assert_eq!(d_ts.get_mysql_time().day(), 1);
+
+        // 4. has_current_datetime_default + DEFAULT(col) via buildSimpleExpr (evalDefaultExprForTable)
+        let cur_ts_col = ColumnInfo {
+            id: 3,
+            offset: 2,
+            name: CIStr::new("c_cur_ts"),
+            state: StatePublic,
+            field_type: new_field_type(TypeTimestamp),
+            default_value: AnyValue::Value(Value::String("CURRENT_TIMESTAMP".to_owned())),
+            ..ColumnInfo::default()
+        };
+        assert!(super::has_current_datetime_default(&cur_ts_col));
+        assert!(!super::has_current_datetime_default(&expr_int_col));
+
+        let tbl = TableInfo {
+            id: 1,
+            name: CIStr::new("t_def"),
+            state: StatePublic,
+            columns: Some(vec![
+                Arc::new(ColumnInfo {
+                    id: 1,
+                    offset: 0,
+                    name: CIStr::new("a"),
+                    state: StatePublic,
+                    field_type: new_field_type(TypeLong),
+                    default_value: AnyValue::Value(Value::String("77".to_owned())),
+                    ..ColumnInfo::default()
+                }),
+                Arc::new(ColumnInfo {
+                    id: 2,
+                    offset: 1,
+                    name: CIStr::new("s"),
+                    state: StatePublic,
+                    field_type: new_field_type(TypeVarchar),
+                    default_value: AnyValue::Value(Value::String("hi".to_owned())),
+                    ..ColumnInfo::default()
+                }),
+                Arc::new(cur_ts_col),
+            ]),
+            ..TableInfo::default()
+        };
+        let ctx_ref: tidb_sessionctx::exprctx::BuildContextRef = Arc::clone(&expr_ctx) as _;
+        let opts = BuildOptions::with_table_info("test", &tbl);
+        let e_a = parse_simple_expr(&ctx_ref, "DEFAULT(a)", &opts).unwrap();
+        let v_a = e_a
+            .eval(&*expr_ctx.get_eval_ctx(), &EvalState::new(), Row::default())
+            .unwrap();
+        assert_eq!(v_a.get_int64(), 77);
+
+        let e_s = parse_simple_expr(&ctx_ref, "DEFAULT(s)", &opts).unwrap();
+        let v_s = e_s
+            .eval(&*expr_ctx.get_eval_ctx(), &EvalState::new(), Row::default())
+            .unwrap();
+        assert_eq!(v_s.get_string(), b"hi");
+
+        let e_ts = parse_simple_expr(&ctx_ref, "DEFAULT(c_cur_ts)", &opts).unwrap();
+        let v_ts = e_ts
+            .eval(&*expr_ctx.get_eval_ctx(), &EvalState::new(), Row::default())
+            .unwrap();
+        assert!(!v_ts.get_mysql_time().is_zero());
     }
 }

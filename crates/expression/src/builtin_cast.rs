@@ -2593,6 +2593,7 @@ pub(crate) fn with_type_mut(e: &mut ExprRef, f: impl FnOnce(&mut FieldType)) {
             }
         }
         Expr::ScalarFunction(sf) => f(sf.ret_type_mut()),
+        Expr::ScalarSubQuery(s) => f(&mut s.constant.ret_type),
     }
 }
 

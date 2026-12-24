@@ -85,6 +85,7 @@ pub mod rule_result_reorder;
 pub mod rule_semi_join_rewrite;
 pub mod rule_topn_push_down;
 pub mod rule_util;
+pub mod scalar_subq_expression;
 pub mod show_predicate_extractor;
 pub mod stats;
 pub mod stringer;

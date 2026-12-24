@@ -83,7 +83,7 @@ pub fn go_time_to_ts(t: &tidb_base::gostd::time::Time) -> u64 {
 pub(crate) fn set_snapshot_ts(s: &mut SessionVars, s_val: &str) -> Result<(), Error> {
     if s_val.is_empty() {
         s.snapshot_ts = 0;
-        s.state.snapshot_infoschema = false;
+        s.state.snapshot_infoschema = None;
         return Ok(());
     }
     if s.read_staleness != 0 {
@@ -121,7 +121,7 @@ pub(crate) fn set_txn_read_ts(s: &mut SessionVars, s_val: &str) -> Result<(), Er
     s.state.txn_read_ts = Some(TxnReadTS::new(ts));
     // tx_read_ts should be mutual exclusive with tidb_snapshot
     s.snapshot_ts = 0;
-    s.state.snapshot_infoschema = false;
+    s.state.snapshot_infoschema = None;
     Ok(())
 }
 

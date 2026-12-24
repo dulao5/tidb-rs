@@ -752,8 +752,8 @@ fn kind_and_ast_precheck() {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
-        // D12.12 SET2: GLOBAL / instance scope and stale-read variables stay on the PoC;
-        // all other session-scope system variables route to the new stack.
+        // D12.12 SET2 + D05.4 SR4-SR6: GLOBAL / instance scope stay on the PoC;
+        // all session-scope system variables (including stale-read variables) route to the new stack.
         ("SET GLOBAL sql_mode = ''", Reason::Kind),
         ("SET @@global.sql_mode = '', @a = 1", Reason::Kind),
         (
@@ -761,10 +761,6 @@ fn kind_and_ast_precheck() {
             Reason::Kind,
         ),
         ("SET tidb_enable_ddl = OFF", Reason::Kind),
-        ("SET tidb_snapshot = '2020-01-01 00:00:00'", Reason::Kind),
-        ("SET tidb_read_staleness = -5", Reason::Kind),
-        ("SET tx_read_ts = 1", Reason::Kind),
-        ("SET tidb_enable_external_ts_read = ON", Reason::Kind),
         (
             "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -920,6 +916,12 @@ fn kind_and_ast_precheck() {
         "SET tidb_max_chunk_size = 64",
         "SET GLOBAL tidb_general_log = 1",
         "SET tidb_general_log = 1",
+        "SET tidb_snapshot = '2020-01-01 00:00:00'",
+        "SET tidb_read_staleness = -5",
+        "SET tx_read_ts = '2020-01-01 00:00:00'",
+        "SET tidb_enable_external_ts_read = ON",
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+        "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
         "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
         "SELECT SLEEP(0)",
         "SELECT GET_LOCK('k', 0), RELEASE_LOCK('k'), RELEASE_ALL_LOCKS()",
@@ -954,24 +956,6 @@ fn step0_each_session_condition() {
             Box::new(|_r: &mut Router, p: &mut FakePoc| p.in_txn = true),
         ),
         (
-            "tidb_snapshot",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().snapshot_ts = 1
-            }),
-        ),
-        (
-            "tidb_read_staleness",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().read_staleness = -5
-            }),
-        ),
-        (
-            "tx_read_ts",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7))
-            }),
-        ),
-        (
             "variable unknown to the new session",
             Box::new(|r: &mut Router, p: &mut FakePoc| {
                 // The PoC accepts any time zone text; Go rejects this one. D12.12: outside a
@@ -1002,20 +986,19 @@ fn step0_each_session_condition() {
             continue;
         }
         let res = block_on(r.query(&mut p, POINT));
-        if STALE_READ_STATES.contains(&want) {
-            // A stale-read state: the PoC must not read the table at the latest timestamp.
-            assert_eq!(stale_read_error(&res), Some(want), "{want}");
-            assert!(!p.log.contains(&"run select".to_owned()), "{want}");
-        } else {
-            // Even in strict mode the statement runs on the PoC.
-            assert_eq!(rows(&res).map(|r| r.0), Some(3), "{want}");
-        }
+        // Even in strict mode the statement runs on the PoC.
+        assert_eq!(rows(&res).map(|r| r.0), Some(3), "{want}");
         assert!(script.lock().unwrap().log.is_empty(), "{want}");
     }
+    // D05.4 SR4-SR6: stale-read session states route to the new stack, never step-0 PoC.
+    for state in ["tidb_snapshot", "tidb_read_staleness", "tx_read_ts"] {
+        let p = poc();
+        let (mut r, _script) = scripted(NewStackMode::Strict, &p);
+        set_stale_read_state(&mut r, state);
+        assert_eq!(r.session_condition(&p), None, "{state}");
+        assert_eq!(r.route(&parse(POINT), &p, false), Route::New, "{state}");
+    }
 }
-
-/// The stale-read states of [`Router::stale_read_state`] that step 0 also routes to the PoC.
-const STALE_READ_STATES: [&str; 3] = ["tidb_snapshot", "tidb_read_staleness", "tx_read_ts"];
 
 /// The stale-read state named by the router's 1235 for a table read under it, after checking
 /// the whole error (code, SQLSTATE, message).
@@ -1050,10 +1033,12 @@ fn set_stale_read_state(r: &mut Router, state: &str) {
 }
 
 /// A table read under a stale-read state never runs on the PoC, which reads at the latest
-/// timestamp (Go reads at the external ts / snapshot / staleness): it is refused with 1235 in
-/// both modes, also when the new stack's stale-read stub (`Blocked`, D05.4) would otherwise
-/// fall back. Statements that read no table still run on the PoC; without the state the same
-/// read falls back as before.
+/// timestamp (Go reads at the external ts / snapshot / staleness):
+/// - `Route::New` candidates run on the new stack with `fallback = false`, returning the new
+///   stack's 1235 on `Blocked` in both `Fallback` and `Strict` modes;
+/// - `Route::Poc` table reads (e.g. unported function syntax) are refused by `stale_read_refusal`
+///   with 1235 and never execute on the PoC;
+/// - without the stale-read state the same blocked read falls back as before.
 #[test]
 fn stale_read_states_never_read_tables_on_the_poc() {
     let all = [
@@ -1066,7 +1051,6 @@ fn stale_read_states_never_read_tables_on_the_poc() {
         for state in all {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
-            // The new stack's `validateStatementReadOnlyInStaleness` stub.
             script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
             // Without a stale-read state the blocked read falls back (fallback mode).
             if mode == NewStackMode::Fallback {
@@ -1075,32 +1059,29 @@ fn stale_read_states_never_read_tables_on_the_poc() {
                 p.log.clear();
             }
             set_stale_read_state(&mut r, state);
+            // 1. Route::New statements stay on the new stack and never fall back to PoC.
             for sql in [POINT, "SELECT count(*) FROM t", "BEGIN"] {
                 let res = block_on(r.query(&mut p, sql));
-                if mode == NewStackMode::Strict && state == "tidb_enable_external_ts_read" {
-                    // Strict mode never falls back: the stub's own 1235.
-                    let e = res.as_ref().unwrap_err();
-                    assert_eq!(e.code, 1235, "{sql}");
-                } else {
-                    assert_eq!(
-                        stale_read_error(&res),
-                        Some(state),
-                        "{mode:?} {state}: {sql}"
-                    );
-                }
+                let e = res.as_ref().unwrap_err();
+                assert_eq!(e.code, 1235, "{mode:?} {state}: {sql}: {e:?}");
                 assert!(
                     !p.log.iter().any(|l| l.starts_with("run ")),
                     "{mode:?} {state}: {sql}: {:?}",
                     p.log
                 );
             }
-            // No table read: still answered (by the PoC after the stub's fallback).
-            if mode == NewStackMode::Fallback || state != "tidb_enable_external_ts_read" {
-                let res = block_on(r.query(&mut p, "SELECT 1"));
-                assert_eq!(rows(&res).map(|r| r.0), Some(3), "{mode:?} {state}");
-                let res = block_on(r.query(&mut p, "SET NAMES latin1"));
-                assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
-            }
+            // 2. Non-candidate table read hitting PoC path fails closed with 1235, never on PoC.
+            let res = block_on(r.query(&mut p, "SELECT nextval(seq) FROM t"));
+            assert_eq!(
+                res.as_ref().unwrap_err().code,
+                1235,
+                "{mode:?} {state}: {res:?}"
+            );
+            assert!(
+                !p.log.iter().any(|l| l.starts_with("run ")),
+                "{mode:?} {state}: {:?}",
+                p.log
+            );
         }
     }
 }
@@ -1213,10 +1194,16 @@ fn stale_read_states_never_execute_prepared_table_reads_on_the_poc() {
         }
         set_stale_read_state(&mut r, state);
         p.log.clear();
-        for id in [1, 2] {
-            let res = block_on(r.execute(&mut p, id, vec![]));
-            assert_eq!(stale_read_error(&res), Some(state), "{state}: {id}");
-        }
+        // PoC-owned table read is refused with stale_read_refusal.
+        let res1 = block_on(r.execute(&mut p, 1, vec![]));
+        assert_eq!(stale_read_error(&res1), Some(state), "{state}: 1");
+        // Shared (Owner::Both) blocked on new stack fails closed with new stack's 1235, no PoC fallback.
+        let res2 = block_on(r.execute(&mut p, 2, vec![]));
+        assert_eq!(
+            res2.as_ref().unwrap_err().code,
+            1235,
+            "{state}: 2: {res2:?}"
+        );
         assert!(
             !p.log.iter().any(|l| l.starts_with("execute ")),
             "{state}: {:?}",
@@ -2173,9 +2160,9 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     }
 }
 
-/// D09.6: subqueries in expressions enter the new stack; decorrelated subqueries execute on it
-/// and unported subquery shapes (e.g. uncorrelated scalar subquery eval before PR 2b) stop at
-/// `blocked-by:D09.6` before opening any executor, restoring the session cleanly in fallback mode.
+/// D09.6: subqueries in expressions enter the new stack; decorrelated and uncorrelated subqueries
+/// execute on it end-to-end, while unsupported combinations (e.g. `@@tidb_current_ts` with a
+/// subquery) route to PoC before opening any executor, restoring the session cleanly.
 #[test]
 fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2274,7 +2261,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2313,7 +2300,7 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
         "the new stack ran only the SELECT"
     );
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
 }
 
@@ -2492,7 +2479,8 @@ fn global_variables_are_loaded_when_the_session_opens() {
     assert_eq!(r.session_condition(&p), None);
     assert_eq!(r.route(&parse(POINT), &p, false), Route::New);
     r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7));
-    assert_eq!(r.session_condition(&p), Some("tx_read_ts"));
+    assert_eq!(r.session_condition(&p), None);
+    assert_eq!(r.stale_read_state(), Some("tx_read_ts"));
 }
 
 /// Global values the new session cannot read (a stand-in that fails).
@@ -6480,6 +6468,21 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
         assert!(placement_rs.rows.is_empty());
 
+        // TIMESTAMP column with expression default (`t_ts_expr`, D09.2) now evaluates via
+        // `eval_simple_ast` on the new stack.
+        for (sql, expected_rows) in [
+            ("SHOW CREATE TABLE t_ts_expr", 1usize),
+            ("SHOW COLUMNS FROM t_ts_expr", 2),
+            ("DESC t_ts_expr", 2),
+        ] {
+            let res = block_on(r.query(&mut p, sql)).unwrap();
+            let Response::Encoded(rs) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
+            };
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}`");
+            assert_eq!(rs.rows.len(), expected_rows, "`{sql}`");
+        }
+
         // AUTO_ID_CACHE=1 (`t_cache1`, D06.2) now runs on the new stack via SinglePointAlloc
         // N=0 peek for both `SHOW CREATE TABLE` and `SHOW TABLE ... NEXT_ROW_ID`.
         let Ok(Response::Encoded(cache1_create)) =
@@ -6507,16 +6510,11 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "expected AUTO_INCREMENT next id 42 in SHOW TABLE t_cache1 NEXT_ROW_ID"
         );
 
-        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + build-time blocked
-        // SHOW CREATE TABLE / SHOW COLUMNS / DESC dependencies
-        // (TIMESTAMP default expr D09.2) must all stop BEFORE Executor::open (`executed_stmts`
-        // unchanged) in Strict mode.
+        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + unsupported virtual table must stop
+        // BEFORE Executor::open (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
             ("SHOW BACKUPS", "blocked-by:X"),
-            ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
-            ("DESC t_ts_expr", "blocked-by:D09.2"),
             (
                 "SELECT * FROM information_schema.tidb_index_usage",
                 "blocked-by:X",
@@ -6537,22 +6535,15 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
     }
 
-    // 2. Fallback mode: unported SHOW BACKUPS AND build-time blocked SHOW CREATE TABLE /
-    //    SHOW COLUMNS / DESC cases (`t_ts_expr` D09.2) all stop before Executor::open
-    //    (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack (rolling back
-    //    plan_id / plan_column_id / session state), and delegate cleanly to PoC (returning PoC's
+    // 2. Fallback mode: unported SHOW BACKUPS stops before Executor::open
+    //    (`executed_stmts` unchanged), restores StmtCheckpoint on the new stack (rolling back
+    //    plan_id / plan_column_id / session state), and delegates cleanly to PoC (returning PoC's
     //    unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
-        const POC_EXPLAIN: &str =
-            "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
-        for (sql, expected_poc_msg) in [
-            ("SHOW BACKUPS", POC_SHOW),
-            ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
-            ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
-            ("DESC t_ts_expr", POC_EXPLAIN),
-        ] {
+        let (sql, expected_poc_msg) = ("SHOW BACKUPS", POC_SHOW);
+        {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = make_router(NewStackMode::Fallback, &p);
@@ -7847,7 +7838,7 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
     use tidb_sessionctx::exprctx::UserVarsReader as _;
 
     // 1. Pre-open Blocked in real NewSession (both Fallback and Strict modes):
-    //    `SET @a = 99, @b = 1 + DEFAULT(id)` and `SELECT @a := 'str', DEFAULT(id)` hit D09.15
+    //    `SET @a = 99, @b = 1 + VALUES(id)` and `SELECT @a := 'str', VALUES(id)` hit D09.15
     //    before open; rollback preserves @a = 10 (Int) and leaves @b unset.
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
@@ -7871,8 +7862,8 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
         assert_eq!(orig_val.get_int64(), 10);
 
         for sql in [
-            "SET @a = 99, @b = 1 + DEFAULT(id)",
-            "SELECT @a := 'str', DEFAULT(id)",
+            "SET @a = 99, @b = 1 + VALUES(id)",
+            "SELECT @a := 'str', VALUES(id)",
         ] {
             let _ = block_on(r.query(&mut p, sql));
             if mode == NewStackMode::Fallback {
@@ -9526,26 +9517,51 @@ fn set1_no_set_under_non_default_values_still_falls_back() {
     assert!(p.log.iter().any(|l| l == "run select"));
 }
 
-/// Strict mode: a stale-read variable's SET stays on the PoC (`Reason::Kind`, which is not a
-/// boundary stub), whose answer for it is 1235 (`lib.rs` tests); the new stack never runs it.
+/// D05.4 SR4-SR6: stale-read variable SETs route to the new stack in both strict and fallback
+/// modes, execute past `PlanBuilder::build_set` (no `blocked-by:D05.4` 1235), and never fall
+/// back to the PoC.
 #[test]
-fn set1_stale_read_variables_stay_on_the_poc_in_strict_mode() {
-    for sql in [
-        "SET @@session.tidb_enable_external_ts_read = ON",
-        "SET tidb_snapshot = '2020-01-01 00:00:00'",
-        "SET tidb_read_staleness = -5",
-        "SET tx_read_ts = 1",
-    ] {
-        let mut p = poc();
-        let (mut r, script) = scripted(NewStackMode::Strict, &p);
-        assert_eq!(
-            r.route(&parse(sql), &p, false),
-            Route::Poc(Reason::Kind),
-            "{sql}"
-        );
-        let _ = block_on(r.query(&mut p, sql));
-        assert!(p.log.iter().any(|l| l == "run set"), "{sql}");
-        assert!(script.lock().unwrap().log.is_empty(), "{sql}");
+fn set1_stale_read_variables_route_to_the_new_stack() {
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        for (sql, needs_oracle) in [
+            ("SET @@session.tidb_enable_external_ts_read = ON", false),
+            ("SET tidb_read_staleness = -5", false),
+            ("SET tidb_snapshot = '2020-01-01 00:00:00'", true),
+            ("SET tx_read_ts = '2020-01-01 00:00:00'", true),
+            (
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'",
+                true,
+            ),
+        ] {
+            let mut p = poc();
+            let (mut r, script) = scripted(mode, &p);
+            script.lock().unwrap().answer = Some(Answer::Rows);
+            assert_eq!(
+                r.route(&parse(sql), &p, false),
+                Route::New,
+                "{mode:?} {sql}"
+            );
+            let res = block_on(r.query(&mut p, sql));
+            if needs_oracle {
+                // `FakeNew` uses a no-oracle dummy store, so reaching `ValidateSnapshotReadTS`
+                // proves `PlanBuilder::build_set` accepted the stale-read variable and ran
+                // `SetExecutor` on the new stack (never 1235, never PoC).
+                let e = res.as_ref().unwrap_err();
+                assert_ne!(e.code, 1235, "{mode:?} {sql}: {e:?}");
+                assert!(
+                    e.message.contains("storage provides no oracle"),
+                    "{mode:?} {sql}: {e:?}"
+                );
+            } else {
+                assert!(res.is_ok(), "{mode:?} {sql}: {res:?}");
+            }
+            assert!(!p.log.iter().any(|l| l == "run set"), "{mode:?} {sql}");
+            assert_eq!(
+                script.lock().unwrap().log,
+                vec!["execute set"],
+                "{mode:?} {sql}"
+            );
+        }
     }
 }
 

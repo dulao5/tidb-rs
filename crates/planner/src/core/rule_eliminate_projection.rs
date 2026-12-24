@@ -328,6 +328,7 @@ fn set_ret_type_flag(e: &mut ExprRef, flag: usize) {
         Expr::CorrelatedColumn(c) => Arc::make_mut(&mut c.column.ret_type).set_flag(flag),
         Expr::Constant(c) => c.ret_type.set_flag(flag),
         Expr::ScalarFunction(f) => Arc::make_mut(&mut f.function.tp).set_flag(flag),
+        Expr::ScalarSubQuery(s) => s.constant.ret_type.set_flag(flag),
     }
 }
 

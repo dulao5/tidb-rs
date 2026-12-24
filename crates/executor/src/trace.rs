@@ -44,11 +44,10 @@ impl<'a> SctxTraceSpanGuard<'a> {
         sctx: &'a mut dyn crate::glue::SessionContext,
         op_name: &'static str,
     ) -> Self {
-        let region =
-            tidb_execdetails::tracing::util::start_region(sctx.trace_span().as_ref(), op_name);
-        let prev = region
-            .span_cloned()
-            .map(|span| sctx.set_trace_span(Some(span)));
+        // Go `r, ctx := tracing.StartRegionEx(ctx, op_name)`: the session carries the span of ctx.
+        let (region, span) =
+            tidb_execdetails::tracing::util::start_region_ex(sctx.trace_span().as_ref(), op_name);
+        let prev = span.map(|span| sctx.set_trace_span(Some(span)));
         Self { sctx, prev, region }
     }
 

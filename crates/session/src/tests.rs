@@ -10412,10 +10412,6 @@ fn session_system_variable_set() {
         ("SET GLOBAL div_precision_increment = 9", "X"),
         ("SET @@global.sql_mode = ''", "X"),
         ("SET div_precision_increment = 7, GLOBAL sql_mode = ''", "X"),
-        ("SET tidb_snapshot = ''", "D05.4"),
-        ("SET tidb_read_staleness = -5", "D05.4"),
-        ("SET tidb_enable_external_ts_read = ON", "D05.4"),
-        ("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()", "D05.4"),
     ] {
         let executed = s.executed_stmts();
         let err = exec(&mut s, sql).unwrap_err();
@@ -10427,6 +10423,14 @@ fn session_system_variable_set() {
         assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
         assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
     }
+
+    // D05.4 stale/historical read SET statements now run on the new stack.
+    exec(&mut s, "SET tidb_snapshot = ''").unwrap();
+    assert_eq!(sys(&s, "tidb_snapshot"), "");
+    exec(&mut s, "SET tidb_read_staleness = -5").unwrap();
+    assert_eq!(sys(&s, "tidb_read_staleness"), "-5");
+    exec(&mut s, "SET tidb_enable_external_ts_read = ON").unwrap();
+    assert_eq!(sys(&s, "tidb_enable_external_ts_read"), "ON");
 }
 
 /// `SET SESSION_STATES` changes the session's resource group only when the user holds

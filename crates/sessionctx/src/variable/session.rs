@@ -334,8 +334,8 @@ pub struct SessionState {
     pub slow_log_rules: super::session_state::SessionSlowLogRules,
     /// RowEncoder is reused in session for encode row data (`RowEncoder.Enable`).
     pub row_encoder_enable: bool,
-    /// SnapshotInfoschema is used with SnapshotTS (only whether it is set is kept).
-    pub snapshot_infoschema: bool,
+    /// SnapshotInfoschema is used with SnapshotTS (`pkg/sessionctx/variable/session.go`).
+    pub snapshot_infoschema: Option<super::session_state::TxnInfoSchema>,
     /// UserVars is used to provide user variable operations.
     pub user_vars: Arc<super::uservars::UserVars>,
     /// PlanCacheParams is used to provide parameters for plan cache.
@@ -367,6 +367,10 @@ pub struct SessionState {
     /// `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY` (`D13.2` Slice 6).
     pub prefetched_history_bindings:
         Option<HashMap<String, Option<crate::session_binding::HistoryBindableStmt>>>,
+    /// Transient async-prefetched start timestamp (or validation error) for synchronous
+    /// `PlanBuilder::build_simple` on `START TRANSACTION ... AS OF` / `BEGIN` under
+    /// `tidb_enable_external_ts_read` (`D05.4` SR4/SR5).
+    pub prefetched_begin_stale_ts: Option<Result<u64, tidb_base::Error>>,
 }
 
 impl Default for SessionState {
@@ -417,7 +421,7 @@ impl Default for SessionState {
             analyze_skip_column_types: Default::default(),
             slow_log_rules: Default::default(),
             row_encoder_enable: false,
-            snapshot_infoschema: false,
+            snapshot_infoschema: None,
             user_vars: super::uservars::new_user_vars(),
             plan_cache_params: super::session_state::SharedField::new(
                 super::plan_cache_params::new_plan_cache_param_list(),
@@ -432,6 +436,7 @@ impl Default for SessionState {
             retry_info: Default::default(),
             session_binding_handle: None,
             prefetched_history_bindings: None,
+            prefetched_begin_stale_ts: None,
         }
     }
 }
