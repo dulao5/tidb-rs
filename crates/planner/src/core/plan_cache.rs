@@ -198,8 +198,37 @@ pub fn plan_cache_preprocess(
     set_parameter_values_into_sctx(vars, eval_ctx, is_non_prepared, params)?;
 
     // step 3: add metadata lock and check each table's schema version
+    let skip_mdl = !vars.state.txn_ctx.enable_mdl
+        || is.schema_meta_version() == 0
+        || vars.state.snapshot_infoschema.is_some()
+        || vars.state.txn_ctx.is_staleness
+        || (crate::core::common_plans::is_auto_commit_txn(vars) && vars.stmt_ctx().is_read_only);
     let mut schema_not_match = false;
     for i in 0..stmt.db_name.len() {
+        // Fast path when MDL locking is skipped: borrow `&TableInfo` directly from
+        // `InfoSchemaV2`'s version-bound hot slot with zero `Arc<dyn Table>` / `Arc<TableInfo>`
+        // refcount traffic when the table's ID, revision, and public state are unchanged
+        // (`rs-native-opt`).
+        if skip_mdl {
+            let expected_id = stmt.tbls[i].id;
+            let expected_rev = stmt.tbls[i].revision;
+            let mut fast_matched = false;
+            is.with_table_by_id(expected_id, &mut |tbl| {
+                if let Some(tbl) = tbl
+                    && tbl.id == expected_id
+                    && tbl.revision == expected_rev
+                    && tbl.state == tidb_model::StatePublic
+                    && tbl.temp_table_type != tidb_model::TempTableGlobal
+                {
+                    fast_matched = true;
+                }
+            })?;
+            if fast_matched {
+                vars.stmt_ctx_mut().related_table_ids.insert(expected_id);
+                stmt.relate_version.insert(expected_id, expected_rev);
+                continue;
+            }
+        }
         let tbl = match is.table_by_id(stmt.tbls[i].id)? {
             Some(tbl) => tbl,
             None => {

@@ -1032,6 +1032,7 @@ impl Builder {
     pub async fn build(mut self, schema_ts: u64) -> InfoSchemaV2 {
         self.is.ts = schema_ts;
         update_info_schema_bundles(&mut self).await;
+        self.is.reset_hot_cache();
         self.is
     }
 
