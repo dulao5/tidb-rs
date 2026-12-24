@@ -614,3 +614,172 @@ flowchart LR
 2. **开发机 700k Go 基线内存余量**：`diana-on-leon-vm` 可用内存约 `14 GiB`（`15 GiB` 总量 + `8 GiB` swap）。S1 须先以 100k → 300k → 700k 阶梯测试 Go `v8.5.8` 无界模式（v1 全量 `TableInfo` 常驻）在 700k 表下的峰值 RSS；若 Go v1 在 700k 表下超过物理内存，需将 Go v1 700k 无界全量内存测试一并移至专用高内存裸机/云主机执行。
 3. **`Sieve::get` 在 `1024` 分片 `RwLock` 下的极热单键争用**：若 S1/S3 实测在 8+ 线程抢读**同一张热表**时 `RwLock` 共享读计数出现 cache-line 抖动，则按 §5.1 仅对热点分片叠加小预算 `ArcSwapOption` 快照，否则保持更省内存且更简单的纯分片 `RwLock` 实现。
 4. **非零 `o != l` 表名分布与 `CompactTableItem` 二次压测**：§6.1 估算是基于 `o == l` 的常见分布；S1 基准应包含混合大小写表名场景（如 10% `o != l`）以真实反映 `table_name_o: Option<Box<str>>` 分支的 RSS 与分配器表现。
+
+---
+
+## 10. `#560` 收口实测复盘与 S6 设计（`rs-native-opt`）
+
+状态：待评审（`2026-12-24`，评审：Lucky）。本节在 S1（`#1435`）、S2（`#1439`，D06.3 已收口）、S3（`#1441`）、S4（`#1442`）、S5（`#1444`）以及 `D06.5` Phase 3（`#1446` / `#1449` / `#1453`，`poc-domain` 已删除）全部合入 `main` 后，补齐剩余两项基准缺口（`--mode evict-churn` 与 `--mode ddl-mem-curve`），并据此锁定 `#560` 收口切片 **S6** 的实现设计与验收口径。
+
+> **测量环境与口径标注（§4.4）**：本节全部 700k 实测数据均采自开发机 **`diana-on-leon-vm`**（`aarch64`, 10 vCPU, 15 GiB RAM + 8 GiB swap，**非 `.251`**），`tidb-rs` 基线 `cba651a9`（`--release`, `tikv_jemallocator::Jemalloc`），对照 Go TiDB `v8.5.8`（`8b857efa2036`, `go test -c -overlay`）。数据集为 `700,000` 表 = `100` 库 × `7,000` 表，10 列 + 2 二级索引（`avg_json_bytes = 6,093 B`），10% 混合大小写表名（`o != l`），1% must-load 分区表（`7,000` 张）。RSS / `Alloc` / 加载 CPU 比值与回归定位有效；p99 / max-stall 为开发 VM 趋势参考，最终 `#560` 验收须在安静专用裸机/云主机复跑确认。完整原始表格见 [`tools/bench/infoschema-700k/report-2026-12-24-post-s5.md`](../../tools/bench/infoschema-700k/report-2026-12-24-post-s5.md)。
+
+### 10.1 Post-S3/S4/S5 700k 同机实测总表（Go `v8.5.8` vs `tidb-rs` `cba651a9`）
+
+#### (a) 冷加载、稳态内存、DDL 与 4 工况并发读（`700k` 表，`512 MiB` 缓存，`--mode all`）
+
+| 指标（`700,000` 表，`512 MiB`，`diana-on-leon-vm`） | Go `v8.5.8` | `tidb-rs` (`cba651a9`) | 对比结论 |
+|---|---:|---:|---|
+| 首次冷加载 Wall / CPU | `9,791 ms` / `18,138 ms` | **`7,454 ms` / `7,450 ms`** | **Rust 胜**（-24% wall, 2.43x CPU） |
+| 二次全量重载 Wall | `12,514 ms` | **`7,370 ms`** | **Rust 胜**（-41%） |
+| 冷加载纯索引 `RSS B/tbl` / `Alloc B/tbl` | `613` / **`300`** B/tbl | **`428`** / `390` B/tbl | RSS **Rust 胜 (-30%)**；冷态 Alloc +30%（见 §10.2 Gap 3） |
+| 热表 `10k` / `50k` 预热后 `VmRSS` | `720.7` / `1,159.5 MiB` | **`370.6` / `673.8 MiB`** | **Rust 胜**（-49% / -42%） |
+| 增量 `ApplyDiff`（200 ops）`p50` / `p99` | `326.5` / `645.3 us` | **`153.8` / `291.8 us`** | **Rust 胜**（2.1–2.2x） |
+| `concurrent_steady_read`（4 读者）QPS / `p99` / `max` | `326.6k` / `98.8 us` / `19.61 ms` | **`1,512.9k` / `1.3 us` / `0.03 ms`** | **Rust 胜**（4.6x QPS, 76x p99） |
+| `concurrent_steady_read`（8 读者）QPS / `p99` / `max` | `364.1k` / `166.2 us` / `15.69 ms` | **`1,830.7k` / `3.8 us` / `0.99 ms`** | **Rust 胜**（5.0x QPS, 44x p99） |
+| `concurrent_ddl`（4 读者）QPS / `p99` / `max` | `219.4k` / `176.1 us` / `20.26 ms` | **`783.0k` / `3.8 us` / `0.92 ms`** | **Rust 胜**（3.6x QPS, 46x p99） |
+| `concurrent_gc`（4 读者）QPS / `p99` / `max` | `134.8k` / `239.9 us` / `19.81 ms` | **`569.3k` / `41.5 us` / `8.32 ms`** | **Rust 胜**（4.2x QPS, 5.8x p99） |
+| **`concurrent_reload`（4 读者）QPS / `p99` / `p99.9` / `max`** | `237.6k` / **`115.2 us`** / **`332.1 us`** / `12.38 ms` | **`324.0k`** / `287.5 us` / `487.3 us` / **`1.03 ms`** | **唯一落后项（Gap 1）**：`p99` 2.50x、`p99.9` 1.47x 劣于 Go |
+
+#### (b) 超容 SIEVE 淘汰抖动压测（`--mode evict-churn`，`700k` 表，`50,000` 热表工作集，每档 `3s`）
+
+| 缓存预算 | 读者 | 引擎 | Point QPS | Pt p50 (us) | Pt p99 (us) | Pt p99.9 (us) | Pt Max Stall (ms) | Hit Ratio | 窗口淘汰次数 | 驻留表数 | VmRSS (MiB) | Alloc (MiB) |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `64 MiB` | 1 | go | 17,849 | 62.9 | 113.1 | 320.8 | 10.49 | 24.2% | 16,734 | 12,147 | 821.5 | 373.6 |
+| `64 MiB` | 1 | **rust** | **29,278** | **37.5** | **45.8** | **58.1** | **0.09** | 16.8% | 31,319 | 8,431 | **342.2** | **292.2** |
+| `64 MiB` | 4 | go | 48,673 | 71.3 | 411.8 | 1359.5 | 25.70 | 29.4% | 48,705 | 12,147 | 833.3 | 496.1 |
+| `64 MiB` | 4 | **rust** | **107,976** | **42.0** | **51.5** | **58.4** | **0.18** | 19.8% | 126,024 | 8,432 | **353.0** | **294.5** |
+| `64 MiB` | 8 | go | 48,980 | 73.5 | 1696.4 | 4631.3 | 33.48 | 30.9% | 48,421 | 12,149 | 845.9 | 297.5 |
+| `64 MiB` | 8 | **rust** | **142,230** | **45.9** | **139.6** | **233.0** | **1.62** | 19.3% | 168,145 | 8,433 | **358.0** | **295.6** |
+| `128 MiB` | 4 | go | 67,746 | 6.2 | 376.0 | 961.2 | 22.28 | 54.1% | 43,681 | 24,310 | 1002.5 | 383.4 |
+| `128 MiB` | 4 | **rust** | **134,015** | 41.4 | **51.5** | **64.5** | **1.68** | 37.2% | 120,235 | 16,865 | **419.7** | **360.8** |
+| `128 MiB` | 8 | go | 70,542 | 8.7 | 1425.6 | 3749.5 | 36.77 | 55.3% | 44,754 | 24,311 | 1013.2 | 505.2 |
+| `128 MiB` | 8 | **rust** | **170,472** | 44.0 | **150.3** | **277.5** | **2.27** | 36.9% | 152,759 | 16,866 | **426.7** | **363.5** |
+
+**`evict-churn` 结论（Gap 2a）**：因 S3 补全了 `TableCommon` 内存计费，Rust 在相同 `64 / 128 MiB` 预算下驻留表数更保守（`8.4k / 16.9k` vs Go `12.1k / 24.3k`），承受了 **2.5–3.5x 更多淘汰与回填**；即便如此，Rust 8 读者吞吐仍领先 Go **`2.42–2.90x`**、`p99` 低 **`9.5–12.2x`**、`p99.9` 低 **`13.5–19.9x`**、`max stall` 低 **`16.2–20.7x`**、`VmRSS` 低 **`58%`**。**S3 的 1024 分片 SIEVE 不存在淘汰抖动瓶颈，S6 无需修改 `Sieve`。**
+
+#### (c) 持续高频 DDL + 3 连全量重载 + GC 排水内存曲线（`--mode ddl-mem-curve`，`700k` 表，`512 MiB`，`10,000` 混合 DDL）
+
+| 阶段节点（`700,000` 表，`512 MiB`） | 引擎 | 耗时 (ms) | `byName` 条目 | Cache 条目 | VmRSS (MiB) | VmHWM (MiB) | Alloc (MiB) | RSS B/tbl | Alloc B/tbl |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `00_cold_load` | go / **rust** | 9,222 / **7,514** | 700,730 / 700,763 | 7,730 / 7,763 | 573.1 / **294.0** | 573.1 / **294.0** | **212.3** / 261.2 | 607 / **427** | **300** / 390 |
+| `01_warmup_10k` | go / **rust** | 768 / **491** | 700,730 / 700,763 | 17,630 / 17,663 | 730.2 / **370.1** | 730.2 / **370.1** | **281.6** / 338.4 | 842 / **541** | **404** / 505 |
+| `06_ddl_wave_5`（累计 10k DDL） | go / **rust** | 619 / 763 | 713,230 / 713,263 | 25,130 / 25,163 | 730.4 / **451.3** | 730.4 / **451.3** | **351.8** / 424.6 | 842 / **663** | **509** / 634 |
+| `07_ddl_gc_drain`（9 轮删 7,500） | go / **rust** | 104.5 / **46.9** | 705,730 / 705,763 | 25,130 / **20,039** | 730.5 / **451.4** | 730.5 / **451.4** | **350.8** / 384.9 | 843 / **663** | **507** / 575 |
+| `10_reload_3`（3 连全量重载峰值） | go / **rust** | 12,287 / **8,122** | 2,822,920 / 2,823,052 | 48,245 / 43,253 | 2,162.4 / **1,132.3** | 2,562.8 / **1,132.3** | **962.5** / 1,004.7 | 2,987 / **1,683** | **1,424** / 1,503 |
+| `11_post_reload_gc_drain`（2,069 轮删 2.12M） | go / **rust** | 7,855 / **3,733** | 705,730 / 705,763 | 48,245 / **7,738** | 1,917.1 / **959.2** | 2,562.8 / **1,131.3** | 696.1 / **487.6** | 2,620 / **1,424** | 1,025 / **729** |
+| `12_post_gc_warmup_10k`（稳态回温） | go / **rust** | 755 / **386** | 705,730 / 705,763 | 58,146 / **17,639** | 1,731.4 / **952.0** | 2,562.8 / **1,131.3** | 766.0 / **563.0** | 2,342 / **1,413** | 1,129 / **842** |
+
+**`ddl-mem-curve` 关键发现（Gap 2b & Gap 3 根因）**：
+1. **真实负载下 Rust 已全面反超 Go**：经 10k 混合 DDL + 3 连全量重载 + GC 排水 + 10k 回温后，Rust **`VmRSS` 低 45%**（`952` vs `1,731 MiB`）、**峰值 `VmHWM` 低 56%**（`1,132` vs `2,563 MiB`）、**存活 `Alloc` 也反超低 26.5%**（`563` vs `766 MiB`，`842` vs `1,129 B/tbl`）——因为 Go `GCOldVersion` 不主动清理 SIEVE 中的旧版本条目（残留 `58,146` 项），而 Rust 主动清理回到精确 `17,639` 项。
+2. **定位出两处可消除的内存滞留（解释 `00_cold_load` `261 MiB` → `11_post_reload_gc_drain` `488 MiB` 的 `+226 MiB` 差值）**：
+   - **`table_info_resident`（`~158 MiB`）与 `pid2tid` 从未参与 `GCOldVersion`**：每次全量重载写入 `7,000` 个 must-load 分区表的完整 `Arc<TableInfo>` 及 tomb（3 连重载多留 `21,000` 份过时 `TableInfo` × `~7.5 KiB` ≈ `+158 MiB`），Go 与现网 Rust 均未回收该树；
+   - **多次批量删除后的 `BTreeMap` 节点填充率下降（`~35 MiB`）** + `5,000` 张已 `DROP` 表的 tomb anchor；同时 2,069 轮逐批删除耗时 `3,733 ms`。
+
+---
+
+### 10.2 Gap 3 明确的接受 / 拒绝判据（基于 `ddl-mem-curve` 实测）
+
+针对冷加载 `Alloc B/tbl` 较 Go 高 30%（`390` vs `300 B/tbl`）而 `RSS B/tbl` 已低 30%（`427` vs `607 B/tbl`）的现象，制定如下明确判据：
+
+- **接受条件（三项须同时满足）**：
+  1. **RSS 全程优于 Go**：冷加载与 `12_post_gc_warmup_10k`（10k DDL + 3 连重载 + GC 排水后）`RSS B/tbl <= 0.75x Go`；
+  2. **峰值 `VmHWM` 显著优于 Go**：`ddl-mem-curve` 全程 `VmHWM <= 0.60x Go`；
+  3. **稳态与排水后 `Alloc` 无泄漏且收敛**：`11_post_reload_gc_drain` / `12_post_gc_warmup_10k` 存活 `Alloc B/tbl <= Go`，且多轮重载+GC 排水后 `Alloc` 与 `VmRSS` 不随轮次单调增长；冷加载 `Alloc B/tbl <= 1.15x Go`（注：§10.3 S6 采用扁平有序切片 `BaseIndex` 后，消除两棵 `BTreeMap` 的节点指针与填充率冗余，预计将冷加载 `Alloc B/tbl` 直接压至 **`~300–315 B/tbl`（`<= 1.05x Go`）**，并将排水后 `Alloc` 从 `488 MiB` 压回 **`~270 MiB`**）。
+- **拒绝条件（触发则不得关闭 `#560`，必须继续压缩）**：
+  - 任一阶段 `VmRSS` 或 `VmHWM` 超过 Go；或
+  - `11_post_reload_gc_drain` / `12_post_gc_warmup_10k` 存活 `Alloc` 超过 Go，或连续重载+GC 后出现单调内存增长（表明存在未回收的历史版本结构，如未清理的 `table_info_resident`）。
+
+---
+
+### 10.3 S6 设计（`rs-native-opt`）：锁外 CoW 全量构建 + 末尾一次原子切换 + 世代 O(1) 回收
+
+#### 目标与根因
+
+消除 `#560` 唯一剩余并发读回归（`concurrent_reload` 4 读者 `p99 = 287.5 us` / `p99.9 = 487.3 us` vs Go `115.2 us` / `332.1 us`），同时彻底解决多轮重载下的 `table_info_resident` / `pid2tid` 滞留与冷态 `BTreeMap` 内存冗余，不采用“调大批次大小”的治标方案。
+
+- **现网根因**：`reset_before_full_load_async` 与 `add_name_only_batch_async` 以 256 项为批在原 `RwLock<BTreeMap>` 上原地写入 700k tomb + 700k 新项（每次 700k 重载约 **~10,940 次写锁获取**），每次写锁阻塞全部并发读者，并在 `#1581`（PR-C）下触发 ~10,940 次 `Data::mutation_epoch` 递增，把正在读旧版本 `V < new_ver` 的 `VersionHotCache` 热槽反复打穿。
+
+#### 核心数据结构（零 `unsafe`，对标 Go CoW 无锁切换）
+
+```rust
+/// 锁外一次性构建完成的不可变全量基线快照（对应一次 full load `base_version`）。
+/// 单表仅存单版本，无需 `VersionChain` 枚举或 `BTreeMap` 节点指针，100% 紧凑连续布局。
+struct BaseIndex {
+    base_version: i64,
+    /// 按 `db_l` 有序：每库内按 `table_l` 有序的紧凑切片（`binary_search_by` 零锁 O(log N)，
+    /// `SchemaSimpleTableInfos` 连续顺序扫描零锁）。
+    by_name: Box<[(Arc<str>, Box<[(Arc<str>, Arc<CompactTableItem>)]>)]>,
+    /// 平行扁平有序数组（8B `i64` 键紧密排列，cache line 命中 8 个键；零 B-tree 节点开销）。
+    by_id_keys: Box<[i64]>,
+    by_id_vals: Box<[Arc<CompactTableItem>]>,
+    entry_count: usize,
+}
+
+/// 经 `ArcSwap` 发布的顶层索引视图；读者仅做一次无锁 `index.load()`。
+struct IndexState {
+    /// 仍被活跃快照需要的全量基线世代（按 `base_version` 降序，`gens[0]` 最新；稳态仅 1 份）。
+    gens: Vec<Arc<BaseIndex>>,
+    /// 增量 `ApplyDiff` / 直接 `Data::add` / `remove` 写路径的轻量覆盖层（仅含自全量加载以来
+    /// 发生 DDL 的少数表，绝不写入 700k 全量条目）。
+    delta_by_name: RwLock<BTreeMap<Arc<str>, BTreeMap<Arc<str>, VersionChain>>>,
+    delta_by_id: RwLock<BTreeMap<i64, VersionChain>>,
+    delta_entries: AtomicUsize,
+    /// 空覆盖层无锁快路径门控：无增量 DDL 时读路径连 `delta` 读锁也不拿（真正 0 锁读！）。
+    has_delta: AtomicBool,
+}
+```
+
+在 `Data` 中以 **`index: ArcSwap<IndexState>`** + 写者串行锁 **`reload_write_mu: Mutex<()>`**（**仅**写路径 `init_with_db_infos` 最终切换 / `ApplyDiff` / `GCOldVersion` 持有，**读者永不触碰**）取代原直接暴露的 `by_name` / `by_id`。
+
+#### 关键操作语义与不变量证明
+
+1. **读路径（`search_table_item_by_name` / `search_table_item_by_id` / `schema_simple_table_infos` / `iterate_all_table_items`）**：
+   - 无锁读取 `let state = self.data.index.load();`，在 `state.gens`（通常 1–2 个元素）中线性定位满足 `g.base_version <= query_ver` 的最新世代 `gen_opt`。
+   - **版本可见性规则（等价于 Go `resetBeforeFullLoad` tomb 语义，但零 700k tomb 写入）**：
+     - 若 `state.has_delta.load(Ordering::Acquire)` 为真，查询 `delta` 中满足 `floor_ver <= item.schema_version <= query_ver` 的最新版本（其中 `floor_ver = gen_opt.map_or(i64::MIN, |g| g.base_version)`）：
+       - 命中且 `!item.tomb` → 返回该项；
+       - 命中且 `item.tomb` → 返回不存在（屏蔽 `gen_opt` 中的旧条目）；
+       - 未命中 → 落回 `gen_opt` 二分查找（零锁）。
+     - 若 `has_delta == false`：直接对 `gen_opt` 无锁二分查找（`0` 把锁，`0` 堆分配）。
+   - **列表路径（`schema_simple_table_infos` / `iterate_all_table_items`）**：
+     - `has_delta == false` 时直接顺序扫描 `gen_opt.by_name` 连续切片（零锁、天然按 `(db_l, table_l)` 字节序满足 `M-MAPORDER`）；
+     - `has_delta == true` 时在 `delta_by_name.read()` 下对 `gen_opt` 切片与 `delta` 单库子树做线性归并，保留 `(o, l)` 全量 `CIStr` 去重怪癖与 `has_incompatible` 列表隐藏过滤。
+2. **全量重载路径（`Builder::init_with_db_infos` → 锁外构建 + 末尾一次原子切换）**：
+   - **阶段 1（100% 锁外构建，`0` 写锁、`0` `mutation_epoch` 递增）**：
+     - `Builder` 在本地缓冲中收集全量表项（普通 `table_name2_id` + must-load 表 + 虚拟表），借助 `Data::intern_db` 共享每库 `Arc<InternedDb>`，排序并冻结为 `Arc<BaseIndex>`（每库表切片 + 平行 `by_id_keys`/`by_id_vals`），**全程不获取任何索引锁、不向现有树写入任何 tomb、不触碰 `mutation_epoch`**。
+     - 辅助小索引（`schema_map`、`schema_id2_name`、`table_info_resident`、`pid2tid`、`referred_foreign_keys`，总量仅百余库 + ~7k must-load 表）同样在锁外准备好增量批次，仅在切换前极短写锁写入（或 `table_info_resident`/`pid2tid` 随 `BaseIndex` 世代一起构建并原子切换，进一步消除辅助索引写锁与多轮重载滞留——实现时将 `table_info_resident` 与 `pid2tid` 的历史清理并入 `GCOldVersion`，见第 4 点）。
+   - **阶段 2（末尾一次原子切换，持 `reload_write_mu` < 10 us）**：
+     - 获取 `reload_write_mu`；
+     - 构造新 `IndexState`：将 `Arc::new(new_base)` 按 `base_version` 降序插入 `gens`（若存在同 `base_version` 的旧世代则替换，并清除 `delta` 中 `schema_version == new_ver` 的同版本条目以兼容同版本重载单测），共享现有 `delta`（无需克隆 `delta`，`IndexState` 持 `Arc<DeltaIndex>` 即可实现 O(1) 构造！）；
+     - 执行 **1 次** `self.index.store(Arc::new(new_state))`；
+     - 执行 **1 次** `self.bump_mutation_epoch()`（与 `#1581` PR-C 衔接，见下节）。
+3. **热槽（`#1581` `VersionHotCache`）在重载前后的明确行为**：
+   - **切换前（整个 700k 锁外构建窗口期间）**：
+     - `self.index`、`delta` 与 `Data::mutation_epoch` **完全不变（`0` 次递增）**；
+     - 所有在途读者（持旧版本快照 `V < new_ver`）的热槽命中率保持 **100%**，既不被写锁阻塞也不被 `mutation_epoch` 打穿；
+     - 在途快照可见的 schema 视图在重载构建期间本就不变，因此零陈旧读风险。
+   - **原子切换瞬间**：
+     - `mutation_epoch` **仅递增 1 次**（全量重载从 **~10,940 次降至 1 次**！），严格维持 `#1581`（PR-C）的 Rule A 不变量（“任何索引变更均在写路径递增 `mutation_epoch`，覆盖同版本重载边界”）；
+     - 旧快照下次访问热槽仅付出一次冷填充（`~1 us`）后立刻重新预热，此后继续无锁命中；新发布的 `new_ver` 快照自带干净 `VersionHotCache` 且直接读 `gens[0]`。
+4. **`GCOldVersion(cut_ver)` 世代 O(1) 回收 + `table_info_resident` / `pid2tid` 清理**：
+   - **世代回收**：在 `reload_write_mu` 下定位 `gens` 中满足 `base_version <= cut_ver` 的最新锚点世代 `anchor_idx`（严格保留 `#195` 语义：确保 `cut_ver` 快照仍可见！）；所有索引 `> anchor_idx` 的更旧 `Arc<BaseIndex>` 一次性从 `gens` 移除并构造新 `IndexState` 原子切换，被移除的旧 `Arc<BaseIndex>` 在**所有锁外** `drop`，单次释放 700k–2.1M 过时索引条目（从 `3,733 ms` / 2,069 轮降至 **亚毫秒级**，且零 `BTreeMap` 碎片残留！）。
+   - **覆盖层 `delta` 回收**：先移除所有 `schema_version < anchor_base_ver` 的条目（已被 `anchor` 世代完全取代），再对剩余 `delta` 执行现网 `#195` 保留规则；若 `delta` 清空则置 `has_delta = false` 恢复零锁快路径。
+   - **`table_info_resident` 与 `pid2tid` 回收（消除 `+158 MiB` 多轮重载滞留）**：沿用完全一致的 `#195` 锚点规则，按分块读锁采集 `<= cut_ver` 锚点之前的过时 `TableInfoItem` 与 `PartitionItem` 并小批删除，使 3 连重载 + GC 排水后的 `Alloc` 彻底回落至冷加载基线（`~270 MiB` 级）。
+   - **SIEVE 旧版本主动驱逐**：当旧 `BaseIndex` 被回收时，扫描体积小得多的 `table_cache`（仅驻留数千至数万条，远小于 2.1M 索引项）或按 `delta` 删除集驱逐 `schema_version < anchor_base_ver`（或已被 `delta` 覆盖且 `< cut_ver`）的条目，保持 `11_post_reload_gc_drain` 主动清理 `CachedTableImpl` / 避免 Go 式 `58k` 过期缓存残留的优势。
+   - **返回值兼容**：`gc_old_version(cut_ver)` 返回 `(total_removed, remaining_entries)`（`total_removed` 计入被回收旧 `BaseIndex` 的 `entry_count` + `delta` 删除数），与现有调用方和 `InfoCache::gc_old_version` 64 轮排水循环 100% 兼容（且首轮即一次性排干全部旧世代，不再需要 2,069 轮！）。
+5. **峰值内存核算（700k 表）**：
+   - 单个 `BaseIndex`（扁平排序切片）：`CompactTableItem`（`80 B`含 `Arc` 头）+ `Arc<str>`（`~40 B`）+ `by_name` 切片槽（`24 B`）+ `by_id_keys/vals`（`16 B`）≈ `160–210 B/tbl`（含 jemalloc 粒度与 10% `table_name_o`，连同 `7,000` must-load `TableInfo` ≈ `~300–315 B/tbl` 总 `Alloc`，`~215 MiB`）；
+   - 重载构建瞬间：新旧两代 `BaseIndex` 短暂并存 ≈ **`~430 MiB`**，远低于现网 S4/S5 二次重载的 **`927 MiB` Alloc / `1,067 MiB` `VmHWM`**（因不再写入 700k tomb + 700k `VersionChain::Many`！）以及 Go 的 **`2,563 MiB` `VmHWM`**。
+
+---
+
+### 10.4 S6 测试与 `#560` 收口验收矩阵
+
+| 维度 | 验证内容 | 目标门槛 |
+|---|---|---|
+| 语义等价全回归 | `govec_infoschema` 全量（220 场景 + 种子 1–8）、`tidb-infoschema` 全单测、`tidb-domain` / `tidb-planner` / `tidb-session` 相关单测；重点覆盖：同版本重载、`ApplyDiff` 覆盖 `BaseIndex`（CREATE/ALTER/RENAME/DROP/大小写 rename `(o, l)` 去重）、`AS OF` 历史快照跨多代 `BaseIndex` 隔离、`#195` GC 锚点保留、`CachedTableImpl` 在旧世代 GC 后即时释放 | 100% PASS，零退化 |
+| 并发正确性与热槽衔接（含 `#1581`） | 多线程并发全量重载 + `ApplyDiff` + `GCOldVersion` + 固定快照读者压测：断言全量重载期间（切换前）旧快照 `mutation_epoch` 递增次数 `== 0`、切换瞬间仅递增 `1` 次、读写结果 100% 线性化 | 连续 5/5 轮 PASS |
+| 700k `concurrent_reload`（Gap 1） | `tools/bench/infoschema-700k/run.sh --scales 700000 --cache-mb 512 --mode all` | `concurrent_reload` 4 读者 `p99 <= Go`（预期 `< 15 us` vs Go `115 us`），`p99.9 <= Go`，`QPS >= Go` |
+| 700k `evict-churn`（Gap 2a） | `--scales 700000 --cache-mb 64,128 --warmup-tables 50000 --mode evict-churn` | 维持全面领先 Go（QPS `>= 2x`，p99 `<= 0.2x`，RSS `<= 0.5x`） |
+| 700k `ddl-mem-curve`（Gap 2b & Gap 3） | `--scales 700000 --cache-mb 512 --ddl-ops 10000 --mode ddl-mem-curve` | 满足 §10.2 全部接受条件：冷加载 `Alloc B/tbl <= 1.15x Go`（目标 `<= 1.05x`），`11_post_reload_gc_drain` 排水 `< 100 ms` 且 `Alloc` 回落至基线附近，`VmRSS` / `VmHWM` / 排水后 `Alloc` 全部显著低于 Go |
+| 正式终验与关 Issue | 1. Step 2 合入 S6 代码 PR（`rs-native-opt`，评审 Lucky）；2. Step 3 在安静专用裸机/云主机复跑 Go `v8.5.8` vs `tidb-rs` 全套 700k 对决（§4.4），结果回填本节并关闭 **`#560`** | 全项达成 §4.3 与 §10.2 |

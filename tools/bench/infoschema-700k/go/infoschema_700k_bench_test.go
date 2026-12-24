@@ -12,7 +12,7 @@
 //   IS_BENCH_MIXED_CASE_PCT=10
 //   IS_BENCH_MUST_LOAD_PCT=1
 //   IS_BENCH_CACHE_MB=512         (0 = v1 unbounded; >0 = v2 with N MiB SIEVE)
-//   IS_BENCH_MODE=all             (all|memory|load|ddl|concurrent|cliff)
+//   IS_BENCH_MODE=all             (all|memory|load|ddl|concurrent|cliff|evict-churn|ddl-mem-curve)
 //   IS_BENCH_READERS=1,4,8
 //   IS_BENCH_DURATION_MS=1500
 //   IS_BENCH_DDL_OPS=200
@@ -831,7 +831,41 @@ func goRunDDLBench(cfg benchConfig, store *benchStore, data *Data, baseIS InfoSc
 	return curIS, ver
 }
 
+type benchSieveCounters struct {
+	hits      atomic.Uint64
+	misses    atomic.Uint64
+	evictions atomic.Uint64
+}
+
+func (c *benchSieveCounters) snapshot() (uint64, uint64, uint64) {
+	return c.hits.Load(), c.misses.Load(), c.evictions.Load()
+}
+
+type benchCountingSieveHook struct {
+	inner    sieveStatusHook
+	counters *benchSieveCounters
+}
+
+func (h *benchCountingSieveHook) onHit() {
+	h.counters.hits.Add(1)
+	h.inner.onHit()
+}
+func (h *benchCountingSieveHook) onMiss() {
+	h.counters.misses.Add(1)
+	h.inner.onMiss()
+}
+func (h *benchCountingSieveHook) onEvict() {
+	h.counters.evictions.Add(1)
+	h.inner.onEvict()
+}
+func (h *benchCountingSieveHook) onUpdateSize(size uint64)   { h.inner.onUpdateSize(size) }
+func (h *benchCountingSieveHook) onUpdateLimit(limit uint64) { h.inner.onUpdateLimit(limit) }
+
 func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, hotSet int, dur time.Duration, bgStop *atomic.Bool) {
+	goRunReaderWorkloadWithCache(phase, cfg, is, readers, hotSet, dur, bgStop, nil, nil)
+}
+
+func goRunReaderWorkloadWithCache(phase string, cfg benchConfig, is InfoSchema, readers, hotSet int, dur time.Duration, bgStop *atomic.Bool, counters *benchSieveCounters, data *Data) {
 	tablesPerDB := cfg.tables / cfg.dbs
 	hot := hotSet
 	if hot > cfg.tables {
@@ -839,6 +873,10 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 	}
 	if hot < 1 {
 		hot = 1
+	}
+	var h0, m0, e0 uint64
+	if counters != nil {
+		h0, m0, e0 = counters.snapshot()
 	}
 	var stop atomic.Bool
 	var totalPts atomic.Uint64
@@ -937,7 +975,7 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 	maxPtMS := maxPtUS / 1000.0
 	maxLstMS := maxLstUS / 1000.0
 
-	emitBenchJSON(map[string]any{
+	payload := map[string]any{
 		"engine":             "go",
 		"phase":              phase,
 		"tables":             cfg.tables,
@@ -955,7 +993,224 @@ func goRunReaderWorkload(phase string, cfg benchConfig, is InfoSchema, readers, 
 		"list_p99_us":        benchPct(allLst, 0.99),
 		"list_max_stall_ms":  maxLstMS,
 		"mem_after":          readBenchMem(),
+	}
+	if counters != nil && data != nil {
+		h1, m1, e1 := counters.snapshot()
+		dh := h1 - h0
+		dm := m1 - m0
+		de := e1 - e0
+		var hitRatio float64
+		if dh+dm > 0 {
+			hitRatio = float64(dh) / float64(dh+dm)
+		}
+		payload["cache_hits"] = dh
+		payload["cache_misses"] = dm
+		payload["cache_evictions"] = de
+		payload["cache_hit_ratio"] = hitRatio
+		payload["cache_entries"] = data.tableCache.Len()
+		payload["cache_size_bytes"] = data.tableCache.Size()
+	}
+	emitBenchJSON(payload)
+}
+
+func emitGoDDLMemCurvePoint(
+	cfg benchConfig,
+	step string,
+	schemaVersion int64,
+	elapsedMS float64,
+	opsOrRemoved int,
+	p50US, p99US, maxMS float64,
+	gcRounds int,
+	data *Data,
+	memBefore, memNow benchMem,
+) {
+	var rssDelta, allocDelta float64
+	if memNow.VmRSSBytes > memBefore.VmRSSBytes {
+		rssDelta = float64(memNow.VmRSSBytes-memBefore.VmRSSBytes) / float64(cfg.tables)
+	}
+	if memNow.AllocBytes > memBefore.AllocBytes {
+		allocDelta = float64(memNow.AllocBytes-memBefore.AllocBytes) / float64(cfg.tables)
+	}
+	emitBenchJSON(map[string]any{
+		"engine":                      "go",
+		"phase":                       "ddl_mem_curve",
+		"step":                        step,
+		"tables":                      cfg.tables,
+		"cache_mb":                    cfg.cacheMB,
+		"schema_version":              schemaVersion,
+		"elapsed_ms":                  elapsedMS,
+		"ops_or_removed":              opsOrRemoved,
+		"p50_us":                      p50US,
+		"p99_us":                      p99US,
+		"max_ms":                      maxMS,
+		"gc_rounds":                   gcRounds,
+		"by_name_entries":             data.byName.Load().Len(),
+		"cache_entries":               data.tableCache.Len(),
+		"cache_size_bytes":            data.tableCache.Size(),
+		"mem_after":                   memNow,
+		"rss_delta_bytes_per_table":   rssDelta,
+		"alloc_delta_bytes_per_table": allocDelta,
 	})
+}
+
+func goDrainGCOldVersion(data *Data, cutoff int64) (rounds, totalRemoved int, totalMS, p50US, p99US, maxMS float64) {
+	const maxRounds = 20000
+	latUS := make([]float64, 0, 128)
+	t0 := time.Now()
+	for rounds < maxRounds {
+		rt0 := time.Now()
+		rem, _ := data.GCOldVersion(cutoff)
+		latUS = append(latUS, float64(time.Since(rt0).Nanoseconds())/1e3)
+		rounds++
+		totalRemoved += rem
+		if rem == 0 {
+			break
+		}
+	}
+	totalMS = float64(time.Since(t0).Nanoseconds()) / 1e6
+	sort.Float64s(latUS)
+	p50US = benchPct(latUS, 0.50)
+	p99US = benchPct(latUS, 0.99)
+	if len(latUS) > 0 {
+		maxMS = latUS[len(latUS)-1] / 1000.0
+	}
+	return
+}
+
+func goRunDDLMemCurve(
+	cfg benchConfig,
+	store *benchStore,
+	data *Data,
+	baseIS InfoSchema,
+	memBefore, memCold benchMem,
+	coldWallMS float64,
+	cacheBytes uint64,
+	useV2 bool,
+) {
+	curIS := baseIS
+	ver := curIS.SchemaMetaVersion()
+
+	emitGoDDLMemCurvePoint(cfg, "00_cold_load", ver, coldWallMS, cfg.tables, 0, 0, 0, 0, data, memBefore, memCold)
+
+	hot := 10000
+	if hot > cfg.tables {
+		hot = cfg.tables
+	}
+	warmMS := goWarmup(cfg, curIS, hot)
+	runtime.GC()
+	emitGoDDLMemCurvePoint(cfg, "01_warmup_10k", ver, warmMS, hot, 0, 0, 0, 0, data, memBefore, readBenchMem())
+
+	waves := 5
+	if cfg.ddlOps < 5 {
+		waves = 1
+	}
+	baseWave := cfg.ddlOps / waves
+	remWave := cfg.ddlOps % waves
+	nextTID := benchBaseTableID + int64(cfg.tables) + 10000
+	type pair struct{ db, tid int64 }
+	var created []pair
+	req := &benchReq{store: store}
+	opGlobal := 0
+
+	for w := 0; w < waves; w++ {
+		waveOps := baseWave
+		if w < remWave {
+			waveOps++
+		}
+		latUS := make([]float64, 0, waveOps)
+		wt0 := time.Now()
+		for i := 0; i < waveOps; i++ {
+			opI := opGlobal
+			opGlobal++
+			ver++
+			dbID := int64(opI%cfg.dbs) + 1
+			var diff *model.SchemaDiff
+			switch opI % 4 {
+			case 0:
+				tid := nextTID
+				nextTID++
+				name := fmt.Sprintf("ddl_tbl_%d", tid)
+				store.putOverlay(dbID, tid, store.normalTmpl.render(tid, name))
+				created = append(created, pair{dbID, tid})
+				diff = &model.SchemaDiff{Version: ver, Type: model.ActionCreateTable, SchemaID: dbID, TableID: tid}
+			case 1:
+				tid := benchTableID(opI%cfg.dbs, (opI/4)%(cfg.tables/cfg.dbs), cfg.tables/cfg.dbs)
+				name := benchTableName(tid, cfg.mixedCasePct)
+				ti := benchBuildTableInfo(dbID, tid, name, cfg.cols, cfg.idxs, false)
+				ti.UpdateTS = uint64(ver)
+				raw, _ := json.Marshal(ti)
+				store.putOverlay(dbID, tid, raw)
+				diff = &model.SchemaDiff{Version: ver, Type: model.ActionModifyColumn, SchemaID: dbID, TableID: tid}
+			case 2:
+				if len(created) > 0 {
+					p := created[len(created)-1]
+					newName := fmt.Sprintf("ddl_renamed_%d_%d", p.tid, ver)
+					store.putOverlay(p.db, p.tid, store.normalTmpl.render(p.tid, newName))
+					diff = &model.SchemaDiff{Version: ver, Type: model.ActionRenameTable, SchemaID: p.db, TableID: p.tid, OldSchemaID: p.db, OldTableID: p.tid}
+				} else {
+					tid := benchTableID(0, 0, cfg.tables/cfg.dbs)
+					diff = &model.SchemaDiff{Version: ver, Type: model.ActionModifyColumn, SchemaID: 1, TableID: tid}
+				}
+			default:
+				if len(created) > 0 {
+					p := created[len(created)-1]
+					created = created[:len(created)-1]
+					store.putOverlay(p.db, p.tid, nil)
+					diff = &model.SchemaDiff{Version: ver, Type: model.ActionDropTable, SchemaID: p.db, TableID: p.tid}
+				} else {
+					tid := benchTableID(0, 1, cfg.tables/cfg.dbs)
+					diff = &model.SchemaDiff{Version: ver, Type: model.ActionModifyColumn, SchemaID: 1, TableID: tid}
+				}
+			}
+			snap := store.GetSnapshot(kv.MaxVersion)
+			m := meta.NewReader(snap)
+			b := NewBuilder(req, nil, data, useV2).WithStore(store)
+			if err := b.InitWithOldInfoSchema(curIS); err != nil {
+				panic(err)
+			}
+			t0 := time.Now()
+			if _, err := b.ApplyDiff(m, diff); err != nil {
+				panic(err)
+			}
+			curIS = b.Build(uint64(ver) * 100)
+			latUS = append(latUS, float64(time.Since(t0).Nanoseconds())/1e3)
+		}
+		waveMS := float64(time.Since(wt0).Nanoseconds()) / 1e6
+		sort.Float64s(latUS)
+		var maxMS float64
+		if len(latUS) > 0 {
+			maxMS = latUS[len(latUS)-1] / 1000.0
+		}
+		runtime.GC()
+		step := fmt.Sprintf("%02d_ddl_wave_%d", w+2, w+1)
+		emitGoDDLMemCurvePoint(cfg, step, ver, waveMS, waveOps, benchPct(latUS, 0.50), benchPct(latUS, 0.99), maxMS, 0, data, memBefore, readBenchMem())
+	}
+
+	if useV2 {
+		rounds, removed, gcMS, gcP50, gcP99, gcMax := goDrainGCOldVersion(data, ver)
+		runtime.GC()
+		emitGoDDLMemCurvePoint(cfg, "07_ddl_gc_drain", ver, gcMS, removed, gcP50, gcP99, gcMax, rounds, data, memBefore, readBenchMem())
+	}
+
+	for r := 1; r <= 3; r++ {
+		ver++
+		reloadedIS, scanW, _, buildW, _ := goFullLoad(store, data, ver, cacheBytes)
+		curIS = reloadedIS
+		runtime.GC()
+		step := fmt.Sprintf("%02d_reload_%d", r+7, r)
+		emitGoDDLMemCurvePoint(cfg, step, ver, scanW+buildW, cfg.tables, 0, 0, 0, 0, data, memBefore, readBenchMem())
+	}
+
+	if useV2 {
+		rounds, removed, gcMS, gcP50, gcP99, gcMax := goDrainGCOldVersion(data, ver)
+		runtime.GC()
+		emitGoDDLMemCurvePoint(cfg, "11_post_reload_gc_drain", ver, gcMS, removed, gcP50, gcP99, gcMax, rounds, data, memBefore, readBenchMem())
+	}
+
+	warm2MS := goWarmup(cfg, curIS, hot)
+	runtime.GC()
+	emitGoDDLMemCurvePoint(cfg, "12_post_gc_warmup_10k", ver, warm2MS, hot, 0, 0, 0, 0, data, memBefore, readBenchMem())
+	store.clearOverlay()
 }
 
 func TestInfoSchema700kBench(t *testing.T) {
@@ -965,6 +1220,13 @@ func TestInfoSchema700kBench(t *testing.T) {
 	cfg := loadBenchConfig()
 	store := newBenchStore(cfg)
 	data := NewData()
+	counters := &benchSieveCounters{}
+	if cfg.mode == "evict-churn" {
+		data.tableCache.SetStatusHook(&benchCountingSieveHook{
+			inner:    newSieveStatusHookImpl(),
+			counters: counters,
+		})
+	}
 	cacheBytes := cfg.cacheMB * 1024 * 1024
 	useV2 := cacheBytes > 0
 
@@ -999,6 +1261,43 @@ func TestInfoSchema700kBench(t *testing.T) {
 		"rss_delta_bytes_per_table":   rssDelta,
 		"alloc_delta_bytes_per_table": allocDelta,
 	})
+
+	if cfg.mode == "evict-churn" {
+		hot := cfg.warmupTables
+		if hot <= 0 {
+			hot = 50000
+		}
+		if hot > cfg.tables {
+			hot = cfg.tables
+		}
+		h0, m0, e0 := counters.snapshot()
+		warmMS := goWarmup(cfg, is, hot)
+		h1, m1, e1 := counters.snapshot()
+		runtime.GC()
+		emitBenchJSON(map[string]any{
+			"engine":           "go",
+			"phase":            "evict_churn_warmup",
+			"tables":           cfg.tables,
+			"cache_mb":         cfg.cacheMB,
+			"warmed_tables":    hot,
+			"warm_ms":          warmMS,
+			"cache_entries":    data.tableCache.Len(),
+			"cache_size_bytes": data.tableCache.Size(),
+			"cache_hits":       h1 - h0,
+			"cache_misses":     m1 - m0,
+			"cache_evictions":  e1 - e0,
+			"mem_after":        readBenchMem(),
+		})
+		for _, r := range cfg.readers {
+			goRunReaderWorkloadWithCache("evict_churn", cfg, is, r, hot, time.Duration(cfg.durationMS)*time.Millisecond, nil, counters, data)
+		}
+		return
+	}
+
+	if cfg.mode == "ddl-mem-curve" {
+		goRunDDLMemCurve(cfg, store, data, is, memBefore, memCold, scanW+buildW, cacheBytes, useV2)
+		return
+	}
 
 	if cfg.mode == "cliff" {
 		target := cfg.warmupTables

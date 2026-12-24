@@ -773,6 +773,30 @@ impl Data {
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
     }
 
+    /// Number of table entries currently resident in the SIEVE table cache.
+    // glue: observability getter for benchmark / diagnostics (mirrors Go data.tableCache.Len)
+    pub fn cache_len(&self) -> usize {
+        self.table_cache.len()
+    }
+
+    /// Accounted byte size of entries currently resident in the SIEVE table cache.
+    // glue: observability getter for benchmark / diagnostics (mirrors Go data.tableCache.Size)
+    pub fn cache_size(&self) -> u64 {
+        self.table_cache.size()
+    }
+
+    /// Total multi-version entries currently stored across `Data::by_name`.
+    // glue: observability getter for benchmark / diagnostics (mirrors Go data.byName.Load().Len)
+    pub fn by_name_entry_count(&self) -> usize {
+        self.by_name_entries.load(Ordering::Relaxed)
+    }
+
+    /// Replaces the SIEVE table cache status hook (e.g. to observe hit/miss/evict counts in benchmarks).
+    // glue: observability setter for benchmark / diagnostics (mirrors Go data.tableCache.SetStatusHook)
+    pub fn set_cache_status_hook(&self, hook: Box<dyn crate::sieve::SieveStatusHook>) {
+        self.table_cache.set_status_hook(hook);
+    }
+
     // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
     // while dropped/renamed databases do not leak across churn
     fn intern_db(&self, db_id: i64, db: &CIStr) -> Arc<InternedDb> {

@@ -40,6 +40,8 @@ def main():
     gc_stats = {}
     cliff_warm = {}
     cliff_read = {}
+    evict_churn = {}
+    ddl_curve = []
 
     for r in records:
         eng = r["engine"]
@@ -64,6 +66,10 @@ def main():
             cliff_warm[(tables, cache, r["warmed_tables"], eng)] = r
         elif phase == "cliff_steady_read":
             cliff_read[(tables, cache, r["hot_set"], r["readers"], eng)] = r
+        elif phase == "evict_churn":
+            evict_churn[(tables, cache, r["hot_set"], r["readers"], eng)] = r
+        elif phase == "ddl_mem_curve":
+            ddl_curve.append(r)
 
     if cold:
         print("## 1. Cold Load, Memory (RSS / Allocator) & Second Reload\n")
@@ -173,6 +179,54 @@ def main():
                 print(
                     f"| {t:,} | {c} | {h:,} | {rd} | {eng} | {r['point_ops_per_sec']:,.0f} | "
                     f"{r['point_p50_us']:.1f} | {r['point_p99_us']:.1f} | {r['point_p999_us']:.1f} | {r['point_max_stall_ms']:.2f} |"
+                )
+        print()
+
+    if evict_churn:
+        print("## 8. Over-Capacity SIEVE Eviction Churn Stress\n")
+        print("| Tables | Cache (MiB) | Hot Set | Readers | Engine | Point QPS | Pt p50 (us) | Pt p99 (us) | Pt p99.9 (us) | Pt Max Stall (ms) | Hit Ratio | Evictions | Cache Entries | VmRSS (MiB) | Alloc (MiB) |")
+        print("|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        keys = sorted({(t, c, h, rd) for (t, c, h, rd, _) in evict_churn.keys()})
+        for (t, c, h, rd) in keys:
+            for eng in ("go", "rust"):
+                r = evict_churn.get((t, c, h, rd, eng))
+                if not r:
+                    continue
+                ma = r.get("mem_after", {})
+                print(
+                    f"| {t:,} | {c} | {h:,} | {rd} | {eng} | {r['point_ops_per_sec']:,.0f} | "
+                    f"{r['point_p50_us']:.1f} | {r['point_p99_us']:.1f} | {r['point_p999_us']:.1f} | {r['point_max_stall_ms']:.2f} | "
+                    f"{r.get('cache_hit_ratio', 0.0) * 100.0:.1f}% | {r.get('cache_evictions', 0):,} | {r.get('cache_entries', 0):,} | "
+                    f"{mib(ma.get('vm_rss_bytes', 0)):.1f} | {mib(ma.get('alloc_bytes', 0)):.1f} |"
+                )
+        print()
+
+    if ddl_curve:
+        print("## 9. Sustained DDL + Multi-Reload + GC Drain Memory Curve\n")
+        print("| Tables | Cache (MiB) | Step | Engine | Elapsed (ms) | Ops/Removed | GC Rounds | p99 (us) | Max (ms) | byName Entries | Cache Entries | VmRSS (MiB) | VmHWM (MiB) | Alloc (MiB) | RSS B/tbl | Alloc B/tbl |")
+        print("|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        by_key = {}
+        steps = []
+        seen_steps = set()
+        for r in ddl_curve:
+            k = (r["tables"], r.get("cache_mb", -1), r["step"])
+            if k not in seen_steps:
+                seen_steps.add(k)
+                steps.append(k)
+            by_key[(k, r["engine"])] = r
+        steps.sort()
+        for k in steps:
+            t, c, st = k
+            for eng in ("go", "rust"):
+                r = by_key.get((k, eng))
+                if not r:
+                    continue
+                ma = r["mem_after"]
+                print(
+                    f"| {t:,} | {c} | `{st}` | {eng} | {r['elapsed_ms']:.1f} | {r['ops_or_removed']:,} | {r['gc_rounds']:,} | "
+                    f"{r['p99_us']:.1f} | {r['max_ms']:.2f} | {r['by_name_entries']:,} | {r['cache_entries']:,} | "
+                    f"{mib(ma['vm_rss_bytes']):.1f} | {mib(ma['vm_hwm_bytes']):.1f} | {mib(ma['alloc_bytes']):.1f} | "
+                    f"{r['rss_delta_bytes_per_table']:.0f} | {r['alloc_delta_bytes_per_table']:.0f} |"
                 )
         print()
 

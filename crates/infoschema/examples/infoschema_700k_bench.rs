@@ -23,6 +23,7 @@ use tidb_codec::{decode_bytes, decode_uint, encode_bytes, encode_uint};
 use tidb_infoschema::autoid::Requirement;
 use tidb_infoschema::infoschema_v2::Ctx;
 use tidb_infoschema::meta::{self, is_table_info_must_load};
+use tidb_infoschema::sieve::SieveStatusHook;
 use tidb_infoschema::{Data, InfoSchemaV2, new_builder, new_data};
 use tidb_kv::Context;
 use tidb_kv::error::ErrNotExist;
@@ -1192,6 +1193,49 @@ async fn run_ddl_bench(
     (cur_is, ver)
 }
 
+#[derive(Default)]
+struct SieveCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl SieveCounters {
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.evictions.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct CountingSieveHook {
+    inner: tidb_infoschema::metrics::SieveStatusHookImpl,
+    counters: Arc<SieveCounters>,
+}
+
+impl SieveStatusHook for CountingSieveHook {
+    fn on_hit(&self) {
+        self.counters.hits.fetch_add(1, Ordering::Relaxed);
+        self.inner.on_hit();
+    }
+    fn on_miss(&self) {
+        self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        self.inner.on_miss();
+    }
+    fn on_evict(&self) {
+        self.counters.evictions.fetch_add(1, Ordering::Relaxed);
+        self.inner.on_evict();
+    }
+    fn on_update_size(&self, size: u64) {
+        self.inner.on_update_size(size);
+    }
+    fn on_update_limit(&self, limit: u64) {
+        self.inner.on_update_limit(limit);
+    }
+}
+
 fn run_reader_workload(
     phase: &str,
     cfg: &Config,
@@ -1201,12 +1245,26 @@ fn run_reader_workload(
     duration: Duration,
     bg_stop: Option<Arc<AtomicBool>>,
 ) {
+    run_reader_workload_with_cache(phase, cfg, is, readers, hot_set, duration, bg_stop, None);
+}
+
+fn run_reader_workload_with_cache(
+    phase: &str,
+    cfg: &Config,
+    is: Arc<InfoSchemaV2>,
+    readers: usize,
+    hot_set: usize,
+    duration: Duration,
+    bg_stop: Option<Arc<AtomicBool>>,
+    cache_obs: Option<(&SieveCounters, &Arc<Data>)>,
+) {
     let tables_per_db = cfg.tables / cfg.dbs;
     let hot = hot_set.min(cfg.tables).max(1);
     let stop = Arc::new(AtomicBool::new(false));
     let total_point_ops = Arc::new(AtomicU64::new(0));
     let total_list_ops = Arc::new(AtomicU64::new(0));
     let barrier = Arc::new(std::sync::Barrier::new(readers + 1));
+    let before_counters = cache_obs.map(|(c, _)| c.snapshot());
 
     let mut handles = Vec::with_capacity(readers);
     for r_id in 0..readers {
@@ -1316,7 +1374,7 @@ fn run_reader_workload(
     let pts = total_point_ops.load(Ordering::Relaxed);
     let lst = total_list_ops.load(Ordering::Relaxed);
 
-    emit_json(&serde_json::json!({
+    let mut payload = serde_json::json!({
         "engine": "rust",
         "phase": phase,
         "tables": cfg.tables,
@@ -1333,7 +1391,342 @@ fn run_reader_workload(
         "list_p50_us": pct_us(&all_list, 0.50),
         "list_p99_us": pct_us(&all_list, 0.99),
         "list_max_stall_ms": max_list_us / 1000.0,
+    });
+    if let (Some((c, data)), Some((h0, m0, e0))) = (cache_obs, before_counters) {
+        let (h1, m1, e1) = c.snapshot();
+        let dh = h1.saturating_sub(h0);
+        let dm = m1.saturating_sub(m0);
+        let de = e1.saturating_sub(e0);
+        let hit_ratio = if dh + dm > 0 {
+            dh as f64 / (dh + dm) as f64
+        } else {
+            0.0
+        };
+        let obj = payload.as_object_mut().unwrap();
+        obj.insert("cache_hits".into(), serde_json::json!(dh));
+        obj.insert("cache_misses".into(), serde_json::json!(dm));
+        obj.insert("cache_evictions".into(), serde_json::json!(de));
+        obj.insert("cache_hit_ratio".into(), serde_json::json!(hit_ratio));
+        obj.insert("cache_entries".into(), serde_json::json!(data.cache_len()));
+        obj.insert(
+            "cache_size_bytes".into(),
+            serde_json::json!(data.cache_size()),
+        );
+        obj.insert("mem_after".into(), mem_json(read_mem()));
+    }
+    emit_json(&payload);
+}
+
+fn emit_ddl_mem_curve_point(
+    cfg: &Config,
+    step: &str,
+    schema_version: i64,
+    elapsed_ms: f64,
+    ops_or_removed: usize,
+    p50_us: f64,
+    p99_us: f64,
+    max_ms: f64,
+    gc_rounds: usize,
+    data: &Arc<Data>,
+    mem_before: MemSample,
+    mem_now: MemSample,
+) {
+    emit_json(&serde_json::json!({
+        "engine": "rust",
+        "phase": "ddl_mem_curve",
+        "step": step,
+        "tables": cfg.tables,
+        "cache_mb": cfg.cache_mb,
+        "schema_version": schema_version,
+        "elapsed_ms": elapsed_ms,
+        "ops_or_removed": ops_or_removed,
+        "p50_us": p50_us,
+        "p99_us": p99_us,
+        "max_ms": max_ms,
+        "gc_rounds": gc_rounds,
+        "by_name_entries": data.by_name_entry_count(),
+        "cache_entries": data.cache_len(),
+        "cache_size_bytes": data.cache_size(),
+        "mem_after": mem_json(mem_now),
+        "rss_delta_bytes_per_table": (mem_now.vm_rss_bytes.saturating_sub(mem_before.vm_rss_bytes)) as f64 / cfg.tables as f64,
+        "alloc_delta_bytes_per_table": (mem_now.jemalloc_allocated.saturating_sub(mem_before.jemalloc_allocated)) as f64 / cfg.tables as f64,
     }));
+}
+
+fn drain_gc_old_version(data: &Arc<Data>, cutoff: i64) -> (usize, usize, f64, f64, f64, f64) {
+    const MAX_ROUNDS: usize = 20_000;
+    let mut rounds = 0usize;
+    let mut total_removed = 0usize;
+    let mut lat_us = Vec::new();
+    let t0 = Instant::now();
+    while rounds < MAX_ROUNDS {
+        let rt0 = Instant::now();
+        let (removed, _) = data.gc_old_version(cutoff);
+        lat_us.push(rt0.elapsed().as_secs_f64() * 1e6);
+        rounds += 1;
+        total_removed += removed;
+        if removed == 0 {
+            break;
+        }
+    }
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    lat_us.sort_by(|a, b| a.total_cmp(b));
+    (
+        rounds,
+        total_removed,
+        total_ms,
+        pct_us(&lat_us, 0.50),
+        pct_us(&lat_us, 0.99),
+        lat_us.last().copied().unwrap_or(0.0) / 1000.0,
+    )
+}
+
+async fn run_ddl_mem_curve(
+    cfg: &Config,
+    store: &Arc<BenchStore>,
+    storage: &Arc<BenchStorageWrapper>,
+    data: &Arc<Data>,
+    base_is: InfoSchemaV2,
+    mem_before: MemSample,
+    mem_cold: MemSample,
+    cold_wall_ms: f64,
+    cache_bytes: u64,
+    unbounded_all: bool,
+) {
+    let mut cur_is = base_is;
+    let mut ver = cur_is.schema_meta_version();
+
+    emit_ddl_mem_curve_point(
+        cfg,
+        "00_cold_load",
+        ver,
+        cold_wall_ms,
+        cfg.tables,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        data,
+        mem_before,
+        mem_cold,
+    );
+
+    let hot = 10_000.min(cfg.tables);
+    let warm_ms = warmup_hot_set(cfg, &cur_is, hot).await;
+    emit_ddl_mem_curve_point(
+        cfg,
+        "01_warmup_10k",
+        ver,
+        warm_ms,
+        hot,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        data,
+        mem_before,
+        read_mem(),
+    );
+
+    // 5 equal waves of sustained mixed DDL totaling cfg.ddl_ops
+    let waves = if cfg.ddl_ops >= 5 { 5 } else { 1 };
+    let base_wave = cfg.ddl_ops / waves;
+    let rem_wave = cfg.ddl_ops % waves;
+    let mut next_tid = BASE_TABLE_ID + cfg.tables as i64 + 10_000;
+    let mut created: Vec<(i64, i64)> = Vec::new();
+    let req: Arc<dyn Requirement> = Arc::new(BenchReq(Arc::clone(storage)));
+    let mut op_global = 0usize;
+
+    for w in 0..waves {
+        let wave_ops = base_wave + usize::from(w < rem_wave);
+        let mut lat_us = Vec::with_capacity(wave_ops);
+        let wt0 = Instant::now();
+        for _ in 0..wave_ops {
+            let op_i = op_global;
+            op_global += 1;
+            ver += 1;
+            let db_id = (op_i % cfg.dbs) as i64 + 1;
+            let diff = match op_i % 4 {
+                0 => {
+                    let tid = next_tid;
+                    next_tid += 1;
+                    let name = format!("ddl_tbl_{tid}");
+                    let bytes = store.normal_tmpl.render(tid, &name);
+                    store.put_overlay(db_id, tid, Some(bytes));
+                    created.push((db_id, tid));
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionCreateTable,
+                        schema_id: db_id,
+                        table_id: tid,
+                        ..Default::default()
+                    }
+                }
+                1 => {
+                    let tid = table_id_for(
+                        op_i % cfg.dbs,
+                        (op_i / 4) % (cfg.tables / cfg.dbs),
+                        cfg.tables / cfg.dbs,
+                    );
+                    let name = table_name_for(tid, cfg.mixed_case_pct);
+                    let mut ti = build_table_info(db_id, tid, &name, cfg.cols, cfg.idxs, false);
+                    ti.update_ts = ver as u64;
+                    store.put_overlay(db_id, tid, Some(ti.marshal_json().unwrap().into_bytes()));
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionModifyColumn,
+                        schema_id: db_id,
+                        table_id: tid,
+                        ..Default::default()
+                    }
+                }
+                2 => {
+                    if let Some(&(cd, ct)) = created.last() {
+                        let new_name = format!("ddl_renamed_{ct}_{ver}");
+                        let bytes = store.normal_tmpl.render(ct, &new_name);
+                        store.put_overlay(cd, ct, Some(bytes));
+                        SchemaDiff {
+                            version: ver,
+                            type_: ActionRenameTable,
+                            schema_id: cd,
+                            table_id: ct,
+                            old_schema_id: cd,
+                            old_table_id: ct,
+                            ..Default::default()
+                        }
+                    } else {
+                        let tid = table_id_for(0, 0, cfg.tables / cfg.dbs);
+                        SchemaDiff {
+                            version: ver,
+                            type_: ActionModifyColumn,
+                            schema_id: 1,
+                            table_id: tid,
+                            ..Default::default()
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((cd, ct)) = created.pop() {
+                        store.put_overlay(cd, ct, None);
+                        SchemaDiff {
+                            version: ver,
+                            type_: ActionDropTable,
+                            schema_id: cd,
+                            table_id: ct,
+                            ..Default::default()
+                        }
+                    } else {
+                        let tid = table_id_for(0, 1, cfg.tables / cfg.dbs);
+                        SchemaDiff {
+                            version: ver,
+                            type_: ActionModifyColumn,
+                            schema_id: 1,
+                            table_id: tid,
+                            ..Default::default()
+                        }
+                    }
+                }
+            };
+            let snap = storage.get_snapshot(tidb_kv::version::MaxVersion);
+            let m = meta::new_reader(snap).with_strict_meta_decode(true);
+            let mut b = new_builder(Some(Arc::clone(&req)), None, Arc::clone(data))
+                .with_store(Arc::clone(storage) as _);
+            b.init_with_old_info_schema(&cur_is).unwrap();
+            let t0 = Instant::now();
+            b.apply_diff(&m, &diff).await.expect("apply_diff");
+            cur_is = b.build(ver as u64 * 100).await;
+            lat_us.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        let wave_ms = wt0.elapsed().as_secs_f64() * 1000.0;
+        lat_us.sort_by(|a, b| a.total_cmp(b));
+        let step = format!("{:02}_ddl_wave_{}", w + 2, w + 1);
+        emit_ddl_mem_curve_point(
+            cfg,
+            &step,
+            ver,
+            wave_ms,
+            wave_ops,
+            pct_us(&lat_us, 0.50),
+            pct_us(&lat_us, 0.99),
+            lat_us.last().copied().unwrap_or(0.0) / 1000.0,
+            0,
+            data,
+            mem_before,
+            read_mem(),
+        );
+    }
+
+    let (rounds, removed, gc_ms, gc_p50, gc_p99, gc_max) = drain_gc_old_version(data, ver);
+    emit_ddl_mem_curve_point(
+        cfg,
+        "07_ddl_gc_drain",
+        ver,
+        gc_ms,
+        removed,
+        gc_p50,
+        gc_p99,
+        gc_max,
+        rounds,
+        data,
+        mem_before,
+        read_mem(),
+    );
+
+    // 3 consecutive full reloads
+    for r in 1..=3usize {
+        ver += 1;
+        let (reloaded_is, scan_w, _, build_w, _) =
+            full_load_strict(storage, data, ver, cache_bytes, unbounded_all).await;
+        cur_is = reloaded_is;
+        let step = format!("{:02}_reload_{r}", r + 7);
+        emit_ddl_mem_curve_point(
+            cfg,
+            &step,
+            ver,
+            scan_w + build_w,
+            cfg.tables,
+            0.0,
+            0.0,
+            0.0,
+            0,
+            data,
+            mem_before,
+            read_mem(),
+        );
+    }
+
+    let (rounds, removed, gc_ms, gc_p50, gc_p99, gc_max) = drain_gc_old_version(data, ver);
+    emit_ddl_mem_curve_point(
+        cfg,
+        "11_post_reload_gc_drain",
+        ver,
+        gc_ms,
+        removed,
+        gc_p50,
+        gc_p99,
+        gc_max,
+        rounds,
+        data,
+        mem_before,
+        read_mem(),
+    );
+
+    let warm2_ms = warmup_hot_set(cfg, &cur_is, hot).await;
+    emit_ddl_mem_curve_point(
+        cfg,
+        "12_post_gc_warmup_10k",
+        ver,
+        warm2_ms,
+        hot,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        data,
+        mem_before,
+        read_mem(),
+    );
+    store.clear_overlay();
 }
 
 async fn warmup_hot_set(cfg: &Config, is: &InfoSchemaV2, count: usize) -> f64 {
@@ -1363,6 +1756,13 @@ async fn main() {
     let store = BenchStore::new(&cfg);
     let storage = Arc::new(BenchStorageWrapper(Arc::clone(&store)));
     let data = new_data();
+    let cache_counters = Arc::new(SieveCounters::default());
+    if cfg.mode == "evict-churn" {
+        data.set_cache_status_hook(Box::new(CountingSieveHook {
+            inner: tidb_infoschema::metrics::new_sieve_status_hook_impl(),
+            counters: Arc::clone(&cache_counters),
+        }));
+    }
     let cache_bytes = cfg.cache_mb * 1024 * 1024;
     let unbounded_all = cfg.cache_mb == 0;
 
@@ -1388,6 +1788,62 @@ async fn main() {
         "rss_delta_bytes_per_table": (mem_cold.vm_rss_bytes.saturating_sub(mem_before.vm_rss_bytes)) as f64 / cfg.tables as f64,
         "alloc_delta_bytes_per_table": (mem_cold.jemalloc_allocated.saturating_sub(mem_before.jemalloc_allocated)) as f64 / cfg.tables as f64,
     }));
+
+    if cfg.mode == "evict-churn" {
+        let hot = if cfg.warmup_tables > 0 {
+            cfg.warmup_tables.min(cfg.tables)
+        } else {
+            50_000.min(cfg.tables)
+        };
+        let (h0, m0, e0) = cache_counters.snapshot();
+        let warm_ms = warmup_hot_set(&cfg, &is, hot).await;
+        let (h1, m1, e1) = cache_counters.snapshot();
+        emit_json(&serde_json::json!({
+            "engine": "rust",
+            "phase": "evict_churn_warmup",
+            "tables": cfg.tables,
+            "cache_mb": cfg.cache_mb,
+            "warmed_tables": hot,
+            "warm_ms": warm_ms,
+            "cache_entries": data.cache_len(),
+            "cache_size_bytes": data.cache_size(),
+            "cache_hits": h1.saturating_sub(h0),
+            "cache_misses": m1.saturating_sub(m0),
+            "cache_evictions": e1.saturating_sub(e0),
+            "mem_after": mem_json(read_mem()),
+        }));
+        let is_arc = Arc::new(is);
+        for &r in &cfg.readers {
+            run_reader_workload_with_cache(
+                "evict_churn",
+                &cfg,
+                Arc::clone(&is_arc),
+                r,
+                hot,
+                Duration::from_millis(cfg.duration_ms),
+                None,
+                Some((&cache_counters, &data)),
+            );
+        }
+        return;
+    }
+
+    if cfg.mode == "ddl-mem-curve" {
+        run_ddl_mem_curve(
+            &cfg,
+            &store,
+            &storage,
+            &data,
+            is,
+            mem_before,
+            mem_cold,
+            scan_wall_ms + build_wall_ms,
+            cache_bytes,
+            unbounded_all,
+        )
+        .await;
+        return;
+    }
 
     if cfg.mode == "cliff" {
         let target = if cfg.warmup_tables > 0 {
