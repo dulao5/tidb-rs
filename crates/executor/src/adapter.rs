@@ -724,14 +724,15 @@ impl ExecStmt {
     /// RebuildPlan rebuilds current execute statement plan.
     /// It returns the current information schema version that 'a' is using.
     ///
-    /// Needs the preprocessor and `planner.Optimize` (VS1-10).
-    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:D09.0)
+    /// Unique Go caller is `Session.retry` (`pkg/session/session.go:1097`, optimistic write-conflict
+    /// transaction retry), which is unreachable on a read-only node (out of scope `X`).
+    // go: ExecStmt.RebuildPlan L2 (boundary stub, blocked-by:X)
     pub fn rebuild_plan(&mut self) -> Result<i64, Error> {
-        // glue: stub, blocked-by:D09.0 (preprocess and optimize, VS1-10)
-        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:D09.0
+        // glue: stub, blocked-by:X (Session.retry optimistic write-conflict retry only, pkg/session/session.go:1097)
+        // log-skip: ExecStmt.RebuildPlan:464 boundary stub blocked-by:X
         Err(blocked(
-            "D09.0",
-            "rebuilding the plan of a retried statement",
+            "X",
+            "rebuilding the plan of a retried write transaction (Session.retry)",
         ))
     }
 
