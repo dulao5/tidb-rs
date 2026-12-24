@@ -31,9 +31,10 @@ duration_s=60
 two_phase_cold=0
 cold_phase_s=0
 steady_duration_s=60
-steady_window_s=5
+steady_window_s=10
 steady_stable_windows=3
 steady_delta_pp=1.0
+steady_min_lookups=5000
 steady_max_wait_s=180
 ddl_interval_ms=500
 reload_interval_s=15
@@ -76,6 +77,7 @@ while [ $# -gt 0 ]; do
     --steady-window-s) steady_window_s="$2"; shift 2 ;;
     --steady-stable-windows) steady_stable_windows="$2"; shift 2 ;;
     --steady-delta-pp) steady_delta_pp="$2"; shift 2 ;;
+    --steady-min-lookups) steady_min_lookups="$2"; shift 2 ;;
     --steady-max-wait-s) steady_max_wait_s="$2"; shift 2 ;;
     --ddl-interval-ms) ddl_interval_ms="$2"; shift 2 ;;
     --reload-interval-s) reload_interval_s="$2"; shift 2 ;;
@@ -439,6 +441,7 @@ for eng in "${order_arr[@]}"; do
     --engine "$eng" \
     --round "$round" \
     --port "$target_port" \
+    --status-port "$target_status" \
     --pid "$target_pid" \
     --target-cpus "$target_cpus" \
     --other-cpus "$other_cpus" \
@@ -465,6 +468,7 @@ for eng in "${order_arr[@]}"; do
       --steady-window-s "$steady_window_s"
       --steady-stable-windows "$steady_stable_windows"
       --steady-delta-pp "$steady_delta_pp"
+      --steady-min-lookups "$steady_min_lookups"
       --steady-max-wait-s "$steady_max_wait_s"
     )
   fi

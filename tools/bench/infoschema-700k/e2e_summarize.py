@@ -78,6 +78,39 @@ def row_steady_status(rows):
     return True, f"steady (wait {wait_s})"
 
 
+def cold_uniform_sanity_status(rg, rows, probe_bpt, max_diff_pp=5.0):
+    """Sanity-check `cold_uniform:steady` hit rate against `min(tables, cache_size / probe_bpt) / tables`.
+    Uses the real cache byte gauge divided by the clean verify-probe bytes/table (never `miss - evict`).
+    Returns (sane: bool, note: str).
+    """
+    if rg != "cold_uniform:steady" or not rows or not probe_bpt or probe_bpt <= 0:
+        return True, ""
+    tables = rows[0].get("tables")
+    if not tables or tables <= 0:
+        return True, ""
+    hits_med = med([x.get("cache_hits") for x in rows])
+    miss_med = med([x.get("cache_misses") for x in rows])
+    cs_end_mb = med([x.get("cache_size_end_mb") for x in rows])
+    if (
+        hits_med is None
+        or miss_med is None
+        or (hits_med + miss_med) <= 0
+        or cs_end_mb is None
+        or cs_end_mb <= 0
+    ):
+        return True, ""
+    actual_pct = 100.0 * hits_med / (hits_med + miss_med)
+    est_cached = min(float(tables), (cs_end_mb * 1024.0 * 1024.0) / float(probe_bpt))
+    expected_pct = 100.0 * est_cached / float(tables)
+    diff_pp = actual_pct - expected_pct
+    if abs(diff_pp) > max_diff_pp:
+        return (
+            False,
+            f"SANITY_MISMATCH (actual {actual_pct:.2f}% vs est. {expected_pct:.2f}%, {diff_pp:+.2f} pp)",
+        )
+    return True, f"sanity OK (est. {expected_pct:.2f}%, {diff_pp:+.2f} pp)"
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: e2e_summarize.py <results.jsonl>", file=sys.stderr)
@@ -90,12 +123,17 @@ def main():
     for v in verifies:
         v_by_eng[v["engine"]].append(v)
 
+    probe_bpt_by_eng = {}
+    for eng in ("go", "rust"):
+        rows = v_by_eng.get(eng, [])
+        probe_bpt_by_eng[eng] = med([x.get("measured_bytes_per_table") for x in rows])
+
     print("## 1. Startup, CPU Isolation & Cgroup Verification")
     print()
     print(
-        "| Engine | Rounds | Target CPUs (Verified / Cfg) | Cgroup `memory.max` | Seeded DBs | Sample DB Tables | `tidb_schema_cache_size` | Startup Ready (ms) | Startup Full Load (ms) | Startup RSS (MiB) | Startup VmHWM (MiB) | Point / Range Plan |"
+        "| Engine | Rounds | Target CPUs (Verified / Cfg) | Cgroup `memory.max` | Seeded DBs | Sample DB Tables | `tidb_schema_cache_size` | Probe B/Table (est.) | Startup Ready (ms) | Startup Full Load (ms) | Startup RSS (MiB) | Startup VmHWM (MiB) | Point / Range Plan |"
     )
-    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    print("|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for eng in ("go", "rust"):
         rows = v_by_eng.get(eng, [])
         if not rows:
@@ -109,6 +147,7 @@ def main():
         print(
             f"| `{eng}` | {len(rows)} | {t_cpus} | {cg_str} | {r0.get('seeded_dbs_seen')} | "
             f"{r0.get('sample_db_tables_seen')} | {r0.get('schema_cache_size')} | "
+            f"{fmt(probe_bpt_by_eng.get(eng), 0)} | "
             f"{fmt_med_spread([x.get('startup_ready_ms') for x in rows], 1)} | "
             f"{fmt_med_spread([x.get('startup_full_load_ms') for x in rows], 1)} | "
             f"{fmt_med_spread([x.get('startup_rss_mb') for x in rows], 1)} | "
@@ -156,11 +195,27 @@ def main():
             return True, f"asymmetric (go={cfgs['go']} MiB, rust={cfgs['rust']} MiB)"
         return True, "OK"
 
+    def regime_asymmetric_pair(rg):
+        cfgs = {}
+        for eng in ("go", "rust"):
+            rows = grouped.get((rg, eng), [])
+            if rows and rows[0].get("cache_mb") is not None:
+                cfgs[eng] = rows[0].get("cache_mb")
+        if "go" in cfgs and "rust" in cfgs and cfgs["go"] != cfgs["rust"]:
+            return cfgs["go"], cfgs["rust"]
+        return None
+
     invalid_regimes = [
         (rg, reason)
         for rg in regime_order
         for ok, reason in [regime_cache_limit_status(rg)]
         if not ok
+    ]
+    asym_regimes = [
+        (rg, pair)
+        for rg in regime_order
+        for pair in [regime_asymmetric_pair(rg)]
+        if pair is not None
     ]
 
     # 2. Main Side-by-Side Latency, Throughput & Global Stall Table (Median + min..max Spread)
@@ -173,6 +228,14 @@ def main():
             + ", ".join(f"`{rg}`: {rsn}" for rg, rsn in invalid_regimes[:3])
             + (f", ... +{len(invalid_regimes) - 3} more" if len(invalid_regimes) > 3 else "")
             + "). Affected comparison rows are marked **INVALID** below."
+        )
+        print()
+    if asym_regimes:
+        pair0 = asym_regimes[0][1]
+        print(
+            f"> **Asymmetric cache limit notice**: Configured `tidb_schema_cache_size` intentionally differs "
+            f"between engines (`go={pair0[0]} MiB` vs `rust={pair0[1]} MiB`). Affected ratio rows are labeled "
+            f"`rust/go (asym {pair0[0]}/{pair0[1]} MiB)` below."
         )
         print()
     print(
@@ -221,11 +284,20 @@ def main():
                 }
                 s_srv = f"{fmt(med(savg_v), 3)} / {fmt(med(smax_v))}"
                 st_ok, st_note = row_steady_status(rows)
+                sane_ok, sane_note = (
+                    cold_uniform_sanity_status(rg, rows, probe_bpt_by_eng.get(eng))
+                    if st_ok
+                    else (True, "")
+                )
                 stats_eng[eng]["steady_ok"] = st_ok
+                stats_eng[eng]["sane_ok"] = sane_ok
+                stats_eng[eng]["sane_note"] = sane_note
                 if not rg_valid:
                     eng_label = f"`{eng}` (**INVALID**)"
                 elif not st_ok:
                     eng_label = f"`{eng}` (**{st_note}**)"
+                elif not sane_ok:
+                    eng_label = f"`{eng}` (**{sane_note}**)"
                 else:
                     eng_label = f"`{eng}`"
                 print(
@@ -235,6 +307,12 @@ def main():
                     f"{fmt_med_spread(rss_v, 1)} | {fmt_med_spread(hwm_v, 1)} | {errs} |"
                 )
             if "go" in stats_eng and "rust" in stats_eng:
+                asym_pair = regime_asymmetric_pair(rg)
+                ratio_label = (
+                    f"**rust/go (asym {asym_pair[0]}/{asym_pair[1]} MiB)**"
+                    if asym_pair is not None
+                    else "**rust/go**"
+                )
                 if not rg_valid:
                     print(
                         f"| `{rg}` | `{qt}` | **INVALID** | **INVALID** ({rg_invalid_reason}) | "
@@ -245,10 +323,15 @@ def main():
                         f"| `{rg}` | `{qt}` | **UNSTABILIZED** | **UNSTABILIZED (not reported as steady-state)** | "
                         "— | — | — | — | — | — | — | — | — |"
                     )
+                elif not (stats_eng["go"]["sane_ok"] and stats_eng["rust"]["sane_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **SANITY_MISMATCH** | **SANITY_MISMATCH (hit rate deviates >5 pp from cache/probe estimate)** | "
+                        "— | — | — | — | — | — | — | — | — |"
+                    )
                 else:
                     g, ru = stats_eng["go"], stats_eng["rust"]
                     print(
-                        f"| `{rg}` | `{qt}` | **rust/go** | **{ratio_str(ru['qps'], g['qps'])}** | "
+                        f"| `{rg}` | `{qt}` | {ratio_label} | **{ratio_str(ru['qps'], g['qps'])}** | "
                         f"{ratio_str(ru['p50'], g['p50'])} | **{ratio_str(ru['p99'], g['p99'])}** | "
                         f"**{ratio_str(ru['p999'], g['p999'])}** | **{ratio_str(ru['max'], g['max'])}** | "
                         f"**{ratio_str(ru['gst'], g['gst'])}** | **{ratio_str(ru['savg'], g['savg'])}** (avg) | "
@@ -282,9 +365,9 @@ def main():
         )
         print()
     print(
-        "| Regime | Engine | Hit Rate (%) | Cache Hits (med) | Cache Misses (med) | Cache Evicts (med) | Retained (miss-evict) | Accounted B/Table | Start Cache (MiB) | End Cache (MiB) | Cache Limit (MiB) | Start RSS (MiB) | Status |"
+        "| Regime | Engine | Hit Rate (%) | Cache Hits (med) | Cache Misses (med) | Cache Evicts (med) | Est. Cached (size/probe) | Est. Retained (miss-evict) | Est. B/Table (miss-evict) | Start Cache (MiB) | End Cache (MiB) | Cache Limit (MiB) | Start RSS (MiB) | Status |"
     )
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
     for rg in regime_order:
         rg_valid, rg_invalid_reason = regime_cache_limit_status(rg)
         for eng in ("go", "rust"):
@@ -298,6 +381,14 @@ def main():
                 hit_rate_s = f"{100.0 * hits_med / (hits_med + miss_med):.2f}%"
             else:
                 hit_rate_s = "—"
+            probe_bpt = probe_bpt_by_eng.get(eng)
+            cs_end_med = med([x.get("cache_size_end_mb") for x in rows])
+            tables_n = rows[0].get("tables")
+            est_cached_probe = None
+            if probe_bpt and probe_bpt > 0 and cs_end_med is not None and cs_end_med > 0:
+                est_cached_probe = (cs_end_med * 1024.0 * 1024.0) / float(probe_bpt)
+                if tables_n and tables_n > 0:
+                    est_cached_probe = min(float(tables_n), est_cached_probe)
             ret_vals = []
             bpt_vals = []
             for x in rows:
@@ -315,23 +406,34 @@ def main():
             lim_med = med([x.get("cache_limit_mb") for x in rows])
             lim_s = fmt(lim_med, 1)
             st_ok, st_note = row_steady_status(rows)
+            sane_ok, sane_note = (
+                cold_uniform_sanity_status(rg, rows, probe_bpt) if st_ok else (True, "")
+            )
+            parts = []
             if not rg_valid:
-                status_s = f"**INVALID** ({rg_invalid_reason})"
-            elif not st_ok:
-                status_s = f"**{st_note}**"
-            elif st_note:
-                status_s = f"{rg_invalid_reason}; {st_note}" if rg_invalid_reason != "OK" else st_note
+                parts.append(f"**INVALID** ({rg_invalid_reason})")
             else:
-                status_s = rg_invalid_reason
+                if rg_invalid_reason != "OK":
+                    parts.append(rg_invalid_reason)
+                if not st_ok:
+                    parts.append(f"**{st_note}**")
+                elif st_note:
+                    parts.append(st_note)
+                if not sane_ok:
+                    parts.append(f"**{sane_note}**")
+                elif sane_note:
+                    parts.append(sane_note)
+            status_s = "; ".join(parts) if parts else "OK"
             print(
                 f"| `{rg}` | `{eng}` | {hit_rate_s} | "
                 f"{fmt_med_spread([x.get('cache_hits') for x in rows], 0)} | "
                 f"{fmt_med_spread([x.get('cache_misses') for x in rows], 0)} | "
                 f"{fmt_med_spread([x.get('cache_evicts') for x in rows], 0)} | "
+                f"{fmt(est_cached_probe, 0)} | "
                 f"{fmt_med_spread(ret_vals, 0)} | "
                 f"{fmt(med(bpt_vals), 0)} | "
                 f"{fmt(med([x.get('cache_size_start_mb') for x in rows]), 2)} | "
-                f"{fmt(med([x.get('cache_size_end_mb') for x in rows]), 2)} | "
+                f"{fmt(cs_end_med, 2)} | "
                 f"{lim_s} | "
                 f"{fmt(med([x.get('rss_start_mb') for x in rows]), 1)} | {status_s} |"
             )
