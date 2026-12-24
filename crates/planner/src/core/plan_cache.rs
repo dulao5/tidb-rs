@@ -205,14 +205,16 @@ pub fn plan_cache_preprocess(
         || (crate::core::common_plans::is_auto_commit_txn(vars) && vars.stmt_ctx().is_read_only);
     let mut schema_not_match = false;
     for i in 0..stmt.db_name.len() {
-        // Fast path when MDL locking is skipped: borrow `&TableInfo` directly from
+        // Fast path when MDL locking is skipped: borrow `&Arc<TableInfo>` directly from
         // `InfoSchemaV2`'s version-bound hot slot with zero `Arc<dyn Table>` / `Arc<TableInfo>`
-        // refcount traffic when the table's ID, revision, and public state are unchanged
-        // (`rs-native-opt`).
+        // refcount traffic when the cached `Arc` pointer is unchanged, while still refreshing
+        // `stmt.tbls[i]` whenever a reloaded `Arc<TableInfo>` has the same `(id, revision)`
+        // (matching Go's `stmt.tbls[i] = newTbl`, `rs-native-opt`).
         if skip_mdl {
             let expected_id = stmt.tbls[i].id;
             let expected_rev = stmt.tbls[i].revision;
             let mut fast_matched = false;
+            let mut refreshed_tbl: Option<Arc<tidb_model::TableInfo>> = None;
             is.with_table_by_id(expected_id, &mut |tbl| {
                 if let Some(tbl) = tbl
                     && tbl.id == expected_id
@@ -221,9 +223,15 @@ pub fn plan_cache_preprocess(
                     && tbl.temp_table_type != tidb_model::TempTableGlobal
                 {
                     fast_matched = true;
+                    if !Arc::ptr_eq(&stmt.tbls[i], tbl) {
+                        refreshed_tbl = Some(Arc::clone(tbl));
+                    }
                 }
             })?;
             if fast_matched {
+                if let Some(new_tbl) = refreshed_tbl {
+                    stmt.tbls[i] = new_tbl;
+                }
                 vars.stmt_ctx_mut().related_table_ids.insert(expected_id);
                 stmt.relate_version.insert(expected_id, expected_rev);
                 continue;

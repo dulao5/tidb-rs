@@ -2299,6 +2299,9 @@ impl InfoSchemaV2 {
         let Some(itm) = self.search_table_item_by_id(id) else {
             return Ok(None);
         };
+        if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
+            return Err(err);
+        }
         let key = TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
@@ -2489,6 +2492,9 @@ impl InfoSchemaV2 {
             }
             return Err(ErrTableNotExists.fast_gen_by_args(vec![cistr_arg(schema), cistr_arg(tbl)]));
         };
+        if let Some(err) = self.data.incompatible_error_by_id(itm.table_id) {
+            return Err(err);
+        }
         let old_key = TableCacheKey {
             table_id: itm.table_id,
             schema_version: itm.schema_version,
@@ -2539,16 +2545,20 @@ impl InfoSchemaV2 {
         if !has_incompat {
             let cur_epoch = self.data.mutation_epoch();
             let guard = self.hot.by_name[slot_idx].load();
-            if let Some(slot) = guard.as_deref()
-                && slot.bound_ver == ver
-                && slot.data_epoch == cur_epoch
-                && slot.db_l.as_ref() == schema.l.as_str()
-                && slot.tbl_l.as_ref() == tbl.l.as_str()
-                && !slot.entry.is_evicted()
-            {
-                slot.entry.mark_visited();
-                self.data.table_cache.record_hit();
-                return Ok(f(Some(slot.entry.value())));
+            if let Some(slot) = guard.as_deref() {
+                if slot.bound_ver == ver && slot.data_epoch == cur_epoch && !slot.entry.is_evicted()
+                {
+                    if slot.db_l.as_ref() == schema.l.as_str()
+                        && slot.tbl_l.as_ref() == tbl.l.as_str()
+                    {
+                        slot.entry.mark_visited();
+                        self.data.table_cache.record_hit();
+                        return Ok(f(Some(slot.entry.value())));
+                    }
+                } else {
+                    // Eagerly release stale/evicted entry Arc without racing a concurrent fill.
+                    let _ = self.hot.by_name[slot_idx].compare_and_swap(&guard, None);
+                }
             }
         }
 
@@ -2574,10 +2584,12 @@ impl InfoSchemaV2 {
         };
         // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
         // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
-        // stale automatically for all subsequent readers.
+        // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
+        // never delay RAII `ImmutableKvCache` / `CancellationToken` cleanup on GC/eviction.
         if !self.data.has_incompatible.load(Ordering::Acquire)
             && self.data.mutation_epoch() == epoch_before
             && !entry.is_evicted()
+            && entry.value().as_cached_table().is_none()
         {
             self.hot.by_name[slot_idx].store(Some(Arc::new(HotTableNameSlot {
                 bound_ver: ver,
@@ -2752,15 +2764,18 @@ impl InfoSchemaV2 {
         if !is_mem && !has_incompat {
             let cur_epoch = self.data.mutation_epoch();
             let guard = self.hot.by_id[slot_idx].load();
-            if let Some(slot) = guard.as_deref()
-                && slot.bound_ver == ver
-                && slot.data_epoch == cur_epoch
-                && slot.table_id == id
-                && !slot.entry.is_evicted()
-            {
-                slot.entry.mark_visited();
-                self.data.table_cache.record_hit();
-                return Ok(f(Some(slot.entry.value())));
+            if let Some(slot) = guard.as_deref() {
+                if slot.bound_ver == ver && slot.data_epoch == cur_epoch && !slot.entry.is_evicted()
+                {
+                    if slot.table_id == id {
+                        slot.entry.mark_visited();
+                        self.data.table_cache.record_hit();
+                        return Ok(f(Some(slot.entry.value())));
+                    }
+                } else {
+                    // Eagerly release stale/evicted entry Arc without racing a concurrent fill.
+                    let _ = self.hot.by_id[slot_idx].compare_and_swap(&guard, None);
+                }
             }
         }
 
@@ -2787,10 +2802,12 @@ impl InfoSchemaV2 {
         };
         // Publish using `epoch_before` (NEVER re-reading `mutation_epoch` at store time) so any
         // mutation landing between the check below and `store(...)` makes `slot.data_epoch`
-        // stale automatically for all subsequent readers.
+        // stale automatically for all subsequent readers. Skip `CachedTableImpl` so hot slots
+        // never delay RAII `ImmutableKvCache` / `CancellationToken` cleanup on GC/eviction.
         if !self.data.has_incompatible.load(Ordering::Acquire)
             && self.data.mutation_epoch() == epoch_before
             && !entry.is_evicted()
+            && entry.value().as_cached_table().is_none()
         {
             self.hot.by_id[slot_idx].store(Some(Arc::new(HotTableIdSlot {
                 bound_ver: ver,
@@ -6561,5 +6578,394 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn pr_c_hot_slots_concurrent_same_version_linearizability() {
+        // S1 review test: readers pin ONE fixed snapshot `snap` at version `V = 5` while a writer
+        // concurrently performs same-version mutations visible at `V` (`data.remove` / `data.add`,
+        // `table_cache.set` overwrites with strictly monotonic revisions, `table_cache.remove`,
+        // `table_cache.purge`, and `gc_old_version(V)`). Every reader lookup brackets its real
+        // hot-slot call with atomic sequence numbers `[seq_before, seq_after]` and asserts the
+        // returned result appears in the authoritative locked-path state history over that exact
+        // interval — catching any stale check-to-store fill under real multi-threaded races.
+        type NameObs = Option<Option<(i64, u64)>>; // None=ErrNotExists, Some(None)=NotResident, Some(Some((tid,rev)))=Hit
+        type IdObs = Option<Option<(i64, u64)>>; // None=Ok(None), Some(None)=NotResident, Some(Some((tid,rev)))=Hit
+
+        let make_test_db = |id: i64, name: &str| {
+            Arc::new(DBInfo {
+                id,
+                name: CIStr::new(name),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })
+        };
+        let data = new_data();
+        let db = CIStr::new("test");
+        data.add_db_arc(1, make_test_db(1, "test"));
+        const V: i64 = 5;
+        const NUM_NAMES: usize = 6;
+        let names: Vec<CIStr> = (0..NUM_NAMES)
+            .map(|i| CIStr::new(&format!("lin_t{i}")))
+            .collect();
+
+        let mut next_tid: i64 = 500;
+        let mut next_rev: u64 = 1;
+        // Seed an older version (v=1) so `gc_old_version(V)` has real entries to reclaim, then
+        // seed the active version `V`.
+        let mut active_tids = Vec::with_capacity(NUM_NAMES);
+        for n in &names {
+            let old_tid = next_tid;
+            next_tid += 1;
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: n.clone(),
+                    table_id: old_tid,
+                    schema_version: 1,
+                    tomb: false,
+                },
+                make_versioned_table(1, old_tid, &n.o, next_rev),
+            );
+            next_rev += 1;
+
+            let tid = next_tid;
+            next_tid += 1;
+            let rev = next_rev;
+            next_rev += 1;
+            data.add(
+                TableItem {
+                    db_name: db.clone(),
+                    db_id: 1,
+                    table_name: n.clone(),
+                    table_id: tid,
+                    schema_version: V,
+                    tomb: false,
+                },
+                make_versioned_table(1, tid, &n.o, rev),
+            );
+            active_tids.push(tid);
+        }
+
+        let snap = Arc::new(make_is_at(&data, V, (V as u64) * 100));
+
+        // Authoritative locked oracle bypassing `snap.hot`.
+        let auth_name = |n: &CIStr| -> NameObs {
+            let itm = snap.search_table_item_by_name(&db.l, &n.l)?;
+            let key = TableCacheKey {
+                table_id: itm.table_id,
+                schema_version: itm.schema_version,
+            };
+            Some(
+                data.table_cache
+                    .peek(&key)
+                    .map(|t| (t.meta().id, t.meta().revision)),
+            )
+        };
+        let auth_id = |tid: i64| -> IdObs {
+            let itm = snap.search_table_item_by_id(tid)?;
+            let key = TableCacheKey {
+                table_id: itm.table_id,
+                schema_version: itm.schema_version,
+            };
+            Some(
+                data.table_cache
+                    .peek(&key)
+                    .map(|t| (t.meta().id, t.meta().revision)),
+            )
+        };
+
+        // Append-only per-step allowed-state history indexed by monotonic `write_seq`.
+        // `history[seq]` holds the exact set of observations linearizable during step `seq`.
+        #[derive(Clone)]
+        struct HistStep {
+            by_name: [Vec<NameObs>; NUM_NAMES],
+            by_id: HashMap<i64, Vec<IdObs>>,
+        }
+
+        let snapshot_quiescent = |tids: &[i64]| -> HistStep {
+            let by_name = std::array::from_fn(|i| vec![auth_name(&names[i])]);
+            let mut by_id = HashMap::with_capacity(tids.len());
+            for &tid in tids {
+                by_id.insert(tid, vec![auth_id(tid)]);
+            }
+            HistStep { by_name, by_id }
+        };
+
+        let mut tracked_tids: Vec<i64> = active_tids.clone();
+        let history = Arc::new(RwLock::new(vec![snapshot_quiescent(&tracked_tids)]));
+        let write_seq = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tracked_tids_shared = Arc::new(RwLock::new(tracked_tids.clone()));
+
+        let mut readers = Vec::new();
+        for r_id in 0..4usize {
+            let snap = Arc::clone(&snap);
+            let db = db.clone();
+            let names = names.clone();
+            let history = Arc::clone(&history);
+            let write_seq = Arc::clone(&write_seq);
+            let stop = Arc::clone(&stop);
+            let tracked_tids_shared = Arc::clone(&tracked_tids_shared);
+            readers.push(std::thread::spawn(move || {
+                let mut checks = 0u64;
+                let mut x = (r_id as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                while !stop.load(Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let idx = (x as usize) % NUM_NAMES;
+                    let n = &names[idx];
+
+                    // Real hot-slot lookup by name, bracketed by [seq_before, seq_after].
+                    let seq_before = write_seq.load(Ordering::Acquire);
+                    let actual: NameObs = match snap.table_by_name_resident(&db, n) {
+                        Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                        Ok(None) => Some(None),
+                        Err(_) => None,
+                    };
+                    let seq_after = write_seq.load(Ordering::Acquire);
+                    {
+                        let h = history.read();
+                        let valid = (seq_before..=seq_after)
+                            .any(|s| h[s].by_name[idx].contains(&actual));
+                        assert!(
+                            valid,
+                            "non-linearizable hot-slot by_name read on {}: actual={actual:?}, bracket=[{seq_before}..={seq_after}]",
+                            n.o
+                        );
+                    }
+                    checks += 1;
+
+                    // Real hot-slot lookup by id on a tracked table ID, bracketed by [seq_before, seq_after].
+                    let tid = {
+                        let ts = tracked_tids_shared.read();
+                        ts[(x as usize >> 8) % ts.len()]
+                    };
+                    let seq_before = write_seq.load(Ordering::Acquire);
+                    let actual_id: IdObs = match snap.table_by_id_resident_checked(tid) {
+                        Ok(Some(t)) => Some(Some((t.meta().id, t.meta().revision))),
+                        Ok(None) => None,
+                        Err(ResidentTableByIdError::NotResident) => Some(None),
+                        Err(ResidentTableByIdError::Incompatible(e)) => {
+                            panic!("unexpected 1105: {e}")
+                        }
+                    };
+                    let seq_after = write_seq.load(Ordering::Acquire);
+                    {
+                        let h = history.read();
+                        let valid = (seq_before..=seq_after).any(|s| {
+                            h[s].by_id
+                                .get(&tid)
+                                .is_some_and(|v| v.contains(&actual_id))
+                        });
+                        assert!(
+                            valid,
+                            "non-linearizable hot-slot by_id read on tid={tid}: actual={actual_id:?}, bracket=[{seq_before}..={seq_after}]"
+                        );
+                    }
+                    checks += 1;
+                }
+                checks
+            }));
+        }
+
+        // Helper: push a transition step BEFORE mutating, run `op`, then push the exact quiescent
+        // post-state step AFTER mutating.
+        let push_step = |step: HistStep| {
+            let mut h = history.write();
+            h.push(step);
+            let new_seq = h.len() - 1;
+            write_seq.store(new_seq, Ordering::Release);
+        };
+
+        let mut rng: u64 = 0x5601_5811_beef_cafe;
+        for step in 0..400u64 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let idx = (rng as usize) % NUM_NAMES;
+            let n = &names[idx];
+            match (rng >> 8) % 6 {
+                0 => {
+                    // Same-version `table_cache.set` overwrite with a fresh monotonic revision.
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let rev = next_rev;
+                        next_rev += 1;
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(Some((prev.table_id, rev))));
+                        trans
+                            .by_id
+                            .entry(prev.table_id)
+                            .or_default()
+                            .push(Some(Some((prev.table_id, rev))));
+                        push_step(trans);
+
+                        data.table_cache.set(
+                            TableCacheKey {
+                                table_id: prev.table_id,
+                                schema_version: prev.schema_version,
+                            },
+                            make_versioned_table(1, prev.table_id, &n.o, rev),
+                        );
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                1 => {
+                    // Same-version `data.remove` (tombstone at V).
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(None));
+                        trans.by_name[idx].push(None);
+                        let id_vec = trans.by_id.entry(prev.table_id).or_default();
+                        id_vec.push(Some(None));
+                        id_vec.push(None);
+                        push_step(trans);
+
+                        data.remove(TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: n.clone(),
+                            table_id: prev.table_id,
+                            schema_version: V,
+                            tomb: true,
+                        });
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                2 => {
+                    // Same-version `data.add` with a brand-new `(tid, rev)` at V.
+                    let tid = next_tid;
+                    next_tid += 1;
+                    let rev = next_rev;
+                    next_rev += 1;
+                    tracked_tids.push(tid);
+                    let mut trans = snapshot_quiescent(&tracked_tids);
+                    trans.by_name[idx].push(Some(None));
+                    trans.by_name[idx].push(Some(Some((tid, rev))));
+                    let id_vec = trans.by_id.entry(tid).or_default();
+                    id_vec.push(None);
+                    id_vec.push(Some(None));
+                    id_vec.push(Some(Some((tid, rev))));
+                    push_step(trans);
+                    tracked_tids_shared.write().push(tid);
+
+                    data.add(
+                        TableItem {
+                            db_name: db.clone(),
+                            db_id: 1,
+                            table_name: n.clone(),
+                            table_id: tid,
+                            schema_version: V,
+                            tomb: false,
+                        },
+                        make_versioned_table(1, tid, &n.o, rev),
+                    );
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+                3 => {
+                    // Single-entry SIEVE eviction (`table_cache.remove`).
+                    if let Some(prev) = snap.search_table_item_by_name(&db.l, &n.l) {
+                        let mut trans = snapshot_quiescent(&tracked_tids);
+                        trans.by_name[idx].push(Some(None));
+                        trans
+                            .by_id
+                            .entry(prev.table_id)
+                            .or_default()
+                            .push(Some(None));
+                        push_step(trans);
+
+                        data.table_cache.remove(&TableCacheKey {
+                            table_id: prev.table_id,
+                            schema_version: prev.schema_version,
+                        });
+                        push_step(snapshot_quiescent(&tracked_tids));
+                    }
+                }
+                4 => {
+                    // Full SIEVE `purge()` (evicts all resident entries concurrently with readers).
+                    let mut trans = snapshot_quiescent(&tracked_tids);
+                    for i in 0..NUM_NAMES {
+                        if trans.by_name[i][0].is_some() {
+                            trans.by_name[i].push(Some(None));
+                        }
+                    }
+                    for v in trans.by_id.values_mut() {
+                        if v[0].is_some() {
+                            v.push(Some(None));
+                        }
+                    }
+                    push_step(trans);
+
+                    data.table_cache.purge();
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+                _ => {
+                    // `gc_old_version(V)`: removes `< V` entries and MUST NOT disturb `V` lookups.
+                    let trans = snapshot_quiescent(&tracked_tids);
+                    push_step(trans);
+                    let _ = data.gc_old_version(V);
+                    push_step(snapshot_quiescent(&tracked_tids));
+                }
+            }
+            if step % 20 == 0 {
+                std::thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let total_checks: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(
+            total_checks > 1000,
+            "expected substantial concurrent checks, got {total_checks}"
+        );
+
+        // S3 check: after eviction, probing the hot slot eagerly releases its `Arc<SieveEntryRef>`.
+        let clean_data = new_data();
+        clean_data.add_db_arc(1, make_test_db(1, "test"));
+        let t_name = CIStr::new("evict_drop");
+        let tbl = make_versioned_table(1, 9001, "evict_drop", 1);
+        let weak_tbl = Arc::downgrade(&tbl);
+        clean_data.add(
+            TableItem {
+                db_name: db.clone(),
+                db_id: 1,
+                table_name: t_name.clone(),
+                table_id: 9001,
+                schema_version: 1,
+                tomb: false,
+            },
+            tbl,
+        );
+        let clean_snap = make_is_at(&clean_data, 1, 100);
+        // Populate both by_name and by_id hot slots.
+        assert!(
+            clean_snap
+                .table_by_name_resident(&db, &t_name)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            clean_snap
+                .table_by_id_resident_checked(9001)
+                .unwrap()
+                .is_some()
+        );
+        // Evict from SIEVE, then probe both hot slots -> eager compare_and_swap clears both slots
+        // so the evicted TableRef is immediately dropped (`weak_tbl.upgrade().is_none()`).
+        clean_snap.evict_table(&db, &t_name);
+        assert!(
+            clean_snap
+                .table_by_name_resident(&db, &t_name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            clean_snap.table_by_id_resident_checked(9001),
+            Err(ResidentTableByIdError::NotResident)
+        ));
+        assert!(
+            weak_tbl.upgrade().is_none(),
+            "evicted table Arc must be released eagerly once hot slots observe eviction"
+        );
     }
 }

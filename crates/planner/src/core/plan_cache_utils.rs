@@ -82,15 +82,15 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `TableByID(ctx, id)`.
     // glue: interface method infoschema.InfoSchema.TableByID
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error>;
-    /// Borrowed zero-`Arc`-bump lookup of `Option<&TableInfo>` by `table_id` (`rs-native-opt`).
+    /// Borrowed zero-`Arc`-bump lookup of `Option<&Arc<TableInfo>>` by `table_id` (`rs-native-opt`).
     // glue: borrowed TableByID avoiding Arc<dyn Table> + Arc<TableInfo> refcount traffic (rs-native-opt)
     fn with_table_by_id(
         &self,
         id: i64,
-        f: &mut dyn FnMut(Option<&TableInfo>),
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
     ) -> Result<(), Error> {
         let t = self.table_by_id(id)?;
-        f(t.as_deref());
+        f(t.as_ref());
         Ok(())
     }
     /// `TableByID(ctx, id)` returning the full [`tidb_infoschema::table::TableRef`] (shares
@@ -350,7 +350,7 @@ impl InfoSchemaLookup for PreloadedInfoSchema {
     fn with_table_by_id(
         &self,
         id: i64,
-        f: &mut dyn FnMut(Option<&TableInfo>),
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
     ) -> Result<(), Error> {
         if let Some(t) = self.pinned.get_by_id(id) {
             f(Some(t.meta()));
@@ -615,7 +615,7 @@ impl InfoSchemaLookup for SessionExtendedLookup {
     fn with_table_by_id(
         &self,
         id: i64,
-        f: &mut dyn FnMut(Option<&TableInfo>),
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
     ) -> Result<(), Error> {
         if id <= 0 {
             f(None);
@@ -869,9 +869,9 @@ impl InfoSchemaLookup for InfoSchemaV2 {
     fn with_table_by_id(
         &self,
         id: i64,
-        f: &mut dyn FnMut(Option<&TableInfo>),
+        f: &mut dyn FnMut(Option<&Arc<TableInfo>>),
     ) -> Result<(), Error> {
-        match self.with_table_by_id_resident_checked(id, |t| f(t.map(|t| t.meta().as_ref()))) {
+        match self.with_table_by_id_resident_checked(id, |t| f(t.map(|t| t.meta()))) {
             Ok(()) => Ok(()),
             Err(tidb_infoschema::infoschema_v2::ResidentTableByIdError::Incompatible(err)) => {
                 Err(err)

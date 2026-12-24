@@ -1212,7 +1212,7 @@ mod tests {
         assert!(ic.get_latest().is_none());
         assert_eq!(ic.latest_schema_ts(), 0);
 
-        // Concurrent readers against concurrent insert/upsert/reset writers.
+        // Concurrent readers against concurrent insert/upsert/reset/re_size writers.
         assert!(ic.insert(make_ver(10), 1000));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut readers = Vec::new();
@@ -1234,7 +1234,14 @@ mod tests {
         }
         for v in 11..200i64 {
             let ts = (v as u64) * 100;
-            if v % 37 == 0 {
+            if v % 53 == 0 {
+                ic.reset(4);
+                ic.insert(make_ver(v), ts);
+            } else if v % 41 == 0 {
+                ic.re_size(2);
+                ic.re_size(4);
+                ic.insert(make_ver(v), ts);
+            } else if v % 37 == 0 {
                 let f = ic.upsert(make_ver(v), ts);
                 f();
             } else {
