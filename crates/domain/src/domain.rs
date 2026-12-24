@@ -101,6 +101,7 @@ use crate::mdl::{
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::stats_kv::DomainStatsStorageReader;
+use crate::status_vars::{DdlStatusProvider, GcStatusProvider};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 use crate::upgrade_guard::{
     BootstrapSource, RefusalBackoff, SystableSource, UpgradeGuard, classify_systable_error,
@@ -387,7 +388,7 @@ pub struct Domain {
     /// Optional gate guarding MDL-OFF `update_self_version` reports (coexisting PoC drain).
     self_version_gate: RwLock<Option<SelfVersionGate>>,
     /// Optional node-side `InfoSyncer` (`do.info` in Go).
-    info: RwLock<Option<Arc<InfoSyncer>>>,
+    info: Arc<RwLock<Option<Arc<InfoSyncer>>>>,
     /// Whether `/topology/tidb/<ip>:<listening_port>` registration is disabled.
     skip_register_to_dashboard: AtomicBool,
     /// Whether an external owner (`poc-domain::SchemaSync`) holds etcd registration.
@@ -413,7 +414,11 @@ pub struct Domain {
     /// Shared system variable cache (`mysql.global_variables`, D06.5 spec §8).
     sys_var_cache: RwLock<Arc<SysVarCache>>,
     /// Shared `mysql.tidb` key-value snapshot (`tidb_gc_*`, etc.).
-    tidb_table: RwLock<Arc<RwLock<HashMap<String, String>>>>,
+    tidb_table: crate::status_vars::SharedTidbTable,
+    /// Registered `SHOW STATUS` provider for `server_id` and `ddl_schema_version` (`#1327`).
+    ddl_status_provider: Arc<DdlStatusProvider>,
+    /// Registered `SHOW STATUS` provider for `tidb_gc_*` (`#1327`).
+    gc_status_provider: Arc<GcStatusProvider>,
     /// Read-only minimal pending DDL `job_id` refresher (`do.minJobIDRefresher`).
     min_job_id_refresher: Arc<MinJobIDRefresher>,
     /// Snapshot of pending MDL checks from `mysql.tidb_mdl_info` (`do.mdlCheckTableInfo`).
@@ -749,6 +754,16 @@ pub fn new_domain_with_lease_and_guard(
     tidb_metrics::init_bindinfo_metrics();
     let bind_info_cache = Arc::new(BindInfoCache::new());
     register_statistics(Arc::clone(&bind_info_cache) as Arc<dyn Statistics>);
+    let info: Arc<RwLock<Option<Arc<InfoSyncer>>>> = Arc::new(RwLock::new(None));
+    let tidb_table: crate::status_vars::SharedTidbTable =
+        Arc::new(RwLock::new(Arc::new(RwLock::new(HashMap::new()))));
+    let ddl_status_provider = Arc::new(DdlStatusProvider::new(
+        Arc::clone(&info),
+        Arc::clone(&info_cache),
+    ));
+    let gc_status_provider = Arc::new(GcStatusProvider::new(Arc::clone(&tidb_table)));
+    register_statistics(Arc::clone(&ddl_status_provider) as Arc<dyn Statistics>);
+    register_statistics(Arc::clone(&gc_status_provider) as Arc<dyn Statistics>);
     let bind_info_capacity_hook: Arc<dyn Fn(i64) + Send + Sync> = {
         let weak_cache = Arc::downgrade(&bind_info_cache);
         Arc::new(move |cap: i64| {
@@ -765,7 +780,7 @@ pub fn new_domain_with_lease_and_guard(
         schema_validator,
         schema_syncer: RwLock::new(None),
         self_version_gate: RwLock::new(None),
-        info: RwLock::new(None),
+        info,
         skip_register_to_dashboard: AtomicBool::new(false),
         external_registration_owner: AtomicBool::new(false),
         owner_election_enabled: AtomicBool::new(false),
@@ -778,7 +793,9 @@ pub fn new_domain_with_lease_and_guard(
         fallback_conn_id: AtomicU64::new(0),
         on_close: Mutex::new(None),
         sys_var_cache: RwLock::new(Arc::new(SysVarCache::new())),
-        tidb_table: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
+        tidb_table,
+        ddl_status_provider,
+        gc_status_provider,
         min_job_id_refresher: Arc::new(MinJobIDRefresher::new()),
         mdl_check_table_info: Arc::new(Mutex::new(MdlCheckTableInfo::default())),
         mdl_check_tx,
@@ -3010,6 +3027,8 @@ impl Domain {
             on_close();
         }
         unregister_statistics(&(Arc::clone(&self.bind_info_cache) as Arc<dyn Statistics>));
+        unregister_statistics(&(Arc::clone(&self.ddl_status_provider) as Arc<dyn Statistics>));
+        unregister_statistics(&(Arc::clone(&self.gc_status_provider) as Arc<dyn Statistics>));
         tidb_base::log_info!("domain closed", "take time" => start_time.elapsed());
     }
 
@@ -4155,6 +4174,12 @@ impl Domain {
     // go: Domain.InfoSyncer L1
     pub fn info_syncer(&self) -> Option<Arc<InfoSyncer>> {
         self.info.read().as_ref().map(Arc::clone)
+    }
+
+    /// Attaches an [`InfoSyncer`] to this [`Domain`] (used by tests without full cluster init).
+    // glue: attach InfoSyncer handle for unit/session tests
+    pub fn set_info_syncer(&self, info: Arc<InfoSyncer>) {
+        *self.info.write() = Some(info);
     }
 
     /// `SetOnClose` registers a callback invoked once when [`Domain::close`] finishes.
@@ -5355,9 +5380,11 @@ impl DomainAccessor for Domain {
 }
 
 impl Drop for Domain {
-    // glue: unregister BindInfoCache statusvar provider when Domain is dropped without close()
+    // glue: unregister Domain statusvar providers when Domain is dropped without close()
     fn drop(&mut self) {
         unregister_statistics(&(Arc::clone(&self.bind_info_cache) as Arc<dyn Statistics>));
+        unregister_statistics(&(Arc::clone(&self.ddl_status_provider) as Arc<dyn Statistics>));
+        unregister_statistics(&(Arc::clone(&self.gc_status_provider) as Arc<dyn Statistics>));
     }
 }
 
