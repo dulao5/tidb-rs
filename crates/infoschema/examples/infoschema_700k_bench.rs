@@ -1445,6 +1445,7 @@ fn emit_ddl_mem_curve_point(
         "max_ms": max_ms,
         "gc_rounds": gc_rounds,
         "by_name_entries": data.by_name_entry_count(),
+        "delta_snap_entries": data.delta_snap_entry_count(),
         "table_info_resident_entries": data.table_info_resident_entry_count(),
         "pid2tid_entries": data.pid2tid_entry_count(),
         "cache_entries": data.cache_len(),
@@ -1463,11 +1464,11 @@ fn drain_gc_old_version(data: &Arc<Data>, cutoff: i64) -> (usize, usize, f64, f6
     let t0 = Instant::now();
     while rounds < MAX_ROUNDS {
         let rt0 = Instant::now();
-        let (removed, _) = data.gc_old_version(cutoff);
+        let (removed, aux_more, _) = data.gc_old_version_with_aux(cutoff);
         lat_us.push(rt0.elapsed().as_secs_f64() * 1e6);
         rounds += 1;
         total_removed += removed;
-        if removed == 0 {
+        if removed == 0 && !aux_more {
             break;
         }
     }
@@ -1674,6 +1675,47 @@ async fn run_ddl_mem_curve(
         read_mem(),
     );
 
+    // S6b compaction-inclusive VmHWM check: trigger off-lock delta compaction right after the
+    // 10k DDL wave (mirrors production InfoCache::gc_old_version), then drain the superseded gen.
+    {
+        let ct0 = Instant::now();
+        let outcome = data.try_compact_delta();
+        let compact_ms = ct0.elapsed().as_secs_f64() * 1000.0;
+        let compacted = matches!(
+            outcome,
+            tidb_infoschema::infoschema_v2::CompactOutcome::Compacted { .. }
+        );
+        emit_ddl_mem_curve_point(
+            cfg,
+            "07b_ddl_compact_delta",
+            ver,
+            compact_ms,
+            usize::from(compacted),
+            0.0,
+            0.0,
+            compact_ms,
+            0,
+            data,
+            mem_before,
+            read_mem(),
+        );
+        let (c_rounds, c_removed, c_gc_ms, c_p50, c_p99, c_max) = drain_gc_old_version(data, ver);
+        emit_ddl_mem_curve_point(
+            cfg,
+            "07c_post_compact_gc_drain",
+            ver,
+            c_gc_ms,
+            c_removed,
+            c_p50,
+            c_p99,
+            c_max,
+            c_rounds,
+            data,
+            mem_before,
+            read_mem(),
+        );
+    }
+
     // 4 per-cycle (full reload -> full GC drain) rounds to directly measure post-drain memory
     // slope (cycle 4 vs cycle 2) and absolute bound across repeated reload+GC cycles.
     for c in 1..=4usize {
@@ -1731,6 +1773,313 @@ async fn run_ddl_mem_curve(
         read_mem(),
     );
     store.clear_overlay();
+    emit_ddl_mem_curve_point(
+        cfg,
+        "17_post_gc_no_overlay",
+        ver,
+        0.0,
+        0,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        data,
+        mem_before,
+        read_mem(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_s6b_delta_bench(
+    cfg: &Config,
+    store: &Arc<BenchStore>,
+    storage: &Arc<BenchStorageWrapper>,
+    data: &Arc<Data>,
+    is: InfoSchemaV2,
+    mem_before: MemSample,
+) {
+    let hot = 10_000usize.min(cfg.tables);
+    let _ = warmup_hot_set(cfg, &is, hot).await;
+    let dur = Duration::from_millis(cfg.duration_ms);
+    let mut cur_is = is;
+    let mut ver = 1i64;
+
+    // 1. Empty-delta baseline: 4 & 8 readers steady_read + 4 readers concurrent_ddl
+    let is_empty = Arc::new(cur_is.clone_and_update_ts(ver as u64 * 100));
+    for r in [4usize, 8] {
+        run_reader_workload(
+            "s6b_empty_delta_steady_read",
+            cfg,
+            Arc::clone(&is_empty),
+            r,
+            hot,
+            dur,
+            None,
+        );
+    }
+    let (next_is, next_ver) = run_concurrent_ddl_phase(
+        "s6b_empty_delta_concurrent_ddl",
+        cfg,
+        store,
+        storage,
+        data,
+        &cur_is,
+        ver,
+        hot,
+        dur,
+    );
+    cur_is = next_is;
+    ver = next_ver;
+
+    // 2. Apply 10k mixed DDLs (CREATE / ALTER / RENAME / DROP) into delta without compaction.
+    let req: Arc<dyn Requirement> = Arc::new(BenchReq(Arc::clone(storage)));
+    let ddl_ops = cfg.ddl_ops.max(10_000);
+    let mut next_tid = (cfg.tables as i64) + 10_000_000;
+    let mut created: Vec<(i64, i64)> = Vec::new();
+    for op_i in 0..ddl_ops {
+        ver += 1;
+        let db_id = (op_i % cfg.dbs) as i64 + 1;
+        let diff = match op_i % 4 {
+            0 => {
+                let tid = next_tid;
+                next_tid += 1;
+                let name = format!("s6b_ddl_tbl_{tid}");
+                let bytes = store.normal_tmpl.render(tid, &name);
+                store.put_overlay(db_id, tid, Some(bytes));
+                created.push((db_id, tid));
+                SchemaDiff {
+                    version: ver,
+                    type_: ActionCreateTable,
+                    schema_id: db_id,
+                    table_id: tid,
+                    ..Default::default()
+                }
+            }
+            1 => {
+                let tid = table_id_for(
+                    op_i % cfg.dbs,
+                    (op_i / 4) % (cfg.tables / cfg.dbs),
+                    cfg.tables / cfg.dbs,
+                );
+                let name = table_name_for(tid, cfg.mixed_case_pct);
+                let mut ti = build_table_info(db_id, tid, &name, cfg.cols, cfg.idxs, false);
+                ti.update_ts = ver as u64;
+                store.put_overlay(db_id, tid, Some(ti.marshal_json().unwrap().into_bytes()));
+                SchemaDiff {
+                    version: ver,
+                    type_: ActionModifyColumn,
+                    schema_id: db_id,
+                    table_id: tid,
+                    ..Default::default()
+                }
+            }
+            2 => {
+                if let Some(&(cd, ct)) = created.last() {
+                    let new_name = format!("s6b_renamed_{ct}_{ver}");
+                    let bytes = store.normal_tmpl.render(ct, &new_name);
+                    store.put_overlay(cd, ct, Some(bytes));
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionRenameTable,
+                        schema_id: cd,
+                        table_id: ct,
+                        old_schema_id: cd,
+                        old_table_id: ct,
+                        ..Default::default()
+                    }
+                } else {
+                    let tid = table_id_for(0, 0, cfg.tables / cfg.dbs);
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionModifyColumn,
+                        schema_id: 1,
+                        table_id: tid,
+                        ..Default::default()
+                    }
+                }
+            }
+            _ => {
+                if let Some((cd, ct)) = created.pop() {
+                    store.put_overlay(cd, ct, None);
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionDropTable,
+                        schema_id: cd,
+                        table_id: ct,
+                        ..Default::default()
+                    }
+                } else {
+                    let tid = table_id_for(0, 1, cfg.tables / cfg.dbs);
+                    SchemaDiff {
+                        version: ver,
+                        type_: ActionModifyColumn,
+                        schema_id: 1,
+                        table_id: tid,
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+        let snap = storage.get_snapshot(tidb_kv::version::MaxVersion);
+        let m = meta::new_reader(snap).with_strict_meta_decode(true);
+        let mut b = new_builder(Some(Arc::clone(&req)), None, Arc::clone(data))
+            .with_store(Arc::clone(storage) as _);
+        b.init_with_old_info_schema(&cur_is).unwrap();
+        b.apply_diff(&m, &diff).await.expect("apply_diff");
+        cur_is = b.build(ver as u64 * 100).await;
+    }
+
+    // 3. Non-empty delta (pre-compaction): 4 & 8 readers steady_read + 4 readers concurrent_ddl
+    let is_dirty = Arc::new(cur_is.clone_and_update_ts(ver as u64 * 100));
+    let _ = warmup_hot_set(cfg, &is_dirty, hot).await;
+    for r in [4usize, 8] {
+        run_reader_workload(
+            "s6b_nonempty_delta_steady_read",
+            cfg,
+            Arc::clone(&is_dirty),
+            r,
+            hot,
+            dur,
+            None,
+        );
+    }
+    let (next_is, next_ver) = run_concurrent_ddl_phase(
+        "s6b_nonempty_delta_concurrent_ddl",
+        cfg,
+        store,
+        storage,
+        data,
+        &cur_is,
+        ver,
+        hot,
+        dur,
+    );
+    cur_is = next_is;
+    ver = next_ver;
+
+    // 4. Compact delta + verify cooldown + drain GC
+    let mem_pre = read_mem();
+    let delta_snap_entries_pre = data.delta_snap_entry_count();
+    let t0 = Instant::now();
+    let outcome = data.try_compact_delta();
+    let compact_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let outcome2 = data.try_compact_delta();
+    let mem_post_compact = read_mem();
+    let (gc_rounds, gc_removed, gc_ms, _, _, _) = drain_gc_old_version(data, ver);
+    store.clear_overlay();
+    let mem_post_gc = read_mem();
+    emit_json(&serde_json::json!({
+        "engine": "rust",
+        "phase": "s6b_compaction_summary",
+        "tables": cfg.tables,
+        "cache_mb": cfg.cache_mb,
+        "ddl_ops": ddl_ops,
+        "outcome": format!("{outcome:?}"),
+        "cooldown_outcome": format!("{outcome2:?}"),
+        "compact_ms": compact_ms,
+        "gc_rounds": gc_rounds,
+        "gc_removed": gc_removed,
+        "gc_ms": gc_ms,
+        "by_name_entries": data.by_name_entry_count(),
+        "delta_snap_entries_pre_compact": delta_snap_entries_pre,
+        "delta_snap_entries_post_gc": data.delta_snap_entry_count(),
+        "mem_before": mem_json(mem_before),
+        "mem_pre_compact": mem_json(mem_pre),
+        "mem_post_compact": mem_json(mem_post_compact),
+        "mem_post_gc_no_overlay": mem_json(mem_post_gc),
+    }));
+
+    // 5. Post-compaction: 4 & 8 readers steady_read + 4 readers concurrent_ddl
+    let is_clean = Arc::new(cur_is.clone_and_update_ts(ver as u64 * 100));
+    let _ = warmup_hot_set(cfg, &is_clean, hot).await;
+    for r in [4usize, 8] {
+        run_reader_workload(
+            "s6b_post_compact_steady_read",
+            cfg,
+            Arc::clone(&is_clean),
+            r,
+            hot,
+            dur,
+            None,
+        );
+    }
+    let _ = run_concurrent_ddl_phase(
+        "s6b_post_compact_concurrent_ddl",
+        cfg,
+        store,
+        storage,
+        data,
+        &cur_is,
+        ver,
+        hot,
+        dur,
+    );
+    store.clear_overlay();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_concurrent_ddl_phase(
+    phase: &str,
+    cfg: &Config,
+    store: &Arc<BenchStore>,
+    storage: &Arc<BenchStorageWrapper>,
+    data: &Arc<Data>,
+    cur_is: &InfoSchemaV2,
+    cur_ver: i64,
+    hot_set: usize,
+    dur: Duration,
+) -> (InfoSchemaV2, i64) {
+    let bg_stop = Arc::new(AtomicBool::new(false));
+    let bg_stop_c = Arc::clone(&bg_stop);
+    let store_c = Arc::clone(store);
+    let storage_c = Arc::clone(storage);
+    let data_c = Arc::clone(data);
+    let cfg_c = cfg.clone();
+    let mut bg_is = cur_is.clone_and_update_ts(cur_ver as u64 * 100);
+    let mut v = cur_ver;
+    let is_arc = Arc::new(cur_is.clone_and_update_ts(cur_ver as u64 * 100));
+    let bg = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let req: Arc<dyn Requirement> = Arc::new(BenchReq(Arc::clone(&storage_c)));
+            let mut op = 0usize;
+            while !bg_stop_c.load(Ordering::Relaxed) {
+                v += 1;
+                let db_idx = op % cfg_c.dbs;
+                let db_id = (db_idx + 1) as i64;
+                let tid = table_id_for(
+                    db_idx,
+                    op % (cfg_c.tables / cfg_c.dbs),
+                    cfg_c.tables / cfg_c.dbs,
+                );
+                let name = table_name_for(tid, cfg_c.mixed_case_pct);
+                let mut ti = build_table_info(db_id, tid, &name, cfg_c.cols, cfg_c.idxs, false);
+                ti.update_ts = v as u64;
+                store_c.put_overlay(db_id, tid, Some(ti.marshal_json().unwrap().into_bytes()));
+                let diff = SchemaDiff {
+                    version: v,
+                    type_: ActionModifyColumn,
+                    schema_id: db_id,
+                    table_id: tid,
+                    ..Default::default()
+                };
+                let snap = storage_c.get_snapshot(tidb_kv::version::MaxVersion);
+                let m = meta::new_reader(snap).with_strict_meta_decode(true);
+                let mut b = new_builder(Some(Arc::clone(&req)), None, Arc::clone(&data_c))
+                    .with_store(Arc::clone(&storage_c) as _);
+                b.init_with_old_info_schema(&bg_is).unwrap();
+                b.apply_diff(&m, &diff).await.expect("bg apply_diff");
+                bg_is = b.build(v as u64 * 100).await;
+                op += 1;
+            }
+            (bg_is, v)
+        })
+    });
+    run_reader_workload(phase, cfg, is_arc, 4, hot_set, dur, Some(bg_stop));
+    bg.join().unwrap()
 }
 
 async fn warmup_hot_set(cfg: &Config, is: &InfoSchemaV2, count: usize) -> f64 {
@@ -1829,6 +2178,11 @@ async fn main() {
                 Some((&cache_counters, &data)),
             );
         }
+        return;
+    }
+
+    if cfg.mode == "s6b-delta" {
+        run_s6b_delta_bench(&cfg, &store, &storage, &data, is, mem_before).await;
         return;
     }
 
