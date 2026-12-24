@@ -5927,8 +5927,10 @@ pub(crate) fn chunk_decoder_meta_matches(
 ///   `table_id`, `table_revision`, `table_update_ts`, and column count match `tbl`.
 /// - Always binds the per-query `loc` and `expr_ctx` (so `SET time_zone` switches take effect
 ///   immediately).
-/// - Uses `get_col_origin_default_value_without_strict_sql_mode` to match Go `mem_reader.go:285,1171`
-///   and `build_col_id_and_byte_decoder` default-value semantics.
+/// - Uses `get_col_origin_default_value_without_strict_sql_mode`, matching Go's sorted
+///   `mem_reader.go:285,1171` (`buildColIDAndByteDecoder`) path. Note: Go's unsorted
+///   `MemRowsIterForTable` path uses `NewRowDecoder` -> `GetColOriginDefaultValue`
+///   (`builder.go:5531`), which only differs for a `NOT NULL` column with a `nil` origin default.
 // glue: zero-clone ChunkDecoderMeta builder for MemTableReader / MemIndexLookUpReader (#658 Item 3, rs-native-opt)
 pub fn new_mem_row_decoder_with_meta<'a>(
     expr_ctx: &ExprContextRef,

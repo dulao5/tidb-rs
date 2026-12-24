@@ -4680,15 +4680,18 @@ async fn item3_mem_reader_sorted_chunk_differential_vs_legacy_bytes_decoder() {
     }
 }
 
-/// `#658` Item 3 test 2: verifies Maya's mandatory additions #1 and #2:
-/// 1. `SortedChunkRowsIter::next_batch` NEVER takes the O(1) `swap_columns` fast path when
-///    `total_rows > req.required_rows()` (e.g., upstream `LIMIT` with `req.capacity() >= total_rows`),
-///    and DOES take it cleanly at the exact boundary `total_rows <= req.required_rows()`.
-/// 2. Equal sort keys (ties, with `handle_cols = None`) preserve exact legacy scan order in BOTH
+/// `#658` Item 3 regression guard:
+/// 1. `UnionScanExec::next_impl` fills up to `req.capacity()` (matching Go `union_scan.go:148`,
+///    NOT clamping to `req.required_rows()`), so `ORDER BY ... LIMIT 1` reports the same
+///    `UnionScan` `actRows` as Go and takes O(1) `swap_columns` when `total_rows <= capacity`.
+/// 2. `SortedChunkRowsIter::next_batch` strictly enforces `batch_size` (catching any mutant that
+///    ignores `batch_size` or over-swaps when `total_rows > batch_size`), verified both directly
+///    and via small-capacity `UnionScanExec::next` pagination.
+/// 3. Equal sort keys (ties, with `handle_cols = None`) preserve exact legacy scan order in BOTH
 ///    ascending (`desc = false`) and descending (`desc = true`), verified row-by-row against legacy
 ///    `MemTableReader::get_mem_rows`.
 #[tokio::test]
-async fn item3_sorted_chunk_tie_order_asc_desc_and_required_rows_limit_boundary() {
+async fn item3_sorted_chunk_tie_order_asc_desc_and_capacity_batch_boundary() {
     use tidb_planner::core::plan_cache_heap_size::seal_exec_meta_tree;
 
     let tid = 92005i64;
@@ -4793,15 +4796,17 @@ async fn item3_sorted_chunk_tie_order_asc_desc_and_required_rows_limit_boundary(
         }
     }
 
-    // Part 2: `req.required_rows()` LIMIT boundary on an already-sorted (`is_identity_order = true`)
-    //         10-row `SortedChunkRowsIter` where `req.capacity() == 32 >= 10`.
+    // Part 2: `req.capacity()` Go parity (LIMIT 1 actRows) + `next_batch` `batch_size` cap guard
+    //         on an already-sorted (`is_identity_order = true`) 10-row `SortedChunkRowsIter`.
     {
         let mut s = MockSession::new(ts_ms(10_200));
         let exec_ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
         let plan = make_union_scan_over_table_reader(&tbl, vec![full_range], false, true, vec![]);
         seal_exec_meta_tree(plan.as_ref());
 
-        // Case 2a: `required_rows = 3`, then `4`, then `10` (must NEVER over-return via swap_columns!).
+        // Case 2a (Go union_scan.go:148 parity): even when upstream LIMIT sets required_rows = 1,
+        // UnionScanExec::next fills up to req.capacity() (all 10 rows, matching Go's actRows)
+        // and takes the O(1) swap_columns fast path cleanly.
         let mut b = new_executor_builder(
             &s,
             Some(Arc::clone(&is)),
@@ -4825,46 +4830,32 @@ async fn item3_sorted_chunk_tie_order_asc_desc_and_required_rows_limit_boundary(
             req.capacity() >= 10,
             "req capacity must exceed total_rows=10"
         );
-
-        req.set_required_rows(3, max_chk);
+        req.set_required_rows(1, max_chk);
+        let orig_ptr = tidb_chunk::ColArc::as_ptr(req.column_arc(0));
         exec.next(&exec_ctx, &mut req).await.unwrap();
         assert_eq!(
             req.num_rows(),
-            3,
-            "must respect required_rows=3 (no over-swap)"
+            10,
+            "UnionScanExec must fill up to req.capacity() (matching Go union_scan.go:148 actRows), not clamp to required_rows=1"
+        );
+        assert_ne!(
+            tidb_chunk::ColArc::as_ptr(req.column_arc(0)),
+            orig_ptr,
+            "total_rows <= req.capacity() must take O(1) swap_columns even when required_rows=1"
         );
         assert_eq!(
-            (0..3)
+            (0..10)
                 .map(|r| req.get_row(r).get_int64(0))
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            (1..=10).collect::<Vec<_>>()
         );
-
-        req.set_required_rows(4, max_chk);
-        exec.next(&exec_ctx, &mut req).await.unwrap();
-        assert_eq!(req.num_rows(), 4);
-        assert_eq!(
-            (0..4)
-                .map(|r| req.get_row(r).get_int64(0))
-                .collect::<Vec<_>>(),
-            vec![4, 5, 6, 7]
-        );
-
-        req.set_required_rows(10, max_chk);
-        exec.next(&exec_ctx, &mut req).await.unwrap();
-        assert_eq!(req.num_rows(), 3);
-        assert_eq!(
-            (0..3)
-                .map(|r| req.get_row(r).get_int64(0))
-                .collect::<Vec<_>>(),
-            vec![8, 9, 10]
-        );
-
         exec.next(&exec_ctx, &mut req).await.unwrap();
         assert_eq!(req.num_rows(), 0);
         exec::close(exec.as_mut()).await.unwrap();
 
-        // Case 2b: exact boundary `required_rows = 10 == total_rows` takes the O(1) swap_columns path cleanly.
+        // Case 2b (mutation guard on SortedChunkRowsIter::next_batch): call next_batch directly
+        // with batch_size < total_rows on a large-capacity chunk (capacity >= 10) to prove
+        // next_batch itself strictly enforces batch_size and does NOT over-swap.
         let mut b = new_executor_builder(
             &s,
             Some(Arc::clone(&is)),
@@ -4883,23 +4874,103 @@ async fn item3_sorted_chunk_tie_order_asc_desc_and_required_rows_limit_boundary(
         }
         exec.open(&exec_ctx).await.unwrap();
         let mut req = exec::new_first_chunk(exec.as_ref());
-        req.set_required_rows(10, max_chk);
-        let orig_ptr = tidb_chunk::ColArc::as_ptr(req.column_arc(0));
-        exec.next(&exec_ctx, &mut req).await.unwrap();
-        assert_eq!(req.num_rows(), 10);
-        assert_ne!(
-            tidb_chunk::ColArc::as_ptr(req.column_arc(0)),
-            orig_ptr,
-            "exact boundary total_rows == required_rows should take O(1) swap_columns"
+        assert!(req.capacity() >= 10);
+        {
+            let us = exec
+                .as_any_mut()
+                .unwrap()
+                .downcast_mut::<crate::union_scan::UnionScanExec>()
+                .unwrap();
+            let eval_ctx = us.expr_ctx.get_eval_ctx();
+            let iter = us
+                .added_rows_iter
+                .as_mut()
+                .expect("SortedChunkRowsIter initialized");
+
+            let orig_ptr = tidb_chunk::ColArc::as_ptr(req.column_arc(0));
+            assert!(iter.next_batch(eval_ctx.as_ref(), &mut req, 3).unwrap());
+            assert_eq!(
+                req.num_rows(),
+                3,
+                "next_batch must strictly enforce batch_size=3 (catches ignored limit mutant)"
+            );
+            assert_eq!(
+                tidb_chunk::ColArc::as_ptr(req.column_arc(0)),
+                orig_ptr,
+                "must not swap_columns when total_rows > batch_size"
+            );
+            assert_eq!(
+                (0..3)
+                    .map(|r| req.get_row(r).get_int64(0))
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+
+            req.reset();
+            assert!(iter.next_batch(eval_ctx.as_ref(), &mut req, 4).unwrap());
+            assert_eq!(req.num_rows(), 4);
+            assert_eq!(
+                (0..4)
+                    .map(|r| req.get_row(r).get_int64(0))
+                    .collect::<Vec<_>>(),
+                vec![4, 5, 6, 7]
+            );
+
+            req.reset();
+            assert!(iter.next_batch(eval_ctx.as_ref(), &mut req, 10).unwrap());
+            assert_eq!(req.num_rows(), 3);
+            assert_eq!(
+                (0..3)
+                    .map(|r| req.get_row(r).get_int64(0))
+                    .collect::<Vec<_>>(),
+                vec![8, 9, 10]
+            );
+
+            req.reset();
+            assert!(iter.next_batch(eval_ctx.as_ref(), &mut req, 10).unwrap());
+            assert_eq!(req.num_rows(), 0);
+        }
+        exec::close(exec.as_mut()).await.unwrap();
+
+        // Case 2c (UnionScanExec small capacity pagination): when req.capacity() == 4 < total_rows
+        // == 10 (with max_chunk_size = 4), UnionScanExec::next paginates cleanly in 4 + 4 + 2 batches.
+        let mut s_small = MockSession::new(ts_ms(10_200));
+        s_small.vars.init_chunk_size = 4;
+        s_small.vars.max_chunk_size = 4;
+        let exec_ctx_small = ExecCtx::new(s_small.vars.stmt_ctx_arc());
+        let mut b = new_executor_builder(
+            &s_small,
+            Some(Arc::clone(&is)),
+            Arc::new(TelemetryInfo::default()),
         );
-        assert_eq!(
-            (0..10)
-                .map(|r| req.get_row(r).get_int64(0))
-                .collect::<Vec<_>>(),
-            (1..=10).collect::<Vec<_>>()
-        );
-        exec.next(&exec_ctx, &mut req).await.unwrap();
-        assert_eq!(req.num_rows(), 0);
+        let mut exec = b.build(&mut s_small, Some(&plan)).await.unwrap();
+        {
+            let us = exec
+                .as_any_mut()
+                .unwrap()
+                .downcast_mut::<crate::union_scan::UnionScanExec>()
+                .unwrap();
+            us.keep_order = true;
+            us.compare_exec.need_extra_sorting = true;
+            us.compare_exec.used_index = vec![0];
+        }
+        exec.open(&exec_ctx_small).await.unwrap();
+        let mut req = exec::new_first_chunk(exec.as_ref());
+        assert_eq!(req.capacity(), 4);
+        let mut seen = Vec::new();
+        let mut batch_lens = Vec::new();
+        loop {
+            exec.next(&exec_ctx_small, &mut req).await.unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            batch_lens.push(req.num_rows());
+            for r in 0..req.num_rows() {
+                seen.push(req.get_row(r).get_int64(0));
+            }
+        }
+        assert_eq!(batch_lens, vec![4, 4, 2]);
+        assert_eq!(seen, (1..=10).collect::<Vec<_>>());
         exec::close(exec.as_mut()).await.unwrap();
     }
 }

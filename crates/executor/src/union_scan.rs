@@ -213,7 +213,7 @@ impl UnionScanExec {
         let max_chunk_size = self.max_chunk_size().max(1) as usize;
         req.grow_and_reset(max_chunk_size);
         let eval_ctx = self.expr_ctx.get_eval_ctx();
-        let batch_size = req.capacity().min(req.required_rows());
+        let batch_size = req.capacity();
 
         // Fast path for cached-table reads without virtual columns or post-virtual predicates:
         // decode directly into `req` in a tight batch without per-row `Vec<Datum>` / `MutRow`

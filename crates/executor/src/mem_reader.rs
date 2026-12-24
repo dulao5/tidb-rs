@@ -176,7 +176,7 @@ impl MemRowsIter for SortedChunkRowsIter {
         if self.pos >= self.total_rows {
             return Ok(true);
         }
-        let limit = batch_size.min(req.required_rows());
+        let limit = batch_size;
         if limit == 0 {
             return Ok(true);
         }
