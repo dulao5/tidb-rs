@@ -1283,7 +1283,7 @@ fn build_pb_context_and_rebuild_index_ranges_use_eval_state() {
     // rebuild_index_ranges substitutes correlated column with current EvalState datum.
     let col0 = make_col(1, 0);
     let is = PhysicalIndexScan {
-        access_condition: vec![cond],
+        access_condition: vec![cond].into(),
         ..Default::default()
     };
     let rctx = s.get_ranger_ctx();

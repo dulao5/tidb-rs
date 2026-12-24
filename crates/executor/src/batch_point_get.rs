@@ -44,7 +44,7 @@ use tidb_kv::kv::{
     ValueEntry, new_value_entry,
 };
 use tidb_kv::option as kvopt;
-use tidb_model::{ColumnInfo, IndexInfo, TableCacheStatusEnable, TableInfo, TempTableNone};
+use tidb_model::{IndexInfo, TableCacheStatusEnable, TableInfo, TempTableNone};
 use tidb_parser::model::{CIStr, TableLockRead, TableLockReadOnly};
 use tidb_parser::types::FieldType;
 use tidb_planner::PhysicalPlan;
@@ -427,7 +427,7 @@ pub struct BatchPointGetExec {
     /// The batch getter of `Open`: the snapshot (see the module comment).
     batch_getter: Option<Arc<dyn Snapshot>>,
 
-    columns: Vec<Arc<ColumnInfo>>,
+    columns: tidb_model::ColInfos,
     /// virtualColumnIndex records all the indices of virtual columns and sort them in
     /// definition to make sure we can compute the virtual column in right order.
     virtual_column_index: Vec<usize>,

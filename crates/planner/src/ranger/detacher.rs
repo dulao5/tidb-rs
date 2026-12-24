@@ -965,20 +965,20 @@ pub fn extract_eq_and_in_condition(
     }
     for i in 0..merged_accesses.len() {
         if merged_accesses[i].is_none() {
-            if let Some(access) = accesses[i].clone() {
-                if all_eq_or_in(&access) {
-                    column_values[i] = extract_value_info(&access);
-                    if column_values[i]
+            let keep = if let Some(access) = accesses[i].as_ref() {
+                if all_eq_or_in(access) {
+                    column_values[i] = extract_value_info(access);
+                    !column_values[i]
                         .as_ref()
                         .is_some_and(|v| v.value.as_ref().is_some_and(|d| d.is_null()))
-                    {
-                        accesses[i] = None;
-                    } else {
-                        new_conditions.push(access);
-                    }
                 } else {
-                    accesses[i] = None;
+                    false
                 }
+            } else {
+                false
+            };
+            if !keep {
+                accesses[i] = None;
             }
             continue;
         }
@@ -1000,18 +1000,16 @@ pub fn extract_eq_and_in_condition(
             Some(pts) => {
                 // All Intervals are single points
                 accesses[i] = points2_eq_or_in_cond(&*sctx.expr_ctx, &pts, &cols[i])?;
-                if let Some(access) = &accesses[i] {
-                    new_conditions.push(Arc::clone(access));
-                    if let Expr::ScalarFunction(f) = &**access
-                        && f.func_name.l == ast::EQ
-                    {
-                        // Actually the constant column value may not be mutable. Here we assume it is mutable to keep it simple.
-                        // Maybe we can improve it later.
-                        column_values[i] = Some(ValueInfo {
-                            value: None,
-                            mutable: true,
-                        });
-                    }
+                if let Some(access) = &accesses[i]
+                    && let Expr::ScalarFunction(f) = &**access
+                    && f.func_name.l == ast::EQ
+                {
+                    // Actually the constant column value may not be mutable. Here we assume it is mutable to keep it simple.
+                    // Maybe we can improve it later.
+                    column_values[i] = Some(ValueInfo {
+                        value: None,
+                        mutable: true,
+                    });
                 }
                 if maybe_over_optimized4_plan_cache(&*sctx.expr_ctx, conditions) {
                     // `a=@x and a=@y` --> `a=@x if @x==@y`
@@ -1022,18 +1020,18 @@ pub fn extract_eq_and_in_condition(
             }
         }
     }
+    let prefix_len = accesses.iter().take_while(|a| a.is_some()).count();
+    for access in accesses.iter().skip(prefix_len).flatten() {
+        new_conditions.push(Arc::clone(access));
+    }
     for (i, &offset) in offsets.iter().enumerate() {
         if offset == -1 || accesses[offset as usize].is_none() {
             new_conditions.push(Arc::clone(&conditions[i]));
         }
     }
-    let mut cut_accesses: Vec<ExprRef> = Vec::with_capacity(accesses.len());
-    for (i, cond) in accesses.iter().enumerate() {
-        let Some(cond) = cond else {
-            break;
-        };
-        cut_accesses.push(Arc::clone(cond));
-
+    let mut cut_accesses: Vec<ExprRef> = Vec::with_capacity(prefix_len);
+    for (i, cond_slot) in accesses.iter_mut().take(prefix_len).enumerate() {
+        let cond = cond_slot.take().expect("within prefix_len");
         // Currently, if the access cond is on a prefix index, we will also add this cond to table filters.
         // A possible optimization is that, if the value in the cond is shorter than the length of the prefix index, we don't
         // need to add this cond to table filters.
@@ -1044,11 +1042,16 @@ pub fn extract_eq_and_in_condition(
         let is_full_length =
             lengths[i] == UnspecifiedLength || lengths[i] == cols[i].get_type().get_flen();
         if !is_full_length {
-            filters.push(Arc::clone(cond));
+            filters.push(Arc::clone(&cond));
         }
+        cut_accesses.push(cond);
     }
     // We should remove all accessConds, so that they will not be added to filter conditions.
-    let new_conditions = remove_conditions(&*ectx, &new_conditions, &cut_accesses);
+    let new_conditions = if new_conditions.is_empty() {
+        new_conditions
+    } else {
+        remove_conditions(&*ectx, &new_conditions, &cut_accesses)
+    };
     Ok(Some((cut_accesses, filters, new_conditions, column_values)))
 }
 

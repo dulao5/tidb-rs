@@ -70,7 +70,7 @@ impl ResultReorder {
             return self.complete_sort(ctx, child);
         } else if ctx.arena.get(lp).kind() == LogicalKind::Sort {
             // sort results by all output columns
-            let mut cols: Vec<Arc<Column>> = ctx.arena.get(lp).schema(&ctx.arena).columns.clone();
+            let mut cols: Vec<Arc<Column>> = ctx.arena.get(lp).schema(&ctx.arena).columns.to_vec();
             let child = ctx.arena.get(lp).children()[0];
             if let Some(handle_col) = self.extract_handle_col(ctx, child) {
                 cols = vec![handle_col]; // sort results by the handle column if we can get it
@@ -109,7 +109,7 @@ impl ResultReorder {
         }
 
         let node = ctx.arena.get(lp);
-        let mut cols: Vec<Arc<Column>> = node.schema(&ctx.arena).columns.clone();
+        let mut cols: Vec<Arc<Column>> = node.schema(&ctx.arena).columns.to_vec();
         let mut by_items = Vec::with_capacity(cols.len());
         if let Some(handle_col) = self.extract_handle_col(ctx, lp) {
             cols = vec![handle_col];

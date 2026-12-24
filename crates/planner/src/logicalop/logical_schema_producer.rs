@@ -71,7 +71,7 @@ impl LogicalSchemaProducer {
             let names = arena.get(children[0]).output_names(arena).clone();
             let _ = self.names.set(names);
         }
-        static EMPTY: NameSlice = Vec::new();
+        static EMPTY: NameSlice = NameSlice::new();
         self.names.get().unwrap_or(&EMPTY)
     }
 
@@ -147,7 +147,7 @@ pub fn inline_projection<P: LogicalPlan + ?Sized>(
 /// `selfSchema` Go passes (the rule calls `p.BuildKeyInfo(p.Schema(), childSchema)`).
 // go: LogicalSchemaProducer.BuildKeyInfo L1 [M-SELF, M-PLAN]
 pub fn build_key_info<P: LogicalPlan + ?Sized>(p: &mut P, arena: &mut PlanArena) {
-    p.schema_mut(arena).keys = Vec::new();
+    p.schema_mut(arena).keys.clear();
     crate::logicalop::base_logical_plan::build_key_info(p, arena);
 
     // default implementation for plans has only one child: proprgate child keys
