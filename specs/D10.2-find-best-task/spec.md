@@ -400,4 +400,4 @@ Go `CopTask.finishIndexPlan` 与 `PhysicalLimit.sinkIntoIndexLookUp`（`task.go:
 
 ### 15.3 新走新栈的语句
 
-会话带有假设 TiFlash 副本时的 EXPLAIN 语句，原来在 `getPossibleAccessPaths` 停在 `blocked-by:D10.2`（回退模式回退到原型），现在继续规划：表不在假设副本中时与没有假设副本时相同；在假设副本中时与有真实 TiFlash 副本时相同。
+会话带有假设 TiFlash 副本时的 EXPLAIN 语句，原来在 `getPossibleAccessPaths` 停在 `blocked-by:D10.2`（回退模式回退到原型），现在继续规划：表不在假设副本中时与没有假设副本时相同；在假设副本中时与有真实 TiFlash 副本时相同，即在 MPP 执行（#853）移植之前适用裁定 R62（`tiflash-mpp-replanned-on-tikv`）：Go 选 `mpp[tiflash]` 时 tidb-rs 用 TiKV 路径重新规划（`cop[tikv]`，带 Go 的 1815 warning），Go 同时探索 TiFlash/MPP 方案时列编号可能不同；结果与 Go 在 `tidb_isolation_read_engines = 'tikv,tidb'` 下相同。
