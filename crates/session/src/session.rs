@@ -6648,7 +6648,18 @@ impl Session {
         // `ProcessInfo` with the unpacked SQL text and `max_execution_time`, resetting `pi.time`
         // so planning time is not charged to execution time.
         guard.se.core.sctx.current_plan = None; // reset current plan
-        guard.se.core.set_process_info(text, stmt_sys, cmd_byte, 0);
+        let process_sql;
+        let process_text = match &stmt_node {
+            ast::Stmt::Set(set_stmt) => {
+                process_sql = set_stmt.secure_text();
+                process_sql.as_str()
+            }
+            _ => text,
+        };
+        guard
+            .se
+            .core
+            .set_process_info(process_text, stmt_sys, cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard
             .se

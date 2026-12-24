@@ -906,12 +906,6 @@ pub mod fulltext_modifier {
         m & MODE_MASK == BOOLEAN_MODE
     }
 
-    /// `FulltextSearchModifier.IsNaturalLanguageMode` (`pkg/parser/ast/dml.go:4138-4140`).
-    // go: pkg/parser/ast/dml.go FulltextSearchModifier.IsNaturalLanguageMode L1
-    pub const fn is_natural_language_mode(m: i64) -> bool {
-        m & MODE_MASK == NATURAL_LANGUAGE_MODE
-    }
-
     /// `FulltextSearchModifier.WithQueryExpansion` (`pkg/parser/ast/dml.go:4142-4144`).
     // go: pkg/parser/ast/dml.go FulltextSearchModifier.WithQueryExpansion L1
     pub const fn with_query_expansion(m: i64) -> bool {
@@ -957,22 +951,6 @@ pub struct ColumnName {
 }
 
 impl ColumnName {
-    /// `ast.ColumnName.String` (`pkg/parser/ast/expressions.go:538-547`): lower-cased qualified
-    /// column name (`[schema.][table.]name`).
-    // go: pkg/parser/ast/expressions.go ColumnName.String L1
-    pub fn to_lower_string(&self) -> String {
-        let mut result = self.name.l();
-        let table_l = self.table.l();
-        if !table_l.is_empty() {
-            result = format!("{table_l}.{result}");
-        }
-        let schema_l = self.schema.l();
-        if !schema_l.is_empty() {
-            result = format!("{schema_l}.{result}");
-        }
-        result
-    }
-
     /// `ast.ColumnName.OrigColName` (`pkg/parser/ast/expressions.go:550-561`): original-case
     /// qualified column name (`[schema.][table.]name`).
     // go: pkg/parser/ast/expressions.go ColumnName.OrigColName L1
@@ -986,13 +964,6 @@ impl ColumnName {
             return ret;
         }
         format!("{}.{ret}", self.schema.o)
-    }
-}
-
-impl std::fmt::Display for ColumnName {
-    // glue: fmt::Display delegating to ColumnName::to_lower_string
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.to_lower_string())
     }
 }
 impl FromNode for ColumnName {
@@ -2600,14 +2571,12 @@ mod deep_equal_tests {
 
     #[test]
     fn d021_column_name_ident_fulltext_and_new_cross_join() {
-        // ColumnName.String (lowercased) & ColumnName.OrigColName (original case)
+        // ColumnName.OrigColName (original case)
         let col = ColumnName {
             schema: CIStr::new("MyDB"),
             table: CIStr::new("MyTbl"),
             name: CIStr::new("MyCol"),
         };
-        assert_eq!(col.to_lower_string(), "mydb.mytbl.mycol");
-        assert_eq!(col.to_string(), "mydb.mytbl.mycol");
         assert_eq!(col.orig_col_name(), "MyDB.MyTbl.MyCol");
 
         let col_tbl = ColumnName {
@@ -2615,7 +2584,6 @@ mod deep_equal_tests {
             table: CIStr::new("T1"),
             name: CIStr::new("A"),
         };
-        assert_eq!(col_tbl.to_lower_string(), "t1.a");
         assert_eq!(col_tbl.orig_col_name(), "T1.A");
 
         let col_only = ColumnName {
@@ -2625,11 +2593,6 @@ mod deep_equal_tests {
         };
         // Go ColumnName.OrigColName returns Name.O early when Table.O == "".
         assert_eq!(col_only.orig_col_name(), "OnlyCol");
-        // Go ColumnName.String still prefixes Schema.L when Table.L == "" and Schema.L != "".
-        assert_eq!(
-            col_only.to_lower_string(),
-            "ignoredschemawithouttable.onlycol"
-        );
 
         // Ident.String
         assert_eq!(
@@ -2650,16 +2613,10 @@ mod deep_equal_tests {
         );
 
         // FulltextSearchModifier helpers
-        assert!(fulltext_modifier::is_natural_language_mode(
-            fulltext_modifier::NATURAL_LANGUAGE_MODE
-        ));
         assert!(!fulltext_modifier::is_boolean_mode(
             fulltext_modifier::NATURAL_LANGUAGE_MODE
         ));
         assert!(fulltext_modifier::is_boolean_mode(
-            fulltext_modifier::BOOLEAN_MODE
-        ));
-        assert!(!fulltext_modifier::is_natural_language_mode(
             fulltext_modifier::BOOLEAN_MODE
         ));
         assert!(fulltext_modifier::with_query_expansion(

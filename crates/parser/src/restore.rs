@@ -1324,20 +1324,6 @@ impl SetStmt {
     }
 }
 
-impl FieldList {
-    /// `ast.FieldList.Restore` (`pkg/parser/ast/dml.go:826-836`).
-    // go: pkg/parser/ast/dml.go FieldList.Restore L1
-    pub fn restore(&self, out: &mut String) -> R {
-        for (i, v) in self.fields.iter().enumerate() {
-            if i != 0 {
-                out.push_str(", ");
-            }
-            v.restore(out)?;
-        }
-        Ok(())
-    }
-}
-
 impl DropQueryWatchStmt {
     // go: pkg/parser/ast/misc.go DropQueryWatchStmt.Restore L1
     fn restore(&self, out: &mut String) -> R {
@@ -4342,17 +4328,8 @@ mod raw_restore_tests {
     }
 
     #[test]
-    fn d021_field_list_set_secure_text_and_match_against_restore() {
-        // 1. FieldList.Restore joins fields with ", " (Go pkg/parser/ast/dml.go:826-836).
-        let out = parse("SELECT a, b + 1 AS c, t.*", &ParseOptions::default()).unwrap();
-        let ast::Stmt::Select(sel) = &out.stmts[0] else {
-            panic!("expected select");
-        };
-        let mut fl = String::new();
-        sel.fields.restore(&mut fl).unwrap();
-        assert_eq!(fl, "`a`, `b`+1 AS `c`, `t`.*");
-
-        // 2. SetStmt.SecureText redacts tidb_cloud_storage_uri secrets while preserving non-secret vars.
+    fn d021_set_secure_text_and_match_against_restore() {
+        // 1. SetStmt.SecureText redacts tidb_cloud_storage_uri secrets while preserving non-secret vars.
         let out = parse(
             "SET GLOBAL tidb_cloud_storage_uri = 's3://bucket/path?access-key=AKIA&secret-access-key=SECRET&region=us-east-1'",
             &ParseOptions::default(),
