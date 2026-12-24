@@ -1081,7 +1081,8 @@ impl Default for SessionVarsFields {
             txn_mode: "".to_owned(),
             low_resolution_tso: false,
             max_execution_time: 0,
-            load_binding_timeout: 200,
+            load_binding_timeout: super::tidb_vars::LoadBindingTimeout
+                .load(std::sync::atomic::Ordering::SeqCst),
             tikv_client_read_timeout: 0,
             connection_status: 0,
             noop_funcs_mode: 0,

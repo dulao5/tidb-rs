@@ -620,10 +620,11 @@ pub(super) fn sg_tidb_schema_version_cache_limit(
     _s: &mut SessionVars,
     val: &str,
 ) -> Result<(), Error> {
-    SchemaVersionCacheLimit.store(
-        tidb_opt_int64(val, DefTiDBSchemaVersionCacheLimit) as _,
-        SeqCst,
-    );
+    let next = tidb_opt_int64(val, DefTiDBSchemaVersionCacheLimit);
+    SchemaVersionCacheLimit.store(next as _, SeqCst);
+    if let Some(cb) = super::hook_state::ResizeSchemaVersionCache.read().clone() {
+        cb(next.max(0) as usize);
+    }
     Ok(())
 }
 
