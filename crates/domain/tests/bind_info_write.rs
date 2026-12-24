@@ -1291,12 +1291,12 @@ async fn d132_s6_capture_table_filter_blacklist_and_generate_binding_sql() {
 }
 
 #[tokio::test]
-async fn d1329_create_drop_set_binding_succeed_when_post_write_reload_fails() {
+async fn d1329_create_drop_set_binding_propagate_post_write_reload_error() {
     let t0 = SystemTime::now() - Duration::from_secs(60);
     let (_raw_store, _bind_store, domain) = setup_domain(700, 68, true, t0).await;
 
-    // Force `reload_bind_info()` to fail while storage writes succeed (simulating a transient
-    // post-commit reload failure per #1329 S1).
+    // Force `reload_bind_info()` to fail while storage writes succeed (matching Go
+    // `global_handle.go:283-287`, which returns the follow-up `LoadFromStorageToCache` error).
     domain.set_require_binding_validator(true);
     domain.set_binding_validator_override(Some(None));
     assert!(
@@ -1315,24 +1315,29 @@ async fn d1329_create_drop_set_binding_succeed_when_post_write_reload_fails() {
         ..Default::default()
     };
 
-    // CREATE / SET / DROP already committed to storage must NOT return an error when the
-    // follow-up `reload_bind_info()` fails.
-    domain
-        .create_global_binding(&[spec])
-        .await
-        .expect("CREATE BINDING must succeed after commit even if follow-up reload fails");
+    // CREATE / SET / DROP propagate the follow-up `reload_bind_info()` error to the client
+    // (matching Go `global_handle.go:283-287`), while the committed storage mutation remains
+    // durable and becomes visible once reload recovers.
+    assert!(
+        domain.create_global_binding(&[spec]).await.is_err(),
+        "CREATE BINDING must propagate post-write reload error (Go global_handle.go:283-287)"
+    );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let updated = domain
-        .set_global_binding_status("disabled", &digest)
-        .await
-        .expect("SET BINDING STATUS must succeed after commit even if follow-up reload fails");
-    assert!(!updated, "Go v8.5.8 go-bug-kept always returns ok = false");
+    assert!(
+        domain
+            .set_global_binding_status("disabled", &digest)
+            .await
+            .is_err(),
+        "SET BINDING STATUS must propagate post-write reload error"
+    );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let deleted = domain
-        .drop_global_binding(std::slice::from_ref(&digest))
-        .await
-        .expect("DROP BINDING must succeed after commit even if follow-up reload fails");
-    assert_eq!(deleted, 1);
+    assert!(
+        domain
+            .drop_global_binding(std::slice::from_ref(&digest))
+            .await
+            .is_err(),
+        "DROP BINDING must propagate post-write reload error"
+    );
 
     // Once reload recovers, cache reflects the committed state (deleted).
     domain.set_require_binding_validator(false);

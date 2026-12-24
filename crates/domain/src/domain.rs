@@ -3145,10 +3145,7 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        if let Err(err) = self.reload_bind_info().await {
-            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
-        }
-        Ok(())
+        self.reload_bind_info().await
     }
 
     /// Soft-deletes global SQL bindings matching `sql_digests` in `mysql.bind_info` under
@@ -3167,9 +3164,7 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        if let Err(err) = self.reload_bind_info().await {
-            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
-        }
+        self.reload_bind_info().await?;
         Ok(deleted_rows)
     }
 
@@ -3191,9 +3186,7 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        if let Err(err) = self.reload_bind_info().await {
-            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
-        }
+        self.reload_bind_info().await?;
         Ok(ok)
     }
 
