@@ -75,6 +75,9 @@ impl From<tikv_client::Error> for Error {
                     B::TikvRpc | B::ServerBusy => Error::Unavailable,
                 }
             }
+            E::TokenLimit { .. } => {
+                return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(e.into())));
+            }
             E::ResolveLockError(_) => Error::LockTimeout,
             E::RegionError(region_err)
                 if region_err.flashback_in_progress.is_some()
@@ -248,5 +251,15 @@ mod tests {
         );
         let timeout_err = Error::SafePoint(Box::new(stale.check_visibility(20).unwrap_err()));
         assert_eq!(timeout_err.as_tidb_error().unwrap().code(), 9001);
+
+        let token_limit = Error::from(tikv_client::Error::TokenLimit { store_id: 7 });
+        let tidb_limit = token_limit
+            .as_tidb_error()
+            .expect("TokenLimit must preserve normalized TiDB error 9008");
+        assert_eq!(tidb_limit.code(), 9008);
+        assert_eq!(
+            tidb_limit.to_string(),
+            "[tikv:9008]Store token is up to the limit, store id = 7"
+        );
     }
 }

@@ -254,8 +254,11 @@ tidb-server = { path = "crates/server" }
 # c86ca847, tidb-rs#1491), PD-backed `ResourceGroupController` / `RUDetails` / `override_priority`
 # / `Error::ResourceGroupError` (`client-rust#155`, 6ba48091, D15.2 S2a), `WeakPdProvider`
 # breaking the `PdRpcClient <-> ResourceGroupController` Arc cycle (`client-rust#156`, 99d8185f),
-# and wait-free `RegionCache` / `store_cache` read snapshots (`client-rust#158`, 3321c5f8, tidb-rs#658).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "3321c5f82039336ef0e3b11d3799890e0b911b9c", default-features = false, features = ["client-go-metrics"] }
+# wait-free `RegionCache` / `store_cache` read snapshots (`client-rust#158`, 3321c5f8, tidb-rs#658),
+# and per-store in-flight request token limit (`client-rust#159`, c5622f95, tidb-rs#1602:
+# `Config::with_store_limit`, `TransactionClient::{set_store_limit, store_limit}`,
+# `Error::TokenLimit { store_id }`, and `tidb_tikvclient_get_store_limit_token_error`).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "c5622f95e689493c26cf3458e1fba96826890ade", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

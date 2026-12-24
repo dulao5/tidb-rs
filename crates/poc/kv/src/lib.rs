@@ -509,8 +509,17 @@ fn copr_store(
     pool: Option<tidb_runtime::pool::ExecPool>,
     safe_point: &Arc<SafePointCache>,
 ) -> Result<CoprStore> {
+    copr_store_arc(std::sync::Arc::new(inner.clone()), pool, safe_point)
+}
+
+/// The copr store over an existing `Arc<TransactionClient>`, its workers on `pool` when given.
+fn copr_store_arc(
+    client: std::sync::Arc<TransactionClient>,
+    pool: Option<tidb_runtime::pool::ExecPool>,
+    safe_point: &Arc<SafePointCache>,
+) -> Result<CoprStore> {
     let store = tidb_store::copr::client_rust::ClientRustStore::with_safe_point(
-        std::sync::Arc::new(inner.clone()),
+        client,
         Arc::clone(safe_point),
     )
     .map_err(Error::Copr)?;
@@ -662,13 +671,15 @@ impl KvClient {
         } else {
             None
         };
+        let client_arc = Arc::new(inner.clone());
+        tidb_store::driver::register_store_limit_client(&client_arc);
         let driver = driver_point_gets().then(|| {
             tidb_store::driver::tikv::KVStore::new_with_safe_point(
-                std::sync::Arc::new(inner.clone()),
+                Arc::clone(&client_arc),
                 Arc::clone(&safe_point),
             )
         });
-        let copr = std::sync::Arc::new(copr_store(&inner, None, &safe_point)?);
+        let copr = std::sync::Arc::new(copr_store_arc(client_arc, None, &safe_point)?);
         Ok(KvClient {
             inner,
             retry: tidb_retry_options(),
