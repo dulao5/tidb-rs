@@ -1156,11 +1156,15 @@ impl<S: TiKVStore> CopClient<S> {
         }
         // only batch store requests in first build.
         req.store_batch_size = 0;
+        let mut req_type = "null";
         if let Some(adjuster) = req.closest_replica_read_adjuster.clone() {
+            req_type = "miss";
             let n = tasks.len() as isize;
-            adjuster(&mut req, n);
+            if adjuster(&mut req, n) {
+                req_type = "hit";
+            }
         }
-        // N9: DistSQLCoprClosestReadCounter is not recorded (spec §6).
+        tidb_metrics::distsql_copr_closest_read_inc(req_type);
         result?;
         let (finish_tx, finish_rx) = tokio::sync::watch::channel(false);
         let mut concurrency = req.concurrency;
@@ -2205,7 +2209,10 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         if cost_time > minLogCopTaskTime {
             self.log_time_cop_task(cost_time, &task, bo, &cop_resp);
         }
-        // N9: DistSQLCoprRespBodySize is not recorded.
+        tidb_metrics::distsql_copr_resp_body_size_observe(
+            &task.store_addr,
+            (cop_resp.data.len() / 1024) as f64,
+        );
 
         let resp = Box::new(CopResponse {
             pb_resp: Some(cop_resp),

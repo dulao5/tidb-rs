@@ -589,6 +589,58 @@ static SLOW_QUERY_COP_WAIT_CHILDREN: LazyLock<[[Histogram; 2]; 2]> = LazyLock::n
         .map(|vec| [GENERAL, "internal"].map(|scope| vec.with_label_values(&[scope])))
 });
 
+/// Go `metrics.CopMVCCRatioHistogram` (`pkg/metrics/server.go:276`).
+pub(crate) static SLOW_QUERY_COP_MVCC_RATIO: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "slow_query_cop_mvcc_ratio"),
+        "Bucketed histogram of all cop total keys / processed keys in slow queries.",
+        exp_buckets(0.5, 2.0, 21),
+        &["sql_type"],
+    )
+});
+static SLOW_QUERY_COP_MVCC_RATIO_GENERAL: LazyLock<Histogram> =
+    LazyLock::new(|| SLOW_QUERY_COP_MVCC_RATIO.with_label_values(&[GENERAL]));
+
+/// Go `metrics.MemoryLimit` (`pkg/metrics/server.go:390`).
+pub(crate) static MEMORY_LIMIT: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("memory_quota_bytes", "The value of memory quota bytes.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Go `metrics.CPUProfileCounter` (`pkg/metrics/server.go:365`).
+pub(crate) static CPU_PROFILE_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(wrapper::new_counter(
+        Opts::new("cpu_profile_total", "Counter of cpu profiling")
+            .namespace("tidb")
+            .subsystem("server"),
+    ))
+});
+
+/// Go `metrics.PDAPIExecutionHistogram` (`pkg/metrics/server.go:348`).
+pub(crate) static PD_API_EXECUTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "pd_api_execution_duration_seconds"),
+        "Bucketed histogram of all pd api execution time (s)",
+        exp_buckets(0.001, 2.0, 20),
+        &["type"],
+    )
+});
+
+/// Go `metrics.PDAPIRequestCounter` (`pkg/metrics/server.go:357`).
+pub(crate) static PD_API_REQUEST_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "server", "pd_api_request_total"),
+        "Counter of the pd http api requests",
+        &["type", "result"],
+    )
+});
+
 pub(crate) static MAXPROCS: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::with_opts(
@@ -740,6 +792,18 @@ pub(crate) static TXN_STATUS_ENTERING_COUNTER: LazyLock<IntCounterVec> = LazyLoc
     )
 });
 
+/// Go `metrics.SessionRestrictedSQLCounter` (`pkg/metrics/session.go:109`).
+pub(crate) static SESSION_RESTRICTED_SQL_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(wrapper::new_counter(
+        Opts::new(
+            "restricted_sql_total",
+            "Counter of internal restricted sql.",
+        )
+        .namespace("tidb")
+        .subsystem("session"),
+    ))
+});
+
 /// Go `metrics.TxnDurationHistogram` (`pkg/metrics/session.go:198`).
 pub(crate) static TXN_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
@@ -747,6 +811,26 @@ pub(crate) static TXN_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new
         "Bucketed histogram of different states of a transaction.",
         exp_buckets(0.0005, 2.0, 29),
         &["type", "has_lock"],
+    )
+});
+
+// ---------------------------------------------------------------------------------------------
+// tidb_meta_* (Go pkg/metrics/meta.go).
+
+/// Go `metrics.GetSchemaDiff` (`pkg/metrics/meta.go:28`).
+pub const META_GET_SCHEMA_DIFF: &str = "get_schema_diff";
+/// Go `metrics.SetSchemaDiff` (`pkg/metrics/meta.go:29`).
+pub const META_SET_SCHEMA_DIFF: &str = "set_schema_diff";
+/// Go `metrics.GetHistoryDDLJob` (`pkg/metrics/meta.go:30`).
+pub const META_GET_HISTORY_DDL_JOB: &str = "get_history_ddl_job";
+
+/// Go `metrics.MetaHistogram` (`pkg/metrics/meta.go:47`).
+pub(crate) static META_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "meta", "operation_duration_seconds"),
+        "Bucketed histogram of processing time (s) of tidb meta data operations.",
+        exp_buckets(0.0005, 2.0, 29),
+        &["type", "result"],
     )
 });
 
@@ -798,6 +882,24 @@ pub(crate) static INFO_CACHE_COUNTERS: LazyLock<IntCounterVec> = LazyLock::new(|
         ("tidb", "domain", "infocache_counters"),
         "Counters of infoCache: get/hit.",
         &["action", "type"],
+    )
+});
+
+/// Go `metrics.LoadPrivilegeCounter` (`pkg/metrics/domain.go:90`).
+pub(crate) static LOAD_PRIVILEGE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "load_privilege_total"),
+        "Counter of load privilege",
+        &["type"],
+    )
+});
+
+/// Go `metrics.LoadSysVarCacheCounter` (`pkg/metrics/domain.go:98`).
+pub(crate) static LOAD_SYSVAR_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "load_sysvarcache_total"),
+        "Counter of load sysvar cache",
+        &["type"],
     )
 });
 
@@ -1013,6 +1115,61 @@ pub(crate) static EXEC_PHASE_DURATION: LazyLock<wrapper::SummaryVec> = LazyLock:
     ))
 });
 
+/// Go `metrics.IndexLookUpExecutorDuration` (`pkg/metrics/executor.go:159`).
+pub(crate) static INDEX_LOOKUP_EXECUTOR_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "executor", "index_lookup_execute_duration_seconds"),
+        "Bucketed histogram of processing time (s) in running index-lookup executor.",
+        exp_buckets(0.0001, 2.0, 30),
+        &["type"],
+    )
+});
+static INDEX_LOOKUP_PUSH_DOWN_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+    INDEX_LOOKUP_EXECUTOR_DURATION.with_label_values(&["enable_index_lookup_push_down"])
+});
+
+/// Go `metrics.IndexLookRowsCounter` (`pkg/metrics/executor.go:168`).
+pub(crate) static INDEX_LOOKUP_ROWS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "executor", "index_lookup_rows"),
+        "Counter of index lookup push-down rows.",
+        &["type"],
+    )
+});
+static INDEX_LOOKUP_ROWS_NORMAL: LazyLock<IntCounter> =
+    LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["normal"]));
+static INDEX_LOOKUP_ROWS_PUSH_DOWN_HIT: LazyLock<IntCounter> =
+    LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["index_lookup_push_down_hit"]));
+static INDEX_LOOKUP_ROWS_PUSH_DOWN_MISS: LazyLock<IntCounter> =
+    LazyLock::new(|| INDEX_LOOKUP_ROWS.with_label_values(&["index_lookup_push_down_miss"]));
+
+/// Go `metrics.IndexLookUpExecutorRowNumber` (`pkg/metrics/executor.go:176`).
+pub(crate) static INDEX_LOOKUP_EXECUTOR_ROW_NUMBER: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "executor", "index_lookup_row_number"),
+        "Row number for each index lookup executor",
+        exp_buckets(1.0, 2.0, 10),
+        &["type"],
+    )
+});
+static INDEX_LOOKUP_PUSH_DOWN_ROW_NUMBER: LazyLock<Histogram> = LazyLock::new(|| {
+    INDEX_LOOKUP_EXECUTOR_ROW_NUMBER.with_label_values(&["enable_index_lookup_push_down"])
+});
+
+/// Go `metrics.IndexLookUpCopTaskCount` (`pkg/metrics/executor.go:185`).
+pub(crate) static INDEX_LOOKUP_COP_TASK_COUNT: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "executor", "index_lookup_cop_task_count"),
+        "Counter for index lookup cop tasks",
+        &["type"],
+    )
+});
+static INDEX_LOOKUP_COP_TASKS_NORMAL: LazyLock<IntCounter> =
+    LazyLock::new(|| INDEX_LOOKUP_COP_TASK_COUNT.with_label_values(&["index_scan_normal"]));
+static INDEX_LOOKUP_COP_TASKS_PUSH_DOWN: LazyLock<IntCounter> = LazyLock::new(|| {
+    INDEX_LOOKUP_COP_TASK_COUNT.with_label_values(&["index_scan_with_lookup_push_down"])
+});
+
 // ---------------------------------------------------------------------------------------------
 // tidb_distsql_* (Go pkg/metrics/distsql.go).
 
@@ -1047,6 +1204,25 @@ pub(crate) static DISTSQL_PARTIAL_NUM: LazyLock<Histogram> = LazyLock::new(|| {
         ("tidb", "distsql", "partial_num"),
         "number of partial results for each query.",
         prometheus::DEFAULT_BUCKETS.to_vec(),
+    )
+});
+
+/// Go `metrics.DistSQLCoprClosestReadCounter` (`pkg/metrics/distsql.go:78`).
+pub(crate) static DISTSQL_COPR_CLOSEST_READ: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "distsql", "copr_closest_read"),
+        "counter of total copr read local read hit.",
+        &["type"],
+    )
+});
+
+/// Go `metrics.DistSQLCoprRespBodySize` (`pkg/metrics/distsql.go:86`).
+pub(crate) static DISTSQL_COPR_RESP_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "distsql", "copr_resp_size"),
+        "copr task response data size in bytes.",
+        exp_buckets(1.0, 2.0, 10),
+        &["store"],
     )
 });
 
@@ -1272,15 +1448,24 @@ pub(crate) fn register_all_eager_children() {
     LazyLock::force(&MULTI_QUERY_NUM);
     LazyLock::force(&SLOW_QUERY_PROCESS_GENERAL);
     LazyLock::force(&SLOW_QUERY_COP_WAIT_CHILDREN);
+    LazyLock::force(&SLOW_QUERY_COP_MVCC_RATIO_GENERAL);
     LazyLock::force(&MAXPROCS);
+    LazyLock::force(&MEMORY_LIMIT);
+    LazyLock::force(&CPU_PROFILE_TOTAL);
+    LazyLock::force(&PD_API_EXECUTION_DURATION);
+    LazyLock::force(&PD_API_REQUEST_TOTAL);
     LazyLock::force(&CONN_IDLE_NOT_IN_TXN);
     CONN_IDLE.with_label_values(&["1"]);
     LazyLock::force(&SERVER_INFO);
     LazyLock::force(&TOKENS);
     init_session_metrics_vars();
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
+    LazyLock::force(&SESSION_RESTRICTED_SQL_TOTAL);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
+    LazyLock::force(&LOAD_PRIVILEGE_TOTAL);
+    LazyLock::force(&LOAD_SYSVAR_CACHE_TOTAL);
+    LazyLock::force(&META_HISTOGRAM);
     // Go registers these at start (`pkg/metrics/metrics.go:303-305`); the vector's children
     // come with the table cache's hook (`InfoSchemaV2CacheMetrics::new`).
     LazyLock::force(&INFOSCHEMA_V2_CACHE);
@@ -1290,8 +1475,17 @@ pub(crate) fn register_all_eager_children() {
     LazyLock::force(&UPDATE_SELF_VERSION_HISTOGRAM);
     LazyLock::force(&EXPENSIVE_CHILDREN);
     LazyLock::force(&STATEMENT_TOTAL);
+    LazyLock::force(&INDEX_LOOKUP_PUSH_DOWN_DURATION);
+    LazyLock::force(&INDEX_LOOKUP_ROWS_NORMAL);
+    LazyLock::force(&INDEX_LOOKUP_ROWS_PUSH_DOWN_HIT);
+    LazyLock::force(&INDEX_LOOKUP_ROWS_PUSH_DOWN_MISS);
+    LazyLock::force(&INDEX_LOOKUP_PUSH_DOWN_ROW_NUMBER);
+    LazyLock::force(&INDEX_LOOKUP_COP_TASKS_NORMAL);
+    LazyLock::force(&INDEX_LOOKUP_COP_TASKS_PUSH_DOWN);
     LazyLock::force(&DISTSQL_QUERY);
     LazyLock::force(&DISTSQL_PARTIAL_NUM);
+    LazyLock::force(&DISTSQL_COPR_CLOSEST_READ);
+    LazyLock::force(&DISTSQL_COPR_RESP_SIZE);
     LazyLock::force(&TXN_CMD_CHILDREN);
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
@@ -2637,6 +2831,164 @@ pub fn non_prep_plan_cache_unsupported_counter() -> IntCounter {
 /// Returns `tidb_statistics_pseudo_estimation_total{type}` (`"nodata"` or `"outdate"`).
 pub fn pseudo_estimation_counter(typ: &str) -> IntCounter {
     PSEUDO_ESTIMATION_COUNTER.with_label_values(&[typ])
+}
+
+/// Observes `tidb_server_slow_query_cop_mvcc_ratio{sql_type="general"}`
+/// (Go `executor_metrics.CopMVCCRatioHistogramGeneral.Observe(ratio)`).
+pub fn slow_query_cop_mvcc_ratio_observe(ratio: f64) {
+    SLOW_QUERY_COP_MVCC_RATIO_GENERAL.observe(ratio);
+}
+
+/// Sample count of `tidb_server_slow_query_cop_mvcc_ratio{sql_type="general"}` (tests).
+pub fn slow_query_cop_mvcc_ratio_count() -> u64 {
+    SLOW_QUERY_COP_MVCC_RATIO_GENERAL.get_sample_count()
+}
+
+/// Sets `tidb_server_memory_quota_bytes` (`metrics.MemoryLimit.Set(bytes)`).
+pub fn memory_limit_set(bytes: f64) {
+    MEMORY_LIMIT.set(bytes);
+}
+
+/// Current value of `tidb_server_memory_quota_bytes` (tests).
+pub fn memory_limit() -> f64 {
+    MEMORY_LIMIT.get()
+}
+
+/// Increments `tidb_server_cpu_profile_total` (`metrics.CPUProfileCounter.Inc()`).
+pub fn cpu_profile_inc() {
+    CPU_PROFILE_TOTAL.inc();
+}
+
+/// Current value of `tidb_server_cpu_profile_total` (tests).
+pub fn cpu_profile_total() -> u64 {
+    CPU_PROFILE_TOTAL.get()
+}
+
+/// Observes `tidb_server_pd_api_execution_duration_seconds{type}`
+/// (`metrics.PDAPIExecutionHistogram.WithLabelValues(api_type).Observe(elapsed.as_secs_f64())`).
+pub fn pd_api_execution_observe(api_type: &str, elapsed: Duration) {
+    PD_API_EXECUTION_DURATION
+        .with_label_values(&[api_type])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Increments `tidb_server_pd_api_request_total{type, result}`
+/// (`metrics.PDAPIRequestCounter.WithLabelValues(api_type, result).Inc()`).
+pub fn pd_api_request_inc(api_type: &str, result: &str) {
+    PD_API_REQUEST_TOTAL
+        .with_label_values(&[api_type, result])
+        .inc();
+}
+
+/// Current value of `tidb_server_pd_api_request_total{type, result}` (tests).
+pub fn pd_api_request_total(api_type: &str, result: &str) -> u64 {
+    PD_API_REQUEST_TOTAL
+        .with_label_values(&[api_type, result])
+        .get()
+}
+
+/// Increments `tidb_session_restricted_sql_total` (`metrics.SessionRestrictedSQLCounter.Inc()`).
+pub fn session_restricted_sql_inc() {
+    SESSION_RESTRICTED_SQL_TOTAL.inc();
+}
+
+/// Current value of `tidb_session_restricted_sql_total` (tests).
+pub fn session_restricted_sql_total() -> u64 {
+    SESSION_RESTRICTED_SQL_TOTAL.get()
+}
+
+/// Increments `tidb_domain_load_privilege_total{type}`
+/// (`metrics.LoadPrivilegeCounter.WithLabelValues(metrics.RetLabel(err)).Inc()`).
+pub fn load_privilege_inc(ok: bool) {
+    LOAD_PRIVILEGE_TOTAL
+        .with_label_values(&[ret_label(ok)])
+        .inc();
+}
+
+/// Current value of `tidb_domain_load_privilege_total{type}` (tests).
+pub fn load_privilege_total(ok: bool) -> u64 {
+    LOAD_PRIVILEGE_TOTAL
+        .with_label_values(&[ret_label(ok)])
+        .get()
+}
+
+/// Increments `tidb_domain_load_sysvarcache_total{type}`
+/// (`metrics.LoadSysVarCacheCounter.WithLabelValues(metrics.RetLabel(err)).Inc()`).
+pub fn load_sysvar_cache_inc(ok: bool) {
+    LOAD_SYSVAR_CACHE_TOTAL
+        .with_label_values(&[ret_label(ok)])
+        .inc();
+}
+
+/// Current value of `tidb_domain_load_sysvarcache_total{type}` (tests).
+pub fn load_sysvar_cache_total(ok: bool) -> u64 {
+    LOAD_SYSVAR_CACHE_TOTAL
+        .with_label_values(&[ret_label(ok)])
+        .get()
+}
+
+/// Observes `tidb_meta_operation_duration_seconds{type, result}`
+/// (`metrics.MetaHistogram.WithLabelValues(op, metrics.RetLabel(err)).Observe(...)`).
+pub fn meta_operation_duration(op: &str, ok: bool, elapsed: Duration) {
+    META_HISTOGRAM
+        .with_label_values(&[op, ret_label(ok)])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Sample count of `tidb_meta_operation_duration_seconds{type, result}` (tests).
+pub fn meta_operation_sample_count(op: &str, ok: bool) -> u64 {
+    META_HISTOGRAM
+        .with_label_values(&[op, ret_label(ok)])
+        .get_sample_count()
+}
+
+/// Observes `tidb_executor_index_lookup_execute_duration_seconds{type="enable_index_lookup_push_down"}`.
+pub fn index_lookup_push_down_duration_observe(secs: f64) {
+    INDEX_LOOKUP_PUSH_DOWN_DURATION.observe(secs);
+}
+
+/// Observes `tidb_executor_index_lookup_row_number{type="enable_index_lookup_push_down"}`.
+pub fn index_lookup_push_down_row_number_observe(rows: f64) {
+    INDEX_LOOKUP_PUSH_DOWN_ROW_NUMBER.observe(rows);
+}
+
+/// Adds to `tidb_executor_index_lookup_rows{type="normal"}`.
+pub fn index_lookup_rows_normal_add(rows: u64) {
+    INDEX_LOOKUP_ROWS_NORMAL.inc_by(rows);
+}
+
+/// Adds to `tidb_executor_index_lookup_rows{type="index_lookup_push_down_hit"}`.
+pub fn index_lookup_rows_push_down_hit_add(rows: u64) {
+    INDEX_LOOKUP_ROWS_PUSH_DOWN_HIT.inc_by(rows);
+}
+
+/// Adds to `tidb_executor_index_lookup_rows{type="index_lookup_push_down_miss"}`.
+pub fn index_lookup_rows_push_down_miss_add(rows: u64) {
+    INDEX_LOOKUP_ROWS_PUSH_DOWN_MISS.inc_by(rows);
+}
+
+/// Adds to `tidb_executor_index_lookup_cop_task_count{type}` (`index_scan_normal` or
+/// `index_scan_with_lookup_push_down`).
+pub fn index_lookup_cop_tasks_add(push_down: bool, tasks: u64) {
+    if push_down {
+        INDEX_LOOKUP_COP_TASKS_PUSH_DOWN.inc_by(tasks);
+    } else {
+        INDEX_LOOKUP_COP_TASKS_NORMAL.inc_by(tasks);
+    }
+}
+
+/// Increments `tidb_distsql_copr_closest_read{type}` (`"null"`, `"hit"`, or `"miss"`).
+pub fn distsql_copr_closest_read_inc(req_type: &str) {
+    DISTSQL_COPR_CLOSEST_READ
+        .with_label_values(&[req_type])
+        .inc();
+}
+
+/// Observes `tidb_distsql_copr_resp_size{store}` (Go observes `float64(len(copResp.Data) / 1024)`).
+pub fn distsql_copr_resp_body_size_observe(store_addr: &str, size_kib: f64) {
+    DISTSQL_COPR_RESP_SIZE
+        .with_label_values(&[store_addr])
+        .observe(size_kib);
 }
 
 #[cfg(test)]

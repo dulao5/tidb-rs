@@ -1515,11 +1515,17 @@ impl Mutator {
         (Some(job), err)
     }
 
-    /// GetHistoryDDLJob gets a history DDL job. Go-shaped. (Go observes a metrics
-    /// histogram here; tidb-rs has no meta metrics yet.)
-    // go: Mutator.GetHistoryDDLJob L2 (no MetaHistogram)
+    /// GetHistoryDDLJob gets a history DDL job. Go-shaped.
+    // go: Mutator.GetHistoryDDLJob L1
     pub async fn get_history_ddl_job(&self, id: i64) -> (Option<Job>, Result<(), Error>) {
-        self.get_history_ddl_job_inner(mDDLJobHistoryKey, id).await
+        let start = std::time::Instant::now();
+        let (job, err) = self.get_history_ddl_job_inner(mDDLJobHistoryKey, id).await;
+        tidb_metrics::meta_operation_duration(
+            tidb_metrics::META_GET_HISTORY_DDL_JOB,
+            err.is_ok(),
+            start.elapsed(),
+        );
+        (job, err)
     }
 
     /// GetHistoryDDLCount the count of all history DDL jobs. Go-shaped.
@@ -1654,22 +1660,32 @@ impl Mutator {
     }
 
     /// GetSchemaDiff gets the modification information on a given schema version.
-    /// Go-shaped. (Go observes a metrics histogram here; tidb-rs has no meta metrics yet.)
-    // go: Mutator.GetSchemaDiff L2 (no MetaHistogram)
+    /// Go-shaped.
+    // go: Mutator.GetSchemaDiff L1
     pub async fn get_schema_diff(
         &self,
         schema_version: i64,
     ) -> (Option<SchemaDiff>, Result<(), Error>) {
+        let start = std::time::Instant::now();
         let diff_key = Self::schema_diff_key(schema_version);
-        let data = match self.txn.get(&diff_key).await {
-            Err(e) => return (None, Err(e)),
-            Ok(v) => v.unwrap_or_default(),
+        let res = match self.txn.get(&diff_key).await {
+            Err(e) => (None, Err(e)),
+            Ok(v) => {
+                let data = v.unwrap_or_default();
+                if data.is_empty() {
+                    (None, Ok(()))
+                } else {
+                    let (diff, err) = unmarshal(&data, SchemaDiff::unmarshal_json);
+                    (Some(diff), err)
+                }
+            }
         };
-        if data.is_empty() {
-            return (None, Ok(()));
-        }
-        let (diff, err) = unmarshal(&data, SchemaDiff::unmarshal_json);
-        (Some(diff), err)
+        tidb_metrics::meta_operation_duration(
+            tidb_metrics::META_GET_SCHEMA_DIFF,
+            res.1.is_ok(),
+            start.elapsed(),
+        );
+        res
     }
 }
 

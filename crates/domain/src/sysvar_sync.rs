@@ -469,7 +469,10 @@ async fn run_async(
 
     let mut warned = false;
     loop {
-        match rebuild().await {
+        // Go `LoadSysVarCacheLoop` (`domain.go:2036`): initial rebuild does not increment
+        // `LoadSysVarCacheCounter`; only watch/tick reloads inside the loop (`domain.go:2086`) do.
+        let res = rebuild().await;
+        match res {
             Ok(()) => break,
             Err(e) => {
                 // Logged once, not at every retry (maintainer decision on #521).
@@ -511,7 +514,9 @@ async fn run_async(
             LoopEvent::Watch | LoopEvent::Tick => {}
         }
         count = 0;
-        if let Err(e) = rebuild().await {
+        let res = rebuild().await;
+        tidb_metrics::load_sysvar_cache_inc(res.is_ok());
+        if let Err(e) = res {
             tidb_base::log_warn!("LoadSysVarCacheLoop failed", "error" => &e);
         }
     }
