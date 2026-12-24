@@ -722,6 +722,18 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn schema(&self) -> &Schema {
         self.base_physical().schema()
     }
+    /// Frozen output `RetFieldTypes` (`Arc<[Arc<FieldType>]>`) populated once when this plan is
+    /// finalized after optimization (`rs-native-opt`).
+    // glue: immutable post-planning RetFieldTypes accessor (rs-native-opt)
+    fn sealed_ret_field_types(&self) -> Option<&Arc<[Arc<tidb_parser::types::FieldType>]>> {
+        self.base_physical().sealed_ret_field_types()
+    }
+    /// Freezes read-only execution metadata (`sealed_ret_field_types`, and `ChunkDecoderMeta`
+    /// on point-get plans) once after planning completes (`rs-native-opt`).
+    // glue: immutable post-planning execution metadata finalizer (rs-native-opt)
+    fn seal_exec_meta(&self) {
+        self.base_physical().seal_ret_field_types(self.schema());
+    }
     /// `SetSchema()` of the operators that own a schema (`physicalSchemaProducer`).
     /// `BasePhysicalPlan` has none: Go has no such method on it.
     // glue: dispatch (Go physicalSchemaProducer.SetSchema, VS1-10)
