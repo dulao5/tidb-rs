@@ -54,6 +54,7 @@ tidb-infoschema = { workspace = true }
 
 [dev-dependencies]
 etcd-client = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 sha1 = "0.10"
 tidb-distsql = { workspace = true }
 tidb-domain = { workspace = true, features = ["etcd"] }

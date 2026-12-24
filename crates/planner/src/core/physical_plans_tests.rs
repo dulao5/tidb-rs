@@ -893,7 +893,7 @@ fn clones_follow_go() {
     let mut vars = session();
     let ctx = ctx_of(&mut vars);
     let mut sel = PhysicalSelection {
-        conditions: vec![col_expr(&col(1))],
+        conditions: vec![col_expr(&col(1))].into(),
         from_data_source: true,
         ..Default::default()
     }
@@ -2535,7 +2535,7 @@ fn physical_index_merge_reader_im1a_unit_parity() {
     )
     .unwrap();
     let mut sel_part = PhysicalSelection {
-        conditions: vec![sel_cond],
+        conditions: vec![sel_cond].into(),
         ..Default::default()
     }
     .init(&ctx, ts_part.stats_info().cloned(), 0, Vec::new());

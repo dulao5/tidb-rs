@@ -223,6 +223,10 @@ macro_rules! physical_plan_boilerplate {
         fn schema(&self) -> &$crate::Schema {
             self.sp.schema()
         }
+        // glue: consolidated plan-cache node sealer for PhysicalSchemaProducer (rs-native-opt)
+        fn seal_node(&self) {
+            self.sp.seal();
+        }
     };
     ($kind:ident, sp) => {
         $crate::physical_plan_boilerplate!($kind, sp_no_set_schema);

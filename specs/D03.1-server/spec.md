@@ -101,12 +101,16 @@
 
 > 注：**2026-12-01 修订（`#609 Q2 / #612`）与闭集归属收口**：负责人已拍板将 `tidb_session_token` 与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）从原 **D03.1-D4(a)** 无限期推迟改为**前移至 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片提前交付**；**两函数的唯一所有权明确封闭如下**：`TiDBContext.DecodeSessionStates` 唯一归属 TiProxy 影子读切片，`TiDBContext.EncodeSessionStates` 继续唯一归属 **`D12.12`**（随 `SHOW SESSION_STATES` 与 `ADR 0009` 模式 4 迁出需求交付）。为避免打断 `D03.1` Parts 2a–2g 现有跟踪台账，`D03.1` 自身 `converge.py` 基线目标仍维持 **`254 / 301`**（`D = 47` 归零后为 `254 / 254`），`DecodeSessionStates` 与 `EncodeSessionStates` 各自在所属切片/块中单独核销。
 >
-> **47 项闭集外函数在 `tidb-rs-tracker` 的精确处置清单（Part 2f/2g 同步提交，使 `converge.py --block D03.1` 归零并通过 `254/254`）**：
-> - **误归属重划至 `D03.2`（6 项）**：在 `func_blocks.tsv` 中将 `extract.go::Server.newExtractServeHandler`（1）、`internal/util/util.go::{NewCorsHandler, CorsHandler.ServeHTTP}`（2，在 `D03.2` 下延续既有永久豁免）、`server.go::{Server.initHTTPListener, Server.GetStatusServerAddr, Server.StatusListenerAddr}`（3）从 `D03.1` 改划至 `D03.2`；
-> - **重划至 `X`（34 项）**：在 `func_blocks.tsv` 中将 `extension.go` 全 **21** 项（或于 `#448` 豁免表中登记）、`conn.go` **10** 项写路径传输函数（`writeReq`、`getDataFromPath`、`handleLoadStats`、`handlePlanReplayer{Load,Dump}`、`{pre,post}processLoadDataLocal`、`handleFileTransInConn`、`prefetchPointPlanKeys`、`setResourceGroupTaggerForMultiStmtPrefetch`），以及 **3** 项测试函数（`NewTestConfig`、`NewTestServer`、`InternalSessionExists`）由 `D03.1` 改划为 `X`；
-> - **在 tracker 正式登记块内豁免（5 项）**：`conn.go::clientConn.audit` 与 `server.go::Server.checkAuditPlugin`（**2**，`#448` 审计插件暂不排期）、`conn.go::getLastStmtInConn.PProfLabel`（**1**，`N9` `R11`）、`internal/resultset/resultset.go::tidbResultSet.SetPreparedStmt`（**1**，`R19`/`R20`）、`driver_tidb.go::TiDBContext.checkSandBoxMode`（**1**，`D04.1 §6` 只读节点不支持沙盒模式）；
-> - **重划至 TiProxy 影子读切片（1 项）**：将 `driver_tidb.go::TiDBContext.DecodeSessionStates` 由 `D03.1` 改划至 **`tiproxy-shadow-reads`**（[TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md)），在该切片完成交付并核销；
-> - **重划至 `D12.12`（1 项）**：将 `driver_tidb.go::TiDBContext.EncodeSessionStates` 由 `D03.1` 改划至 **`D12.12`**，随 `SHOW SESSION_STATES`（`ADR 0009` 模式 4 迁出）交付并核销。
+> **2026-12-24 关块最终核销口径（`259/259` 移植收敛 + `1 DEF.MPP` + `41 X` = `301`，0 桩，0 allowlist）**：
+> - **在 `D03.1` 闭集内完成移植收敛（`259` 项）**：除原 Parts 1 & 2a–2f 的 `254` 项外，另就地收敛已移植的 `driver_tidb.go::{TiDBContext.DecodeSessionStates, TiDBContext.EncodeSessionStates}`（2，含 `SHOW SESSION_STATES` 二进制 `param_types` 编码与 `bound_params` / `cursor_active` `8146` 拒收，均经实集群 Go v8.5.8 ↔ `tidb-rs` 双向迁移验证）、`internal/util/util.go::{NewCorsHandler, CorsHandler.ServeHTTP}`（2，位于 `crates/server/src/http_status/cors.rs`）与 `server.go::Server.initHTTPListener`（1，状态监听绑定与服务位于 `crates/poc/server/src/status.rs`，JWKS 周期刷新位于 `crates/server/src/tls.rs::init_jwks_reload`），不改动已关块的 `D03.2`；
+> - **重划至 `DEF.MPP`（`1` 项）**：`server.go::Server.GetStatusServerAddr`（Go 仅 `mppcoordmanager.InitServerAddr` 一处调用，属 MPP 协调器路径）；
+> - **重划至 `X`（`41` 项）**：
+>   - `conn.go` **10** 项写路径（`writeReq`、`getDataFromPath`、`handleLoadStats`、`handlePlanReplayer{Load,Dump}`、`{pre,post}processLoadDataLocal`、`handleFileTransInConn`、`prefetchPointPlanKeys` [仅 UPDATE/DELETE]、`setResourceGroupTaggerForMultiStmtPrefetch`）；
+>   - `#448` 审计/扩展插件 **23** 项（`extension.go` 全 21 项 + `conn.go::clientConn.audit` + `server.go::Server.checkAuditPlugin`，所有调用点保留 `TODO(audit-plugin #448)`）；
+>   - 测试专用 **4** 项（`internal/util/util.go::NewTestConfig`、`server.go::{NewTestServer, Server.InternalSessionExists, Server.StatusListenerAddr}` [仅 `testkit.go:115` 调用]）；
+>   - `extract.go::Server.newExtractServeHandler` **1** 项（写侧 `/extract_task/dump`，已在 `D03.2` 排除）；
+>   - 既定豁免 **3** 项（`conn.go::getLastStmtInConn.PProfLabel` [`N9`]、`driver_tidb.go::TiDBContext.checkSandBoxMode` [`D04.1 §6`]、`internal/resultset/resultset.go::tidbResultSet.SetPreparedStmt` [`R19/R20` `#367`]）。
+> - `crates/mysql-protocol` 与 `--protocol-engine=poc` 启动分支不随本关块删除，留待后续与 `crates/poc/*` 一并退役。
 
 ---
 

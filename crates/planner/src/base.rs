@@ -734,6 +734,12 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn seal_exec_meta(&self) {
         self.base_physical().seal_ret_field_types(self.schema());
     }
+    /// Seals this node into the instance plan cache, consolidating immutable metadata (including
+    /// `PhysicalSchemaProducer`'s schema when present) into one `Arc` (`rs-native-opt`).
+    // glue: consolidated plan-cache node sealer (rs-native-opt)
+    fn seal_node(&self) {
+        self.base_physical().seal();
+    }
     /// `SetSchema()` of the operators that own a schema (`physicalSchemaProducer`).
     /// `BasePhysicalPlan` has none: Go has no such method on it.
     // glue: dispatch (Go physicalSchemaProducer.SetSchema, VS1-10)
@@ -774,7 +780,7 @@ pub trait PhysicalPlan: Any + Send + Sync {
     /// `StatsInfo()`.
     // glue: dispatch (Go baseimpl.Plan.StatsInfo)
     fn stats_info(&self) -> Option<&Arc<StatsInfo>> {
-        self.base_physical().plan.stats_info()
+        self.base_physical().stats_info()
     }
     /// `OutputNames()`.
     // glue: dispatch (Go baseimpl.Plan.OutputNames)

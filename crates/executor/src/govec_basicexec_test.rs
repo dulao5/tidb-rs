@@ -256,7 +256,7 @@ async fn selection(cfg: &Value) -> Result<Value, Error> {
         )?);
     }
     let mut p = PhysicalSelection {
-        conditions: conds,
+        conditions: conds.into(),
         ..PhysicalSelection::default()
     };
     p.base.children = vec![dual(child.clone(), 0)];
