@@ -505,10 +505,11 @@ impl InfoCache {
         let mut deleted = 0usize;
         let mut total = 0i64;
         for round in 0..MAX_GC_ROUNDS_PER_TRIGGER {
-            let (round_deleted, round_total) = self.data.gc_old_version(version);
+            let (round_deleted, aux_has_more, round_total) =
+                self.data.gc_old_version_with_aux(version);
             deleted += round_deleted;
             total = round_total;
-            if round_deleted < GC_ROUND_LIMIT {
+            if round_deleted < GC_ROUND_LIMIT && !aux_has_more {
                 break;
             }
             if round + 1 < MAX_GC_ROUNDS_PER_TRIGGER {
