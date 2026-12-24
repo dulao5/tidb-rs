@@ -241,6 +241,9 @@ impl PlanEncoder {
         let task_type_info = encode_task_type(is_root, store);
         let (act_rows, analyze_info, memory_info, disk_info) =
             get_runtime_info_str(ctx.vars.stmt_ctx(), i64::from(p.id()), None);
+        // `is_physical_plan` matches Go's `p.(base.PhysicalPlan)` type assertion (so wrappers like
+        // `Simple`/`Explain` fall through to `stats_info()`); below, `get_select_plan` unwraps to
+        // recurse into children.
         let row_count = if crate::core::common_plans::is_physical_plan(p.as_ref()) {
             p.get_est_row_count_for_display()
         } else if let Some(stats_info) = p.stats_info() {
