@@ -32,6 +32,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.explain_info(ctx),
             Expr::Constant(c) => c.explain_info(ctx),
             Expr::ScalarFunction(sf) => sf.explain_info(ctx),
+            Expr::ScalarSubQuery(s) => s.display_string().into_bytes(),
         }
     }
 
@@ -43,6 +44,7 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.explain_normalized_info(),
             Expr::Constant(c) => c.explain_normalized_info(),
             Expr::ScalarFunction(sf) => sf.explain_normalized_info(),
+            Expr::ScalarSubQuery(s) => s.display_string().into_bytes(),
         }
     }
 
@@ -54,6 +56,8 @@ impl Expr {
             Expr::CorrelatedColumn(c) => c.column.explain_normalized_info4_in_list(),
             Expr::Constant(c) => c.explain_normalized_info4_in_list(),
             Expr::ScalarFunction(sf) => sf.explain_normalized_info4_in_list(),
+            // Go's ScalarSubQueryExpr inherits Constant.ExplainNormalizedInfo4InList ("?").
+            Expr::ScalarSubQuery(s) => s.constant.explain_normalized_info4_in_list(),
         }
     }
 }
@@ -271,7 +275,7 @@ pub fn explain_expression_list(
                 builder.extend_from_slice(b"->");
                 builder.extend_from_slice(&schema.columns[i].string_with_ctx(ctx, redact_mode));
             }
-            Expr::ScalarFunction(_) => {
+            Expr::ScalarFunction(_) | Expr::ScalarSubQuery(_) => {
                 builder.extend_from_slice(&expr.string_with_ctx(ctx, redact_mode));
                 builder.extend_from_slice(b"->");
                 builder.extend_from_slice(&schema.columns[i].string_with_ctx(ctx, redact_mode));
