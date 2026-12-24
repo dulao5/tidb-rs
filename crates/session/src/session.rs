@@ -3473,16 +3473,14 @@ fn write_stats_info_into(plan: Option<&Plan>, dst: &mut String) {
     let Some(plan) = plan else {
         return;
     };
-    let mut stats_infos = HashMap::new();
-    let collect_ok =
+    let Ok(stats_infos) =
         tidb_base::panic_guard::catch_unwind_silent(std::panic::AssertUnwindSafe(|| {
-            tidb_planner::core::physical_plans::collect_plan_stats_version(
-                plan.as_ref(),
-                &mut stats_infos,
-            );
+            tidb_planner::core::util::get_stats_info(Some(plan.as_ref()))
         }))
-        .is_ok();
-    if !collect_ok || stats_infos.is_empty() {
+    else {
+        return;
+    };
+    if stats_infos.is_empty() {
         return;
     }
     let mut entries: Vec<(&String, &u64)> = stats_infos.iter().collect();

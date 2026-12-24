@@ -43,8 +43,9 @@ use crate::util::ByItems;
 const ARC_HEADER: i64 = 2 * size_of::<usize>() as i64;
 
 /// Whether every child of `p` can go into the instance plan cache (Go's
-/// `BasePhysicalPlan.CloneForPlanCacheWithSelf`, which clones the children).
-// glue: A3 spec §3.3 (the children part of BasePhysicalPlan.CloneForPlanCacheWithSelf succeeds)
+/// `BasePhysicalPlan.CloneForPlanCacheWithSelf`, which clones the children via
+/// `clonePhysicalPlansForPlanCache`).
+// go: pkg/planner/core/plan_clone_generated.go clonePhysicalPlansForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks children admissibility)
 pub fn children_instance_cacheable(p: &dyn PhysicalPlan) -> bool {
     p.children().iter().all(|c| c.instance_cacheable())
 }

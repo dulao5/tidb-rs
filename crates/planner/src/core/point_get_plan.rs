@@ -187,7 +187,7 @@ impl PhysicalPlan for PointGetPlan {
 
     /// CloneForPlanCache of the instance plan cache: Go clones the probe parents; they are
     /// records of the parents' outer child here, which always clone (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's PointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go PointGetPlan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         true
     }
@@ -712,7 +712,7 @@ impl PhysicalPlan for BatchPointGetPlan {
 
     /// CloneForPlanCache of the instance plan cache: Go clones the probe parents; they are
     /// records of the parents' outer child here, which always clone (A3 spec §3.3).
-    // glue: A3 spec §3.3 (whether Go's BatchPointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
+    // go: pkg/planner/core/plan_clone_generated.go BatchPointGetPlan.CloneForPlanCache L2 (A3 spec §3.3: instance plan cache shares immutable Arc plans and only checks admissibility)
     fn instance_cacheable(&self) -> bool {
         true
     }
