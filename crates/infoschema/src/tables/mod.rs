@@ -129,7 +129,8 @@ impl TableCommon {
             + self.columns.len() * (size_of::<table::Column>() + ARC_OVERHEAD)
             + self.indices.len() * (size_of::<index::IndexImpl>() + ARC_OVERHEAD)
             + self.record_prefix.0.capacity()
-            + self.index_prefix.0.capacity();
+            + self.index_prefix.0.capacity()
+            + self.allocs.allocs.capacity() * size_of::<Arc<dyn crate::autoid::Allocator>>();
         // Account for per-column expression closures if present.
         for col in &self.columns {
             if col.generated_expr.is_some() {
@@ -140,6 +141,31 @@ impl TableCommon {
             }
         }
         self.mem_size = n as u64;
+    }
+
+    /// Owned heap size of a child `Partition`'s `TableCommon` shell: excludes `self.meta`
+    /// (`Arc<TableInfo>`) and per-column `Arc<Column>` pointees (both shared with the parent
+    /// `PartitionedTableImpl::common`), while charging the partition's own `Arc<TableCommon>`
+    /// allocation, column-cache `Vec` buffers, per-partition `IndexImpl`s, key prefixes, and
+    /// `allocs` buffer.
+    // glue: A3 (per-partition owned heap without double-counting shared TableInfo/Column Arcs)
+    pub(crate) fn partition_owned_mem_size(&self) -> usize {
+        use std::mem::size_of;
+        const ARC_OVERHEAD: usize = 16;
+
+        size_of::<TableCommon>()
+            + ARC_OVERHEAD
+            + self.columns.capacity() * size_of::<ColumnRef>()
+            + self.public_columns.capacity() * size_of::<ColumnRef>()
+            + self.visible_columns.capacity() * size_of::<ColumnRef>()
+            + self.hidden_columns.capacity() * size_of::<ColumnRef>()
+            + self.writable_columns.capacity() * size_of::<ColumnRef>()
+            + self.full_hidden_cols_and_visible_columns.capacity() * size_of::<ColumnRef>()
+            + self.indices.capacity() * size_of::<IndexRef>()
+            + self.indices.len() * (size_of::<index::IndexImpl>() + ARC_OVERHEAD)
+            + self.record_prefix.0.capacity()
+            + self.index_prefix.0.capacity()
+            + self.allocs.allocs.capacity() * size_of::<Arc<dyn crate::autoid::Allocator>>()
     }
 
     /// ResetColumnsCache implements testingKnob interface.
@@ -176,7 +202,11 @@ impl TableCommon {
 
     // go: TableCommon.getCols L1
     fn get_cols(&self, mode: GetColsMode) -> Vec<ColumnRef> {
-        let mut columns = Vec::with_capacity(self.columns.len());
+        let mut columns = if mode == GetColsMode::Hidden {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.columns.len())
+        };
         for col in &self.columns {
             if col.state != StatePublic {
                 continue;
@@ -348,8 +378,9 @@ impl table::SequenceTable for TableCommon {
 pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
     let columns: Vec<ColumnRef> = tbl_info
         .columns
+        .as_deref()
+        .unwrap_or(&[])
         .iter()
-        .flatten()
         .map(|col_info| Arc::new(to_column(Arc::clone(col_info))))
         .collect();
 
@@ -499,6 +530,7 @@ pub(crate) fn init_table_indices_with_slice(
     indices: &[Arc<IndexInfo>],
 ) -> Result<(), Error> {
     let tbl_info = Arc::clone(&t.meta);
+    t.indices.reserve_exact(indices.len());
     for idx_info in indices {
         if idx_info.state == StateNone {
             return Err(ErrIndexStateCantNone

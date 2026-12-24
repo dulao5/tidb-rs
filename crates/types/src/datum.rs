@@ -486,6 +486,24 @@ impl Datum {
         self.b.as_deref().unwrap_or(&[])
     }
 
+    /// Owned heap bytes held by this `Datum` (excluding `size_of::<Self>()`).
+    // glue: A3 (owned heap size of types.Datum for table/expression mem_size accounting)
+    pub fn heap_size(&self) -> usize {
+        let mut n = match &self.collation {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(s) => s.capacity(),
+        };
+        if let Some(b) = &self.b {
+            n += b.capacity();
+        }
+        n += match &self.x {
+            DatumX::Nil | DatumX::Time(_) => 0,
+            DatumX::Decimal(_) => std::mem::size_of::<MyDecimal>(),
+            DatumX::Interface(_) => std::mem::size_of::<Arc<dyn Any + Send + Sync>>() + 16,
+        };
+        n
+    }
+
     /// GetBinaryStringEncoded gets the string value encoded with given charset.
     // go: Datum.GetBinaryStringEncoded L1
     pub fn get_binary_string_encoded(&self) -> Vec<u8> {
