@@ -388,28 +388,53 @@ fn hash_table_heap<T>(capacity: usize) -> usize {
     (data_bytes + ctrl_bytes).div_ceil(align) * align
 }
 
-/// Estimates the owned heap footprint of an eagerly built [`PartitionExpr`].
-// glue: A3 (PartitionExpr heap estimate when built eagerly at table construction)
+/// Estimates the owned heap footprint of an eagerly built [`PartitionExpr`] by walking
+/// `upper_bounds`, `expr`, `orig_expr`, and pruning structures deeply while deduplicating
+/// shared `Arc` pointers (`Expr`, `Column`, `FieldType`, `FieldName`, `BuildContextRef`).
+// glue: A3 (deep PartitionExpr heap accounting when built eagerly at table construction)
 fn partition_expr_mem_size(pe: &PartitionExpr) -> usize {
     use std::mem::size_of;
+    use tidb_expression::expression::{column_ref_heap_size, expr_ref_heap_size};
     const ARC_OVERHEAD: usize = 16;
-    const BTREE_LEAF_CAP: usize = 11;
 
-    let expr_node_size = size_of::<tidb_expression::expression::Expr>() + ARC_OVERHEAD;
+    #[inline]
+    fn cistr_heap(c: &CIStr) -> usize {
+        c.o.capacity() + c.l.capacity()
+    }
+    #[inline]
+    fn field_name_ref_heap(name: &Arc<FieldName>, seen_arcs: &mut HashSet<usize>) -> usize {
+        if !seen_arcs.insert(Arc::as_ptr(name) as usize) {
+            return 0;
+        }
+        size_of::<FieldName>()
+            + ARC_OVERHEAD
+            + cistr_heap(&name.orig_tbl_name)
+            + cistr_heap(&name.orig_col_name)
+            + cistr_heap(&name.db_name)
+            + cistr_heap(&name.tbl_name)
+            + cistr_heap(&name.col_name)
+            + name.raw_col_name.as_ref().map_or(0, Vec::capacity)
+    }
+
+    let mut seen_arcs: HashSet<usize> = HashSet::new();
     let mut n = size_of::<PartitionExpr>()
         + ARC_OVERHEAD
         + pe.upper_bounds.capacity() * size_of::<ExprRef>()
-        + pe.upper_bounds.len() * expr_node_size
         + pe.column_offset.capacity() * size_of::<usize>();
-    if pe.orig_expr.is_some() {
-        n += size_of::<ast::Expr>() + ARC_OVERHEAD;
+    for ub in &pe.upper_bounds {
+        n += expr_ref_heap_size(ub, &mut seen_arcs);
     }
-    if pe.expr.is_some() {
-        n += expr_node_size;
+    if let Some(orig) = &pe.orig_expr {
+        n += size_of::<ast::Expr>() + ARC_OVERHEAD + orig.heap_size();
+    }
+    if let Some(e) = &pe.expr {
+        n += expr_ref_heap_size(e, &mut seen_arcs);
     }
     if let Some(fk) = &pe.for_key_pruning {
-        n += fk.key_part_cols.capacity() * size_of::<Arc<Column>>()
-            + fk.key_part_cols.len() * (size_of::<Column>() + ARC_OVERHEAD);
+        n += fk.key_part_cols.capacity() * size_of::<Arc<Column>>();
+        for col in &fk.key_part_cols {
+            n += column_ref_heap_size(col, &mut seen_arcs);
+        }
     }
     if let Some(fr) = &pe.for_range_pruning {
         n += fr.less_than.capacity() * size_of::<i64>();
@@ -418,44 +443,64 @@ fn partition_expr_mem_size(pe: &PartitionExpr) -> usize {
         n += frc.less_than.capacity() * size_of::<Vec<Option<ExprRef>>>();
         for row in &frc.less_than {
             n += row.capacity() * size_of::<Option<ExprRef>>();
-            n += row.iter().filter(|e| e.is_some()).count() * expr_node_size;
+            for e in row.iter().flatten() {
+                n += expr_ref_heap_size(e, &mut seen_arcs);
+            }
         }
     }
     if let Some(fl) = &pe.for_list_pruning {
-        if fl.locate_expr.is_some() {
-            n += expr_node_size;
+        if let Some(le) = &fl.locate_expr {
+            n += expr_ref_heap_size(le, &mut seen_arcs);
         }
-        if fl.prune_expr.is_some() {
-            n += expr_node_size;
+        if let Some(pe_expr) = &fl.prune_expr {
+            n += expr_ref_heap_size(pe_expr, &mut seen_arcs);
         }
-        n += fl.prune_expr_cols.capacity() * size_of::<Arc<Column>>()
-            + fl.prune_expr_cols.len() * (size_of::<Column>() + ARC_OVERHEAD);
-        if !fl.value_to_partition_idx.is_empty() {
-            let leaf = 16 + BTREE_LEAF_CAP * (size_of::<u64>() + size_of::<usize>());
-            n += fl.value_to_partition_idx.len().div_ceil(BTREE_LEAF_CAP) * leaf;
+        n += fl.prune_expr_cols.capacity() * size_of::<Arc<Column>>();
+        for col in &fl.prune_expr_cols {
+            n += column_ref_heap_size(col, &mut seen_arcs);
         }
+        n += crate::table::btree_map_nodes_heap::<u64, usize>(fl.value_to_partition_idx.len());
         n += fl.col_prunes.capacity() * size_of::<ForListColumnPruning>();
         for cp in &fl.col_prunes {
-            n += size_of::<Column>()
-                + ARC_OVERHEAD
-                + hash_table_heap::<(Vec<u8>, ListPartitionLocation)>(cp.value_map.capacity())
-                + cp.schema.columns.capacity() * size_of::<Arc<Column>>()
-                + cp.names.capacity() * size_of::<Arc<FieldName>>();
+            n += column_ref_heap_size(&cp.expr_col, &mut seen_arcs);
+            if let Some(elems) = cp.value_tp.get_elems() {
+                n += elems.len() * (size_of::<Vec<u8>>() + size_of::<bool>());
+                for e in elems {
+                    n += e.capacity();
+                }
+            }
+            // Shared `BuildContextRef` (`exprstatic::ExprContext` + `EvalContext` + internal
+            // `TimeOnce`/`EvalWarnSink`/string fields), counted once per unique `Arc`.
+            let ctx_ptr = Arc::as_ptr(&cp.ctx) as *const () as usize;
+            if seen_arcs.insert(ctx_ptr) {
+                n += size_of::<tidb_sessionctx::exprstatic::ExprContext>()
+                    + ARC_OVERHEAD
+                    + size_of::<tidb_sessionctx::exprstatic::EvalContext>()
+                    + ARC_OVERHEAD
+                    + 512;
+            }
+            n += cp.schema.columns.capacity() * size_of::<Arc<Column>>();
+            for col in &cp.schema.columns {
+                n += column_ref_heap_size(col, &mut seen_arcs);
+            }
+            n += cp.names.capacity() * size_of::<Arc<FieldName>>();
+            for name in &cp.names {
+                n += field_name_ref_heap(name, &mut seen_arcs);
+            }
+            n += hash_table_heap::<(Vec<u8>, ListPartitionLocation)>(cp.value_map.capacity());
             for (k, loc) in &cp.value_map {
                 n += k.capacity() + loc.0.capacity() * size_of::<ListPartitionGroup>();
                 for g in &loc.0 {
                     n += g.group_idxs.capacity() * size_of::<isize>();
                 }
             }
-            if !cp.sorted.is_empty() {
-                let leaf = 16
-                    + BTREE_LEAF_CAP * (size_of::<Vec<u8>>() + size_of::<ListPartitionLocation>());
-                n += cp.sorted.len().div_ceil(BTREE_LEAF_CAP) * leaf;
-                for (k, loc) in &cp.sorted {
-                    n += k.capacity() + loc.0.capacity() * size_of::<ListPartitionGroup>();
-                    for g in &loc.0 {
-                        n += g.group_idxs.capacity() * size_of::<isize>();
-                    }
+            n += crate::table::btree_map_nodes_heap::<Vec<u8>, ListPartitionLocation>(
+                cp.sorted.len(),
+            );
+            for (k, loc) in &cp.sorted {
+                n += k.capacity() + loc.0.capacity() * size_of::<ListPartitionGroup>();
+                for g in &loc.0 {
+                    n += g.group_idxs.capacity() * size_of::<isize>();
                 }
             }
         }
@@ -1751,6 +1796,27 @@ fn generate_hash_partition_expr(
 }
 
 impl PartitionedTableImpl {
+    /// Returns whether `partition_expr` was already populated (e.g. eagerly during
+    /// `new_partitioned_table` when `BuildSimpleExpr` is registered).
+    // glue: A3 (diagnostic check that PartitionExpr was eagerly populated)
+    pub fn has_partition_expr_eagerly_built(&self) -> bool {
+        matches!(self.partition_expr.get(), Some(Ok(Some(_))))
+    }
+
+    /// Recomputes the heap-size estimate from live fields (equals cached `mem_size()` whenever
+    /// `partition_expr` was built eagerly at construction).
+    // glue: A3 (isolated mem_size recomputation for verification and timing)
+    pub fn recompute_mem_size(&self) -> u64 {
+        compute_partitioned_table_mem_size(
+            &self.common,
+            &self.partitions,
+            &self.eval_buffer_types,
+            self.eval_buffer_types.capacity(),
+            &self.double_write_partitions,
+            self.partition_expr.get(),
+        )
+    }
+
     // glue: lazy OnceLock initializer for PartitionExpr (supports rank-9 infoschema unit tests without planner hooks and defers blocked-by:* errors out of InfoSchema reload)
     fn ensure_partition_expr(&self) -> Result<Option<Arc<PartitionExpr>>, Error> {
         if let Some(res) = self.partition_expr.get() {

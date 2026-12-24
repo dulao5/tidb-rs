@@ -381,6 +381,37 @@ pub fn mock_table_from_meta(tbl_info: Arc<TableInfo>) -> Option<TableRef> {
     crate::tables::mock_table_from_meta(tbl_info)
 }
 
+/// Conservative heap estimate for a `std::collections::BTreeMap<K, V>`'s internal node
+/// allocations (B=6: max 11 entries per leaf, min 5 after splits, 16-byte node header, and
+/// 12 child pointers on internal nodes).
+// glue: A3 (BTreeMap node heap upper-bound estimate)
+#[inline]
+pub(crate) fn btree_map_nodes_heap<K, V>(len: usize) -> usize {
+    use std::mem::size_of;
+    if len == 0 {
+        return 0;
+    }
+    const MAX_KEYS: usize = 11;
+    const MIN_KEYS: usize = 5;
+    const MIN_CHILDREN: usize = 6;
+    const MAX_CHILDREN: usize = 12;
+
+    let leaf_size = 16 + MAX_KEYS * (size_of::<K>() + size_of::<V>());
+    if len <= MAX_KEYS {
+        return leaf_size;
+    }
+    let internal_size = leaf_size + MAX_CHILDREN * size_of::<usize>();
+    let leaves = len.div_ceil(MIN_KEYS);
+    let mut total = leaves * leaf_size;
+    let mut level = leaves;
+    while level > 1 {
+        let parents = level.div_ceil(MIN_CHILDREN);
+        total += parents * internal_size;
+        level = parents;
+    }
+    total
+}
+
 /// The estimated heap size of a table info (exception A3, D06.3 spec §5.3 & part2-560-spec.md
 /// §5.1): the struct, `Arc` control blocks, column/index/partition/FK/constraint/view/sequence
 /// metadata, `FieldType` strings/enums, and backing `Vec`/`String` capacities charged against
@@ -409,19 +440,10 @@ pub fn table_info_mem_size(t: &TableInfo) -> u64 {
                 a.capacity() * size_of::<Value>() + a.iter().map(json_val_heap).sum::<usize>()
             }
             Value::Object(m) => {
-                if m.is_empty() {
-                    0
-                } else {
-                    // `std::collections::BTreeMap` allocates whole B=6 leaf nodes (up to 11
-                    // key/value slots + 16 B node header) even for a single entry.
-                    const BTREE_LEAF_CAP: usize = 11;
-                    let leaf_node_size =
-                        16 + BTREE_LEAF_CAP * (size_of::<String>() + size_of::<Value>());
-                    m.len().div_ceil(BTREE_LEAF_CAP) * leaf_node_size
-                        + m.iter()
-                            .map(|(k, v)| str_heap(k, k.capacity()) + json_val_heap(v))
-                            .sum::<usize>()
-                }
+                btree_map_nodes_heap::<String, Value>(m.len())
+                    + m.iter()
+                        .map(|(k, v)| str_heap(k, k.capacity()) + json_val_heap(v))
+                        .sum::<usize>()
             }
         }
     }
