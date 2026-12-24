@@ -41,7 +41,7 @@ use crate::sortexec::sort_util::get_recover_error;
 
 use super::agg_hash_executor::HashAggExec;
 use super::agg_hash_final_worker::AfFinalResult;
-use super::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
+use super::agg_spill::{AggSpillDiskAction, HashAggSpillSlot, ParallelAggSpillDiskAction};
 
 const defaultPartialResultsBufferCap: usize = 2048;
 const defaultGroupKeyCap: usize = 8;
@@ -402,17 +402,25 @@ impl HashAggExec {
         action
     }
 
-    // go: HashAggExec.actionSpillForParallel L1
+    // go: HashAggExec.actionSpillForParallel L2 (binds into Open-time HashAggSpillSlot when already registered; rs-native-opt, #658)
     pub(crate) fn action_spill_for_parallel(&mut self) -> ActionRef {
-        let tracker = Arc::clone(&self.mem_tracker);
-        let spill_helper = Arc::clone(
-            self.spill_helper
-                .as_ref()
-                .expect("initForParallelExec initialized spillHelper"),
-        );
-        let action = Arc::new(ParallelAggSpillDiskAction::new(tracker, spill_helper));
-        self.parallel_agg_spill_action = Some(Arc::clone(&action));
-        action
+        let slot = match &self.parallel_agg_spill_action {
+            Some(existing) => Arc::clone(existing),
+            None => {
+                let s = HashAggSpillSlot::new();
+                self.parallel_agg_spill_action = Some(Arc::clone(&s));
+                s
+            }
+        };
+        if let Some(spill_helper) = &self.spill_helper {
+            let tracker = Arc::clone(&self.mem_tracker);
+            let action = Arc::new(ParallelAggSpillDiskAction::new(
+                tracker,
+                Arc::clone(spill_helper),
+            ));
+            slot.bind_parallel(action);
+        }
+        slot
     }
 
     /// ActionSpill returns an action for spilling intermediate data for hashAgg.

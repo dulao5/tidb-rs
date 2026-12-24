@@ -1,11 +1,11 @@
-# D12.6 Hash Join v2 性能与端到端验证报告（S3）
+# D12.6 Hash Join v2 性能与端到端验证报告（S3 + S5）
 
 > 对应规格：[v2-spec.md](./v2-spec.md)（§4.5.2、§5.3、§7.4、§9.1–§9.2）
-> 测试分支：`nora/d126-s3-shell`（基于 S1 + S2 叠加）
+> 测试分支：`nora/d126-s3-shell`（§1–§4，B1/B2 与非落盘 E2E）、`nora/d126-s5-restore-closeout`（§5–§6，S5 落盘与多轮恢复 E2E 与 B3 落盘基准）
 > 测试环境：Linux `arm64`（VM），`rustc 1.99.1` `--release`，Go TiDB `v8.5.8`（独立 `tiup playground v8.5.8` + `tools/tikv-patched.sh`）
 > 测试日期：2026-12-24
 >
-> 注：S3 期间 `build_hash_join` 按 §9.1 保留临时落盘门控（仅在 `!EnableTmpStorageOnOOM || partition_number <= 1` 时路由至 v2）。本报告中实集群多并发对照均在 `SET GLOBAL tidb_enable_tmp_storage_on_oom = OFF` 下测得，单并发（`concurrency = 1`）在 `tidb_enable_tmp_storage_on_oom = ON` 下同样直接命中 `HashJoinV2Exec`。S5 合入落盘与多轮恢复后将补充 B3 落盘基准。
+> 注：S3 期间 `build_hash_join` 按 §9.1 保留临时落盘门控（仅在 `!EnableTmpStorageOnOOM || partition_number <= 1` 时路由至 v2）；S5 已移除该门控并实现完整探测侧落盘与多轮恢复，`HashJoinV2Exec::open` 按 Go `hash_join_v2.go:747` 直接读取 `EnableTmpStorageOnOOM`。§5–§6 记录 S5 落盘后的 B3 基准与实集群端到端验证结果。
 
 ---
 
@@ -124,3 +124,47 @@ CARGO_BUILD_JOBS=3 cargo test --release --locked -p tidb-executor --lib hashjoin
    Rust: HashJoin_7 | time:352.2µs, loops:2, RU:1.08, build_hash_table:{total:269µs, fetch:259.5µs, build:1.13µs}, probe:{concurrency:5, total:1.46ms, max:305µs, probe:21.3µs, fetch and wait:1.44ms}
    ```
    当 `canSkipProbeIfHashTableIsEmpty` 跳过探测或空探测侧时（`probe == 0`），Rust 与 Go 一致地省略 `probe:{...}` 段。
+
+---
+
+## 5. B3：实集群落盘基准（S5，Rust v2 vs Go v2）
+
+测试配置（中性表名，独立 `tiup playground v8.5.8` + `tools/tikv-patched.sh`，`--new-stack=strict`，`tidb_enable_tmp_storage_on_oom = ON`）：
+- 数据规模：
+  - `spill_build_t`：160,000 行（`id INT PRIMARY KEY, k INT, v INT, pad VARCHAR(1024)`，`pad` 240B，预分片 32 个 Region），`1 GiB` 无落盘基线下 `HashJoin` 建表内存占用 **46.6 MB（Go）/ 47.3–47.6 MB（Rust）**（误差 < 2%）。
+  - `spill_probe_t`：24,000 行（`pad` 160B，预分片 16 个 Region，含 NULL 键、命中键与未命中键）。
+- 会话参数：`tidb_hash_join_version = 'optimized'`、`tidb_hash_join_concurrency = 4`、`tidb_distsql_scan_concurrency = 1`、`tidb_init_chunk_size = 32`、`tidb_max_chunk_size = 128`，硬配额 `tidb_mem_quota_query = 15 MiB`（约为 `HashJoin` 建表内存的 **1/3**，强制全量建表侧 + 探测侧落盘与多分区恢复）。
+- 测量方式：每条查询验证 Go / Rust 结果完全一致，连续交替执行 5 轮取墙钟与进程 CPU 中位数，并记录 `EXPLAIN ANALYZE` 中 `HashJoin` 算子的 `time`、`build`、`probe`、`Memory`、`Disk` 及进程 `VmRSS` / `VmHWM`。
+
+| 查询 | 1 GiB 基线内存 (Go / Rust) | 配额 | Go v2 墙钟 (CPU) | Rust v2 墙钟 (CPU) | Go v2 `HashJoin` (`build` / `probe`) | Rust v2 `HashJoin` (`build` / `probe`) | 峰值内存 (Go / Rust) | 落盘量 `Disk` (Go / Rust) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| `B3-Inner`（160k ⋈ 24k） | 46.6 MB / 47.6 MB | 15 MiB | 251.2 ms (380 ms) | 255.3 ms (**370 ms**) | 221.8 ms (2.55 ms / 47.4 ms) | **218.0 ms** (**1.99 ms** / **40.8 ms**) | 15.1 MB / **14.5 MB** | **48.9 MB / 48.9 MB** |
+| `B3-LeftOuter`（160k ⟕ 24k） | 46.6 MB / 47.3 MB | 15 MiB | 192.8 ms (280 ms) | **192.6 ms** (310 ms) | 188.9 ms (2.11 ms / 25.9 ms) | **177.1 ms** (**1.59 ms** / **22.9 ms**) | 14.8 MB / **14.4 MB** | **48.9 MB / 48.9 MB** |
+
+**观察**：
+1. **算子内存与落盘量高度对等**：1 GiB 基线建表内存与 Go 差距 < 2%（`47.3–47.6 MB` vs `46.6 MB`）；15 MiB 落盘配额下，Rust 算子峰值内存均**低于 Go**（`14.4–14.5 MB` vs `14.8–15.1 MB`），且两项查询的落盘字节数均与 Go **完全一致（`48.9 MB` vs `48.9 MB`）**。
+2. **落盘路径算子本体更快**：在两项 B3 基准中，Rust `HashJoinV2Exec` 算子耗时（`218.0 ms` / `177.1 ms`）、`build`（快 **1.28x–1.33x**）与 `probe`（快 **1.13x–1.16x**）均优于 Go v2，且 24-bit `RowRef` tag 使 `probe_collision` 相比 Go（arm64 16-bit tag）下降约 **61%**（`11,710` vs `29,940`）。
+3. **进程级内存口径说明**：同 §3.1，Go `tidb-server` 因承担数据导入与 `ANALYZE` 导致 `VmHWM = 913.7 MiB`（`VmRSS = 683–761 MiB`）；只读 Rust `tidb-server` 在整套 S5 E2E + B3 后 `VmHWM = 716.7 MiB`（`VmRSS = 690–701 MiB`），且执行完毕后临时目录中**零残留落盘文件**（排除进程级 `_dir.lock`）。
+
+---
+
+## 6. S5 实集群落盘与多轮恢复端到端对照（`--new-stack=strict` vs Go v8.5.8）
+
+移除 `build_hash_join` §9.1 临时门控且 `HashJoinV2Exec::open` 按 Go L1 直接读取 `EnableTmpStorageOnOOM` 后，在独立 `tiup playground v8.5.8` + `tools/tikv-patched.sh` 上完成以下全部验证（均在 Rust `--new-stack=strict` 侧 100% 通过）：
+
+1. **单轮建表 + 探测落盘与多轮再落盘恢复（6/6 覆盖 Inner / LeftOuter / RightOuter × 内外建表）**：
+   - `InnerJoin`（`P=4`, `15 MiB`）：39,000 行 SHA 完全一致（`ba46f3f2e1d15ce1`），`Disk = 46.3 MB`（Go/Rust 完全一致），`Mem = 14.8 MB` vs Go `15.2 MB`，墙钟 `511.5 ms` vs Go `931.6 ms`。
+   - **`InnerJoin` 多轮再落盘（`P=2`, `10 MiB`，`round >= 1`）**：6,826 行 SHA 完全一致（`2442ff5b025c05a4`），`Disk = 71.1 MB`（超过 46.6 MB 建表总体积，证实多轮再落盘与恢复，Go/Rust 完全一致），墙钟 `415.7 ms` vs Go `753.7 ms`。
+   - `LeftOuterJoin` 内建表（`P=4`, `15 MiB`）：27,304 行 SHA 完全一致（`21414db625466815`），`Disk = 37.6 MB`（完全一致）。
+   - `LeftOuterJoin` 外建表（`P=4`, `15 MiB`）：4,000 行 SHA 完全一致（`f29bf6535a762700`），`Disk = 51.8 MB`（完全一致）。
+   - `RightOuterJoin` 内建表（`P=4`, `15 MiB`）：27,304 行 SHA 完全一致（`6089d64136a9b54b`），`Disk = 37.6 MB`（完全一致）。
+   - `RightOuterJoin` 外建表（`P=4`, `12 MiB`）：28,380 行 SHA 完全一致（`82c4ca3841e1f163`），`Disk = 62.6 MB`（完全一致），`Mem = 12.8 MB` vs Go `14.6 MB`。
+2. **倾斜单键触发 `Exceed max spill round`**：`spill_skew_t`（80,000 行全 `k=777`，`P=8`, `10 MiB`）在 Go v8.5.8 与 Rust strict 上均返回完全一致的 `(1105, 'Exceed max spill round')`。
+3. **落盘中途 `KILL TIDB QUERY`**：干净返回 `(1317, 'Query execution was interrupted')`，无任务挂起，临时目录 0 泄漏文件。
+4. **`SET GLOBAL tidb_enable_tmp_storage_on_oom = OFF`（移除 §9.1 门控后）**：Go v8.5.8 与 Rust strict 返回**逐字一致**的 `8175` 错误文本：`Your query has been cancelled due to exceeding the allowed memory limit for a single SQL query. Please try narrowing your query scope or increase the tidb_mem_quota_query limit and try again.[conn=<N>]`。
+5. **实集群复现 Go v8.5.8 数据正确性缺陷（宪法 9.3，已登记 `#1564` `upstream-pitfall` + `go-bug-fixed`）**：
+   - 在内建表 `LEFT JOIN` 且 `P=2, quota=10 MiB` 令 Round 0 全部分区落盘时：
+     - `1 GiB` 无落盘基准：`COUNT(*) = 217,050`，`p.k IS NULL` 行数 = **`600`**，`SUM = 89,228,850`。
+     - **Go TiDB v8.5.8（`10 MiB`）**：`COUNT(*) = 216,450`，`p.k IS NULL` 行数 = **`0`**，`SUM = 89,128,650`——因 `hash_join_v2.go:922-928` 未按 `inRestore` 门控提前返回，静默丢失全部 600 条 `NULL` 键外侧行。
+     - **Rust `--new-stack=strict`（`10 MiB`）**：`COUNT(*) = 217,050`，`p.k IS NULL` 行数 = **`600`**，`SUM = 89,228,850`——与 1 GiB 基准完全一致。
+   - 另实测 `P=16`（`maxSpillRound=2`）低配额场景：Go v8.5.8 与 Rust strict 均正常返回完全一致结果 `((9750, 4036500),)`，未触发额外差异。
