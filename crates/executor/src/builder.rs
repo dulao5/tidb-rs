@@ -401,9 +401,7 @@ impl ExecutorBuilder {
                 ));
                 return None;
             };
-            return Box::pin(self.build_hash_join(sctx, hj))
-                .await
-                .map(|e| Box::new(e) as Box<dyn Executor>);
+            return Box::pin(self.build_hash_join(sctx, hj)).await;
         }
         if v.kind() == PhysicalKind::MergeJoin {
             // b.buildMergeJoin(v): `case *plannercore.PhysicalMergeJoin`.
@@ -5903,31 +5901,33 @@ impl ExecutorBuilder {
     /// With `tidb_hash_join_version=optimized` (`UseHashJoinV2`) Go builds hash join v2 when
     /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()` (an inner, left or right
     /// outer join with at least one equal key, no null-aware key and no `<=>`); every other
-    /// hash join runs on v1, as here. The v2 executor (`buildHashJoinV2`) is not ported yet
-    /// (spec `specs/D12.6-hash-join/v2-spec.md` Parts 1-6), so that branch stops at `blocked`
-    /// before the children are built instead of running a join on v1 that Go runs on v2. The
-    /// session values the executor reads are taken here (N2); Go's `ChunkAllocPool =
-    /// e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
+    /// hash join runs on v1, as here. During Slices S3–S4 (`v2-spec.md` §9.1), a temporary
+    /// spill gate routes to `build_hash_join_v2` only when Go v2 itself cannot spill
+    /// (`!EnableTmpStorageOnOOM || partition_number <= 1`), falling back to v1 otherwise until
+    /// S5 lands full v2 spill/restore. The session values the executor reads are taken here (N2);
+    /// Go's `ChunkAllocPool = e.AllocPool` is taken when the executor makes its `hashJoinCtxBase`
     /// (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is
     /// not ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
     /// planner never sets an empty non-nil slice), as for the merge join.
-    // go: executorBuilder.buildHashJoin L2 (the hash join v2 branch is a blocked stub; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    // go: executorBuilder.buildHashJoin L2 (S3/S4 temporary spill gate routes to v2 only when !EnableTmpStorageOnOOM || partition_number <= 1 per v2-spec §9.1; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
     pub async fn build_hash_join(
         &mut self,
         sctx: &mut dyn SessionContext,
         v: &PhysicalHashJoin,
-    ) -> Option<HashJoinV1Exec> {
+    ) -> Option<Box<dyn Executor>> {
         use tidb_planner::PhysicalPlan as _;
         if sctx.get_session_vars().use_hash_join_v2
             && crate::join::hash_join_v2_core::is_hash_join_v2_supported()
             && v.can_use_hash_join_v2()
         {
-            // glue: blocked-by:D12.6 (buildHashJoinV2: the hash join v2 executor is not ported, spec specs/D12.6-hash-join/v2-spec.md Parts 1-6)
-            self.err = Some(blocked(
-                "D12.6",
-                "hash join v2 executor (tidb_hash_join_version=optimized on an inner or outer equi-join, hash join v2 spec Parts 1-6)",
-            ));
-            return None;
+            let part_num =
+                crate::join::hash_join_v2_core::gen_hash_join_partition_number(v.concurrency);
+            let spill_enabled = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM
+                .load(std::sync::atomic::Ordering::SeqCst);
+            // glue: blocked-by:D12.6 (temporary S3/S4 spill gate per v2-spec §9.1: route to v2 only when Go v2 cannot spill, i.e. !EnableTmpStorageOnOOM || partition_number <= 1; removed in S5)
+            if !spill_enabled || part_num <= 1 {
+                return Box::pin(self.build_hash_join_v2(sctx, v)).await;
+            }
         }
         let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
         if self.err.is_some() {
@@ -5941,6 +5941,7 @@ impl ExecutorBuilder {
         }
         let right_exec = right_exec?;
         self.build_hash_join_from_child_execs(sctx, v, left_exec, right_exec)
+            .map(|e| Box::new(e) as Box<dyn Executor>)
     }
 
     /// The part of `buildHashJoin` after the children are built: tests pass child executors
@@ -6169,15 +6170,61 @@ impl ExecutorBuilder {
     }
 }
 
-/// extractUsedColumnsInJoinOtherCondition: the columns of the other join conditions, for
-/// hash join v2 (`buildHashJoinV2` is its only caller; VS-HashJoinV2).
-// glue: stub of extractUsedColumnsInJoinOtherCondition, blocked-by:D12.6 (hash join v2 only, VS-HashJoinV2)
+/// Recursively collects left-side and right-side column indices referenced by `expr`.
+// go: collectColumnIndexFromExpr L1
+pub fn collect_column_index_from_expr(
+    expr: &ExprRef,
+    left_column_size: usize,
+    left_column_index: &mut Vec<usize>,
+    right_column_index: &mut Vec<usize>,
+) {
+    match expr.as_ref() {
+        Expr::Column(c) => {
+            let col_index = c.index as usize;
+            if col_index >= left_column_size {
+                right_column_index.push(col_index - left_column_size);
+            } else {
+                left_column_index.push(col_index);
+            }
+        }
+        Expr::Constant(_) | Expr::CorrelatedColumn(_) => {
+            // CorrelatedColumn is treated as constant during runtime.
+        }
+        Expr::ScalarFunction(sf) => {
+            for arg in sf.get_args() {
+                collect_column_index_from_expr(
+                    arg,
+                    left_column_size,
+                    left_column_index,
+                    right_column_index,
+                );
+            }
+        }
+        Expr::ScalarSubQuery(_) => {
+            // Go `switch x := expr.(type)` falls into `default: panic("unsupported expression")`
+            // for `*core.ScalarSubQueryExpr` (`pkg/executor/builder.go:1666-1668`).
+            panic!("unsupported expression");
+        }
+    }
+}
+
+/// Extracts left and right column indices referenced in `other_conditions` for Hash Join v2.
+// go: extractUsedColumnsInJoinOtherCondition L1
 pub fn extract_used_columns_in_join_other_condition(
     expr: &[ExprRef],
-    col_pos: &HashMap<i64, usize>,
-) -> Result<Vec<usize>, Error> {
-    let _ = (expr, col_pos);
-    Err(blocked("D12.6", "hash join v2 (VS-HashJoinV2)"))
+    left_column_size: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut left_column_index = Vec::with_capacity(1);
+    let mut right_column_index = Vec::with_capacity(1);
+    for sub_expr in expr {
+        collect_column_index_from_expr(
+            sub_expr,
+            left_column_size,
+            &mut left_column_index,
+            &mut right_column_index,
+        );
+    }
+    (left_column_index, right_column_index)
 }
 
 impl ExecutorBuilder {
@@ -6587,13 +6634,210 @@ impl ExecutorBuilder {
         None
     }
 
-    /// buildHashJoinV2: hash join v2 (`tidb_hash_join_version=optimized`; v8.5.8's default is
-    /// the legacy v1).
-    // glue: stub of executorBuilder.buildHashJoinV2, blocked-by:D12.6 (hash join v2, VS-HashJoinV2)
-    pub fn build_hash_join_v2(&mut self, v: &Plan) -> Option<Box<dyn Executor>> {
-        let _ = v;
-        self.err = Some(blocked("D12.6", "hash join v2 (VS-HashJoinV2)"));
-        None
+    /// Builds a [`crate::join::hash_join_v2::HashJoinV2Exec`] from `v` (`tidb_hash_join_version = optimized`).
+    // go: executorBuilder.buildHashJoinV2 L2 (session values taken here [M-CTX]; executor counter not ported)
+    pub async fn build_hash_join_v2(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalHashJoin,
+    ) -> Option<Box<dyn Executor>> {
+        use tidb_planner::PhysicalPlan as _;
+        let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let left_exec = left_exec?;
+        let right_exec = Box::pin(self.build(sctx, Some(&v.children()[1]))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let right_exec = right_exec?;
+        self.build_hash_join_v2_from_child_execs(sctx, v, left_exec, right_exec)
+            .map(|e| Box::new(e) as Box<dyn Executor>)
+    }
+
+    /// The part of `buildHashJoinV2` after children are built (callable directly in unit tests).
+    // go-part: executorBuilder.buildHashJoinV2 L1 (after the children are built)
+    pub fn build_hash_join_v2_from_child_execs(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalHashJoin,
+        left_exec: Box<dyn Executor>,
+        right_exec: Box<dyn Executor>,
+    ) -> Option<crate::join::hash_join_v2::HashJoinV2Exec> {
+        use tidb_planner::PhysicalPlan as _;
+        let right_as_build_side = !((v.inner_child_idx == 1 && v.use_outer_to_build)
+            || (v.inner_child_idx == 0 && !v.use_outer_to_build));
+
+        let lhs_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(left_exec.as_ref())
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        let rhs_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(right_exec.as_ref())
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        let mut joined_types = Vec::with_capacity(lhs_types.len() + rhs_types.len());
+        joined_types.extend_from_slice(&lhs_types);
+        joined_types.extend_from_slice(&rhs_types);
+
+        if v.inner_child_idx == 1 {
+            if !v.right_conditions.is_empty() {
+                self.err = Some(tidb_base::errors::annotate(
+                    tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                    "join's inner condition should be empty",
+                ));
+                return None;
+            }
+        } else if !v.left_conditions.is_empty() {
+            self.err = Some(tidb_base::errors::annotate(
+                tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                "join's inner condition should be empty",
+            ));
+            return None;
+        }
+
+        let (build_side_child, build_keys, probe_keys, build_filter, probe_filter) =
+            if v.use_outer_to_build {
+                if v.inner_child_idx == 1 {
+                    (
+                        0usize,
+                        &v.left_join_keys,
+                        &v.right_join_keys,
+                        v.left_conditions.clone(),
+                        Vec::new(),
+                    )
+                } else {
+                    (
+                        1usize,
+                        &v.right_join_keys,
+                        &v.left_join_keys,
+                        v.right_conditions.clone(),
+                        Vec::new(),
+                    )
+                }
+            } else if v.inner_child_idx == 0 {
+                (
+                    0usize,
+                    &v.left_join_keys,
+                    &v.right_join_keys,
+                    Vec::new(),
+                    v.right_conditions.clone(),
+                )
+            } else {
+                (
+                    1usize,
+                    &v.right_join_keys,
+                    &v.left_join_keys,
+                    Vec::new(),
+                    v.left_conditions.clone(),
+                )
+            };
+
+        let probe_key_col_idx: Vec<usize> = probe_keys.iter().map(|c| c.index as usize).collect();
+        let build_key_col_idx: Vec<usize> = build_keys.iter().map(|c| c.index as usize).collect();
+
+        let mut cols_from_children: &[Arc<Column>] = &v.schema().columns;
+        if v.join_type == JoinType::LeftOuterSemiJoin
+            || v.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_from_children = &cols_from_children[..cols_from_children.len() - 1];
+        }
+        let children_used = mark_children_used_cols(
+            cols_from_children,
+            &[v.children()[0].schema(), v.children()[1].schema()],
+        );
+        let l_used = children_used[0].clone();
+        let r_used = children_used[1].clone();
+        let (l_used_in_other_condition, r_used_in_other_condition) =
+            if !v.other_conditions.is_empty() {
+                let left_col_size = v.children()[0].schema().len();
+                extract_used_columns_in_join_other_condition(&v.other_conditions, left_col_size)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+        let mut left_types: Vec<tidb_parser::types::FieldType> =
+            Vec::with_capacity(v.left_join_keys.len() + v.left_na_join_keys.len());
+        let mut right_types: Vec<tidb_parser::types::FieldType> =
+            Vec::with_capacity(v.right_join_keys.len() + v.right_na_join_keys.len());
+        for (i, col) in v.left_join_keys.iter().enumerate() {
+            left_types.push(lhs_types[col.index as usize].clone());
+            left_types[i].set_flag(col.ret_type.get_flag());
+        }
+        let mut offset = v.left_join_keys.len();
+        for (i, col) in v.left_na_join_keys.iter().enumerate() {
+            left_types.push(lhs_types[col.index as usize].clone());
+            left_types[i + offset].set_flag(col.ret_type.get_flag());
+        }
+        for (i, col) in v.right_join_keys.iter().enumerate() {
+            right_types.push(rhs_types[col.index as usize].clone());
+            right_types[i].set_flag(col.ret_type.get_flag());
+        }
+        offset = v.right_join_keys.len();
+        for (i, col) in v.right_na_join_keys.iter().enumerate() {
+            right_types.push(rhs_types[col.index as usize].clone());
+            right_types[i + offset].set_flag(col.ret_type.get_flag());
+        }
+
+        for (i, cond) in v.equal_conditions.iter().enumerate() {
+            let sf = cond.as_scalar_function().expect("equal condition");
+            let (chs, coll) = sf.charset_and_collation();
+            left_types[i].set_charset(chs);
+            left_types[i].set_collate(coll);
+            right_types[i].set_charset(chs);
+            right_types[i].set_collate(coll);
+        }
+        offset = v.equal_conditions.len();
+        for (i, cond) in v.na_equal_conditions.iter().enumerate() {
+            let sf = cond
+                .as_scalar_function()
+                .expect("null aware equal condition");
+            let (chs, coll) = sf.charset_and_collation();
+            left_types[i + offset].set_charset(chs);
+            left_types[i + offset].set_collate(coll);
+            right_types[i + offset].set_charset(chs);
+            right_types[i + offset].set_collate(coll);
+        }
+
+        let (build_key_types, probe_key_types, build_types) = if right_as_build_side {
+            (right_types, left_types, rhs_types)
+        } else {
+            (left_types, right_types, lhs_types)
+        };
+
+        let vars = sctx.get_session_vars();
+        let cfg = crate::join::hash_join_v2::HashJoinV2Config {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+            join_type: v.join_type,
+            right_as_build_side,
+            concurrency: v.concurrency.max(1),
+            build_side_child,
+            build_filter,
+            probe_filter,
+            other_condition: v.other_conditions.clone(),
+            l_used,
+            r_used,
+            l_used_in_other_condition,
+            r_used_in_other_condition,
+            build_key_col_idx,
+            build_types,
+            build_key_types,
+            probe_key_col_idx,
+            probe_key_types,
+            joined_types,
+        };
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![left_exec, right_exec],
+        );
+        Some(crate::join::hash_join_v2::new_hash_join_v2_exec(base, cfg))
     }
 }
 
