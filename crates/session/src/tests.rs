@@ -1,10 +1,7 @@
-//! Tests of the session (VS1-14 part 1; spec `specs/D05.3-session/spec.md` §3.4, §5): the
-//! statement path over a mock store and TSO, the fallback checkpoint (VS1 plan §4.6), the
-//! result dropped half-way, the kill signal of the coprocessor client.
-//!
-//! The planner is still a boundary stub (`Compile` returns `blocked-by:D09.13`), so a
-//! statement that reaches the executors is driven step by step as `ExecuteStmt` does, with
-//! the plan of `tidb_executor::testutil` (Go's `testutil.MockPhysicalPlan`).
+//! Unit tests of the session (`specs/D05.3-session/spec.md` §3.4, §5): the statement path
+//! over a mock store and TSO, the fallback checkpoint (VS1 plan §4.6), the result dropped
+//! half-way, the kill signal of the coprocessor client, and end-to-end statement execution
+//! (with `tidb_executor::testutil::MockPhysicalPlan` for step-by-step executor driver tests).
 #![expect(
     clippy::disallowed_methods,
     reason = "test code: blocking waits on the test thread are fine"
@@ -2646,7 +2643,7 @@ fn autocommit_read_registers_nothing_explicit_txn_does() {
     .unwrap();
     // Autocommit read (what EXECUTE of the point select is).
     let _ = compile(&mut s, "SELECT c FROM sbtest1 WHERE id = 1", 0);
-    // What Compile sets (`plannercore.IsReadOnly`, still a boundary stub: D09.13).
+    // Mark read-only explicitly for this unit test over the mock store (no coprocessor client).
     s.vars_mut().stmt_ctx_mut().is_read_only = true;
     let t = lock(
         &mut s.core.sctx.vars,

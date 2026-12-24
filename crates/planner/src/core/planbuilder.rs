@@ -1729,9 +1729,9 @@ fn check_auto_force_index_look_up_push_down(
 /// `getPossibleAccessPaths` builds the table's access paths and applies both table-level
 /// (`USE / FORCE / IGNORE INDEX`) and comment-style (`/*+ USE_INDEX(...) */`,
 /// `NO_INDEX_LOOKUP_PUSHDOWN`, `INDEX_LOOKUP_PUSHDOWN`, `HYPO_INDEX`) hints.
-/// Boundary stub (D09.1 spec §5): session-level hypothetical TiFlash replicas
-/// (EXPLAIN only) remain `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (session-level hypothetical TiFlash replicas are a D10.2 stub; paths picked by hints are indexes into publicPaths)
+/// Under `EXPLAIN`, a session-level hypothetical TiFlash replica of the table (`HypoTiFlashReplicas`,
+/// set through `SET SESSION_STATES`) adds the same TiFlash path as a real available replica.
+// go: getPossibleAccessPaths L2 (paths picked by hints are indexes into publicPaths)
 #[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
@@ -1771,9 +1771,15 @@ pub fn get_possible_access_paths(
     }
 
     // consider hypo TiFlash replicas
-    if vars.stmt_ctx().in_explain_stmt && vars.hypo_tiflash_replicas.is_some() {
-        // glue: blocked-by:D10.2 (hypothetical TiFlash replicas of EXPLAIN)
-        return Err(blocked("D10.2", "hypothetical TiFlash replicas (EXPLAIN)"));
+    if vars.stmt_ctx().in_explain_stmt
+        && let Some(hypo_replicas) = &vars.hypo_tiflash_replicas
+    {
+        let original_table_name = &tbl_info.name.l;
+        if let Some(tables) = hypo_replicas.get(&db_name.l)
+            && tables.contains(original_table_name)
+        {
+            public_paths.push(gen_tiflash_path(tbl_info));
+        }
     }
 
     let optimizer_use_invisible_indexes = vars.optimizer_use_invisible_indexes;
@@ -2302,6 +2308,7 @@ pub fn collect_str_or_user_var_list_from_vars(
     Ok(result)
 }
 
+// glue: collect_str_or_user_var_list_from_vars over the planning context's session variables
 fn collect_str_or_user_var_list(
     ctx: &PlanCtx<'_>,
     list: &[tidb_parser::ast::StringOrUserVar],
@@ -4820,6 +4827,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
 
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables
 /// (registered with the access paths): their callers are outside the first slice.
+// glue: the error of the planbuilder helper stubs above (tidb_base::blocked)
 pub fn planbuilder_helper_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
 }
