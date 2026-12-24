@@ -366,14 +366,14 @@ impl From<Error> for DiffLoadFailure {
     }
 }
 
+/// Result cached by [`BindInfoSingleflight`]: `(valid_entries, validated_schema_version)`.
+type BindInfoSingleflightResult = Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), String>;
+
 /// Per-`(cache_generation, sql_digest)` singleflight map deduplicating concurrent
 /// `LoadBindingsFromStorage` calls without allowing a post-reload caller to reuse a stale in-flight
 /// load started under an earlier cache generation.
-type BindInfoSingleflight = Arc<
-    Mutex<
-        HashMap<(u64, String), watch::Receiver<Option<Result<Vec<Arc<SqlBindingEntry>>, String>>>>,
-    >,
->;
+type BindInfoSingleflight =
+    Arc<Mutex<HashMap<(u64, String), watch::Receiver<Option<BindInfoSingleflightResult>>>>>;
 
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
@@ -3145,7 +3145,10 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        self.reload_bind_info().await
+        if let Err(err) = self.reload_bind_info().await {
+            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
+        }
+        Ok(())
     }
 
     /// Soft-deletes global SQL bindings matching `sql_digests` in `mysql.bind_info` under
@@ -3164,7 +3167,9 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        self.reload_bind_info().await?;
+        if let Err(err) = self.reload_bind_info().await {
+            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
+        }
         Ok(deleted_rows)
     }
 
@@ -3186,7 +3191,9 @@ impl Domain {
             &std::time::SystemTime::now,
         )
         .await?;
-        self.reload_bind_info().await?;
+        if let Err(err) = self.reload_bind_info().await {
+            tidb_base::log_warn!("mysql.bind_info reload failed", "error" => &err);
+        }
         Ok(ok)
     }
 
@@ -3477,6 +3484,7 @@ impl Domain {
             prev,
             full_load,
             validator,
+            Some(self.bind_info_cache.transient_failure_tracker()),
         )
         .await?
         {
@@ -3501,6 +3509,7 @@ impl Domain {
             None,
             true,
             validator,
+            Some(self.bind_info_cache.transient_failure_tracker()),
         )
         .await?
         {
@@ -3526,12 +3535,14 @@ impl Domain {
         sql_digest: &str,
         timeout_ms: u64,
     ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
-        self.load_bindings_from_storage_for_gen(
-            self.bind_info_cache.generation(),
-            sql_digest,
-            timeout_ms,
-        )
-        .await
+        let (entries, _) = self
+            .load_bindings_from_storage_for_gen(
+                self.bind_info_cache.generation(),
+                sql_digest,
+                timeout_ms,
+            )
+            .await?;
+        Ok(entries)
     }
 
     // glue: generation-scoped singleflight loader so post-reload callers never inherit a pre-reload scan
@@ -3540,9 +3551,9 @@ impl Domain {
         cache_gen: u64,
         sql_digest: &str,
         timeout_ms: u64,
-    ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
+    ) -> Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), Error> {
         if sql_digest.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let effective_ms = if timeout_ms == 0 {
             DefTiDBLoadBindingTimeout as u64
@@ -3625,8 +3636,13 @@ impl Domain {
         fuzzy_digest: &str,
         timeout_ms: u64,
     ) -> Option<String> {
+        let current_schema_ver = self
+            .info_cache
+            .get_latest()
+            .map(|is| is.schema_meta_version());
         let (cache_gen, target_cache) = self.bind_info_cache.fuzzy_cache_with_gen();
-        let missing = target_cache.missing_sql_digests(fuzzy_digest);
+        let missing =
+            target_cache.missing_sql_digests_at_schema_version(fuzzy_digest, current_schema_ver);
         if missing.is_empty() {
             return None;
         }
@@ -3640,12 +3656,14 @@ impl Domain {
                 .load_bindings_from_storage_for_gen(cache_gen, &sql_digest, timeout_ms)
                 .await
             {
-                Ok(bindings) => {
-                    self.bind_info_cache.merge_loaded_bindings_into(
-                        &target_cache,
-                        &sql_digest,
-                        bindings,
-                    );
+                Ok((bindings, validated_schema_ver)) => {
+                    self.bind_info_cache
+                        .merge_loaded_bindings_into_at_schema_version(
+                            &target_cache,
+                            &sql_digest,
+                            bindings,
+                            validated_schema_ver,
+                        );
                 }
                 Err(err) => {
                     tidb_base::log_warn!(
@@ -5436,7 +5454,7 @@ async fn load_bindings_from_storage_internal(
     loc: &Arc<tidb_base::gostd::time::Location>,
     sql_digest: &str,
     validator: Option<PrepareBindingHintsFn>,
-) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
+) -> Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), Error> {
     load_bind_info_entries_for_digest_validated(
         store, info_cache, policy, loc, sql_digest, validator,
     )

@@ -1289,3 +1289,53 @@ async fn d132_s6_capture_table_filter_blacklist_and_generate_binding_sql() {
             .any(|b| b.original_sql.contains("t_mixed_user"))
     );
 }
+
+#[tokio::test]
+async fn d1329_create_drop_set_binding_succeed_when_post_write_reload_fails() {
+    let t0 = SystemTime::now() - Duration::from_secs(60);
+    let (_raw_store, _bind_store, domain) = setup_domain(700, 68, true, t0).await;
+
+    // Force `reload_bind_info()` to fail while storage writes succeed (simulating a transient
+    // post-commit reload failure per #1329 S1).
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(None));
+    assert!(
+        domain.reload_bind_info().await.is_err(),
+        "precondition: reload_bind_info must fail under forced error"
+    );
+
+    let orig_sql = "select * from `t` where `k` = ?".to_owned();
+    let digest = digest_normalized(&orig_sql).string().to_owned();
+    let spec = GlobalBindingSpec {
+        original_sql: orig_sql,
+        bind_sql: "SELECT /*+ USE_INDEX(t, idx_k) */ * FROM t WHERE k = 1".to_owned(),
+        default_db: "test".to_owned(),
+        status: BINDING_STATUS_ENABLED.to_owned(),
+        sql_digest: digest.clone(),
+        ..Default::default()
+    };
+
+    // CREATE / SET / DROP already committed to storage must NOT return an error when the
+    // follow-up `reload_bind_info()` fails.
+    domain
+        .create_global_binding(&[spec])
+        .await
+        .expect("CREATE BINDING must succeed after commit even if follow-up reload fails");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let updated = domain
+        .set_global_binding_status("disabled", &digest)
+        .await
+        .expect("SET BINDING STATUS must succeed after commit even if follow-up reload fails");
+    assert!(!updated, "Go v8.5.8 go-bug-kept always returns ok = false");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let deleted = domain
+        .drop_global_binding(std::slice::from_ref(&digest))
+        .await
+        .expect("DROP BINDING must succeed after commit even if follow-up reload fails");
+    assert_eq!(deleted, 1);
+
+    // Once reload recovers, cache reflects the committed state (deleted).
+    domain.set_require_binding_validator(false);
+    domain.reload_bind_info_full().await.unwrap();
+    assert!(domain.list_global_bindings().is_empty());
+}

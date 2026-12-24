@@ -1572,19 +1572,16 @@ async fn d1329_strict_validator_registration_fails_fast_when_unregistered() {
 
 #[tokio::test]
 async fn d1329_invalid_row_advances_last_update_time_keeps_prior_cached_and_skips_preload() {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tidb_domain::BindingValidationOutcome;
-    use tidb_infoschema::InfoSchemaV2;
-    use tidb_infoschema::table::TableRef;
+    use tidb_infoschema::{InfoSchemaV2, PinnedTables};
     use tidb_sessionctx::context::SqlBindingEntry;
 
     static REJECT_T_KEEP: AtomicBool = AtomicBool::new(false);
     fn test_validator(
         entry: &SqlBindingEntry,
-        _is: Option<&InfoSchemaV2>,
-        _by_name: &HashMap<(String, String), TableRef>,
-        _by_id: &HashMap<i64, TableRef>,
+        _is: Option<&Arc<InfoSchemaV2>>,
+        _pinned: &Arc<PinnedTables>,
     ) -> BindingValidationOutcome {
         if entry.bind_sql.contains("t_drop") || entry.bind_sql.contains("bad_hint") {
             return BindingValidationOutcome::Invalid(tidb_base::errors::new(
@@ -1736,11 +1733,9 @@ async fn d1329_invalid_row_advances_last_update_time_keeps_prior_cached_and_skip
 
 #[tokio::test]
 async fn d1329_transient_error_preserves_cache_and_last_update_time_then_recovers() {
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tidb_domain::BindingValidationOutcome;
-    use tidb_infoschema::InfoSchemaV2;
-    use tidb_infoschema::table::TableRef;
+    use tidb_infoschema::{InfoSchemaV2, PinnedTables};
     use tidb_sessionctx::context::SqlBindingEntry;
 
     struct FlakyStore {
@@ -1790,9 +1785,8 @@ async fn d1329_transient_error_preserves_cache_and_last_update_time_then_recover
 
     fn accept_all(
         _entry: &SqlBindingEntry,
-        _is: Option<&InfoSchemaV2>,
-        _by_name: &HashMap<(String, String), TableRef>,
-        _by_id: &HashMap<i64, TableRef>,
+        _is: Option<&Arc<InfoSchemaV2>>,
+        _pinned: &Arc<PinnedTables>,
     ) -> BindingValidationOutcome {
         BindingValidationOutcome::Valid
     }
@@ -1882,27 +1876,188 @@ async fn d1329_transient_error_preserves_cache_and_last_update_time_then_recover
     domain.close().await;
 }
 
+fn snapshot_with_schema_and_bind_info(
+    schema_ver: i64,
+    extra_dbs: &[DBInfo],
+    extra_tables: &[(i64, TableInfo)],
+    rows: &[(i64, BindInfoRow)],
+) -> common::MemSnap {
+    let empty_pairs = BTreeMap::new();
+    let s = new_structure(Arc::new(common::MemSnap(empty_pairs)), b"m");
+    let mysql_db = DBInfo {
+        id: MYSQL_DB_ID,
+        name: CIStr::new("mysql"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let bind_tbl = bind_info_table();
+    let mut pairs = BTreeMap::new();
+    pairs.insert(
+        s.encode_hash_data_key(b"DBs", &meta::db_key_of(MYSQL_DB_ID)),
+        mysql_db.marshal_json().unwrap().into_bytes(),
+    );
+    pairs.insert(
+        s.encode_hash_data_key(
+            &meta::db_key_of(MYSQL_DB_ID),
+            &meta::table_key_of(bind_tbl.id),
+        ),
+        bind_tbl.marshal_json().unwrap().into_bytes(),
+    );
+    for db in extra_dbs {
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(db.id)),
+            db.marshal_json().unwrap().into_bytes(),
+        );
+    }
+    for (db_id, tbl) in extra_tables {
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(*db_id), &meta::table_key_of(tbl.id)),
+            tbl.marshal_json().unwrap().into_bytes(),
+        );
+    }
+    pairs.insert(
+        s.encode_string_data_key(b"SchemaVersionKey"),
+        schema_ver.to_string().into_bytes(),
+    );
+    for (rowid, row) in rows {
+        let (k, v) = encode_bind_info_kv(*rowid, row);
+        pairs.insert(k, v);
+    }
+    common::MemSnap(pairs)
+}
+
+fn simple_user_table(id: i64, name: &str) -> TableInfo {
+    TableInfo {
+        id,
+        name: CIStr::new(name),
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("a"),
+            offset: 0,
+            field_type: FieldType::new(tidb_base::mysql::TypeLonglong),
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 1,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn d1329_evicted_binding_invalid_on_storage_reload_clears_fuzzy_index() {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+async fn d1329_evicted_binding_negative_marker_skips_repeat_scans_and_recovers_after_ddl() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tidb_domain::BindingValidationOutcome;
-    use tidb_infoschema::InfoSchemaV2;
-    use tidb_infoschema::table::TableRef;
+    use tidb_infoschema::{InfoSchemaV2, PinnedTables};
     use tidb_sessionctx::context::SqlBindingEntry;
+
+    struct CountingSnap {
+        inner: Arc<dyn tidb_kv::kv::Snapshot>,
+        iter_count: Arc<AtomicUsize>,
+    }
+    impl tidb_kv::kv::Getter for CountingSnap {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a tidb_kv::Context,
+            k: &'a tidb_kv::key::Key,
+            opts: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            self.inner.get(ctx, k, opts)
+        }
+    }
+    impl tidb_kv::kv::Retriever for CountingSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            upper_bound: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            let bind_prefix = tc::gen_table_record_prefix(BIND_INFO_TID);
+            if k.0.starts_with(&bind_prefix.0) {
+                self.iter_count.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.iter(k, upper_bound)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            lower_bound: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            self.inner.iter_reverse(k, lower_bound)
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for CountingSnap {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a tidb_kv::Context,
+            keys: &'a [tidb_kv::key::Key],
+            opts: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, std::collections::HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>>
+        {
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+    impl tidb_kv::kv::Snapshot for CountingSnap {
+        fn set_option(&self, opt: isize, val: tidb_kv::kv::OptionValue) {
+            self.inner.set_option(opt, val)
+        }
+    }
+    struct CountingStore {
+        inner: Arc<common::MvccStore>,
+        iter_count: Arc<AtomicUsize>,
+    }
+    impl tidb_kv::kv::Storage for CountingStore {
+        fn begin<'a>(
+            &'a self,
+            opts: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(CountingSnap {
+                inner: self.inner.get_snapshot(ver),
+                iter_count: Arc::clone(&self.iter_count),
+            })
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            self.inner.get_client()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            self.inner.close()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn current_version<'a>(
+            &'a self,
+            txn_scope: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            self.inner.current_version(txn_scope)
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+    }
 
     static REJECT_EVICTED: AtomicBool = AtomicBool::new(false);
     static EVICTED_DIGEST_CELL: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
     fn validator(
         entry: &SqlBindingEntry,
-        _is: Option<&InfoSchemaV2>,
-        _by_name: &HashMap<(String, String), TableRef>,
-        _by_id: &HashMap<i64, TableRef>,
+        _is: Option<&Arc<InfoSchemaV2>>,
+        _pinned: &Arc<PinnedTables>,
     ) -> BindingValidationOutcome {
         if REJECT_EVICTED.load(Ordering::SeqCst) && entry.sql_digest == *EVICTED_DIGEST_CELL.lock()
         {
             return BindingValidationOutcome::Invalid(tidb_base::errors::new(
-                "Table 'test.evicted_t' doesn't exist",
+                "Table 'db_a.t_ev' doesn't exist",
             ));
         }
         BindingValidationOutcome::Valid
@@ -1912,6 +2067,12 @@ async fn d1329_evicted_binding_invalid_on_storage_reload_clears_fuzzy_index() {
     REJECT_EVICTED.store(false, Ordering::SeqCst);
 
     let mvcc = Arc::new(common::MvccStore::default());
+    let iter_count = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::new(CountingStore {
+        inner: Arc::clone(&mvcc),
+        iter_count: Arc::clone(&iter_count),
+    });
+
     let t1 = make_time(2026, 3, 3, 10, 0, 0);
     let t2 = make_time(2026, 3, 3, 10, 0, 1);
     let (orig_a, dig_a) =
@@ -1940,11 +2101,16 @@ async fn d1329_evicted_binding_invalid_on_storage_reload_clears_fuzzy_index() {
     );
     mvcc.states.write().push((
         10,
-        Arc::new(snapshot_with_bind_info_rows(&[(1, row_a), (2, row_b)])),
+        Arc::new(snapshot_with_schema_and_bind_info(
+            1,
+            &[],
+            &[],
+            &[(1, row_a.clone()), (2, row_b.clone())],
+        )),
     ));
 
     let domain = Arc::new(new_domain_with_lease(
-        Arc::clone(&mvcc) as Arc<dyn tidb_kv::kv::Storage>,
+        Arc::clone(&counting) as Arc<dyn tidb_kv::kv::Storage>,
         Duration::from_secs(45),
     ));
     domain.set_require_binding_validator(true);
@@ -1973,22 +2139,569 @@ async fn d1329_evicted_binding_invalid_on_storage_reload_clears_fuzzy_index() {
     .pop()
     .unwrap();
     let (_, fuzzy) = normalize_stmt_for_binding(&stmt, "", true).unwrap();
-    let missing_before = domain.bind_info_cache().missing_sql_digests(&fuzzy);
-    assert_eq!(missing_before, vec![dig_a.string().to_owned()]);
-
-    // Simulate `db_a.t_ev` dropped after eviction: on-demand preload skips invalid `dig_a`
-    // and removes `dig_a` from `fuzzy2sql_digests` so subsequent queries do NOT re-read storage.
-    *EVICTED_DIGEST_CELL.lock() = dig_a.string().to_owned();
-    REJECT_EVICTED.store(true, Ordering::SeqCst);
-    let _ = domain.preload_evicted_bindings(&fuzzy, 5_000).await;
-    assert!(
-        domain
-            .bind_info_cache()
-            .missing_sql_digests(&fuzzy)
-            .is_empty(),
-        "invalid evicted binding must be cleared from fuzzy2sql_digests to prevent per-query storage scans"
+    assert_eq!(
+        domain.bind_info_cache().missing_sql_digests(&fuzzy),
+        vec![dig_a.string().to_owned()]
     );
 
+    // 1. Simulate `DROP TABLE db_a.t_ev` at schema version 1: first on-demand preload scans
+    //    `mysql.bind_info`, skips invalid `dig_a`, keeps `fuzzy2sql_digests`, and sets the
+    //    schema-versioned negative marker at schema version 1.
+    *EVICTED_DIGEST_CELL.lock() = dig_a.string().to_owned();
+    REJECT_EVICTED.store(true, Ordering::SeqCst);
+    iter_count.store(0, Ordering::SeqCst);
+    assert!(
+        domain
+            .preload_evicted_bindings(&fuzzy, 5_000)
+            .await
+            .is_some(),
+        "first query after drop should attempt one on-demand storage reload"
+    );
+    assert_eq!(iter_count.load(Ordering::SeqCst), 1);
+
+    // 2. Second query while schema version is still 1: negative marker MUST suppress re-scanning
+    //    `mysql.bind_info` (0 storage scans!).
+    assert!(
+        domain
+            .preload_evicted_bindings(&fuzzy, 5_000)
+            .await
+            .is_none(),
+        "unchanged schema version must skip redundant mysql.bind_info scan"
+    );
+    assert_eq!(
+        iter_count.load(Ordering::SeqCst),
+        1,
+        "must not re-read mysql.bind_info while schema_meta_version is unchanged"
+    );
+    // `fuzzy2sql_digests` MUST still retain `dig_a` (M2).
+    assert_eq!(
+        domain.bind_info_cache().missing_sql_digests(&fuzzy),
+        vec![dig_a.string().to_owned()]
+    );
+
+    // 3. Simulate `CREATE TABLE db_a.t_ev` (advancing schema_meta_version from 1 -> 2):
+    //    next query immediately retries on-demand load and restores the binding into LRU.
     REJECT_EVICTED.store(false, Ordering::SeqCst);
+    mvcc.states.write().push((
+        20,
+        Arc::new(snapshot_with_schema_and_bind_info(
+            2,
+            &[],
+            &[],
+            &[(1, row_a), (2, row_b)],
+        )),
+    ));
+    domain.reload_at(20).await.unwrap();
+    assert!(
+        domain
+            .preload_evicted_bindings(&fuzzy, 5_000)
+            .await
+            .is_some(),
+        "schema version advance must retry on-demand binding load"
+    );
+    assert_eq!(iter_count.load(Ordering::SeqCst), 2);
+    assert!(
+        domain
+            .list_global_bindings()
+            .iter()
+            .any(|b| b.sql_digest == dig_a.string()),
+        "recreated table's evicted binding must be restored into LRU on next query"
+    );
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d1329_preload_does_not_refill_sieve_cache_or_evict_working_set() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tidb_domain::BindingValidationOutcome;
+    use tidb_infoschema::{InfoSchemaV2, PinnedTables};
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    static VALIDATED_PINNED_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn require_pinned_validator(
+        entry: &SqlBindingEntry,
+        _is: Option<&Arc<InfoSchemaV2>>,
+        pinned: &Arc<PinnedTables>,
+    ) -> BindingValidationOutcome {
+        for (schema, tbl) in &entry.table_names {
+            let db = if schema.is_empty() {
+                entry.default_db.as_str()
+            } else {
+                schema.as_str()
+            };
+            if pinned
+                .get_by_name(&db.to_lowercase(), &tbl.to_lowercase())
+                .is_some()
+            {
+                VALIDATED_PINNED_COUNT.fetch_add(1, Ordering::SeqCst);
+            } else {
+                return BindingValidationOutcome::NotResidentByName {
+                    schema: db.to_owned(),
+                    table: tbl.clone(),
+                };
+            }
+        }
+        BindingValidationOutcome::Valid
+    }
+
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    VALIDATED_PINNED_COUNT.store(0, Ordering::SeqCst);
+
+    let test_db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let hot1 = simple_user_table(101, "t_hot1");
+    let hot2 = simple_user_table(102, "t_hot2");
+    let cold_tables: Vec<TableInfo> = (0..4)
+        .map(|i| simple_user_table(200 + i, &format!("t_cold{i}")))
+        .collect();
+
+    let t1 = make_time(2026, 3, 4, 10, 0, 0);
+    let mut rows = Vec::new();
+    for (i, ct) in cold_tables.iter().enumerate() {
+        let sql = format!("SELECT * FROM `test`.`{}` WHERE `a` = 1", ct.name.o);
+        let (orig, dig) = tidb_parser::normalize_digest_for_binding(&sql);
+        let bind_sql = format!(
+            "SELECT /*+ FULL({}) */ * FROM `test`.`{}` WHERE `a` = 1",
+            ct.name.o, ct.name.o
+        );
+        rows.push((
+            (i + 1) as i64,
+            make_row(
+                orig,
+                bind_sql,
+                "test",
+                "enabled",
+                t1,
+                t1,
+                "manual",
+                dig.string(),
+            ),
+        ));
+    }
+
+    let mut extra_tables = vec![(2, hot1.clone()), (2, hot2.clone())];
+    for ct in &cold_tables {
+        extra_tables.push((2, ct.clone()));
+    }
+
+    let mvcc = Arc::new(common::MvccStore::default());
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_schema_and_bind_info(
+            1,
+            &[test_db],
+            &extra_tables,
+            &rows,
+        )),
+    ));
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&mvcc) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(Some(require_pinned_validator)));
+    domain.reload_at(10).await.unwrap();
+
+    let is = domain.info_schema().unwrap();
+    // Warm working set (`mysql.bind_info`, `t_hot1`, `t_hot2`) into SIEVE and evict all 4 cold tables.
+    let _ = is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("mysql"),
+            &CIStr::new("bind_info"),
+        )
+        .await
+        .unwrap();
+    let _ = is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &hot1.name,
+        )
+        .await
+        .unwrap();
+    let _ = is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &hot2.name,
+        )
+        .await
+        .unwrap();
+    for ct in &cold_tables {
+        is.evict_table(&CIStr::new("test"), &ct.name);
+        assert!(!is.table_is_cached(ct.id));
+    }
+    assert!(is.table_is_cached(hot1.id));
+    assert!(is.table_is_cached(hot2.id));
+
+    // Tighten SIEVE capacity to the exact working-set byte size so ANY cold-table refill would
+    // immediately evict a resident working-set table.
+    let working_set_bytes = domain.info_cache().data.cache_size();
+    domain
+        .info_cache()
+        .data
+        .set_cache_capacity(working_set_bytes);
+    assert!(is.table_is_cached(hot1.id));
+    assert!(is.table_is_cached(hot2.id));
+
+    domain.reload_bind_info_full().await.unwrap();
+    assert_eq!(domain.list_global_bindings().len(), 4);
+    assert_eq!(VALIDATED_PINNED_COUNT.load(Ordering::SeqCst), 4);
+
+    // M1 invariant: resident set must be completely unchanged after loading 4 cold-table bindings.
+    assert!(is.table_is_cached(hot1.id), "t_hot1 must stay resident");
+    assert!(is.table_is_cached(hot2.id), "t_hot2 must stay resident");
+    for ct in &cold_tables {
+        assert!(
+            !is.table_is_cached(ct.id),
+            "binding preload must not refill SIEVE cache with cold table {}",
+            ct.name.o
+        );
+    }
+    assert_eq!(
+        domain.info_cache().data.cache_size(),
+        working_set_bytes,
+        "SIEVE cache footprint must be unchanged after cold-table binding validation"
+    );
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn d1329_many_views_over_16_repeated_miss_and_transient_circuit_breaker() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tidb_domain::BindingValidationOutcome;
+    use tidb_infoschema::{InfoSchemaV2, PinnedTables};
+    use tidb_sessionctx::context::SqlBindingEntry;
+
+    // Storage wrapper that fails `get()` for a specific encoded metadata key so `scan_bind_info_rows`
+    // succeeds while SIEVE preload for one specific table fails transiently (testing S1 & S2).
+    struct FlakyTableSnap {
+        inner: Arc<dyn tidb_kv::kv::Snapshot>,
+        fail_key: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
+    }
+    impl tidb_kv::kv::Getter for FlakyTableSnap {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a tidb_kv::Context,
+            k: &'a tidb_kv::key::Key,
+            opts: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            if self
+                .fail_key
+                .lock()
+                .as_ref()
+                .is_some_and(|fk| fk.as_slice() == k.0.as_slice())
+            {
+                return Box::pin(async {
+                    Err(tidb_base::errors::new("injected TiKV table meta RPC error"))
+                });
+            }
+            self.inner.get(ctx, k, opts)
+        }
+    }
+    impl tidb_kv::kv::Retriever for FlakyTableSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            upper_bound: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            self.inner.iter(k, upper_bound)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f tidb_kv::key::Key,
+            lower_bound: &'f tidb_kv::key::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            self.inner.iter_reverse(k, lower_bound)
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for FlakyTableSnap {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a tidb_kv::Context,
+            keys: &'a [tidb_kv::key::Key],
+            opts: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, std::collections::HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>>
+        {
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+    impl tidb_kv::kv::Snapshot for FlakyTableSnap {
+        fn set_option(&self, opt: isize, val: tidb_kv::kv::OptionValue) {
+            self.inner.set_option(opt, val)
+        }
+    }
+    struct FlakyTableStore {
+        inner: Arc<common::MvccStore>,
+        fail_key: Arc<parking_lot::Mutex<Option<Vec<u8>>>>,
+    }
+    impl tidb_kv::kv::Storage for FlakyTableStore {
+        fn begin<'a>(
+            &'a self,
+            opts: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            self.inner.begin(opts)
+        }
+        fn get_snapshot(&self, ver: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(FlakyTableSnap {
+                inner: self.inner.get_snapshot(ver),
+                fail_key: Arc::clone(&self.fail_key),
+            })
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            self.inner.get_client()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            self.inner.close()
+        }
+        fn uuid(&self) -> String {
+            self.inner.uuid()
+        }
+        fn current_version<'a>(
+            &'a self,
+            txn_scope: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            self.inner.current_version(txn_scope)
+        }
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+            self.inner.get_min_safe_ts(txn_scope)
+        }
+    }
+
+    static TEST_BY_ID_MODE: AtomicBool = AtomicBool::new(false);
+    fn s1_s2_validator(
+        entry: &SqlBindingEntry,
+        _is: Option<&Arc<InfoSchemaV2>>,
+        pinned: &Arc<PinnedTables>,
+    ) -> BindingValidationOutcome {
+        if entry.bind_sql.contains("t_many_views") {
+            // Simulate a view expanding into 20 evicted underlying tables (> old cap of 16).
+            for i in 0..20 {
+                let name = format!("v_base_{i}");
+                if pinned.get_by_name("test", &name).is_none() {
+                    return BindingValidationOutcome::NotResidentByName {
+                        schema: "test".to_owned(),
+                        table: name,
+                    };
+                }
+            }
+            return BindingValidationOutcome::Valid;
+        }
+        if entry.bind_sql.contains("t_repeat_miss") {
+            // Always request `v_base_0` even after it is pinned -> must be classified Invalid (S1).
+            return BindingValidationOutcome::NotResidentByName {
+                schema: "test".to_owned(),
+                table: "v_base_0".to_owned(),
+            };
+        }
+        if entry.bind_sql.contains("t_by_id") {
+            if TEST_BY_ID_MODE.load(Ordering::SeqCst) && pinned.get_by_id(500).is_none() {
+                return BindingValidationOutcome::NotResidentById { table_id: 500 };
+            }
+            return BindingValidationOutcome::Valid;
+        }
+        BindingValidationOutcome::Valid
+    }
+
+    let _g = BIND_TEST_GLOBAL_LOCK.lock().await;
+    TEST_BY_ID_MODE.store(false, Ordering::SeqCst);
+
+    let test_db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let mut extra_tables: Vec<(i64, TableInfo)> = (0..20)
+        .map(|i| (2, simple_user_table(400 + i, &format!("v_base_{i}"))))
+        .collect();
+    let t_by_id_tbl = simple_user_table(500, "t_by_id");
+    let t_sibling_tbl = simple_user_table(501, "t_sibling");
+    extra_tables.push((2, t_by_id_tbl.clone()));
+    extra_tables.push((2, t_sibling_tbl.clone()));
+
+    let t1 = make_time(2026, 3, 5, 10, 0, 0);
+    let t2 = make_time(2026, 3, 5, 10, 0, 2);
+    let t3 = make_time(2026, 3, 5, 10, 0, 4);
+
+    let (orig_many, dig_many) = tidb_parser::normalize_digest_for_binding(
+        "SELECT * FROM `test`.`t_many_views` WHERE `a` = 1",
+    );
+    let (orig_rep, dig_rep) = tidb_parser::normalize_digest_for_binding(
+        "SELECT * FROM `test`.`t_repeat_miss` WHERE `a` = 1",
+    );
+    let (orig_by_id, dig_by_id) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_by_id` WHERE `a` = 1");
+    let (orig_sib, dig_sib) =
+        tidb_parser::normalize_digest_for_binding("SELECT * FROM `test`.`t_sibling` WHERE `a` = 1");
+
+    let row_many = make_row(
+        orig_many,
+        "SELECT /*+ FULL(t_many_views) */ * FROM `test`.`t_many_views` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_many.string(),
+    );
+    let row_rep = make_row(
+        orig_rep,
+        "SELECT /*+ FULL(t_repeat_miss) */ * FROM `test`.`t_repeat_miss` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t1,
+        t1,
+        "manual",
+        dig_rep.string(),
+    );
+    let row_by_id = make_row(
+        orig_by_id,
+        "SELECT /*+ FULL(t_by_id) */ * FROM `test`.`t_by_id` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t2,
+        t2,
+        "manual",
+        dig_by_id.string(),
+    );
+    let row_sib = make_row(
+        orig_sib,
+        "SELECT /*+ FULL(t_sibling) */ * FROM `test`.`t_sibling` WHERE `a` = 1",
+        "test",
+        "enabled",
+        t3,
+        t3,
+        "manual",
+        dig_sib.string(),
+    );
+
+    let mvcc = Arc::new(common::MvccStore::default());
+    mvcc.states.write().push((
+        10,
+        Arc::new(snapshot_with_schema_and_bind_info(
+            1,
+            std::slice::from_ref(&test_db),
+            &extra_tables,
+            &[(1, row_many.clone()), (2, row_rep.clone())],
+        )),
+    ));
+    let fail_key = Arc::new(parking_lot::Mutex::new(None));
+    let store = Arc::new(FlakyTableStore {
+        inner: Arc::clone(&mvcc),
+        fail_key: Arc::clone(&fail_key),
+    });
+
+    let domain = Arc::new(new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        Duration::from_secs(45),
+    ));
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(Some(s1_s2_validator)));
+    domain.reload_at(10).await.unwrap();
+
+    // Evict all 20 view base tables + `t_by_id`.
+    let is = domain.info_schema().unwrap();
+    for i in 0..20 {
+        is.evict_table(&CIStr::new("test"), &CIStr::new(&format!("v_base_{i}")));
+    }
+    is.evict_table(&CIStr::new("test"), &CIStr::new("t_by_id"));
+
+    // Part A + B: 20 evicted view tables succeed (>16 cap removed) AND repeated miss on already-
+    // pinned table is classified as Invalid (skipped, does NOT stall sync).
+    domain.reload_bind_info_full().await.unwrap();
+    let loaded = domain.list_global_bindings();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].sql_digest, dig_many.string());
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t1),
+        0
+    );
+    // Verify none of the 20 view base tables refilled SIEVE.
+    for i in 0..20 {
+        assert!(!is.table_is_cached(400 + i));
+    }
+
+    // Part C (S2 + S1 3-round transient circuit breaker):
+    // Add `row_by_id` (t2) and `row_sib` (t3), inject TiKV error on `t_by_id` metadata key, and
+    // enable `NotResidentById` path.
+    let s = new_structure(Arc::new(common::MemSnap(BTreeMap::new())), b"m");
+    let t_by_id_meta_key =
+        s.encode_hash_data_key(&meta::db_key_of(2), &meta::table_key_of(t_by_id_tbl.id));
+    *fail_key.lock() = Some(t_by_id_meta_key);
+    TEST_BY_ID_MODE.store(true, Ordering::SeqCst);
+
+    mvcc.states.write().push((
+        20,
+        Arc::new(snapshot_with_schema_and_bind_info(
+            1,
+            &[test_db],
+            &extra_tables,
+            &[(1, row_many), (2, row_rep), (3, row_by_id), (4, row_sib)],
+        )),
+    ));
+
+    // Rounds 1, 2, 3: `NotResidentById` hitting a TiKV error MUST be treated as transient (S2),
+    // aborting the round, preserving `row_many`, and NOT advancing `last_update_time`.
+    for round in 1..=3 {
+        assert!(
+            domain.reload_bind_info().await.is_err(),
+            "round {round} must abort transiently on NotResidentById TiKV error"
+        );
+        assert_eq!(
+            domain.list_global_bindings().len(),
+            1,
+            "round {round} must keep prior cache"
+        );
+        assert_eq!(
+            domain.bind_info_cache().get_last_update_time().compare(&t1),
+            0,
+            "round {round} must not advance last_update_time"
+        );
+    }
+
+    // Round 4 (after 3 consecutive failed rounds): circuit breaker skips offending `row_by_id`
+    // with a warning so `row_sib` loads and `last_update_time` advances to `t3` (S1).
+    domain.reload_bind_info().await.expect(
+        "round 4 after 3 consecutive transient failures must skip bad row and unblock sync",
+    );
+    let after_breaker = domain.list_global_bindings();
+    assert_eq!(after_breaker.len(), 2);
+    assert!(
+        after_breaker
+            .iter()
+            .any(|b| b.sql_digest == dig_sib.string())
+    );
+    assert_eq!(
+        domain.bind_info_cache().get_last_update_time().compare(&t3),
+        0
+    );
+
+    // Clear TiKV error -> `ADMIN RELOAD BINDINGS` (`reload_bind_info_full`) cleanly resolves
+    // `NotResidentById { table_id: 500 }` and loads `row_by_id` too!
+    *fail_key.lock() = None;
+    domain.reload_bind_info_full().await.unwrap();
+    let recovered = domain.list_global_bindings();
+    assert_eq!(recovered.len(), 3);
+    assert!(recovered.iter().any(|b| b.sql_digest == dig_by_id.string()));
+    assert!(!is.table_is_cached(t_by_id_tbl.id));
+
+    TEST_BY_ID_MODE.store(false, Ordering::SeqCst);
     domain.close().await;
 }

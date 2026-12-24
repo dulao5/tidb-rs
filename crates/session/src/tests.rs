@@ -14173,6 +14173,130 @@ async fn d1329_planner_load_validation_dropped_table_subquery_and_1000_bindings_
     assert_eq!(after_full.len(), 1);
     assert_eq!(after_full[0].bind_sql, row_keep.bind_sql);
 
+    // --- Scenario 2b (M2): Evicted binding -> DROP TABLE -> query sets schema-versioned negative
+    //     marker (no storage re-read while schema version unchanged) -> CREATE TABLE advances
+    //     schema version -> very next query reloads and applies the binding ---
+    {
+        let is_both = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_drop)], 4).await;
+        domain.info_cache().insert(Arc::clone(&is_both), 0);
+        let row_evict_drop = make_row(
+            "SELECT /*+ USE_INDEX(t_drop, idx_a) */ * FROM `db1`.`t_drop` WHERE `a` = 1",
+            "db1",
+            12,
+        );
+        let row_stay_keep = make_row(
+            "SELECT /*+ USE_INDEX(t_keep, idx_a) */ * FROM `db1`.`t_keep` WHERE `a` = 1",
+            "db1",
+            13,
+        );
+        seed_rows(&[row_evict_drop.clone(), row_stay_keep.clone()]);
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(64 * 1024 * 1024);
+        domain.reload_bind_info_full().await.unwrap();
+        let all2 = domain.list_global_bindings();
+        assert_eq!(all2.len(), 2);
+        let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+            &row_stay_keep.sql_digest,
+            &[Arc::clone(
+                all2.iter()
+                    .find(|b| b.sql_digest == row_stay_keep.sql_digest)
+                    .unwrap(),
+            )],
+        );
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(one_mem + 16);
+        domain.reload_bind_info_full().await.unwrap();
+        assert!(domain.bind_info_cache().has_evicted());
+        assert_eq!(domain.list_global_bindings().len(), 1);
+        assert_eq!(
+            domain.list_global_bindings()[0].sql_digest,
+            row_stay_keep.sql_digest
+        );
+
+        let stmt_drop = parse("SELECT * FROM `db1`.`t_drop` WHERE `a` = 99");
+        let (_, drop_fuzzy) =
+            tidb_parser::normalize_stmt_for_binding(&stmt_drop, "", true).unwrap();
+
+        // Drop `db1.t_drop` (schema version 5).
+        let is_dropped = build_is(vec![Arc::clone(&t_keep)], 5).await;
+        domain.info_cache().insert(Arc::clone(&is_dropped), 0);
+
+        let mut s = session(&store);
+        s.set_domain(Some(Arc::clone(&domain)));
+        s.set_domain_info_schema(Arc::clone(&is_dropped));
+        // Query 1 after drop: triggers on-demand preload, fails validation, records negative
+        // marker at schema_ver=5 (keeping fuzzy2sql_digests intact).
+        let _ = s
+            .execute_stmt(
+                parse("EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99"),
+                "EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99",
+            )
+            .await;
+        // Same schema version 5: must NOT re-scan mysql.bind_info.
+        assert!(
+            domain
+                .bind_info_cache()
+                .fuzzy_cache()
+                .missing_sql_digests_at_schema_version(&drop_fuzzy, Some(5))
+                .is_empty(),
+            "negative marker must suppress repeat scans at unchanged schema version 5"
+        );
+        assert!(
+            domain
+                .preload_evicted_bindings(&drop_fuzzy, 5_000)
+                .await
+                .is_none(),
+            "preload_evicted_bindings must be a no-op while schema version is still 5"
+        );
+
+        // Recreate `db1.t_drop` (schema version 6): very next query reloads & applies binding!
+        let is_recreated = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_drop)], 6).await;
+        domain.info_cache().insert(Arc::clone(&is_recreated), 0);
+        s.set_domain_info_schema(Arc::clone(&is_recreated));
+        let mut rs = s
+            .execute_stmt(
+                parse("EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99"),
+                "EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut chk = rs.new_chunk().unwrap();
+        let mut plan_text = String::new();
+        loop {
+            rs.next(&mut s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                for c in 0..chk.num_cols() {
+                    plan_text.push_str(&String::from_utf8_lossy(row.get_string(c)));
+                    plan_text.push(' ');
+                }
+                plan_text.push('\n');
+            }
+        }
+        let _ = rs.close(&mut s).await;
+        assert!(
+            plan_text.contains("idx_a"),
+            "next query after recreating dropped table must reload and apply the binding; plan:\n{plan_text}"
+        );
+        assert!(
+            domain
+                .list_global_bindings()
+                .iter()
+                .any(|b| b.sql_digest == row_evict_drop.sql_digest),
+            "reloaded binding must be back in LRU cache"
+        );
+        // Restore default 64 MiB binding cache capacity for Scenario 3.
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(64 * 1024 * 1024);
+    }
+
     // --- Scenario 3: Measure first-load overhead for 1,000 distinct bindings ---
     let thousand_rows: Vec<BindInfoRow> = (0..1000)
         .map(|i| {

@@ -24,9 +24,8 @@ use tidb_base::gostd::time::{Location, SECOND as GO_SECOND, parse_duration, utc}
 use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql::has_pri_key_flag;
 use tidb_infoschema::error::{ErrDatabaseNotExists, ErrTableNotExists};
-use tidb_infoschema::infoschema_v2::Ctx;
-use tidb_infoschema::table::TableRef;
-use tidb_infoschema::{InfoCache, InfoSchemaV2};
+use tidb_infoschema::infoschema_v2::{Ctx, with_refill_option};
+use tidb_infoschema::{InfoCache, InfoSchemaV2, PinnedTables};
 use tidb_kv::kv::Storage;
 use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_model::{ColumnInfo, TableInfo};
@@ -73,16 +72,30 @@ const YIELD_STRIDE: usize = 256;
 /// workers stay responsive during large initial or full `mysql.bind_info` loads.
 const VALIDATE_YIELD_STRIDE: usize = 16;
 
-/// Maximum async SIEVE-miss preload retries per binding before treating lookup as transient.
-const MAX_NOT_RESIDENT_RETRIES: usize = 16;
+/// Safety ceiling on distinct tables/views pinned while validating a single binding (matches
+/// `MAX_PINNED_TABLES_PER_STMT`); exceeding it classifies the binding as invalid instead of
+/// stalling sync with a transient error (`#1329`).
+const MAX_BINDING_VALIDATION_PINNED_TABLES: usize = 4096;
+
+/// Consecutive reload rounds a single row may abort with transient validation errors before it is
+/// skipped with a warning (like Go) so one bad row cannot halt binding sync indefinitely (`#1329`).
+const MAX_CONSECUTIVE_TRANSIENT_FAILURES: usize = 3;
 
 /// Tracks `sql_digest` values for which an unparsable `mysql.bind_info` row has already
 /// emitted a warning, so periodic `bind_info_lease` reloads log each bad row once.
 static WARNED_UNPARSABLE_BINDINGS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// Key for deduplicating incremental invalid-binding load warnings: `(effective_digest, update_time)`.
-type WarnedInvalidBindingKey = (String, Vec<u8>);
+/// Key for deduplicating incremental invalid-binding load warnings and tracking per-row
+/// consecutive transient validation failures: `(effective_digest, update_time)`.
+pub(crate) type WarnedInvalidBindingKey = (String, Vec<u8>);
+
+/// Per-Domain tracker of consecutive transient validation failure rounds per row.
+pub(crate) type TransientFailureMap = Mutex<HashMap<WarnedInvalidBindingKey, usize>>;
+
+/// Shared empty [`PinnedTables`] instance for pure-sync hint preparation without `InfoSchema`.
+static EMPTY_PINNED_TABLES: LazyLock<Arc<PinnedTables>> =
+    LazyLock::new(|| Arc::new(PinnedTables::default()));
 
 /// Tracks `(effective_digest, update_time)` pairs already warned on incremental reloads so
 /// repeated 10-second overlap scans do not spam logs for the same invalid row.
@@ -113,9 +126,8 @@ pub enum BindingValidationOutcome {
 /// preserving `N0` crate layering (`tidb-domain` never depends on `tidb-planner`).
 pub type PrepareBindingHintsFn = fn(
     &SqlBindingEntry,
-    Option<&InfoSchemaV2>,
-    &HashMap<(String, String), TableRef>,
-    &HashMap<i64, TableRef>,
+    Option<&Arc<InfoSchemaV2>>,
+    &Arc<PinnedTables>,
 ) -> BindingValidationOutcome;
 
 static PREPARE_BINDING_HINTS: OnceLock<PrepareBindingHintsFn> = OnceLock::new();
@@ -150,9 +162,7 @@ pub(crate) fn warn_missing_binding_validator_once() {
 // glue: invoke registered hint preparer in pure sync contexts without InfoSchema
 fn prepare_binding_hints_if_registered(entry: &SqlBindingEntry) {
     if let Some(f) = PREPARE_BINDING_HINTS.get() {
-        let empty_by_name = HashMap::new();
-        let empty_by_id = HashMap::new();
-        let _ = f(entry, None, &empty_by_name, &empty_by_id);
+        let _ = f(entry, None, &EMPTY_PINNED_TABLES);
     }
 }
 
@@ -533,6 +543,12 @@ struct FuzzyIndex {
     /// Fallback index for enabled non-universal bindings whose `bind_sql` failed to parse or used
     /// an unported AST (no `fuzzy_digest`), preserving fail-closed planner attribution.
     exact_unparsed: HashMap<String, Arc<SqlBindingEntry>>,
+    /// Schema-versioned negative marker (`sql_digest -> schema_meta_version`) for evicted bindings
+    /// whose on-demand storage reload returned no valid entries (`#1329`, `rs-native-opt`).
+    /// Keeps `fuzzy2sql_digests` intact so DDL (e.g. recreating a dropped table) automatically
+    /// retries on-demand loading once `schema_meta_version` advances, while avoiding per-query
+    /// full scans of `mysql.bind_info` while the schema version is unchanged.
+    invalid_on_demand_schema_version: HashMap<String, i64>,
 }
 
 /// Fuzzy-digest index layered over [`BindingCache`] (`pkg/bindinfo/binding_cache.go:fuzzyBindingCache`).
@@ -647,6 +663,19 @@ impl FuzzyBindingCache {
     /// when `tidb_mem_quota_binding_cache` is smaller than every binding.
     // glue: Decision 4A non-mutating check for evicted digests matching fuzzy_digest
     pub fn missing_sql_digests(&self, fuzzy_digest: &str) -> Vec<String> {
+        self.missing_sql_digests_at_schema_version(fuzzy_digest, None)
+    }
+
+    /// Like [`Self::missing_sql_digests`], skipping any `sql_digest` already marked invalid for
+    /// `schema_version` so repeated queries under the same schema version do not re-scan
+    /// `mysql.bind_info` (`#1329`, `rs-native-opt`). Once any DDL advances `schema_version`, the
+    /// digest is returned again and retried.
+    // glue: schema-version-gated evicted-digest check suppressing redundant scans (#1329)
+    pub fn missing_sql_digests_at_schema_version(
+        &self,
+        fuzzy_digest: &str,
+        schema_version: Option<i64>,
+    ) -> Vec<String> {
         if !self.has_evicted() || fuzzy_digest.is_empty() || self.binding_cache.size() == 0 {
             return Vec::new();
         }
@@ -656,9 +685,30 @@ impl FuzzyBindingCache {
         };
         sql_digests
             .iter()
-            .filter(|d| !self.binding_cache.contains_key(d))
+            .filter(|d| {
+                if self.binding_cache.contains_key(d) {
+                    return false;
+                }
+                if let Some(ver) = schema_version
+                    && index.invalid_on_demand_schema_version.get(d.as_str()) == Some(&ver)
+                {
+                    return false;
+                }
+                true
+            })
             .cloned()
             .collect()
+    }
+
+    /// Records a negative marker indicating that on-demand validation of `sql_digest` returned no
+    /// valid bindings at `schema_version`, while preserving `fuzzy2sql_digests` for recovery once
+    /// the schema version advances (`#1329`, `rs-native-opt`).
+    // glue: record schema-versioned negative marker for failed on-demand binding reload
+    pub fn mark_invalid_on_demand(&self, sql_digest: &str, schema_version: i64) {
+        self.index
+            .write()
+            .invalid_on_demand_schema_version
+            .insert(sql_digest.to_owned(), schema_version);
     }
 
     /// Inserts `bindings` under `sql_digest` and updates `fuzzy2SQLDigests` / `sql2FuzzyDigest`.
@@ -694,6 +744,7 @@ impl FuzzyBindingCache {
 
         let mut index = self.index.write();
         index.exact_unparsed.remove(sql_digest);
+        index.invalid_on_demand_schema_version.remove(sql_digest);
         for (i, binding) in bindings.iter().enumerate() {
             let fd = &fuzzy_digests[i];
             if !fd.is_empty() {
@@ -727,6 +778,7 @@ impl FuzzyBindingCache {
     pub fn remove_binding(&self, sql_digest: &str) {
         let mut index = self.index.write();
         index.exact_unparsed.remove(sql_digest);
+        index.invalid_on_demand_schema_version.remove(sql_digest);
         if let Some(fuzzy_digest) = index.sql2fuzzy_digest.remove(sql_digest)
             && let Some(list) = index.fuzzy2sql_digests.get_mut(&fuzzy_digest)
         {
@@ -753,6 +805,7 @@ impl FuzzyBindingCache {
                     .iter()
                     .map(|(k, v)| (k.clone(), Arc::clone(v)))
                     .collect(),
+                invalid_on_demand_schema_version: index.invalid_on_demand_schema_version.clone(),
             }),
             evicted: AtomicBool::new(self.has_evicted()),
             has_storage_loader: self.has_storage_loader,
@@ -1361,6 +1414,8 @@ pub struct BindInfoCache {
     last_update_time: RwLock<Time>,
     mem_capacity: AtomicI64,
     loaded: AtomicBool,
+    /// Per-row consecutive transient validation failure counter across reload rounds (`#1329`).
+    consecutive_transient_failures: TransientFailureMap,
 }
 
 impl Default for BindInfoCache {
@@ -1382,7 +1437,13 @@ impl BindInfoCache {
             last_update_time: RwLock::new(*ZeroTimestamp),
             mem_capacity: AtomicI64::new(cap),
             loaded: AtomicBool::new(false),
+            consecutive_transient_failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    // glue: access per-domain consecutive transient validation failure counter (#1329)
+    pub(crate) fn transient_failure_tracker(&self) -> &TransientFailureMap {
+        &self.consecutive_transient_failures
     }
 
     /// Resets the binding cache and clears `last_update_time` (mirrors Go `globalBindingHandle.Reset`).
@@ -1398,6 +1459,7 @@ impl BindInfoCache {
             *fc_guard = Arc::new(FuzzyBindingCache::with_capacity(true, cap));
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
+        self.consecutive_transient_failures.lock().clear();
         *snap_guard = Arc::new(BindInfoSnapshot::default());
         self.loaded.store(false, Ordering::Release);
         drop(snap_guard);
@@ -1572,6 +1634,21 @@ impl BindInfoCache {
         sql_digest: &str,
         loaded: Vec<Arc<SqlBindingEntry>>,
     ) {
+        self.merge_loaded_bindings_into_at_schema_version(target_cache, sql_digest, loaded, None);
+    }
+
+    /// Like [`Self::merge_loaded_bindings_into`], recording a schema-versioned negative marker on
+    /// `target_cache` when on-demand validation returns no surviving bindings (`#1329`,
+    /// `rs-native-opt`) while keeping `fuzzy2sql_digests` intact so recreating a dropped table
+    /// recovers the binding automatically once `schema_meta_version` advances.
+    // glue: Decision 4A generation-safe merge with schema-versioned negative marker (#1329)
+    pub fn merge_loaded_bindings_into_at_schema_version(
+        &self,
+        target_cache: &Arc<FuzzyBindingCache>,
+        sql_digest: &str,
+        loaded: Vec<Arc<SqlBindingEntry>>,
+        validated_schema_version: Option<i64>,
+    ) {
         let is_current = {
             let cur = self.fuzzy_cache.read();
             Arc::ptr_eq(&cur, target_cache)
@@ -1585,11 +1662,11 @@ impl BindInfoCache {
             if let Err(err) = target_cache.set_binding(sql_digest, merged) {
                 tidb_base::log_warn!("update binding cache error", "error" => &err);
             }
-        } else {
-            // If storage returned no surviving valid binding (e.g. an evicted binding whose table
-            // was later dropped), drop the stale `sql_digest` from `fuzzy2sql_digests` so matching
-            // queries do not repeatedly re-scan `mysql.bind_info` on every statement (#1329).
-            target_cache.remove_binding(sql_digest);
+        } else if let Some(schema_ver) = validated_schema_version {
+            // Preserve `fuzzy2sql_digests` (Go binding_cache.go:174-186) so recreating a dropped
+            // table recovers the binding once DDL advances `schema_meta_version`, while skipping
+            // redundant full scans of `mysql.bind_info` while the schema version is unchanged.
+            target_cache.mark_invalid_on_demand(sql_digest, schema_ver);
         }
         self.update_metrics();
     }
@@ -1760,10 +1837,10 @@ fn effective_digest_for_row(row: &BindInfoRow) -> Option<String> {
 /// - `Ok(Err(invalid))`: permanent binding invalidity (dropped table/DB, syntax/hint/planner error,
 ///   incompatible metadata). Caller logs warn, advances `last_update_time`, and skips the row.
 /// - `Ok(Ok(()))`: valid binding (or `"deleted"`, or unported `blocked-by:*` AST).
-// glue: async binding validation with SIEVE preload and transient-vs-invalid error split (#1329)
+// glue: async binding validation with SIEVE preload (no-refill) and transient-vs-invalid error split (#1329)
 pub(crate) async fn validate_binding_entry_async(
     entry: &SqlBindingEntry,
-    is: &InfoSchemaV2,
+    is: &Arc<InfoSchemaV2>,
     validator: Option<PrepareBindingHintsFn>,
 ) -> Result<Result<(), Error>, Error> {
     // Go pkg/bindinfo/binding.go:142: deleted rows skip prepareHints so removeDeletedBindings runs.
@@ -1774,12 +1851,12 @@ pub(crate) async fn validate_binding_entry_async(
         return Ok(Ok(()));
     };
 
-    let mut preloaded_by_name: HashMap<(String, String), TableRef> = HashMap::new();
-    let mut preloaded_by_id: HashMap<i64, TableRef> = HashMap::new();
+    let mut pinned = Arc::new(PinnedTables::default());
 
-    // Async preload referenced tables so SIEVE-evicted valid tables are loaded from TiKV instead
-    // of failing synchronously. Missing-table errors are ignored here (e.g. CTE names with empty
-    // schema) so the planner validator remains the single authority on table/CTE resolution.
+    // Async preload referenced tables with `refill = false` so cold-table bindings never evict
+    // the working set from InfoSchemaV2's SIEVE cache (M1). Missing-table errors are ignored here
+    // (e.g. CTE names with empty schema) so the planner validator remains the single authority on
+    // table/CTE resolution.
     if !entry.is_universal {
         for (raw_schema, raw_table) in &entry.table_names {
             if raw_table.is_empty() || raw_schema == "*" {
@@ -1793,21 +1870,26 @@ pub(crate) async fn validate_binding_entry_async(
             if schema_name.is_empty() || schema_name == "*" {
                 continue;
             }
-            let key = (schema_name.to_lowercase(), raw_table.to_lowercase());
-            if preloaded_by_name.contains_key(&key) {
+            let schema_l = schema_name.to_lowercase();
+            let table_l = raw_table.to_lowercase();
+            if pinned.get_by_name(&schema_l, &table_l).is_some() {
                 continue;
+            }
+            if pinned.len() >= MAX_BINDING_VALIDATION_PINNED_TABLES {
+                return Ok(Err(tidb_base::errors::new(
+                    "binding validation exceeded pinned table limit",
+                )));
             }
             match is
                 .table_by_name(
-                    Ctx::background(),
+                    with_refill_option(Ctx::background(), false),
                     &CIStr::new(schema_name),
                     &CIStr::new(raw_table),
                 )
                 .await
             {
                 Ok(tref) => {
-                    preloaded_by_id.insert(tref.meta().id, Arc::clone(&tref));
-                    preloaded_by_name.insert(key, tref);
+                    Arc::make_mut(&mut pinned).insert(&schema_l, tref);
                 }
                 Err(err) if is_missing_schema_object(&err) => {}
                 Err(err) if is_incompatible_metadata(&err) => return Ok(Err(err)),
@@ -1816,24 +1898,35 @@ pub(crate) async fn validate_binding_entry_async(
         }
     }
 
-    for _ in 0..MAX_NOT_RESIDENT_RETRIES {
-        match validator(entry, Some(is), &preloaded_by_name, &preloaded_by_id) {
+    loop {
+        match validator(entry, Some(is), &pinned) {
             BindingValidationOutcome::Valid => return Ok(Ok(())),
             BindingValidationOutcome::Invalid(err) => return Ok(Err(err)),
             BindingValidationOutcome::NotResidentByName { schema, table } => {
-                let key = (schema.to_lowercase(), table.to_lowercase());
-                if preloaded_by_name.contains_key(&key) {
-                    return Err(tidb_base::errors::new(format!(
+                let schema_l = schema.to_lowercase();
+                let table_l = table.to_lowercase();
+                // Deterministic repeated miss for an already-pinned table is a validation bug,
+                // not a transient storage error — classify as Invalid so sync never stalls (S1).
+                if pinned.get_by_name(&schema_l, &table_l).is_some() {
+                    return Ok(Err(tidb_base::errors::new(format!(
                         "binding validation repeated non-resident table miss for `{schema}`.`{table}`"
+                    ))));
+                }
+                if pinned.len() >= MAX_BINDING_VALIDATION_PINNED_TABLES {
+                    return Ok(Err(tidb_base::errors::new(
+                        "binding validation exceeded pinned table limit",
                     )));
                 }
                 match is
-                    .table_by_name(Ctx::background(), &CIStr::new(&schema), &CIStr::new(&table))
+                    .table_by_name(
+                        with_refill_option(Ctx::background(), false),
+                        &CIStr::new(&schema),
+                        &CIStr::new(&table),
+                    )
                     .await
                 {
                     Ok(tref) => {
-                        preloaded_by_id.insert(tref.meta().id, Arc::clone(&tref));
-                        preloaded_by_name.insert(key, tref);
+                        Arc::make_mut(&mut pinned).insert(&schema_l, tref);
                     }
                     Err(err)
                         if is_missing_schema_object(&err) || is_incompatible_metadata(&err) =>
@@ -1844,31 +1937,52 @@ pub(crate) async fn validate_binding_entry_async(
                 }
             }
             BindingValidationOutcome::NotResidentById { table_id } => {
-                if preloaded_by_id.contains_key(&table_id) {
-                    return Err(tidb_base::errors::new(format!(
+                if pinned.get_by_id(table_id).is_some() || pinned.get_by_part_id(table_id).is_some()
+                {
+                    return Ok(Err(tidb_base::errors::new(format!(
                         "binding validation repeated non-resident table ID miss for {table_id}"
+                    ))));
+                }
+                if pinned.len() >= MAX_BINDING_VALIDATION_PINNED_TABLES {
+                    return Ok(Err(tidb_base::errors::new(
+                        "binding validation exceeded pinned table limit",
                     )));
                 }
-                match is.table_by_id_checked(Ctx::background(), table_id).await {
-                    Ok(Some(tref)) => {
-                        preloaded_by_id.insert(table_id, tref);
+                // Resolve table/partition ID via in-memory index first, then load through
+                // `table_by_name(..., refill = false)` so TiKV/PD errors propagate as transient
+                // instead of being swallowed to `Ok(None)` by `table_by_id_checked` (S2 + M1).
+                let logical_id = if is.table_item_by_id(table_id).is_some() {
+                    Some(table_id)
+                } else {
+                    is.table_id_by_partition_id(table_id)
+                };
+                let Some(item) = logical_id.and_then(|id| is.table_item_by_id(id)) else {
+                    return Ok(Err(ErrTableNotExists.fast_gen_by_args(vec![
+                        Arg::from("id"),
+                        Arg::Int(table_id, "int64"),
+                    ])));
+                };
+                match is
+                    .table_by_name(
+                        with_refill_option(Ctx::background(), false),
+                        &item.db_name,
+                        &item.table_name,
+                    )
+                    .await
+                {
+                    Ok(tref) => {
+                        Arc::make_mut(&mut pinned).insert(&item.db_name.l, tref);
                     }
-                    Ok(None) => {
-                        return Ok(Err(ErrTableNotExists.fast_gen_by_args(vec![
-                            Arg::from("id"),
-                            Arg::Int(table_id, "int64"),
-                        ])));
+                    Err(err)
+                        if is_missing_schema_object(&err) || is_incompatible_metadata(&err) =>
+                    {
+                        return Ok(Err(err));
                     }
-                    Err(err) if is_incompatible_metadata(&err) => return Ok(Err(err)),
                     Err(err) => return Err(err),
                 }
             }
         }
     }
-
-    Err(tidb_base::errors::new(
-        "binding validation exceeded non-resident table preload retry limit",
-    ))
 }
 
 /// Scans `mysql.bind_info` directly from TiKV at a consistent snapshot (decoding `TIMESTAMP`
@@ -1905,6 +2019,7 @@ pub async fn load_bind_info_snapshot_with_loc(
         None,
         true,
         global_prepare_binding_hints(),
+        None,
     )
     .await
 }
@@ -1919,9 +2034,12 @@ pub async fn load_bind_info_snapshot_with_loc(
 ///   `update_time > last_update_time - 10s`, preserves unchanged cached entries without
 ///   re-validating, and on validation failure advances `last_update_time` and skips the row
 ///   without removing any previously cached binding for the same `sql_digest`.
-/// - On transient KV/schema-load errors, returns `Err(...)` immediately so the caller retains
-///   the previous cache and `last_update_time` untouched.
+/// - On transient KV/schema-load errors, aborts the round so the caller retains the previous
+///   cache and `last_update_time` untouched; if the same row fails transiently across
+///   [`MAX_CONSECUTIVE_TRANSIENT_FAILURES`] consecutive rounds, it is skipped with a warning
+///   (matching Go) on the next failure so one bad row cannot block other bindings indefinitely.
 // glue: direct-KV full/incremental mysql.bind_info loader with planner validation (#1329)
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_bind_info_snapshot_validated(
     store: &Arc<dyn Storage>,
     info_cache: &InfoCache,
@@ -1930,6 +2048,7 @@ pub(crate) async fn load_bind_info_snapshot_validated(
     prev: Option<(&BindInfoSnapshot, Time)>,
     full_load: bool,
     validator: Option<PrepareBindingHintsFn>,
+    transient_failures: Option<&TransientFailureMap>,
 ) -> Result<Option<BindInfoSnapshot>, Error> {
     let Some((is, tbl)) = resolve_bind_info_table_checked(info_cache).await? else {
         return Ok(None);
@@ -1952,6 +2071,10 @@ pub(crate) async fn load_bind_info_snapshot_validated(
     } else {
         prev.filter(|(_, last_update)| !last_update.is_zero())
     };
+    // Bound WARNED_INVALID_LOAD_BINDINGS over process lifetime by clearing it on full reloads (N4).
+    if incremental_prev.is_none() {
+        WARNED_INVALID_LOAD_BINDINGS.lock().clear();
+    }
 
     let (mut grouped_map, mut max_update_time, boundary) =
         if let Some((prev_snap, prev_last_update)) = incremental_prev {
@@ -1985,8 +2108,9 @@ pub(crate) async fn load_bind_info_snapshot_validated(
         }
 
         // On incremental reload, skip re-validating rows whose content is byte-for-byte
-        // identical to an entry already present in the copied cache (avoids redundant planner
-        // runs on 3s ticks and preserves cached entries if a table is dropped within 10s).
+        // identical to an entry already present in the copied cache (`rs-native-opt`: avoids
+        // redundant planner runs on 3s ticks and preserves cached entries if a table is dropped
+        // within 10s).
         if incremental_prev.is_some()
             && let Some(digest) = effective_digest_for_row(&row)
             && let Some(existing) = grouped_map.get(&digest)
@@ -2004,19 +2128,25 @@ pub(crate) async fn load_bind_info_snapshot_validated(
             tokio::task::yield_now().await;
         }
 
-        match validate_binding_entry_async(&entry, &is, validator).await? {
-            Ok(()) => {
+        let row_key: WarnedInvalidBindingKey =
+            (effective_digest.clone(), entry.update_time.string());
+        match validate_binding_entry_async(&entry, &is, validator).await {
+            Ok(Ok(())) => {
+                if let Some(failures) = transient_failures {
+                    failures.lock().remove(&row_key);
+                }
                 let existing = grouped_map.remove(&effective_digest).unwrap_or_default();
                 let merged = remove_deleted_bindings(merge_bindings(&existing, &[entry]));
                 if !merged.is_empty() {
                     grouped_map.insert(effective_digest, merged);
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
+                if let Some(failures) = transient_failures {
+                    failures.lock().remove(&row_key);
+                }
                 let should_log = if incremental_prev.is_some() {
-                    WARNED_INVALID_LOAD_BINDINGS
-                        .lock()
-                        .insert((effective_digest.clone(), entry.update_time.string()))
+                    WARNED_INVALID_LOAD_BINDINGS.lock().insert(row_key)
                 } else {
                     true
                 };
@@ -2029,7 +2159,28 @@ pub(crate) async fn load_bind_info_snapshot_validated(
                 // Go global_handle.go:251: continue without removing any prior cached binding.
                 continue;
             }
+            Err(err) => {
+                if let Some(failures) = transient_failures {
+                    let mut map = failures.lock();
+                    let prev_count = map.get(&row_key).copied().unwrap_or(0);
+                    if prev_count >= MAX_CONSECUTIVE_TRANSIENT_FAILURES {
+                        map.remove(&row_key);
+                        drop(map);
+                        tidb_base::log_warn!(
+                            "failed to generate bind record from data row",
+                            "error" => &err,
+                        );
+                        continue;
+                    }
+                    map.insert(row_key, prev_count + 1);
+                }
+                return Err(err);
+            }
         }
+    }
+
+    if let Some(failures) = transient_failures {
+        failures.lock().clear();
     }
 
     Ok(Some(BindInfoSnapshot::from_grouped_map(
@@ -2049,7 +2200,7 @@ pub async fn load_bind_info_entries_for_digest(
     loc: &Arc<Location>,
     sql_digest: &str,
 ) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
-    load_bind_info_entries_for_digest_validated(
+    let (entries, _) = load_bind_info_entries_for_digest_validated(
         store,
         info_cache,
         policy,
@@ -2057,10 +2208,11 @@ pub async fn load_bind_info_entries_for_digest(
         sql_digest,
         global_prepare_binding_hints(),
     )
-    .await
+    .await?;
+    Ok(entries)
 }
 
-// glue: direct-KV scan filtered by sql_digest with async binding validation (#1329)
+// glue: direct-KV scan filtered by sql_digest with async binding validation and schema version (#1329)
 pub(crate) async fn load_bind_info_entries_for_digest_validated(
     store: &Arc<dyn Storage>,
     info_cache: &InfoCache,
@@ -2068,13 +2220,14 @@ pub(crate) async fn load_bind_info_entries_for_digest_validated(
     loc: &Arc<Location>,
     sql_digest: &str,
     validator: Option<PrepareBindingHintsFn>,
-) -> Result<Vec<Arc<SqlBindingEntry>>, Error> {
+) -> Result<(Vec<Arc<SqlBindingEntry>>, Option<i64>), Error> {
     if sql_digest.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let Some((is, tbl)) = resolve_bind_info_table_checked(info_cache).await? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
+    let validated_schema_version = Some(is.schema_meta_version());
     let rows = scan_bind_info_rows(store, &tbl, policy, loc).await?;
     let mut entries = Vec::new();
     let mut validated_steps = 0usize;
@@ -2099,7 +2252,7 @@ pub(crate) async fn load_bind_info_entries_for_digest_validated(
             }
         }
     }
-    Ok(entries)
+    Ok((entries, validated_schema_version))
 }
 
 /// Counts rows in `mysql.bind_info` with `status IN ('enabled', 'using')` directly from TiKV
