@@ -34,6 +34,19 @@ use crate::internal::exec::executor as exec;
 
 const ROWS_PER_CHUNK: usize = 64;
 
+/// Attaches caller `SourceStmt` trace metadata from `req.context` onto `ctx`
+/// (`pkg/executor/coprocessor.go:41` `copHandlerCtx`).
+// go: copHandlerCtx L2 (attaches TraceInfo onto ExecCtx instead of Go context.Context)
+pub(crate) fn cop_handler_ctx(ctx: &mut ExecCtx, req: &coprocessor::Request) {
+    let Some(src) = req.context.as_ref().and_then(|c| c.source_stmt.as_ref()) else {
+        return;
+    };
+    ctx.trace_info = Some(tidb_kv::TraceInfo {
+        connection_id: src.connection_id,
+        session_alias: src.session_alias.clone(),
+    });
+}
+
 /// CoprocessorDAGHandler uses to handle cop dag request.
 pub struct CoprocessorDAGHandler<'a> {
     sctx: &'a mut dyn SessionContext,
@@ -81,14 +94,7 @@ impl<'a> CoprocessorDAGHandler<'a> {
         let killer = self.sctx.sql_killer();
         let cancel = tidb_runtime::KillCancel::new(killer.signal_handle());
         let mut ctx = ExecCtx::with_killer(Arc::clone(&stmt_ctx), killer, cancel);
-        if let Some(src) = req.context.as_ref().and_then(|c| c.source_stmt.as_ref())
-            && (src.connection_id != 0 || !src.session_alias.is_empty())
-        {
-            ctx.trace_info = Some(tidb_kv::TraceInfo {
-                connection_id: src.connection_id,
-                session_alias: src.session_alias.clone(),
-            });
-        }
+        cop_handler_ctx(&mut ctx, req);
 
         if let Err(err) = exec::open(&ctx, e.as_mut()).await {
             let _ = exec::close(e.as_mut()).await;
@@ -580,5 +586,36 @@ mod tests {
             decode_datums(sel_def.get_chunks()[1].get_rows_data(), 2).unwrap();
         assert_eq!(d_second[0].get_int64(), 64);
         assert_eq!(d_second[1].get_string(), b"row-64");
+    }
+
+    #[test]
+    fn test_cop_handler_ctx_attaches_source_stmt_trace_info() {
+        let sctx = crate::adapter::tests::MockSession::new(1);
+        let stmt_ctx = sctx.get_session_vars().stmt_ctx_arc();
+        let killer = sctx.sql_killer();
+        let cancel = tidb_runtime::KillCancel::new(killer.signal_handle());
+        let mut ctx = ExecCtx::with_killer(Arc::clone(&stmt_ctx), killer, cancel);
+
+        // 1. Missing context / source_stmt leaves trace_info unchanged (None).
+        let empty_req = coprocessor::Request::default();
+        cop_handler_ctx(&mut ctx, &empty_req);
+        assert!(ctx.trace_info.is_none());
+
+        // 2. Populated SourceStmt attaches connection_id and session_alias.
+        let req = coprocessor::Request {
+            context: Some(tikv_client::proto::kvrpcpb::Context {
+                source_stmt: Some(tikv_client::proto::kvrpcpb::SourceStmt {
+                    connection_id: 4242,
+                    session_alias: "diag-peer".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cop_handler_ctx(&mut ctx, &req);
+        let ti = ctx.trace_info.expect("trace_info attached");
+        assert_eq!(ti.connection_id, 4242);
+        assert_eq!(ti.session_alias, "diag-peer");
     }
 }

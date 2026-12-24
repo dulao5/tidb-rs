@@ -95,7 +95,7 @@ impl DefaultRowsIter {
 }
 
 impl MemRowsIter for DefaultRowsIter {
-    // glue: M-IFACE
+    // go: defaultRowsIter.Next L1
     fn next(&mut self, _eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
         if self.pos < self.data.len() {
             let row = std::mem::take(&mut self.data[self.pos]);
@@ -106,7 +106,7 @@ impl MemRowsIter for DefaultRowsIter {
         }
     }
 
-    // glue: M-IFACE
+    // go: defaultRowsIter.Close L1
     fn close(&mut self) {
         self.data.clear();
         self.pos = 0;
@@ -344,7 +344,7 @@ impl TableCacheIter {
     }
 }
 
-// glue: helper mirroring iterTxnMemBuffer over ImmutableKvCache
+// go: iterTxnMemBuffer L2 (read-only server has empty txn MemBuffer and no local temp tables; iterates ImmutableKvCache ranges directly)
 fn iter_cache_kv_ranges(
     cache: Option<&Arc<ImmutableKvCache>>,
     kv_ranges: &[KeyRange],
@@ -405,7 +405,7 @@ pub struct MemIndexReader {
     buf: [u8; 16],
 }
 
-// glue: buildMemIndexReader (`mem_reader.go:73`)
+// go: buildMemIndexReader L2 (read-only ImmutableKvCache reader; tracing region handled by caller UnionScanExec)
 pub(crate) fn build_mem_index_reader(
     us: &UnionScanExec,
     idx_reader: &IndexReaderExecutor,
@@ -693,7 +693,7 @@ struct MemRowsIterForIndex {
 }
 
 impl MemRowsIter for MemRowsIterForIndex {
-    // glue: M-IFACE
+    // go: memRowsIterForIndex.Next L2 (streams directly from ImmutableKvCache via CacheRangeIter)
     fn next(&mut self, eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
         let is_global = self.reader.index.global;
         let has_conditions = !self.reader.conditions.is_empty();
@@ -773,7 +773,7 @@ impl MemRowsIter for MemRowsIterForIndex {
         Ok(true)
     }
 
-    // glue: M-IFACE
+    // go: memRowsIterForIndex.Close L1
     fn close(&mut self) {
         self.kv_iter.close();
     }
@@ -808,7 +808,15 @@ pub struct MemTableReader {
     enable_vectorized_expression: bool,
 }
 
-// glue: getColIDAndPkColIDs (`mem_reader.go:1150`)
+/// Reports whether `data` already holds a non-empty encoded byte slice for column `id`
+/// (`mem_reader.go:575` `hasColVal`).
+// go: hasColVal L1
+#[inline]
+fn has_col_val(data: &[Vec<u8>], col_ids: &HashMap<i64, usize>, id: i64) -> bool {
+    col_ids.get(&id).is_some_and(|&off| !data[off].is_empty())
+}
+
+// go: getColIDAndPkColIDs L2 (builds col_ids map, pk_col_ids, and BytesDecoder without SessionContext)
 fn build_col_id_and_byte_decoder(
     expr_ctx: &ExprContextRef,
     stmt_ctx: &Arc<StatementContext>,
@@ -852,7 +860,7 @@ fn build_col_id_and_byte_decoder(
     (col_ids, pk_col_ids, rd)
 }
 
-// glue: buildMemTableReader (`mem_reader.go:262`)
+// go: buildMemTableReader L2 (read-only ImmutableKvCache reader; tracing region handled by caller UnionScanExec)
 pub(crate) fn build_mem_table_reader(
     us: &UnionScanExec,
     mut kv_ranges: Vec<KeyRange>,
@@ -1131,7 +1139,7 @@ impl MemTableReader {
                 values[offset] = handle_data;
                 continue;
             }
-            if !values[offset].is_empty() {
+            if has_col_val(&values, &old.col_ids, id) {
                 continue;
             }
             values[offset] = vec![NilFlag];
@@ -1216,7 +1224,7 @@ fn flush_filtered_chunk(
 }
 
 impl MemRowsIter for MemRowsIterForTable {
-    // glue: M-IFACE
+    // go: memRowsIterForTable.Next L2 (streams directly from ImmutableKvCache via TableCacheIter + vectorized chunk filter)
     fn next(&mut self, eval_ctx: &dyn EvalContext) -> Result<Option<Vec<Datum>>, Error> {
         let has_conditions = !self.reader.conditions.is_empty();
         while let Some((key, value)) = self.kv_iter.next_entry() {
@@ -1461,7 +1469,7 @@ impl MemRowsIter for MemRowsIterForTable {
         Ok(true)
     }
 
-    // glue: M-IFACE
+    // go: memRowsIterForTable.Close L1
     fn close(&mut self) {
         self.kv_iter.close();
     }
@@ -1485,7 +1493,7 @@ pub struct MemIndexLookUpReader {
     enable_vectorized_expression: bool,
 }
 
-// glue: buildMemIndexLookUpReader (`mem_reader.go:711`)
+// go: buildMemIndexLookUpReader L2 (read-only ImmutableKvCache reader; tracing region handled by caller UnionScanExec)
 pub(crate) fn build_mem_index_look_up_reader(
     us: &UnionScanExec,
     idx_lookup: &IndexLookUpExecutor,
