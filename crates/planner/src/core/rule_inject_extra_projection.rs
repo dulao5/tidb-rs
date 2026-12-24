@@ -7,8 +7,8 @@
 //! Mapping (N1 §3.4): the plan is an `Arc` tree. Go rewrites the operators in place
 //! (`plan.Children()[i] = ...`, `item.Expr = newArg`); here [`map_children`] and
 //! [`make_mut_plan`] do the same while the statement owns the tree alone, and copy one node
-//! when it is shared. The aggregation arm (`PhysicalHashAgg`, `PhysicalStreamAgg`,
-//! `InjectProjBelowAgg`) is implemented here; `PhysicalUnionAll` awaits D09.5 (`blocked-by:D09.5`).
+//! when it is shared. The aggregation (`PhysicalHashAgg`, `PhysicalStreamAgg`,
+//! `InjectProjBelowAgg`), sort/TopN/NominalSort, and `PhysicalUnionAll` arms are all implemented here.
 
 use std::sync::Arc;
 
@@ -57,8 +57,8 @@ pub fn new_proj_injector() -> ProjInjector {
 }
 
 impl ProjInjector {
-    /// `inject`. The union arm is not reachable: `PhysicalUnionAll` is not ported.
-    // go: projInjector.inject L2 (the PhysicalUnionAll arm comes with that operator)
+    /// `inject`.
+    // go: projInjector.inject L1 [M-PLAN, M-CTX]
     pub fn inject(
         &self,
         ctx: &PlanCtx<'_>,
