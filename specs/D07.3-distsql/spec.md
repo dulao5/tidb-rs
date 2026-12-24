@@ -1,6 +1,6 @@
 # D07.3 distsql 请求构建与结果读取：spec
 
-状态：草案（2026-11-26，#407）。阶段：P2（VS1-33 对应本块第 1 部分的核心）。基线：Go TiDB `v8.5.8`（commit `8b857efa2`）。
+状态：已完成（2026-12-24 收尾，issue #1557，见 §3.4）；原为草案（2026-11-26，#407）。阶段：P2（VS1-33 对应本块第 1 部分的核心）。基线：Go TiDB `v8.5.8`（commit `8b857efa2`）。
 crate：`tidb-store`（N0 rank 11，模块 `distsql`；与 D07.1 / D07.2 / D07.4 共用）；从 P1 移交的 `pkg/distsql/context` 与 `StatementContext.GetOrInitDistSQLFromCache` 属 D00.1，落在 `tidb-sessionctx`（N0 rank 7）。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/distsql/`，另有说明的除外。
@@ -323,6 +323,14 @@ tracker `data/func_blocks.tsv` 中 `D07.3` 共 **118 个函数**，划分为 **2
 | 20 | `request_builder.go:890` | `appendRanges` | 不移植（`X`） | 仅被 `BuildTableRanges` 调用（BR 备份，X） |
 | 21 | `distsql.go:268` | `init` | 不移植（编译期替代） | Go 在运行时用 `unsafe.Pointer` 探测字节序赋给包级变量 `systemEndian`；Rust 中 `get_system_endian()` 用 `#[cfg(target_endian = "big")]` 编译期常量实现，无需 `unsafe` 与运行时 `init`（与 D07.2 `coprocessor.go:init` 同理） |
 
+
+### 3.4 收尾（issue #1557）
+
+- converge（`scripts/converge.py --block D07.3`，`crates/store/src/distsql/{mod,request_builder,select_result}.rs`）：收尾前 118 个函数中 97 个移植、21 个缺失；收尾后 98 个函数，98 个移植（含第 21 条的 `init`），0 缺失，0 个本块的桩。
+- 第 21 条 `init`：Go 在包初始化时探测字节序（`distsql.go:268-276`），Rust 由 `get_system_endian` 的 `cfg(target_endian)` 分支实现，`// go: init L2` 标在这个函数上。
+- 其余 20 条在 tracker 中改归他块：第 1–10 条 `DEF.MPP`；第 11、12、17–20 条 `X`；第 13–16 条（`Checksum`、`SetChecksumRequest`、`SetIndexRanges`、`SetWrappedKeyRanges`，ADMIN CHECKSUM / CHECK / RECOVER）归 `D12.14`（admin 执行器所在的块）。
+- `serialSelectResults` 只在读 TiFlash 分区表时使用（`pkg/executor/table_reader.go:399-422`，`storeType == kv.TiFlash && !batchCop`）；TiKV 上的分区表在动态裁剪下用一个 `selectResult` 读所有分区的区间（保序时为 `sortedSelectResults`），静态裁剪下每个分区各有一个读取器。维护者在 issue #1557 决定不移植，归 `DEF.MPP`。
+- 回归测试 `explain_analyze_merges_the_summaries_of_three_partitions`（`crates/store/src/distsql/tests.rs`）：一个 `selectResult` 收到三个分区（其中一个为空）的 cop 响应，按整行比较 `EXPLAIN ANALYZE` 的两段执行信息（下推的 TableFullScan 的 `tikv_task:{...}` 与 TableReader 的 `cop_task: {...}`），期望文本按 Go v8.5.8 的 `CopRuntimeStats.String`（`pkg/util/execdetails/execdetails.go`）与 `selectResultRuntimeStats.String`（`select_result.go`）推出。
 ---
 
 ## 4. Go → Rust 的结构映射
