@@ -22,7 +22,6 @@ use std::time::SystemTime;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::new_static_warn_handler;
 use tidb_base::gostd::time::local;
 use tidb_base::mysql::{self, PrivilegeType, SQLMode};
@@ -1122,8 +1121,9 @@ async fn huge_memtable_wide_table_never_splits_batch_and_preflights_d092() {
         );
     }
 
-    // Part C: Privileged caller hits D09.2 BEFORE open() (during ExecutorBuilder::build)!
+    // Part C: Privileged caller evaluates t_ts_expr (`now()`) via D09.2 `eval_simple_ast`.
     {
+        tidb_planner::register_expression_hooks();
         let sql = "SELECT column_name FROM information_schema.columns WHERE table_schema = 'db_wide' AND table_name = 't_ts_expr'";
         let mut sess = new_session();
         sess.domain_is = Some(Arc::clone(&is));
@@ -1162,8 +1162,18 @@ async fn huge_memtable_wide_table_never_splits_batch_and_preflights_d092() {
             Arc::new(TelemetryInfo::default()),
         );
         let exec_opt = eb.build(&mut sess, Some(&phys)).await;
-        assert!(exec_opt.is_none(), "expected pre-open D09.2 stop");
-        let err = eb.err.expect("expected D09.2 error before open()");
-        assert_eq!(blocked_by(&err), Some("D09.2"), "unexpected error: {err:?}");
+        assert!(
+            eb.err.is_none() && exec_opt.is_some(),
+            "privileged caller should evaluate t_ts_expr cleanly: {:?}",
+            eb.err
+        );
+        let mut ex = exec_opt.unwrap();
+        let exec_ctx = ExecCtx::new(sess.vars.stmt_ctx_arc());
+        exec::open(&exec_ctx, ex.as_mut()).await.unwrap();
+        let mut chk = exec::new_first_chunk(ex.as_ref());
+        exec::next(&exec_ctx, ex.as_mut(), &mut chk).await.unwrap();
+        assert_eq!(chk.num_rows(), 1);
+        assert_eq!(chk.get_row(0).get_string(0), b"ts_expr");
+        exec::close(ex.as_mut()).await.unwrap();
     }
 }
