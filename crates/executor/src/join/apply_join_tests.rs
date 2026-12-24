@@ -270,7 +270,7 @@ fn wrap_selection(
         base: make_base(s, id, ncols, vec![child]),
         batched: true,
         has_sleep: false,
-        filters,
+        filters: filters.into(),
         selected: Vec::new(),
         input_row: None,
         child_result: None,
@@ -1262,7 +1262,7 @@ fn build_pb_context_and_rebuild_index_ranges_use_eval_state() {
 
     // PhysicalSelection::to_pb encodes different constant values for different EvalStates.
     let sel = PhysicalSelection {
-        conditions: vec![Arc::clone(&cond)],
+        conditions: vec![Arc::clone(&cond)].into(),
         ..Default::default()
     };
     let mut st1 = EvalState::new();
@@ -1283,7 +1283,7 @@ fn build_pb_context_and_rebuild_index_ranges_use_eval_state() {
     // rebuild_index_ranges substitutes correlated column with current EvalState datum.
     let col0 = make_col(1, 0);
     let is = PhysicalIndexScan {
-        access_condition: vec![cond],
+        access_condition: vec![cond].into(),
         ..Default::default()
     };
     let rctx = s.get_ranger_ctx();

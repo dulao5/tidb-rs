@@ -9,6 +9,8 @@ use std::sync::{Arc, LazyLock};
 
 use tidb_parser::model::CIStr;
 
+use crate::CowVec;
+
 /// FieldName records the names used for mysql protocol.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FieldName {
@@ -85,13 +87,16 @@ impl FieldName {
     }
 }
 
-/// NameSlice is the slice of the *fieldName
-pub type NameSlice = Vec<Arc<FieldName>>;
+/// NameSlice is the slice of the *fieldName.
+///
+/// Backed by [`CowVec`] so cloning output names across cached plan hits and operator copies
+/// is O(1) without per-column `Arc<FieldName>` refcount contention (`rs-native-opt`).
+pub type NameSlice = CowVec<Arc<FieldName>>;
 
 /// Shallow is a shallow copy, only making a new slice.
 // go: NameSlice.Shallow L1
 pub fn shallow(s: &[Arc<FieldName>]) -> NameSlice {
-    s.to_vec()
+    CowVec::from(s)
 }
 
 /// EmptyName is to occupy the position in the name slice. If it's set, that column's name is hidden.

@@ -2712,3 +2712,96 @@ async fn sorted_select_results_checks_sql_killer_during_merge() {
         assert_eq!(err.to_string(), exp, "signal {sig}");
     }
 }
+
+/// `EXPLAIN ANALYZE` of a table reader over a partitioned table with dynamic pruning: one
+/// `selectResult` whose cop responses come from three partitions, one of them empty. Go v8.5.8
+/// reads it through a single `selectResult` (`TableReaderExecutor.buildRespForGroupedRanges`,
+/// table_reader.go:436-458; `serialSelectResults` is the TiFlash-only path), so the per-partition
+/// execution summaries merge in `updateCopRuntimeStats` (select_result.go:623-700). The two
+/// execution-info texts are compared as whole lines.
+#[tokio::test]
+async fn explain_analyze_merges_the_summaries_of_three_partitions() {
+    let make_resp = |rows: i64, time_ns: u64, iters: u64| {
+        let mut sr = tipb::SelectResponse::default();
+        sr.set_encode_type(tipb::EncodeType::TypeChunk);
+        let mut s = tipb::ExecutorExecutionSummary::default();
+        s.set_time_processed_ns(time_ns);
+        s.set_num_produced_rows(rows as u64);
+        s.set_num_iterations(iters);
+        sr.mut_execution_summaries().push(s);
+        let ft = int64_field_type();
+        let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ft), rows as usize);
+        for i in 0..rows {
+            chk.append_int64(0, i);
+        }
+        let mut c = tipb::Chunk::default();
+        c.set_rows_data(new_codec(vec![(*ft).clone()]).encode(&chk));
+        sr.mut_chunks().push(c);
+        sr.write_to_bytes().unwrap()
+    };
+    let stats = |addr: &str| {
+        Some(CopRuntimeStats {
+            cop_exec_details: CopExecDetails {
+                callee_address: addr.to_owned(),
+                ..Default::default()
+            },
+            copr_cache_hit: false,
+        })
+    };
+    // p0: 3 rows, p1: empty, p2: 2 rows.
+    let (resp, _, _) = ScriptedResponse::new(vec![
+        Ok(MockSubset {
+            data: make_resp(3, 3_000_000, 1),
+            stats: stats("store1"),
+            resp_time: Duration::from_millis(3),
+        }),
+        Ok(MockSubset {
+            data: make_resp(0, 0, 1),
+            stats: stats("store1"),
+            resp_time: Duration::from_millis(1),
+        }),
+        Ok(MockSubset {
+            data: make_resp(2, 2_000_000, 1),
+            stats: stats("store2"),
+            resp_time: Duration::from_millis(2),
+        }),
+    ]);
+    let coll = Arc::new(RuntimeStatsColl::default());
+    let mut dctx = default_test_dctx();
+    dctx.runtime_stats_coll = Some(Arc::clone(&coll));
+    dctx.client = Some(SingleRespClient::new(Box::new(resp)));
+    let req = Request::default();
+    let ft = vec![int64_field_type()];
+    // Plan ids: the TableFullScan pushed down (10) under the TableReader (11).
+    let mut sr = select_with_runtime_stats(
+        &Context::background(),
+        Arc::new(dctx),
+        &req,
+        ft.clone(),
+        vec![10],
+        11,
+    )
+    .await
+    .unwrap();
+    let mut chk = new_chunk_with_capacity(&ft, 8);
+    let mut rows = 0;
+    loop {
+        sr.next(&Context::background(), &mut chk).await.unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+        rows += chk.num_rows();
+    }
+    assert_eq!(rows, 5);
+    sr.close().unwrap();
+
+    let cop = coll.get_cop_stats(10).expect("cop stats of the table scan");
+    assert_eq!(
+        cop.lock().unwrap().string(),
+        "tikv_task:{proc max:3ms, min:0s, avg: 1.67ms, p80:3ms, p95:3ms, iters:3, tasks:3}"
+    );
+    assert_eq!(
+        coll.get_root_stats(11).string(),
+        "cop_task: {num: 3, max: 3ms, min: 1ms, avg: 2ms, p95: 3ms, copr_cache_hit_ratio: 0.00}"
+    );
+}

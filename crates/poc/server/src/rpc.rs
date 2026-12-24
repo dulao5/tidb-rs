@@ -649,8 +649,7 @@ pub(crate) async fn send_remote_kill(
     }
 }
 
-// go: PBPlanBuilder.pbToBroadcastQuery L2 (keyword check instead of parser.ParseOneStmt: the
-// parser here has no FLUSH; Go executes the FLUSH, which has nothing to flush on this node)
+// go: PBPlanBuilder.pbToBroadcastQuery L2 (keyword check instead of parser.ParseOneStmt: parser has no FLUSH; nothing to flush on this node)
 fn pb_to_broadcast_query(e: &Executor) -> Result<(), String> {
     let query = e.get_broadcast_query().get_query();
     let mut words = query.split_ascii_whitespace();

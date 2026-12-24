@@ -671,9 +671,9 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut is = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: Arc::clone(&idx),
-        idx_cols: vec![Arc::clone(&k_col)],
-        idx_col_lens: vec![UnspecifiedLength],
-        access_condition: vec![ge, le],
+        idx_cols: vec![Arc::clone(&k_col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
+        access_condition: vec![ge, le].into(),
         columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         range_info: "[1,10]".to_owned(),
@@ -683,7 +683,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     is.set_schema(new_schema(vec![Arc::clone(&k_col)]));
     let mut ir = PhysicalIndexReader {
         index_plan: Some(Arc::new(is)),
-        output_columns: vec![Arc::clone(&k_col)],
+        output_columns: vec![Arc::clone(&k_col)].into(),
         ..Default::default()
     }
     .init(&ctx, 0);
@@ -770,9 +770,9 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut is_grp = PhysicalIndexScan {
         table: Arc::clone(&tbl),
         index: Arc::clone(&idx),
-        idx_cols: vec![Arc::clone(&k_col)],
-        idx_col_lens: vec![UnspecifiedLength],
-        access_condition: vec![Arc::clone(&or_cond)],
+        idx_cols: vec![Arc::clone(&k_col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
+        access_condition: vec![Arc::clone(&or_cond)].into(),
         columns: tbl.columns.clone().unwrap().into(),
         ranges: vec![r1.clone()],
         group_by_col_idxs: vec![0],
@@ -826,7 +826,7 @@ fn index_reader_seal_hash_heap_size_rebuild_and_cacheable() {
     let mut ts_grp = PhysicalTableScan {
         table: Arc::clone(&tbl),
         columns: tbl.columns.clone().unwrap().into(),
-        access_condition: vec![pk_or],
+        access_condition: vec![pk_or].into(),
         ranges: vec![r1],
         group_by_col_idxs: vec![0],
         ..Default::default()
@@ -991,9 +991,9 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
         let mut is = PhysicalIndexScan {
             table: Arc::clone(&tbl),
             index: Arc::clone(&idx),
-            idx_cols: vec![Arc::clone(&k_col)],
-            idx_col_lens: vec![UnspecifiedLength],
-            access_condition: vec![Arc::clone(&ge), Arc::clone(&le)],
+            idx_cols: vec![Arc::clone(&k_col)].into(),
+            idx_col_lens: vec![UnspecifiedLength].into(),
+            access_condition: vec![Arc::clone(&ge), Arc::clone(&le)].into(),
             columns: tbl.columns.clone().unwrap().into(),
             ranges: vec![r1.clone()],
             data_source_schema: Some(new_schema(vec![Arc::clone(&k_col), Arc::clone(&id_col)])),
@@ -1120,5 +1120,769 @@ fn index_lookup_reader_seal_paging_hash_heap_size_and_rebuild() {
                 &new_local.children()[1]
             ));
         }
+    }
+}
+
+/// Regression test for H1-H3 + `BasePhysicalPlan::sealed_cost`:
+/// 1. Cloning / reading a sealed `BasePhysicalPlan`'s cost memo is lock-free (does not acquire
+///    `self.cost` mutex, verified deterministically by holding `self.cost.lock()` on the same
+///    thread while cloning and calling `with_cost`).
+/// 2. Path-copying sealed `PointGetPlan`, `PhysicalProjection`, and `PhysicalIndexLookUpReader`
+///    preserves per-element `Arc::strong_count` across `Schema.columns`, `NameSlice`, `ColInfos`,
+///    `PointGetPlan.{cols_field_type,access_cols}`, and `PhysicalProjection.exprs`.
+#[test]
+fn wide_table_sealed_plan_clone_is_cow_and_lock_free() {
+    use tidb_base::mysql::TypeLonglong;
+    use tidb_expression::{Column, Expr, ExprRef, new_schema};
+    use tidb_model::{ColInfos, TableInfo};
+    use tidb_types::CowVec;
+    use tidb_types::field_name::{FieldName, NameSlice};
+    use tidb_types::field_type::new_field_type;
+
+    use crate::core::physical_plans::PhysicalProjection;
+    use crate::core::point_get_plan::PointGetPlan;
+
+    // 1. Sealed BasePhysicalPlan::clone() and with_cost() must never touch `self.cost` mutex.
+    let base = crate::physicalop::BasePhysicalPlan::default();
+    {
+        let mut c = base.cost.lock();
+        c.plan_cost_init = true;
+        c.plan_cost = 42.5;
+    }
+    base.seal();
+    let _held_lock = base.cost.lock();
+    let cloned_base = base.clone();
+    assert!(base.with_cost(|c| c.plan_cost_init && c.plan_cost == 42.5));
+    assert!(cloned_base.with_cost(|c| c.plan_cost_init && c.plan_cost == 42.5));
+    assert!(!cloned_base.is_sealed());
+    drop(_held_lock);
+
+    // 2. Wide-table PointGetPlan (H1 + H2) and PhysicalProjection (H1 + H3) keep element Arc
+    //    refcounts completely unchanged across structural clones.
+    const W: usize = 64;
+    let col_infos: Vec<Arc<tidb_model::ColumnInfo>> = (0..W)
+        .map(|i| {
+            Arc::new(tidb_model::ColumnInfo {
+                id: (i + 1) as i64,
+                name: tidb_parser::model::CIStr::new(&format!("c{i}")),
+                offset: i as isize,
+                field_type: new_field_type(TypeLonglong),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })
+        })
+        .collect();
+    let tbl = Arc::new(TableInfo {
+        id: 77,
+        name: tidb_parser::model::CIStr::new("wide_cow"),
+        columns: Some(col_infos),
+        pk_is_handle: true,
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    });
+    let schema_cols: Vec<Arc<Column>> = (0..W)
+        .map(|i| {
+            Arc::new(Column {
+                id: (i + 1) as i64,
+                unique_id: (i + 1) as i64,
+                index: i as isize,
+                ret_type: Arc::new(new_field_type(TypeLonglong)),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let output_names: NameSlice = (0..W)
+        .map(|i| {
+            Arc::new(FieldName {
+                col_name: tidb_parser::model::CIStr::new(&format!("c{i}")),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let field_types: CowVec<Arc<tidb_parser::types::FieldType>> = (0..W)
+        .map(|_| Arc::new(new_field_type(TypeLonglong)))
+        .collect();
+    let exprs: CowVec<ExprRef> = schema_cols
+        .iter()
+        .map(|c| Arc::new(Expr::Column((**c).clone())))
+        .collect();
+
+    let pg = PointGetPlan {
+        schema: new_schema(schema_cols.clone()),
+        tbl_info: Arc::clone(&tbl),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        output_names: output_names.clone(),
+        cols_field_type: field_types.clone(),
+        access_cols: CowVec::from(schema_cols.clone()),
+        unfold_from_wild_card: CowVec::from(vec![true; W]),
+        ..Default::default()
+    };
+    pg.base.seal();
+
+    let mut proj = PhysicalProjection {
+        exprs: exprs.clone(),
+        ..Default::default()
+    };
+    proj.sp.set_schema(Some(new_schema(schema_cols)));
+    proj.sp.base.seal();
+
+    let col_info_sc = Arc::strong_count(&tbl.columns.as_ref().unwrap()[0]);
+    let schema_col_sc = Arc::strong_count(&pg.schema.columns[0]);
+    let name_sc = Arc::strong_count(&pg.output_names[0]);
+    let ft_sc = Arc::strong_count(&pg.cols_field_type[0]);
+    let expr_sc = Arc::strong_count(&proj.exprs[0]);
+
+    let pg_copy = pg.clone();
+    let proj_copy = proj.clone();
+    assert_eq!(
+        Arc::strong_count(&tbl.columns.as_ref().unwrap()[0]),
+        col_info_sc
+    );
+    assert_eq!(Arc::strong_count(&pg.schema.columns[0]), schema_col_sc);
+    assert_eq!(Arc::strong_count(&pg.output_names[0]), name_sc);
+    assert_eq!(Arc::strong_count(&pg.cols_field_type[0]), ft_sc);
+    assert_eq!(Arc::strong_count(&proj.exprs[0]), expr_sc);
+    assert!(pg.schema.columns.ptr_eq(&pg_copy.schema.columns));
+    assert!(pg.output_names.ptr_eq(&pg_copy.output_names));
+    assert!(proj.exprs.ptr_eq(&proj_copy.exprs));
+}
+
+/// Multi-threaded concurrent rebuild test (S1) covering all three H1–H3 plan shapes
+/// (`point_get`, `index_lookup`, `proj_range`):
+/// - Runs 8 threads in parallel (synchronized at a barrier) rebuilding the SAME sealed
+///   cached plan with distinct per-thread/per-iteration parameters.
+/// - Asserts every rebuilt plan reflects only that thread/iteration's parameters.
+/// - Asserts the cached plan's full recursive snapshot (ranges, access conditions,
+///   children/subplans, cost, sealed flag, and structure hash) is unchanged after all
+///   concurrent rebuilds complete.
+#[test]
+fn concurrent_sealed_plan_rebuild_isolates_params_and_preserves_cached_plan() {
+    use std::sync::Barrier;
+    use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong, TypeVarchar};
+    use tidb_expression::constant::{Constant, ParamMarker};
+    use tidb_expression::scalar_function::{ast_func, new_function};
+    use tidb_expression::{Column, Expr, ExprRef, new_schema};
+    use tidb_kv::key::{Handle, IntHandle};
+    use tidb_model::{ColInfos, ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::UnspecifiedLength;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::ranger::Range;
+    use tidb_types::datum::{Datum, new_int_datum};
+    use tidb_types::field_name::{FieldName, NameSlice};
+    use tidb_types::field_type::new_field_type;
+
+    use crate::base::{PhysicalKind, PhysicalPlan};
+    use crate::core::physical_plans::{
+        PhysicalIndexLookUpReader, PhysicalIndexScan, PhysicalProjection, PhysicalTableReader,
+        PhysicalTableScan,
+    };
+    use crate::core::plan_cache_heap_size::{plan_structure_hash, seal_plan};
+    use crate::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
+    use crate::core::point_get_plan::PointGetPlan;
+    use crate::physicalop::PhysicalPlanRef;
+    use crate::planctx::PlanCtx;
+    use crate::util::path::INDEX_LOOK_UP_PUSH_DOWN_NONE;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NodeSnapshot {
+        kind: PhysicalKind,
+        id: i32,
+        sealed: bool,
+        cost: (bool, u64, u64),
+        children_ids: Vec<i32>,
+        ranges: String,
+        conditions: String,
+    }
+
+    fn snapshot_plan(p: &PhysicalPlanRef, out: &mut Vec<NodeSnapshot>) {
+        let b = p.base_physical();
+        let sealed = b.is_sealed();
+        let cost = b.with_cost(|c| {
+            (
+                c.plan_cost_init,
+                c.plan_cost.to_bits(),
+                c.plan_cost_ver2.get_cost().to_bits(),
+            )
+        });
+        let mut ranges = String::new();
+        let mut conditions = String::new();
+        match p.kind() {
+            PhysicalKind::PointGet => {
+                let pg = p.as_any().downcast_ref::<PointGetPlan>().unwrap();
+                ranges = format!("handle={:?},idx_vals={:?}", pg.handle, pg.index_values);
+                conditions = format!(
+                    "cols={},handle_const={:?}",
+                    pg.columns.len(),
+                    pg.handle_constant.is_some()
+                );
+            }
+            PhysicalKind::IndexScan => {
+                let is = p.as_any().downcast_ref::<PhysicalIndexScan>().unwrap();
+                ranges = format!("{:?}", is.ranges);
+                conditions = format!("{:?}", is.access_condition.as_slice());
+            }
+            PhysicalKind::TableScan => {
+                let ts = p.as_any().downcast_ref::<PhysicalTableScan>().unwrap();
+                ranges = format!("{:?}", ts.ranges);
+                conditions = format!("{:?}", ts.access_condition.as_slice());
+            }
+            PhysicalKind::Projection => {
+                let pr = p.as_any().downcast_ref::<PhysicalProjection>().unwrap();
+                conditions = format!("exprs_len={}", pr.exprs.len());
+            }
+            _ => {}
+        }
+        out.push(NodeSnapshot {
+            kind: p.kind(),
+            id: p.id(),
+            sealed,
+            cost,
+            children_ids: p.children().iter().map(|c| c.id()).collect(),
+            ranges,
+            conditions,
+        });
+        for c in p.children() {
+            snapshot_plan(c, out);
+        }
+        match p.kind() {
+            PhysicalKind::TableReader => {
+                let tr = p.as_any().downcast_ref::<PhysicalTableReader>().unwrap();
+                if let Some(tp) = &tr.table_plan {
+                    snapshot_plan(tp, out);
+                }
+                for tp in &tr.table_plans {
+                    snapshot_plan(tp, out);
+                }
+            }
+            PhysicalKind::IndexLookUpReader => {
+                let il = p
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexLookUpReader>()
+                    .unwrap();
+                if let Some(ip) = &il.index_plan {
+                    snapshot_plan(ip, out);
+                }
+                if let Some(tp) = &il.table_plan {
+                    snapshot_plan(tp, out);
+                }
+                for ip in &il.index_plans {
+                    snapshot_plan(ip, out);
+                }
+                for tp in il.table_plans.as_slice() {
+                    snapshot_plan(tp, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn make_ctx<'a>(
+        vars: &'a mut tidb_sessionctx::variable::session::SessionVars,
+        params: &[Datum],
+    ) -> PlanCtx<'a> {
+        let ev = es::new_eval_context(vec![es::with_param_list(params)]);
+        let ectx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        PlanCtx::new(vars, ectx)
+    }
+
+    fn param_const(order: i64, val: i64) -> ExprRef {
+        let mut c = Constant::new(new_int_datum(val), new_field_type(TypeLonglong));
+        c.param_marker = Some(ParamMarker { order });
+        Arc::new(Expr::Constant(c))
+    }
+
+    // Build a 147-column wide table (`id` PK, `group_id` indexed, `c2..c146`).
+    const NUM_COLS: usize = 147;
+    let mut col_infos = Vec::with_capacity(NUM_COLS);
+    let mut schema_cols = Vec::with_capacity(NUM_COLS);
+    let mut output_names_vec = Vec::with_capacity(NUM_COLS);
+    for i in 0..NUM_COLS {
+        let (name, ft) = if i == 0 {
+            let mut ft = new_field_type(TypeLonglong);
+            ft.add_flag(PriKeyFlag | NotNullFlag);
+            ("id".to_owned(), ft)
+        } else if i == 1 {
+            let mut ft = new_field_type(TypeLonglong);
+            ft.add_flag(NotNullFlag);
+            ("group_id".to_owned(), ft)
+        } else if i % 3 == 0 {
+            let mut ft = new_field_type(TypeVarchar);
+            ft.set_flen(64);
+            (format!("c{i}"), ft)
+        } else {
+            (format!("c{i}"), new_field_type(TypeLong))
+        };
+        col_infos.push(Arc::new(ColumnInfo {
+            id: (i + 1) as i64,
+            name: CIStr::new(&name),
+            offset: i as isize,
+            field_type: ft.clone(),
+            state: StatePublic,
+            ..Default::default()
+        }));
+        schema_cols.push(Arc::new(Column {
+            id: (i + 1) as i64,
+            unique_id: (i + 1) as i64,
+            index: i as isize,
+            ret_type: Arc::new(ft),
+            ..Default::default()
+        }));
+        output_names_vec.push(Arc::new(FieldName {
+            db_name: CIStr::new("test"),
+            tbl_name: CIStr::new("wide_t"),
+            col_name: CIStr::new(&name),
+            ..Default::default()
+        }));
+    }
+    let idx_group = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_group"),
+        table: CIStr::new("wide_t"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("group_id"),
+            offset: 1,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let tbl = Arc::new(TableInfo {
+        id: 100,
+        name: CIStr::new("wide_t"),
+        columns: Some(col_infos),
+        indices: Some(vec![Arc::clone(&idx_group)]),
+        pk_is_handle: true,
+        state: StatePublic,
+        ..Default::default()
+    });
+    let output_names: NameSlice = output_names_vec.into();
+    let id_col = Arc::clone(&schema_cols[0]);
+    let group_col = Arc::clone(&schema_cols[1]);
+
+    let mut init_vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(NoGlobals));
+    init_vars.current_db = "test".to_owned();
+    let init_ctx = make_ctx(&mut init_vars, &[new_int_datum(1), new_int_datum(101)]);
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: point_get (`PointGetPlan`)
+    // -----------------------------------------------------------------------
+    let mut handle_c = Constant::new(new_int_datum(1), new_field_type(TypeLonglong));
+    handle_c.param_marker = Some(ParamMarker { order: 0 });
+    let pg = PointGetPlan {
+        db_name: "test".to_owned(),
+        schema: new_schema(schema_cols.clone()),
+        tbl_info: Arc::clone(&tbl),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        output_names: output_names.clone(),
+        handle: Some(Handle::Int(IntHandle(1))),
+        handle_constant: Some(Arc::new(handle_c)),
+        handle_field_type: Some(Arc::new(new_field_type(TypeLonglong))),
+        ..Default::default()
+    };
+    pg.base.cost.lock().plan_cost_init = true;
+    pg.base.cost.lock().plan_cost = 12.25;
+    let cached_pg: PhysicalPlanRef = Arc::new(pg);
+    seal_plan(cached_pg.as_ref());
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: index_lookup (`PhysicalIndexLookUpReader -> IndexScan + TableScan`)
+    // -----------------------------------------------------------------------
+    let eq_group = new_function(
+        &*init_ctx.expr_ctx,
+        ast_func::EQ,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*group_col).clone())),
+            param_const(0, 1),
+        ],
+    )
+    .unwrap();
+    let init_idx_range = Range {
+        low_val: vec![new_int_datum(1)],
+        high_val: vec![new_int_datum(1)],
+        collators: vec![tidb_types::collate::get_collator("binary")],
+        ..Default::default()
+    };
+    let mut is_node = PhysicalIndexScan {
+        table: Arc::clone(&tbl),
+        index: Arc::clone(&idx_group),
+        idx_cols: vec![Arc::clone(&group_col)].into(),
+        idx_col_lens: vec![UnspecifiedLength].into(),
+        access_condition: vec![eq_group].into(),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        ranges: vec![init_idx_range],
+        ..Default::default()
+    }
+    .init(&init_ctx, 0);
+    is_node.set_schema(new_schema(vec![
+        Arc::clone(&group_col),
+        Arc::clone(&id_col),
+    ]));
+    is_node.sp.base.cost.lock().plan_cost_init = true;
+    is_node.sp.base.cost.lock().plan_cost = 25.5;
+    let is_ref: PhysicalPlanRef = Arc::new(is_node);
+
+    let mut ts_lookup = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        ..Default::default()
+    }
+    .init(&init_ctx, 0);
+    ts_lookup.set_schema(new_schema(schema_cols.clone()));
+    ts_lookup.sp.base.cost.lock().plan_cost_init = true;
+    ts_lookup.sp.base.cost.lock().plan_cost = 33.75;
+    let ts_lookup_ref: PhysicalPlanRef = Arc::new(ts_lookup);
+
+    let mut il_node = PhysicalIndexLookUpReader {
+        index_plan: Some(Arc::clone(&is_ref)),
+        table_plan: Some(Arc::clone(&ts_lookup_ref)),
+        index_plans: vec![is_ref],
+        table_plans: vec![ts_lookup_ref].into(),
+        ..Default::default()
+    }
+    .init(&init_ctx, 0, INDEX_LOOK_UP_PUSH_DOWN_NONE);
+    il_node.sp.set_schema(Some(new_schema(schema_cols.clone())));
+    il_node.sp.base.cost.lock().plan_cost_init = true;
+    il_node.sp.base.cost.lock().plan_cost = 59.25;
+    let cached_il: PhysicalPlanRef = Arc::new(il_node);
+    seal_plan(cached_il.as_ref());
+
+    // -----------------------------------------------------------------------
+    // Scenario 3: proj_range (`PhysicalProjection -> PhysicalTableReader -> PhysicalTableScan`)
+    // -----------------------------------------------------------------------
+    let ge_id = new_function(
+        &*init_ctx.expr_ctx,
+        ast_func::GE,
+        new_field_type(TypeLonglong),
+        vec![Arc::new(Expr::Column((*id_col).clone())), param_const(0, 1)],
+    )
+    .unwrap();
+    let le_id = new_function(
+        &*init_ctx.expr_ctx,
+        ast_func::LE,
+        new_field_type(TypeLonglong),
+        vec![
+            Arc::new(Expr::Column((*id_col).clone())),
+            param_const(1, 101),
+        ],
+    )
+    .unwrap();
+    let init_pk_range = Range {
+        low_val: vec![new_int_datum(1)],
+        high_val: vec![new_int_datum(101)],
+        collators: vec![tidb_types::collate::get_collator("binary")],
+        ..Default::default()
+    };
+    let mut ts_range = PhysicalTableScan {
+        table: Arc::clone(&tbl),
+        columns: ColInfos::from_table(Arc::clone(&tbl)),
+        access_condition: vec![ge_id, le_id].into(),
+        ranges: vec![init_pk_range],
+        ..Default::default()
+    }
+    .init(&init_ctx, 0);
+    ts_range.set_schema(new_schema(schema_cols.clone()));
+    ts_range.sp.base.cost.lock().plan_cost_init = true;
+    ts_range.sp.base.cost.lock().plan_cost = 41.0;
+    let ts_range_ref: PhysicalPlanRef = Arc::new(ts_range);
+
+    let mut tr_node = PhysicalTableReader {
+        table_plan: Some(Arc::clone(&ts_range_ref)),
+        table_plans: vec![ts_range_ref],
+        ..Default::default()
+    }
+    .init(&init_ctx, 0);
+    tr_node.sp.set_schema(Some(new_schema(schema_cols.clone())));
+    tr_node.sp.base.cost.lock().plan_cost_init = true;
+    tr_node.sp.base.cost.lock().plan_cost = 51.0;
+    let tr_ref: PhysicalPlanRef = Arc::new(tr_node);
+
+    let proj_exprs: Vec<ExprRef> = schema_cols
+        .iter()
+        .map(|c| Arc::new(Expr::Column((**c).clone())))
+        .collect();
+    let mut proj_node = PhysicalProjection {
+        exprs: proj_exprs.into(),
+        ..Default::default()
+    }
+    .init(&init_ctx, None, 0, vec![None]);
+    proj_node.set_children(vec![tr_ref]);
+    proj_node.sp.set_schema(Some(new_schema(schema_cols)));
+    proj_node.sp.base.cost.lock().plan_cost_init = true;
+    proj_node.sp.base.cost.lock().plan_cost = 61.5;
+    let cached_proj: PhysicalPlanRef = Arc::new(proj_node);
+    seal_plan(cached_proj.as_ref());
+
+    // Run 8 concurrent threads x 200 iterations on each sealed cached plan.
+    const THREADS: usize = 8;
+    const ITERS: usize = 200;
+
+    fn run_concurrent_check<F>(name: &str, cached: &PhysicalPlanRef, verify_rebuilt: F)
+    where
+        F: Fn(&PhysicalPlanRef, i64) + Sync,
+    {
+        let mut before_snap = Vec::new();
+        snapshot_plan(cached, &mut before_snap);
+        let before_hash = plan_structure_hash(cached.as_ref());
+        assert!(
+            before_snap.iter().all(|n| n.sealed),
+            "{name}: every node in cached plan must be sealed before rebuild"
+        );
+
+        let barrier = Barrier::new(THREADS);
+        std::thread::scope(|s| {
+            for tid in 0..THREADS {
+                let barrier = &barrier;
+                let verify = &verify_rebuilt;
+                s.spawn(move || {
+                    let mut vars =
+                        tidb_sessionctx::variable::session::SessionVars::new(Box::new(NoGlobals));
+                    vars.current_db = "test".to_owned();
+                    vars.stmt_ctx().plan_cache_tracker.restore(
+                        tidb_base::contextutil::PlanCacheState {
+                            use_cache: true,
+                            ..Default::default()
+                        },
+                    );
+                    barrier.wait();
+                    for iter in 0..ITERS {
+                        let p = ((tid + 1) * 10_000 + iter + 1) as i64;
+                        let params = [new_int_datum(p), new_int_datum(p + 100)];
+                        let mut ctx = make_ctx(&mut vars, &params);
+                        let plan = Arc::clone(cached);
+                        let rebuilt = rebuild_plan4_cached_plan(&mut ctx, &plan)
+                            .expect("rebuild_plan4_cached_plan must succeed")
+                            .unwrap_or_else(|| panic!("{name}: rebuild returned None for p={p}"));
+                        verify(&rebuilt, p);
+                    }
+                });
+            }
+        });
+
+        let mut after_snap = Vec::new();
+        snapshot_plan(cached, &mut after_snap);
+        let after_hash = plan_structure_hash(cached.as_ref());
+        assert_eq!(
+            after_snap, before_snap,
+            "{name}: cached plan mutated during concurrent rebuilds"
+        );
+        assert_eq!(
+            after_hash, before_hash,
+            "{name}: cached plan structure hash changed during concurrent rebuilds"
+        );
+    }
+
+    run_concurrent_check("point_get", &cached_pg, |rebuilt, p| {
+        let pg = rebuilt
+            .as_any()
+            .downcast_ref::<PointGetPlan>()
+            .expect("expected PointGetPlan");
+        assert_eq!(pg.handle.as_ref().map(|h| h.int_value()), Some(p));
+    });
+
+    run_concurrent_check("index_lookup", &cached_il, |rebuilt, p| {
+        let il = rebuilt
+            .as_any()
+            .downcast_ref::<PhysicalIndexLookUpReader>()
+            .expect("expected PhysicalIndexLookUpReader");
+        let is = il
+            .index_plan
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<PhysicalIndexScan>()
+            .expect("expected PhysicalIndexScan");
+        assert_eq!(is.ranges.len(), 1);
+        assert_eq!(is.ranges[0].low_val[0].get_int64(), p);
+        assert_eq!(is.ranges[0].high_val[0].get_int64(), p);
+        assert!(!is.ranges[0].low_exclude && !is.ranges[0].high_exclude);
+        let is_in_vec = il.index_plans[0]
+            .as_any()
+            .downcast_ref::<PhysicalIndexScan>()
+            .unwrap();
+        assert_eq!(is_in_vec.ranges[0].low_val[0].get_int64(), p);
+        assert_eq!(is_in_vec.ranges[0].high_val[0].get_int64(), p);
+    });
+
+    run_concurrent_check("proj_range", &cached_proj, |rebuilt, p| {
+        let proj = rebuilt
+            .as_any()
+            .downcast_ref::<PhysicalProjection>()
+            .expect("expected PhysicalProjection");
+        let tr = proj.children()[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableReader>()
+            .expect("expected PhysicalTableReader");
+        let ts = tr
+            .table_plan
+            .as_ref()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .expect("expected PhysicalTableScan");
+        assert_eq!(ts.ranges.len(), 1);
+        assert_eq!(ts.ranges[0].low_val[0].get_int64(), p);
+        assert_eq!(ts.ranges[0].high_val[0].get_int64(), p + 100);
+        assert!(!ts.ranges[0].low_exclude && !ts.ranges[0].high_exclude);
+        let ts_in_vec = tr.table_plans[0]
+            .as_any()
+            .downcast_ref::<PhysicalTableScan>()
+            .unwrap();
+        assert_eq!(ts_in_vec.ranges[0].low_val[0].get_int64(), p);
+        assert_eq!(ts_in_vec.ranges[0].high_val[0].get_int64(), p + 100);
+    });
+}
+
+/// Concurrency stress test for lock-free `ArcSwap` shards in `InstancePlanCacheImpl`
+/// (`#1571` PR-B): interleaves `get`, `with_cached_value`, `put` under a tight memory limit,
+/// LRU `evict`, and `delete_all`, verifying:
+/// 1. LRU `last_used` refresh via `with_cached_value` keeps hot entries and evicts cold ones, and
+///    no evicted entry is returned by `get` or `with_cached_value` once `evict` returns.
+/// 2. Memory usage never exceeds `hard_mem_limit` and never drifts from the exact sum of live
+///    entries (`mem_usage() == sum(values)` and `size() == values.len()`).
+#[test]
+fn concurrent_get_put_evict_memory_limit_no_evicted_read_no_drift() {
+    // Part 1: Deterministic LRU + post-eviction visibility check for both get and with_cached_value.
+    let pc = new_instance_plan_cache_with_shards(320, 500, 4);
+    for k in 1..=5 {
+        assert!(put(&pc, k, 100, 0));
+    }
+    assert_eq!(pc.mem_usage(), 500);
+    assert_eq!(pc.size(), 5);
+    // Sixth insert must be rejected by hard_mem_limit.
+    assert!(!put(&pc, 6, 100, 0));
+    assert_eq!(pc.mem_usage(), 500);
+
+    after_last_used_granularity();
+    // Refresh keys 1..=3 exclusively via zero-Arc-bump with_cached_value.
+    for k in 1..=3 {
+        let id = pc
+            .with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+            .expect("hot key must hit");
+        assert_eq!(i64::from(id), k);
+    }
+    let (_, num_evicted) = pc.evict();
+    assert_eq!(num_evicted, 2);
+    assert_eq!(pc.mem_usage(), 300);
+    assert_eq!(pc.size(), 3);
+    // Evicted keys must NEVER be returned by either get() or with_cached_value().
+    for k in 4..=5 {
+        assert!(pc.get(&key(k, 0), &[]).is_none());
+        assert!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+                .is_none()
+        );
+    }
+    for k in 1..=3 {
+        assert_eq!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id()),
+            Some(k as i32)
+        );
+    }
+
+    // Part 2: Concurrent stress across 8 threads (readers, writers, evictor, flusher).
+    const SOFT_LIMIT: i64 = 1_500;
+    const HARD_LIMIT: i64 = 2_500;
+    let pc = Arc::new(new_instance_plan_cache_with_shards(
+        SOFT_LIMIT, HARD_LIMIT, 4,
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    // 4 reader threads hammering get + with_cached_value on overlapping keys.
+    for tid in 0..4u64 {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Lcg(100 + tid);
+            while !stop.load(Ordering::Relaxed) {
+                let k = rng.next(64);
+                let kk = key(k, 0);
+                if let Some(id) = pc.with_cached_value(&kk, &[], |v| v.plan.id()) {
+                    assert_eq!(i64::from(id), k);
+                }
+                if let Some(v) = pc.get(&kk, &[]) {
+                    assert_eq!(i64::from(v.plan.id()), k);
+                }
+                let mem = pc.mem_usage();
+                assert!(
+                    (0..=HARD_LIMIT).contains(&mem),
+                    "mem_usage out of bounds: {mem}"
+                );
+            }
+        }));
+    }
+
+    // 2 writer threads inserting varied-size entries racing against hard_mem_limit & eviction.
+    for tid in 0..2u64 {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            let mut rng = Lcg(200 + tid);
+            while !stop.load(Ordering::Relaxed) {
+                let k = rng.next(64);
+                let mem = 50 + (rng.next(4) * 50);
+                let _ = put(&pc, k, mem, 0);
+                let cur_mem = pc.mem_usage();
+                assert!(
+                    (0..=HARD_LIMIT).contains(&cur_mem),
+                    "mem_usage exceeded hard limit during put: {cur_mem} > {HARD_LIMIT}"
+                );
+            }
+        }));
+    }
+
+    // 1 evictor thread + 1 occasional flusher thread.
+    {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = pc.evict();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }));
+    }
+    {
+        let pc = Arc::clone(&pc);
+        let stop = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..5 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+                let _ = pc.delete_all();
+            }
+        }));
+    }
+
+    std::thread::sleep(Duration::from_millis(250));
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Exact zero-drift accounting check after quiescence.
+    let live = pc.values();
+    let expected_mem: i64 = live.iter().map(|v| v.memory_usage()).sum();
+    assert_eq!(pc.size(), live.len() as i64, "plan count drifted");
+    assert_eq!(pc.mem_usage(), expected_mem, "memory accounting drifted");
+    assert!(pc.mem_usage() <= HARD_LIMIT);
+
+    // Final delete_all must return both counters to exactly 0 and leave no readable keys.
+    let cleared = pc.delete_all();
+    assert_eq!(cleared, live.len());
+    assert_eq!(pc.size(), 0);
+    assert_eq!(pc.mem_usage(), 0);
+    assert!(pc.values().is_empty());
+    for k in 0..64 {
+        assert!(pc.get(&key(k, 0), &[]).is_none());
+        assert!(
+            pc.with_cached_value(&key(k, 0), &[], |v| v.plan.id())
+                .is_none()
+        );
     }
 }

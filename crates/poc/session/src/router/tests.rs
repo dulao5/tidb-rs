@@ -752,8 +752,8 @@ fn kind_and_ast_precheck() {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
-        // D12.12 SET2: GLOBAL / instance scope and stale-read variables stay on the PoC;
-        // all other session-scope system variables route to the new stack.
+        // D12.12 SET2 + D05.4 SR4-SR6: GLOBAL / instance scope stay on the PoC;
+        // all session-scope system variables (including stale-read variables) route to the new stack.
         ("SET GLOBAL sql_mode = ''", Reason::Kind),
         ("SET @@global.sql_mode = '', @a = 1", Reason::Kind),
         (
@@ -761,10 +761,6 @@ fn kind_and_ast_precheck() {
             Reason::Kind,
         ),
         ("SET tidb_enable_ddl = OFF", Reason::Kind),
-        ("SET tidb_snapshot = '2020-01-01 00:00:00'", Reason::Kind),
-        ("SET tidb_read_staleness = -5", Reason::Kind),
-        ("SET tx_read_ts = 1", Reason::Kind),
-        ("SET tidb_enable_external_ts_read = ON", Reason::Kind),
         (
             "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -920,6 +916,12 @@ fn kind_and_ast_precheck() {
         "SET tidb_max_chunk_size = 64",
         "SET GLOBAL tidb_general_log = 1",
         "SET tidb_general_log = 1",
+        "SET tidb_snapshot = '2020-01-01 00:00:00'",
+        "SET tidb_read_staleness = -5",
+        "SET tx_read_ts = '2020-01-01 00:00:00'",
+        "SET tidb_enable_external_ts_read = ON",
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
+        "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()",
         "SELECT @tidb_current_ts, EXISTS (SELECT 1 FROM t)",
         "SELECT SLEEP(0)",
         "SELECT GET_LOCK('k', 0), RELEASE_LOCK('k'), RELEASE_ALL_LOCKS()",
@@ -954,24 +956,6 @@ fn step0_each_session_condition() {
             Box::new(|_r: &mut Router, p: &mut FakePoc| p.in_txn = true),
         ),
         (
-            "tidb_snapshot",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().snapshot_ts = 1
-            }),
-        ),
-        (
-            "tidb_read_staleness",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().read_staleness = -5
-            }),
-        ),
-        (
-            "tx_read_ts",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7))
-            }),
-        ),
-        (
             "variable unknown to the new session",
             Box::new(|r: &mut Router, p: &mut FakePoc| {
                 // The PoC accepts any time zone text; Go rejects this one. D12.12: outside a
@@ -1002,20 +986,19 @@ fn step0_each_session_condition() {
             continue;
         }
         let res = block_on(r.query(&mut p, POINT));
-        if STALE_READ_STATES.contains(&want) {
-            // A stale-read state: the PoC must not read the table at the latest timestamp.
-            assert_eq!(stale_read_error(&res), Some(want), "{want}");
-            assert!(!p.log.contains(&"run select".to_owned()), "{want}");
-        } else {
-            // Even in strict mode the statement runs on the PoC.
-            assert_eq!(rows(&res).map(|r| r.0), Some(3), "{want}");
-        }
+        // Even in strict mode the statement runs on the PoC.
+        assert_eq!(rows(&res).map(|r| r.0), Some(3), "{want}");
         assert!(script.lock().unwrap().log.is_empty(), "{want}");
     }
+    // D05.4 SR4-SR6: stale-read session states route to the new stack, never step-0 PoC.
+    for state in ["tidb_snapshot", "tidb_read_staleness", "tx_read_ts"] {
+        let p = poc();
+        let (mut r, _script) = scripted(NewStackMode::Strict, &p);
+        set_stale_read_state(&mut r, state);
+        assert_eq!(r.session_condition(&p), None, "{state}");
+        assert_eq!(r.route(&parse(POINT), &p, false), Route::New, "{state}");
+    }
 }
-
-/// The stale-read states of [`Router::stale_read_state`] that step 0 also routes to the PoC.
-const STALE_READ_STATES: [&str; 3] = ["tidb_snapshot", "tidb_read_staleness", "tx_read_ts"];
 
 /// The stale-read state named by the router's 1235 for a table read under it, after checking
 /// the whole error (code, SQLSTATE, message).
@@ -1050,10 +1033,12 @@ fn set_stale_read_state(r: &mut Router, state: &str) {
 }
 
 /// A table read under a stale-read state never runs on the PoC, which reads at the latest
-/// timestamp (Go reads at the external ts / snapshot / staleness): it is refused with 1235 in
-/// both modes, also when the new stack's stale-read stub (`Blocked`, D05.4) would otherwise
-/// fall back. Statements that read no table still run on the PoC; without the state the same
-/// read falls back as before.
+/// timestamp (Go reads at the external ts / snapshot / staleness):
+/// - `Route::New` candidates run on the new stack with `fallback = false`, returning the new
+///   stack's 1235 on `Blocked` in both `Fallback` and `Strict` modes;
+/// - `Route::Poc` table reads (e.g. unported function syntax) are refused by `stale_read_refusal`
+///   with 1235 and never execute on the PoC;
+/// - without the stale-read state the same blocked read falls back as before.
 #[test]
 fn stale_read_states_never_read_tables_on_the_poc() {
     let all = [
@@ -1066,7 +1051,6 @@ fn stale_read_states_never_read_tables_on_the_poc() {
         for state in all {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
-            // The new stack's `validateStatementReadOnlyInStaleness` stub.
             script.lock().unwrap().answer = Some(Answer::Blocked("D05.4"));
             // Without a stale-read state the blocked read falls back (fallback mode).
             if mode == NewStackMode::Fallback {
@@ -1075,32 +1059,29 @@ fn stale_read_states_never_read_tables_on_the_poc() {
                 p.log.clear();
             }
             set_stale_read_state(&mut r, state);
+            // 1. Route::New statements stay on the new stack and never fall back to PoC.
             for sql in [POINT, "SELECT count(*) FROM t", "BEGIN"] {
                 let res = block_on(r.query(&mut p, sql));
-                if mode == NewStackMode::Strict && state == "tidb_enable_external_ts_read" {
-                    // Strict mode never falls back: the stub's own 1235.
-                    let e = res.as_ref().unwrap_err();
-                    assert_eq!(e.code, 1235, "{sql}");
-                } else {
-                    assert_eq!(
-                        stale_read_error(&res),
-                        Some(state),
-                        "{mode:?} {state}: {sql}"
-                    );
-                }
+                let e = res.as_ref().unwrap_err();
+                assert_eq!(e.code, 1235, "{mode:?} {state}: {sql}: {e:?}");
                 assert!(
                     !p.log.iter().any(|l| l.starts_with("run ")),
                     "{mode:?} {state}: {sql}: {:?}",
                     p.log
                 );
             }
-            // No table read: still answered (by the PoC after the stub's fallback).
-            if mode == NewStackMode::Fallback || state != "tidb_enable_external_ts_read" {
-                let res = block_on(r.query(&mut p, "SELECT 1"));
-                assert_eq!(rows(&res).map(|r| r.0), Some(3), "{mode:?} {state}");
-                let res = block_on(r.query(&mut p, "SET NAMES latin1"));
-                assert!(res.is_ok(), "{mode:?} {state}: {res:?}");
-            }
+            // 2. Non-candidate table read hitting PoC path fails closed with 1235, never on PoC.
+            let res = block_on(r.query(&mut p, "SELECT nextval(seq) FROM t"));
+            assert_eq!(
+                res.as_ref().unwrap_err().code,
+                1235,
+                "{mode:?} {state}: {res:?}"
+            );
+            assert!(
+                !p.log.iter().any(|l| l.starts_with("run ")),
+                "{mode:?} {state}: {:?}",
+                p.log
+            );
         }
     }
 }
@@ -1213,10 +1194,16 @@ fn stale_read_states_never_execute_prepared_table_reads_on_the_poc() {
         }
         set_stale_read_state(&mut r, state);
         p.log.clear();
-        for id in [1, 2] {
-            let res = block_on(r.execute(&mut p, id, vec![]));
-            assert_eq!(stale_read_error(&res), Some(state), "{state}: {id}");
-        }
+        // PoC-owned table read is refused with stale_read_refusal.
+        let res1 = block_on(r.execute(&mut p, 1, vec![]));
+        assert_eq!(stale_read_error(&res1), Some(state), "{state}: 1");
+        // Shared (Owner::Both) blocked on new stack fails closed with new stack's 1235, no PoC fallback.
+        let res2 = block_on(r.execute(&mut p, 2, vec![]));
+        assert_eq!(
+            res2.as_ref().unwrap_err().code,
+            1235,
+            "{state}: 2: {res2:?}"
+        );
         assert!(
             !p.log.iter().any(|l| l.starts_with("execute ")),
             "{state}: {:?}",
@@ -2029,7 +2016,7 @@ fn route_trace_records_each_statement() {
 
 /// The real session: a text-protocol candidate is handed over to `Compile` (D05.3 spec §9.2)
 /// and planned; on the stand-in store (no coprocessor client) the fast plan's push-down check
-/// stops (`blocked-by:D09.13`). `fallback` falls back with the session unchanged and the PoC
+/// stops (`blocked-by:X`). `fallback` falls back with the session unchanged and the PoC
 /// runs a new parse of the text; `strict` returns the 1235 error. Without a database the
 /// preprocessor answers Go's 1046 itself (a Go error, no fallback).
 #[test]
@@ -2053,7 +2040,7 @@ fn phase0_session_falls_back_or_reports_1235() {
     let mut r = real(NewStackMode::Strict, &p);
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
-    assert!(e.message.contains("blocked-by:D09.13"), "{}", e.message);
+    assert!(e.message.contains("blocked-by:X"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
     // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
     // ast_precheck and lowered by the PoC).
@@ -2074,7 +2061,7 @@ const POC_DERIVED: &str =
 const POC_JOIN: &str = "This version of TiDB doesn't yet support 'joins'";
 
 /// Derived tables pass the precheck and go to the real new session (VSJ-12). Where the new
-/// stack stops (here every table read: the router's session has no store client, D09.13)
+/// stack stops (here every table read: the router's session has no store client, `blocked-by:X`)
 /// it stops before anything ran, so fallback mode hands the statement to the prototype with
 /// the new session as if the statement never ran there (the prototype has no derived
 /// tables: it answers its own 1235), and strict mode answers the new stack's 1235. A derived
@@ -2128,11 +2115,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
         let mut r = real(NewStackMode::Strict, &p);
         let e = block_on(r.query(&mut p, sql)).unwrap_err();
         assert_eq!(e.code, 1235, "{sql}: {e:?}");
-        assert!(
-            e.message.contains("blocked-by:D09.13"),
-            "{sql}: {}",
-            e.message
-        );
+        assert!(e.message.contains("blocked-by:X"), "{sql}: {}", e.message);
         assert!(!p.log.iter().any(|l| l.starts_with("run")), "{sql}");
         assert_eq!(r.new.session().executed_stmts(), 0, "{sql}");
         assert!(r.new.session().is_idle(), "{sql}");
@@ -2173,9 +2156,9 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     }
 }
 
-/// D09.6: subqueries in expressions enter the new stack; decorrelated subqueries execute on it
-/// and unported subquery shapes (e.g. uncorrelated scalar subquery eval before PR 2b) stop at
-/// `blocked-by:D09.6` before opening any executor, restoring the session cleanly in fallback mode.
+/// D09.6: subqueries in expressions enter the new stack; decorrelated and uncorrelated subqueries
+/// execute on it end-to-end, while unsupported combinations (e.g. `@@tidb_current_ts` with a
+/// subquery) route to PoC before opening any executor, restoring the session cleanly.
 #[test]
 fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2274,7 +2257,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2313,7 +2296,7 @@ fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
         "the new stack ran only the SELECT"
     );
     // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET tidb_snapshot = ''")).unwrap();
+    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
     assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
 }
 
@@ -2492,7 +2475,8 @@ fn global_variables_are_loaded_when_the_session_opens() {
     assert_eq!(r.session_condition(&p), None);
     assert_eq!(r.route(&parse(POINT), &p, false), Route::New);
     r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7));
-    assert_eq!(r.session_condition(&p), Some("tx_read_ts"));
+    assert_eq!(r.session_condition(&p), None);
+    assert_eq!(r.stale_read_state(), Some("tx_read_ts"));
 }
 
 /// Global values the new session cannot read (a stand-in that fails).
@@ -3204,9 +3188,9 @@ fn real_prepare_builds_the_plan_and_execute_falls_back() {
 /// Where a real EXECUTE of [`POINT`] stops on the new session: the session hands the
 /// statement to `ExecuteStmt` as an EXECUTE node, `ResetContextOfStmt` reads the prepared
 /// statement, and `Compile` runs `planner.Optimize`, whose fast plan needs the store client
-/// of the planning context (the push down checks, D09.13): the router's session runs over
-/// the stand-in store, which has none.
-const REAL_EXECUTE_BLOCK: &str = "D09.13";
+/// of the planning context (the push down checks): the router's test session runs over the
+/// stand-in store, which has none (`blocked-by:X`).
+const REAL_EXECUTE_BLOCK: &str = "X";
 
 /// The real new session's `ExecutePreparedStmt` / `DropPreparedStmt` of an id it never
 /// prepared: Go's `ErrStmtNotFound` (8111), not a boundary stub; with no plan cache
@@ -6480,6 +6464,21 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         assert_eq!(placement_cols, ["Target", "Placement", "Scheduling_State"]);
         assert!(placement_rs.rows.is_empty());
 
+        // TIMESTAMP column with expression default (`t_ts_expr`, D09.2) now evaluates via
+        // `eval_simple_ast` on the new stack.
+        for (sql, expected_rows) in [
+            ("SHOW CREATE TABLE t_ts_expr", 1usize),
+            ("SHOW COLUMNS FROM t_ts_expr", 2),
+            ("DESC t_ts_expr", 2),
+        ] {
+            let res = block_on(r.query(&mut p, sql)).unwrap();
+            let Response::Encoded(rs) = res else {
+                panic!("expected new-stack encoded response for `{sql}`, got {res:?}");
+            };
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{sql}`");
+            assert_eq!(rs.rows.len(), expected_rows, "`{sql}`");
+        }
+
         // AUTO_ID_CACHE=1 (`t_cache1`, D06.2) now runs on the new stack via SinglePointAlloc
         // N=0 peek for both `SHOW CREATE TABLE` and `SHOW TABLE ... NEXT_ROW_ID`.
         let Ok(Response::Encoded(cache1_create)) =
@@ -6507,16 +6506,11 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             "expected AUTO_INCREMENT next id 42 in SHOW TABLE t_cache1 NEXT_ROW_ID"
         );
 
-        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + build-time blocked
-        // SHOW CREATE TABLE / SHOW COLUMNS / DESC dependencies
-        // (TIMESTAMP default expr D09.2) must all stop BEFORE Executor::open (`executed_stmts`
-        // unchanged) in Strict mode.
+        // Out-of-scope SHOW variant (`SHOW BACKUPS`, X) + unsupported virtual table must stop
+        // BEFORE Executor::open (`executed_stmts` unchanged) in Strict mode.
         let exec_before = r.new.session().executed_stmts();
         for (sql, expected_block) in [
             ("SHOW BACKUPS", "blocked-by:X"),
-            ("SHOW CREATE TABLE t_ts_expr", "blocked-by:D09.2"),
-            ("SHOW COLUMNS FROM t_ts_expr", "blocked-by:D09.2"),
-            ("DESC t_ts_expr", "blocked-by:D09.2"),
             (
                 "SELECT * FROM information_schema.tidb_index_usage",
                 "blocked-by:X",
@@ -6537,22 +6531,15 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
     }
 
-    // 2. Fallback mode: unported SHOW BACKUPS AND build-time blocked SHOW CREATE TABLE /
-    //    SHOW COLUMNS / DESC cases (`t_ts_expr` D09.2) all stop before Executor::open
-    //    (`executed_stmts` unchanged), restore StmtCheckpoint on the new stack (rolling back
-    //    plan_id / plan_column_id / session state), and delegate cleanly to PoC (returning PoC's
+    // 2. Fallback mode: unported SHOW BACKUPS stops before Executor::open
+    //    (`executed_stmts` unchanged), restores StmtCheckpoint on the new stack (rolling back
+    //    plan_id / plan_column_id / session state), and delegates cleanly to PoC (returning PoC's
     //    unsupported response with zero `blocked-by:` tag and `Engine::Poc`).
     {
         use std::sync::atomic::Ordering::SeqCst;
         const POC_SHOW: &str = "This version of TiDB doesn't yet support 'SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS'";
-        const POC_EXPLAIN: &str =
-            "This version of TiDB doesn't yet support 'EXPLAIN statements (read-only prototype)'";
-        for (sql, expected_poc_msg) in [
-            ("SHOW BACKUPS", POC_SHOW),
-            ("SHOW CREATE TABLE t_ts_expr", POC_SHOW),
-            ("SHOW COLUMNS FROM t_ts_expr", POC_SHOW),
-            ("DESC t_ts_expr", POC_EXPLAIN),
-        ] {
+        let (sql, expected_poc_msg) = ("SHOW BACKUPS", POC_SHOW);
+        {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = make_router(NewStackMode::Fallback, &p);
@@ -7847,7 +7834,7 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
     use tidb_sessionctx::exprctx::UserVarsReader as _;
 
     // 1. Pre-open Blocked in real NewSession (both Fallback and Strict modes):
-    //    `SET @a = 99, @b = 1 + DEFAULT(id)` and `SELECT @a := 'str', DEFAULT(id)` hit D09.15
+    //    `SET @a = 99, @b = 1 + VALUES(id)` and `SELECT @a := 'str', VALUES(id)` hit D09.15
     //    before open; rollback preserves @a = 10 (Int) and leaves @b unset.
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
@@ -7871,8 +7858,8 @@ fn fallback_and_strict_rollback_preserves_user_vars() {
         assert_eq!(orig_val.get_int64(), 10);
 
         for sql in [
-            "SET @a = 99, @b = 1 + DEFAULT(id)",
-            "SELECT @a := 'str', DEFAULT(id)",
+            "SET @a = 99, @b = 1 + VALUES(id)",
+            "SELECT @a := 'str', VALUES(id)",
         ] {
             let _ = block_on(r.query(&mut p, sql));
             if mode == NewStackMode::Fallback {
@@ -9526,26 +9513,51 @@ fn set1_no_set_under_non_default_values_still_falls_back() {
     assert!(p.log.iter().any(|l| l == "run select"));
 }
 
-/// Strict mode: a stale-read variable's SET stays on the PoC (`Reason::Kind`, which is not a
-/// boundary stub), whose answer for it is 1235 (`lib.rs` tests); the new stack never runs it.
+/// D05.4 SR4-SR6: stale-read variable SETs route to the new stack in both strict and fallback
+/// modes, execute past `PlanBuilder::build_set` (no `blocked-by:D05.4` 1235), and never fall
+/// back to the PoC.
 #[test]
-fn set1_stale_read_variables_stay_on_the_poc_in_strict_mode() {
-    for sql in [
-        "SET @@session.tidb_enable_external_ts_read = ON",
-        "SET tidb_snapshot = '2020-01-01 00:00:00'",
-        "SET tidb_read_staleness = -5",
-        "SET tx_read_ts = 1",
-    ] {
-        let mut p = poc();
-        let (mut r, script) = scripted(NewStackMode::Strict, &p);
-        assert_eq!(
-            r.route(&parse(sql), &p, false),
-            Route::Poc(Reason::Kind),
-            "{sql}"
-        );
-        let _ = block_on(r.query(&mut p, sql));
-        assert!(p.log.iter().any(|l| l == "run set"), "{sql}");
-        assert!(script.lock().unwrap().log.is_empty(), "{sql}");
+fn set1_stale_read_variables_route_to_the_new_stack() {
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        for (sql, needs_oracle) in [
+            ("SET @@session.tidb_enable_external_ts_read = ON", false),
+            ("SET tidb_read_staleness = -5", false),
+            ("SET tidb_snapshot = '2020-01-01 00:00:00'", true),
+            ("SET tx_read_ts = '2020-01-01 00:00:00'", true),
+            (
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'",
+                true,
+            ),
+        ] {
+            let mut p = poc();
+            let (mut r, script) = scripted(mode, &p);
+            script.lock().unwrap().answer = Some(Answer::Rows);
+            assert_eq!(
+                r.route(&parse(sql), &p, false),
+                Route::New,
+                "{mode:?} {sql}"
+            );
+            let res = block_on(r.query(&mut p, sql));
+            if needs_oracle {
+                // `FakeNew` uses a no-oracle dummy store, so reaching `ValidateSnapshotReadTS`
+                // proves `PlanBuilder::build_set` accepted the stale-read variable and ran
+                // `SetExecutor` on the new stack (never 1235, never PoC).
+                let e = res.as_ref().unwrap_err();
+                assert_ne!(e.code, 1235, "{mode:?} {sql}: {e:?}");
+                assert!(
+                    e.message.contains("storage provides no oracle"),
+                    "{mode:?} {sql}: {e:?}"
+                );
+            } else {
+                assert!(res.is_ok(), "{mode:?} {sql}: {res:?}");
+            }
+            assert!(!p.log.iter().any(|l| l == "run set"), "{mode:?} {sql}");
+            assert_eq!(
+                script.lock().unwrap().log,
+                vec!["execute set"],
+                "{mode:?} {sql}"
+            );
+        }
     }
 }
 
@@ -10698,4 +10710,422 @@ fn d0916_do_and_explain_for_route_to_new_stack() {
         .unwrap_err();
     assert_eq!(r.last_stmt().engine, Engine::New);
     assert_eq!(err.code, 1094);
+}
+
+/// Exhaustive D10.11 regression test: after removing the `allow_mem_table` allowlist,
+/// iterate over EVERY registered memory table across `INFORMATION_SCHEMA` (93),
+/// `PERFORMANCE_SCHEMA` (33), and `METRICS_SCHEMA` (all registered metric tables):
+/// 1. Every non-cluster table plans cleanly via `EXPLAIN SELECT *` on `Engine::New`.
+/// 2. `EXPLAIN SELECT * FROM information_schema.tidb_index_usage WHERE ...` exercises the newly
+///    wired `InfoSchemaTiDBIndexUsageExtractor` pushdown.
+/// 3. Executing `SELECT *` asserts every table's exact expected outcome:
+///    - Expected-success tables assert column count and column names match `TableInfo` metadata;
+///      Go fixed-empty tables (12 `INFORMATION_SCHEMA` + 17 `PERFORMANCE_SCHEMA`) assert 0 rows;
+///      populated tables assert non-empty rows.
+///    - Blocked / permanently-X tables assert exact error code (`1235`) and `blocked-by:` tag.
+///    - Go-only R11 profile tables and store-less PD/TiKV tables assert exact error code and text.
+#[test]
+fn d1011_all_memory_tables_plan_and_execute_without_panic() {
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Expected {
+        /// Must succeed with column count & names matching metadata, and >= 1 row.
+        OkNonEmpty,
+        /// Must succeed with column count & names matching metadata, and 0 rows.
+        OkEmpty,
+        /// Must fail with exact MySQL error code and message substring.
+        Err { code: u16, needle: &'static str },
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut p = poc();
+    p.values.current_db = Some("information_schema".into());
+    let mut r = real(NewStackMode::Strict, &p);
+
+    // 1. Verify InfoSchemaTiDBIndexUsageExtractor is wired in PlanBuilder.buildMemTable.
+    let (_, explain_rows) = decode_encoded_rows(
+        rt.block_on(r.query(
+            &mut p,
+            "EXPLAIN SELECT * FROM information_schema.tidb_index_usage WHERE table_schema = 'test' AND index_name = 'idx_a'",
+        ))
+        .expect("EXPLAIN on tidb_index_usage must succeed"),
+    );
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    let explain_text: String = explain_rows
+        .iter()
+        .flat_map(|row| row.iter().filter_map(|c| c.as_deref()))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        explain_text.contains(r#"table_schema:["test"]"#)
+            && explain_text.contains(r#"index_name:["idx_a"]"#),
+        "EXPLAIN for tidb_index_usage must show pushed-down predicates, got: {explain_text}"
+    );
+
+    // 2. Collect every registered table via SQL `SHOW TABLES FROM <db>` across all 3 memory DBs.
+    let mut collect_tables = |db: &str| -> Vec<String> {
+        let sql = format!("SHOW TABLES FROM {db}");
+        let (_, rows) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, &sql))
+                .unwrap_or_else(|e| panic!("`{sql}` failed: {e:?}")),
+        );
+        let mut names: Vec<String> = rows
+            .into_iter()
+            .map(|row| row[0].as_deref().unwrap_or_default().to_ascii_lowercase())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let is_tables = collect_tables("information_schema");
+    let ps_tables = collect_tables("performance_schema");
+    let ms_tables = collect_tables("metrics_schema");
+    assert_eq!(
+        is_tables.len(),
+        93,
+        "INFORMATION_SCHEMA must have 93 tables"
+    );
+    assert_eq!(
+        ps_tables.len(),
+        33,
+        "PERFORMANCE_SCHEMA must have 33 tables"
+    );
+    assert!(
+        ms_tables.len() >= 200,
+        "METRICS_SCHEMA must have >= 200 tables, got {}",
+        ms_tables.len()
+    );
+
+    // Tables in INFORMATION_SCHEMA that always return >= 1 row on a fresh local session.
+    const IS_NON_EMPTY: &[&str] = &[
+        "character_sets",
+        "collation_character_set_applicability",
+        "collations",
+        "columns",
+        "engines",
+        "inspection_rules",
+        "key_column_usage",
+        "keywords",
+        "memory_usage",
+        "metrics_tables",
+        "partitions",
+        "schemata",
+        "session_variables",
+        "statements_summary",
+        "statements_summary_history",
+        "statistics",
+        "table_constraints",
+        "tables",
+        "tidb_indexes",
+        "tidb_servers_info",
+        "variables_info",
+    ];
+    // Tables in INFORMATION_SCHEMA that return a specific error on a store-less / mock-store session
+    // (or are explicitly blocked-by:X).
+    const IS_EXPECTED_ERRORS: &[(&str, u16, &str)] = &[
+        ("attributes", 1105, "pd http client is not initialized"),
+        ("cluster_config", 1105, "storage is not an etcd backend"),
+        ("cluster_hardware", 1105, "storage is not an etcd backend"),
+        ("cluster_info", 1105, "storage is not an etcd backend"),
+        ("cluster_load", 1105, "storage is not an etcd backend"),
+        ("cluster_log", 1105, "storage is not an etcd backend"),
+        ("cluster_systeminfo", 1105, "storage is not an etcd backend"),
+        ("data_lock_waits", 8026, "not implemented"),
+        ("ddl_jobs", 1105, "unwired test store"),
+        ("inspection_summary", 1105, "infoSyncer is not initialized"),
+        ("metrics_summary", 1105, "infoSyncer is not initialized"),
+        (
+            "metrics_summary_by_label",
+            1105,
+            "infoSyncer is not initialized",
+        ),
+        (
+            "resource_groups",
+            1105,
+            "resource group client is not initialized",
+        ),
+        (
+            "table_storage_stats",
+            1105,
+            "Please add where clause to filter the column TABLE_SCHEMA",
+        ),
+        ("tidb_hot_regions", 1105, "storage"),
+        ("tidb_hot_regions_history", 1105, "storage"),
+        ("tidb_index_usage", 1235, "blocked-by:X"),
+        (
+            "tiflash_indexes",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        (
+            "tiflash_segments",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        (
+            "tiflash_tables",
+            1105,
+            "not an TiKV or TiFlash store instance",
+        ),
+        ("tikv_region_peers", 1105, "storage"),
+        ("tikv_region_status", 1105, "storage"),
+        ("tikv_store_status", 1105, "storage"),
+    ];
+    // Explicit PERFORMANCE_SCHEMA profile tables that error on a store-less / profiler-less test.
+    const PS_EXPECTED_ERRORS: &[(&str, u16, &str)] = &[
+        ("tidb_profile_mutex", 1105, "cannot retrieve mutex profile"),
+        (
+            "tidb_profile_allocs",
+            1105,
+            "cannot retrieve allocs profile",
+        ),
+        ("tidb_profile_block", 1105, "cannot retrieve block profile"),
+        (
+            "tidb_profile_goroutines",
+            1105,
+            "cannot retrieve goroutine profile",
+        ),
+        (
+            "tidb_profile_cpu",
+            1105,
+            "CPU profiling is not enabled in this build",
+        ),
+        (
+            "tidb_profile_memory",
+            1105,
+            "heap profiling is not enabled in this build",
+        ),
+        (
+            "tikv_profile_cpu",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_cpu",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_memory",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_mutex",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_allocs",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_block",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+        (
+            "pd_profile_goroutines",
+            1105,
+            "storage is not an etcd/TiKV backend",
+        ),
+    ];
+
+    let expected_for = |db: &str, tbl: &str| -> Expected {
+        if db == "metrics_schema" {
+            // Queried with LIMIT 0: exact column metadata + 0 rows.
+            return Expected::OkEmpty;
+        }
+        if db == "performance_schema" {
+            if tbl == "session_variables" {
+                return Expected::OkNonEmpty;
+            }
+            if let Some(&(_, code, needle)) = PS_EXPECTED_ERRORS.iter().find(|(t, _, _)| *t == tbl)
+            {
+                return Expected::Err { code, needle };
+            }
+            // All remaining 19 PERFORMANCE_SCHEMA tables (17 Go fixed-empty + 2 session_connect_attrs
+            // without SessionManager) must succeed with 0 rows and exact metadata columns.
+            return Expected::OkEmpty;
+        }
+        // information_schema
+        if tidb_infoschema::memtables::is_empty_information_schema_table(tbl) {
+            return Expected::OkEmpty;
+        }
+        if let Some(&(_, code, needle)) = IS_EXPECTED_ERRORS.iter().find(|(t, _, _)| *t == tbl) {
+            return Expected::Err { code, needle };
+        }
+        if IS_NON_EMPTY.contains(&tbl) {
+            return Expected::OkNonEmpty;
+        }
+        // Remaining INFORMATION_SCHEMA runtime tables (empty on a fresh store-less test session).
+        Expected::OkEmpty
+    };
+
+    let mut cluster_table_count = 0usize;
+    let mut mem_table_count = 0usize;
+    let mut seen_non_empty_is = BTreeSet::new();
+    let mut seen_err_is = BTreeSet::new();
+    let mut seen_err_ps = BTreeSet::new();
+    let mut fixed_empty_is_count = 0usize;
+    let mut mismatches: Vec<String> = Vec::new();
+
+    for (db, tables) in [
+        ("information_schema", is_tables),
+        ("performance_schema", ps_tables),
+        ("metrics_schema", ms_tables),
+    ] {
+        for tbl in tables {
+            if tidb_infoschema::cluster::is_cluster_table_by_name(db, &tbl) {
+                cluster_table_count += 1;
+                let explain_sql = format!("EXPLAIN SELECT * FROM {db}.`{tbl}`");
+                match rt.block_on(r.query(&mut p, &explain_sql)) {
+                    Err(err) if err.code == 1235 && err.message.contains("blocked-by:X") => {}
+                    other => {
+                        mismatches.push(format!(
+                            "cluster `{explain_sql}` expected Err(code=1235, blocked-by:X), got {other:?}"
+                        ));
+                    }
+                }
+                continue;
+            }
+            mem_table_count += 1;
+
+            // Fetch expected column names from TableInfo metadata via SHOW COLUMNS.
+            let cols_sql = format!("SHOW COLUMNS FROM {db}.`{tbl}`");
+            let (_, col_rows) = decode_encoded_rows(
+                rt.block_on(r.query(&mut p, &cols_sql))
+                    .unwrap_or_else(|e| panic!("`{cols_sql}` failed: {e:?}")),
+            );
+            let expected_col_names: Vec<String> = col_rows
+                .into_iter()
+                .map(|row| row[0].as_deref().unwrap_or_default().to_owned())
+                .collect();
+            assert!(
+                !expected_col_names.is_empty(),
+                "`{db}.{tbl}` metadata must declare at least 1 column"
+            );
+
+            // (a) EXPLAIN SELECT * must always plan cleanly via buildMemTable on Engine::New.
+            let explain_sql = format!("EXPLAIN SELECT * FROM {db}.`{tbl}`");
+            rt.block_on(r.query(&mut p, &explain_sql))
+                .unwrap_or_else(|e| {
+                    panic!("`{explain_sql}` failed to plan: {e:?}");
+                });
+            assert_eq!(r.last_stmt().engine, Engine::New, "`{explain_sql}`");
+
+            // (b) Execute SELECT * and assert exact expected outcome for every single table.
+            let exec_sql = if db == "metrics_schema" {
+                format!("SELECT * FROM {db}.`{tbl}` LIMIT 0")
+            } else {
+                format!("SELECT * FROM {db}.`{tbl}`")
+            };
+            let expected = expected_for(db, &tbl);
+            if db == "information_schema"
+                && tidb_infoschema::memtables::is_empty_information_schema_table(&tbl)
+            {
+                fixed_empty_is_count += 1;
+            }
+
+            match (expected, rt.block_on(r.query(&mut p, &exec_sql))) {
+                (Expected::OkNonEmpty | Expected::OkEmpty, Ok(resp)) => {
+                    assert_eq!(r.last_stmt().engine, Engine::New, "`{exec_sql}`");
+                    let (actual_cols, rows) = decode_encoded_rows(resp);
+                    let actual_col_names: Vec<String> =
+                        actual_cols.into_iter().map(|c| c.name).collect();
+                    assert_eq!(
+                        actual_col_names, expected_col_names,
+                        "`{exec_sql}` result columns must match TableInfo metadata"
+                    );
+                    match expected {
+                        Expected::OkNonEmpty => {
+                            if rows.is_empty() {
+                                mismatches.push(format!(
+                                    "`{exec_sql}` expected OkNonEmpty, got Ok(0 rows)"
+                                ));
+                            } else if db == "information_schema" {
+                                seen_non_empty_is.insert(tbl.clone());
+                            }
+                        }
+                        Expected::OkEmpty => {
+                            if !rows.is_empty() {
+                                mismatches.push(format!(
+                                    "`{exec_sql}` expected OkEmpty, got Ok({} rows)",
+                                    rows.len()
+                                ));
+                            }
+                        }
+                        Expected::Err { .. } => unreachable!(),
+                    }
+                }
+                (Expected::OkNonEmpty | Expected::OkEmpty, Err(err)) => {
+                    mismatches.push(format!(
+                        "`{exec_sql}` expected {expected:?}, got Err(code={}, msg={:?})",
+                        err.code, err.message
+                    ));
+                }
+                (Expected::Err { code, needle }, Ok(resp)) => {
+                    let (_, rows) = decode_encoded_rows(resp);
+                    mismatches.push(format!(
+                        "`{exec_sql}` expected Err(code={code}, needle={needle:?}), got Ok({} rows)",
+                        rows.len()
+                    ));
+                }
+                (Expected::Err { code, needle }, Err(err)) => {
+                    if err.code != code
+                        || !err
+                            .message
+                            .to_ascii_lowercase()
+                            .contains(&needle.to_ascii_lowercase())
+                    {
+                        mismatches.push(format!(
+                            "`{exec_sql}` expected Err(code={code}, needle={needle:?}), got Err(code={}, msg={:?})",
+                            err.code, err.message
+                        ));
+                    } else {
+                        assert!(
+                            !err.message.contains("D10.11")
+                                && !err.message.contains("unknown memory table"),
+                            "`{exec_sql}` unexpected error: {err:?}"
+                        );
+                        if db == "information_schema" {
+                            seen_err_is.insert(tbl.clone());
+                        } else if db == "performance_schema" {
+                            seen_err_ps.insert(tbl.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        mismatches.is_empty(),
+        "memory-table expectation mismatches ({}):\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+
+    assert_eq!(
+        fixed_empty_is_count, 12,
+        "all 12 Go fixed-empty INFORMATION_SCHEMA tables must be verified"
+    );
+    assert_eq!(seen_non_empty_is.len(), IS_NON_EMPTY.len());
+    assert_eq!(seen_err_is.len(), IS_EXPECTED_ERRORS.len());
+    assert_eq!(seen_err_ps.len(), PS_EXPECTED_ERRORS.len());
+    assert_eq!(
+        cluster_table_count, 12,
+        "INFORMATION_SCHEMA must have 12 ClusterTables (11 CLUSTER_* + TIFLASH_REPLICA)"
+    );
+    assert!(
+        mem_table_count >= 81 + 33 + 200,
+        "expected >= 314 non-cluster memory tables exercised, got {mem_table_count}"
+    );
 }

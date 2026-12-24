@@ -333,7 +333,7 @@ fn miss_path_checks_the_new_plan() {
         &mut |v, _, _| {
             calls += 1;
             assert!(v.stmt_ctx().in_prepared_plan_building);
-            Ok((dual(), Vec::new()))
+            Ok((dual(), tidb_types::field_name::NameSlice::new()))
         },
     )
     .unwrap();
@@ -361,7 +361,7 @@ fn miss_path_checks_the_new_plan() {
         None,
         &mut s,
         &[],
-        &mut |_, _, _| Ok((dual(), Vec::new())),
+        &mut |_, _, _| Ok((dual(), tidb_types::field_name::NameSlice::new())),
     )
     .unwrap();
     assert!(!v.stmt_ctx().plan_cache_tracker.use_cache());
@@ -501,7 +501,9 @@ fn metadata_lock_skips_as_go() {
         }),
         ("version 0", |_, _| 0),
         ("tidb_snapshot", |v, _| {
-            v.state.snapshot_infoschema = true;
+            v.state.snapshot_infoschema = Some(
+                tidb_sessionctx::variable::session_state::TxnInfoSchema(std::sync::Arc::new(())),
+            );
             5
         }),
         ("stale read", |v, _| {
@@ -1545,10 +1547,15 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
         (res, warnings(&v))
     };
 
-    // 1. BeginStmt.as_of.ts_expr is walked (1 param), advancing past D02.2 to D05.4.
+    // 1. BeginStmt.as_of.ts_expr is walked (1 param); without session async prefetch it fails closed.
     let (res, _) = run("START TRANSACTION READ ONLY AS OF TIMESTAMP ?");
-    let err = res.err().expect("AS OF TIMESTAMP ? hits D05.4");
-    assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+    let err = res
+        .err()
+        .expect("unprefetched AS OF TIMESTAMP ? fails closed");
+    assert!(
+        blocked_by(&err).is_none() && err.to_string().contains("not prefetched"),
+        "{err}"
+    );
 
     // 2. KillStmt.Accept does NOT visit Expr -> succeeds with 0 params (matches Go v8.5.8).
     let (res, _) = run("KILL ABS(?)");

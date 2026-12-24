@@ -177,7 +177,7 @@ impl LogicalAggregation {
                     // shouldn't be here, intercepted by plan builder as unknown column.
                     continue;
                 }
-                Expr::Constant(_) => {
+                Expr::Constant(_) | Expr::ScalarSubQuery(_) => {
                     // shouldn't be here, interpreted as pos param by plan builder.
                     continue;
                 }

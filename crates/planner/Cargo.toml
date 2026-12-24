@@ -50,8 +50,9 @@ tidb-memory = { workspace = true }
 tipb = { workspace = true }
 # Tracers shared by the optimize options (M-LOCK); the instance plan cache's shard locks.
 parking_lot = "0.12"
-# The instance plan cache (A3 spec §3.4): the key's inline buffer, the random-seeded key
-# hash, the cache-line padding of the shards.
+# The instance plan cache (A3 spec §3.4): lock-free shard snapshots, the key's inline buffer,
+# the random-seeded key hash, the cache-line padding of the shards.
+arc-swap = "1"
 smallvec = "1.16"
 foldhash = "0.2"
 crossbeam-utils = "0.8"

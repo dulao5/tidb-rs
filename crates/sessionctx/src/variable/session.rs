@@ -334,8 +334,8 @@ pub struct SessionState {
     pub slow_log_rules: super::session_state::SessionSlowLogRules,
     /// RowEncoder is reused in session for encode row data (`RowEncoder.Enable`).
     pub row_encoder_enable: bool,
-    /// SnapshotInfoschema is used with SnapshotTS (only whether it is set is kept).
-    pub snapshot_infoschema: bool,
+    /// SnapshotInfoschema is used with SnapshotTS (`pkg/sessionctx/variable/session.go`).
+    pub snapshot_infoschema: Option<super::session_state::TxnInfoSchema>,
     /// UserVars is used to provide user variable operations.
     pub user_vars: Arc<super::uservars::UserVars>,
     /// PlanCacheParams is used to provide parameters for plan cache.
@@ -346,6 +346,10 @@ pub struct SessionState {
     pub prepared_stmts: HashMap<u32, Arc<dyn std::any::Any + Send + Sync>>,
     /// PreparedStmtNameToID maps a prepared statement name to its ID.
     pub prepared_stmt_name_to_id: HashMap<String, u32>,
+    /// Transient prepared-statement encoding result populated by
+    /// `TiDBContext::encode_session_states` before executing `SHOW SESSION_STATES` (`D03.1`).
+    pub server_encoded_prepared_stmts:
+        Option<Result<HashMap<u32, crate::sessionstates::PreparedStmtInfo>, tidb_base::Error>>,
     /// PlanID is the unique id of logical and physical plan.
     pub plan_id: super::session_state::AtomicI32Field,
     /// PlanColumnID is the unique id for column when building plan.
@@ -367,6 +371,10 @@ pub struct SessionState {
     /// `CREATE [GLOBAL|SESSION] BINDING FROM HISTORY` (`D13.2` Slice 6).
     pub prefetched_history_bindings:
         Option<HashMap<String, Option<crate::session_binding::HistoryBindableStmt>>>,
+    /// Transient async-prefetched start timestamp (or validation error) for synchronous
+    /// `PlanBuilder::build_simple` on `START TRANSACTION ... AS OF` / `BEGIN` under
+    /// `tidb_enable_external_ts_read` (`D05.4` SR4/SR5).
+    pub prefetched_begin_stale_ts: Option<Result<u64, tidb_base::Error>>,
 }
 
 impl Default for SessionState {
@@ -417,13 +425,14 @@ impl Default for SessionState {
             analyze_skip_column_types: Default::default(),
             slow_log_rules: Default::default(),
             row_encoder_enable: false,
-            snapshot_infoschema: false,
+            snapshot_infoschema: None,
             user_vars: super::uservars::new_user_vars(),
             plan_cache_params: super::session_state::SharedField::new(
                 super::plan_cache_params::new_plan_cache_param_list(),
             ),
             prepared_stmts: HashMap::new(),
             prepared_stmt_name_to_id: HashMap::new(),
+            server_encoded_prepared_stmts: None,
             plan_id: Default::default(),
             plan_column_id: Default::default(),
             map_scalar_sub_q: Vec::new(),
@@ -432,6 +441,7 @@ impl Default for SessionState {
             retry_info: Default::default(),
             session_binding_handle: None,
             prefetched_history_bindings: None,
+            prefetched_begin_stale_ts: None,
         }
     }
 }

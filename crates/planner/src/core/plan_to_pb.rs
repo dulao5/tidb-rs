@@ -355,12 +355,12 @@ impl PhysicalLimit {
 impl PhysicalTableScan {
     /// ToPB implements PhysicalPlan ToPB interface.
     ///
-    /// Go's first branch (`partitionTableScanToPBForFlash`, block D10.9) is TiFlash-only and
+    /// Go's first branch (`partitionTableScanToPBForFlash`, block DEF.MPP) is TiFlash-only and
     /// also checks `StmtCtx.UseDynamicPartitionPrune()`, which `ToPB` cannot read here (the
     /// context argument is a `BuildPBContext`); TiFlash table scans are already blocked earlier
-    /// by D10.1/DEF.MPP, so this branch returns `blocked-by:D10.9` for both pruning modes. The
+    /// by D10.1/DEF.MPP, so this branch returns `blocked-by:DEF.MPP` for both pruning modes. The
     /// TiFlash table scan counters (`telemetry`) are not ported.
-    // go: PhysicalTableScan.ToPB L2 (the TiFlash partition branch is blocked-by:D10.9; no telemetry counters)
+    // go: PhysicalTableScan.ToPB L2 (the TiFlash partition branch is blocked-by:DEF.MPP; no telemetry counters)
     pub fn to_pb(
         &self,
         ctx: &BuildPBContext,
@@ -370,9 +370,9 @@ impl PhysicalTableScan {
             && self.table.get_partition_info().is_some()
             && self.is_mpp_or_batch_cop
         {
-            // glue: blocked-by:D10.9 (partitionTableScanToPBForFlash: the TiFlash scan of a partitioned table)
+            // glue: blocked-by:DEF.MPP (partitionTableScanToPBForFlash: the TiFlash scan of a partitioned table)
             return Err(blocked(
-                "D10.9",
+                "DEF.MPP",
                 "the TiFlash table scan of a partitioned table (partitionTableScanToPBForFlash)",
             ));
         }
@@ -461,23 +461,26 @@ impl PhysicalIndexScan {
         _ctx: &BuildPBContext,
         _store_type: StoreType,
     ) -> Result<tipb::Executor, Error> {
-        let mut owned_cols: Vec<Arc<ColumnInfo>> = Vec::with_capacity(self.schema().len());
+        // Borrow `&ColumnInfo` directly instead of cloning `Arc<ColumnInfo>` per column
+        // (`rs-native-opt`); lazily synthesize extra handle/phys-id infos only when present.
+        let extra_handle_info = std::cell::LazyCell::new(new_extra_handle_col_info);
+        let extra_phys_tbl_id_info = std::cell::LazyCell::new(new_extra_phys_tbl_id_col_info);
+        let mut col_refs: Vec<&ColumnInfo> = Vec::with_capacity(self.schema().len());
         let public_cols = self.table.cols();
         for col in &self.schema().columns {
             if col.id == ExtraHandleID as i64 {
-                owned_cols.push(Arc::new(new_extra_handle_col_info()));
+                col_refs.push(&*extra_handle_info);
             } else if col.id == ExtraPhysTblID as i64 {
-                owned_cols.push(Arc::new(new_extra_phys_tbl_id_col_info()));
+                col_refs.push(&*extra_phys_tbl_id_info);
             } else {
                 let info = public_cols
                     .iter()
                     .flatten()
                     .find(|info| info.id == col.id)
                     .expect("runtime error: invalid memory address or nil pointer dereference");
-                owned_cols.push(Arc::clone(info));
+                col_refs.push(info.as_ref());
             }
         }
-        let col_refs: Vec<&ColumnInfo> = owned_cols.iter().map(|c| &**c).collect();
         let mut pk_col_ids: Vec<i64> = Vec::new();
         if self.need_common_handle {
             pk_col_ids = try_get_common_pk_column_ids(&self.table).unwrap_or_default();

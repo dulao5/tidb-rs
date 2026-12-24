@@ -7,8 +7,8 @@
 //! Mapping (N1 §3.4): the plan is an `Arc` tree. Go rewrites the operators in place
 //! (`plan.Children()[i] = ...`, `item.Expr = newArg`); here [`map_children`] and
 //! [`make_mut_plan`] do the same while the statement owns the tree alone, and copy one node
-//! when it is shared. The aggregation arm (`PhysicalHashAgg`, `PhysicalStreamAgg`,
-//! `InjectProjBelowAgg`) is implemented here; `PhysicalUnionAll` awaits D09.5 (`blocked-by:D09.5`).
+//! when it is shared. The aggregation (`PhysicalHashAgg`, `PhysicalStreamAgg`,
+//! `InjectProjBelowAgg`), sort/TopN/NominalSort, and `PhysicalUnionAll` arms are all implemented here.
 
 use std::sync::Arc;
 
@@ -57,8 +57,8 @@ pub fn new_proj_injector() -> ProjInjector {
 }
 
 impl ProjInjector {
-    /// `inject`. The union arm is not reachable: `PhysicalUnionAll` is not ported.
-    // go: projInjector.inject L2 (the PhysicalUnionAll arm comes with that operator)
+    /// `inject`.
+    // go: projInjector.inject L1 [M-PLAN, M-CTX]
     pub fn inject(
         &self,
         ctx: &PlanCtx<'_>,
@@ -168,7 +168,7 @@ pub fn inject_proj_below_union(
         }
         if need_change {
             let mut proj = PhysicalProjection {
-                exprs,
+                exprs: exprs.into(),
                 ..Default::default()
             }
             .init(ctx, ch.stats_info().cloned(), 0, Vec::new());
@@ -331,7 +331,7 @@ pub fn inject_proj_below_agg(
     };
 
     let mut proj = PhysicalProjection {
-        exprs: proj_exprs,
+        exprs: proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -474,7 +474,7 @@ pub fn inject_proj_below_sort(ctx: &PlanCtx<'_>, mut p: PhysicalPlanRef) -> Phys
     }
 
     let mut top_proj = PhysicalProjection {
-        exprs: top_proj_exprs(p.schema()),
+        exprs: top_proj_exprs(p.schema()).into(),
         ..Default::default()
     }
     .init(
@@ -508,7 +508,7 @@ pub fn inject_proj_below_sort(ctx: &PlanCtx<'_>, mut p: PhysicalPlanRef) -> Phys
 
     let child_prop = child_prop(&*p);
     let mut bottom_proj = PhysicalProjection {
-        exprs: bottom_proj_exprs,
+        exprs: bottom_proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -580,7 +580,7 @@ pub fn turn_nominal_sort_into_proj(
         .scale_by_expect_cnt(child_prop.expected_cnt);
     let child_prop = Arc::new(child_prop);
     let mut bottom_proj = PhysicalProjection {
-        exprs: bottom_proj_exprs,
+        exprs: bottom_proj_exprs.into(),
         ..Default::default()
     }
     .init(
@@ -593,7 +593,7 @@ pub fn turn_nominal_sort_into_proj(
     bottom_proj.set_children(vec![Arc::clone(&child_plan)]);
 
     let mut top_proj = PhysicalProjection {
-        exprs: top_proj_exprs(child_plan.schema()),
+        exprs: top_proj_exprs(child_plan.schema()).into(),
         ..Default::default()
     }
     .init(

@@ -467,7 +467,9 @@ impl NewSession {
     }
 
     /// Synchronizes `retained_txn_ts` with the session's active transaction and prunes any
-    /// transient per-statement `StartTsGuard`s.
+    /// transient per-statement `StartTsGuard`s. Also ensures an active stale transaction (which
+    /// activates via `ConstantFuture` without calling `TrackedOracle`) registers a `StartTsGuard`
+    /// in `ts_tracker` so `/tidb/server/minstartts/<id>` protects its `start_ts` until exit.
     fn sync_retained_txn_ts(&self) {
         let vars = self.ctx.session().vars();
         let keep = if vars.in_txn() {
@@ -475,6 +477,16 @@ impl NewSession {
         } else {
             0
         };
+        if keep != 0 {
+            let mut list = self.ts_guards.lock();
+            if !list.iter().any(|(ts, _)| *ts == keep)
+                && let Some(tracker) = self.ts_tracker.lock().clone()
+                && let Some(guard) = tracker.register(keep)
+            {
+                list.push((keep, guard));
+                self.ts_guards_dirty.store(true, Ordering::Release);
+            }
+        }
         let prev = self.retained_txn_ts.swap(keep, Ordering::AcqRel);
         let dirty = self.ts_guards_dirty.swap(false, Ordering::AcqRel);
         if prev != keep || dirty {
@@ -1152,7 +1164,25 @@ impl NewStack for NewSession {
     }
 
     fn close(&mut self, stmt_id: u32) {
-        let _ = self.ctx.session_mut().drop_prepared_stmt(stmt_id);
+        let se = self.ctx.session_mut();
+        if se.vars().in_txn() || se.vars().state.txn_ctx.could_retry {
+            let _ = se.drop_prepared_stmt(stmt_id);
+        } else {
+            if se.vars().enable_prepared_plan_cache
+                && let Some(ptr) = se.vars().state.prepared_stmts.get(&stmt_id).cloned()
+                && let Ok(plan_cache_stmt) = ptr
+                    .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+                && let Ok((cache_key, ..)) =
+                    tidb_planner::core::plan_cache_utils::session_plan_cache_key(
+                        &plan_cache_stmt.lock(),
+                    )
+                && !se.vars().ignore_prepared_cache_close_stmt
+                && let Some(cache) = se.get_session_plan_cache()
+            {
+                cache.delete(&cache_key);
+            }
+            se.vars_mut().remove_prepared_stmt(stmt_id);
+        }
     }
 }
 

@@ -627,7 +627,7 @@ impl TraverseAction for ResolveGroupingTraverseAction<'_> {
                     .0
             }
             // constant just keep it real: select 1 from t group by a, b with rollup.
-            PExpr::Constant(_) => Arc::clone(expr),
+            PExpr::Constant(_) | PExpr::ScalarSubQuery(_) => Arc::clone(expr),
             // scalar function just try to resolve itself first, then if not changed, trying resolve its children.
             PExpr::ScalarFunction(_) => {
                 let (res, substituted) = self
@@ -1092,8 +1092,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// - The `LogicalApply` arms of the full-schema merge: there is no `LogicalApply` yet
     ///   (the apply builder, D09.3 part C; correlated subqueries, D09.6).
     /// - `newPlan != joinPlan` after the ON rewrite (1105 "ON condition doesn't support
-    ///   subqueries yet"): the Rust rewriter never returns a new plan; a subquery in ON stops
-    ///   in the rewriter at `blocked-by:D09.6`.
+    ///   subqueries yet"): checked directly when the rewriter returns a modified plan.
     /// - The join is put into the arena before the ON rewrite, because the rewriter resolves
     ///   names against it (its full schema included); the plan ids are allocated in Go's
     ///   order (left, right, join, then the selection of an inner join's ON).
@@ -1223,7 +1222,7 @@ impl<'ast> PlanBuilder<'ast> {
             Some(schema_of(&ctx.arena, right_plan)),
         )
         .expect("both schemas are set");
-        let mut output_names: NameSlice = Vec::with_capacity(left_len + right_len);
+        let mut output_names: NameSlice = NameSlice::with_capacity(left_len + right_len);
         output_names.extend(names_of(&ctx.arena, left_plan).iter().cloned());
         output_names.extend(names_of(&ctx.arena, right_plan).iter().cloned());
 
@@ -1281,7 +1280,8 @@ impl<'ast> PlanBuilder<'ast> {
         }
 
         // Merge sub-plan's FullNames into this join plan, similar to the FullSchema logic above.
-        let mut full_names: NameSlice = Vec::with_capacity(l_full_names.len() + r_full_names.len());
+        let mut full_names: NameSlice =
+            NameSlice::with_capacity(l_full_names.len() + r_full_names.len());
         for l_name in l_full_names {
             full_names.push(Arc::new(FieldName::clone(l_name)));
         }
@@ -1436,7 +1436,7 @@ impl<'ast> PlanBuilder<'ast> {
         // schema-qualified references like ORDER BY test.t2.a continue to resolve.
         let left_len = schema_of(&ctx.arena, left_plan).len();
         let right_len = schema_of(&ctx.arena, right_plan).len();
-        let mut output_names: NameSlice = vec![EmptyName.clone(); left_len + right_len];
+        let mut output_names: NameSlice = vec![EmptyName.clone(); left_len + right_len].into();
         for (i, name) in names_of(&ctx.arena, left_plan).iter().enumerate() {
             output_names[i] = Arc::new(FieldName::clone(name));
         }
@@ -1477,7 +1477,8 @@ impl<'ast> PlanBuilder<'ast> {
         // Note: FullSchema nullability adjustment is not needed for InnerJoin.
         // When LEFT/RIGHT JOIN support is added, ResetNotNullFlag must be called here.
 
-        let mut full_names: NameSlice = Vec::with_capacity(l_full_names.len() + r_full_names.len());
+        let mut full_names: NameSlice =
+            NameSlice::with_capacity(l_full_names.len() + r_full_names.len());
         for l_name in l_full_names {
             full_names.push(Arc::new(FieldName::clone(l_name)));
         }
@@ -1740,8 +1741,8 @@ impl<'ast> PlanBuilder<'ast> {
         p: &mut LogicalJoin,
         join_tp: ast::JoinType,
         mut filter: Option<Vec<(String, bool)>>,
-        lsc_columns: &mut Vec<Arc<Column>>,
-        rsc_columns: &mut Vec<Arc<Column>>,
+        lsc_columns: &mut [Arc<Column>],
+        rsc_columns: &mut [Arc<Column>],
         mut l_names: NameSlice,
         mut r_names: NameSlice,
     ) -> Result<(), Error> {
@@ -1831,7 +1832,7 @@ impl<'ast> PlanBuilder<'ast> {
             Vec::with_capacity(l_columns.len() + r_columns.len() - common_len);
         schema_cols.extend(l_columns.iter().cloned());
         schema_cols.extend(r_columns[common_len..].iter().cloned());
-        let mut names: NameSlice = Vec::with_capacity(schema_cols.len());
+        let mut names: NameSlice = NameSlice::with_capacity(schema_cols.len());
         names.extend(l_names.iter().cloned());
         names.extend(r_names[common_len..].iter().cloned());
 
@@ -2128,6 +2129,7 @@ impl<'ast> PlanBuilder<'ast> {
     // go: PlanBuilder.buildProjectionFieldNameFromExpressions L1
     fn build_projection_field_name_from_expressions(
         &self,
+        expr_ctx: &dyn BuildContext,
         field: &SelectFieldW<'_>,
     ) -> Result<(CIStr, Option<Vec<u8>>), Error> {
         let fexpr = field.expr().expect("field expression");
@@ -2146,12 +2148,17 @@ impl<'ast> PlanBuilder<'ast> {
         if let Expr::FuncCall(func_call) = inner_expr
             && func_call.fn_name.l() == ast::funcs::NameConst
         {
-            // evalAstExpr(b.ctx.GetExprCtx(), funcCall.Args[0]) is a boundary stub (the
-            // plan-less rewriter, D09.2 part 2): its error is the boundary, not Go's
-            // ErrWrongArguments of a failed evaluation.
-            let e = eval_ast_expr().expect_err("a boundary stub");
-            if blocked_by(&e).is_some() {
-                return Err(e);
+            if let Some(arg0) = func_call.args.first()
+                && let Ok(v) = eval_ast_expr(expr_ctx, arg0)
+                && let Ok(s) = v.to_string()
+            {
+                let col = CIStr::new(&tidb_parser::go_utf8_replace_per_byte(&s));
+                let raw_out = if std::str::from_utf8(&s).is_err() {
+                    Some(s)
+                } else {
+                    None
+                };
+                return Ok((col, raw_out));
             }
             return Err(ErrWrongArguments.gen_with_stack_by_args(go_args!["NAME_CONST"]));
         }
@@ -2331,14 +2338,22 @@ impl<'ast> PlanBuilder<'ast> {
                 } else if !field.as_name.o.is_empty() {
                     only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                 } else {
-                    only_col_name(self.build_projection_field_name_from_expressions(field)?)
+                    only_col_name(self.build_projection_field_name_from_expressions(
+                        ctx.expr_ctx.as_ref(),
+                        field,
+                    )?)
                 }
             } else if !field.as_name.o.is_empty() {
                 // Field has alias.
                 only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
             } else {
                 // Other: field is an expression.
-                only_col_name(self.build_projection_field_name_from_expressions(field)?)
+                only_col_name(
+                    self.build_projection_field_name_from_expressions(
+                        ctx.expr_ctx.as_ref(),
+                        field,
+                    )?,
+                )
             };
         let name = FieldName {
             tbl_name,
@@ -2421,7 +2436,7 @@ impl<'ast> PlanBuilder<'ast> {
         );
         let mut schema = new_schema(Vec::with_capacity(fields.len()));
         let mut old_len = 0;
-        let mut new_names: NameSlice = Vec::with_capacity(fields.len());
+        let mut new_names: NameSlice = NameSlice::with_capacity(fields.len());
         let use_wide_index = fields.len() >= 16 && names_of(&ctx.arena, p).len() >= 16;
         let mut name_index = use_wide_index.then(|| {
             crate::core::expression_rewriter::FieldNameIndex::build(names_of(&ctx.arena, p))
@@ -2859,13 +2874,13 @@ impl<'ast> PlanBuilder<'ast> {
                 .downcast_mut::<crate::logicalop::LogicalUnionAll>(u_id)
                 .expect("a LogicalUnionAll");
             u.sp.set_schema(Some(new_schema(union_cols)));
-            u.sp.set_output_names(names);
+            u.sp.set_output_names(names.into());
         }
         ctx.arena.get_mut(u_id).set_children(new_children);
         Ok(())
     }
 
-    // go: PlanBuilder.buildSetOpr L2 (WITH / CTE clause is blocked-by:D09.5)
+    // go: PlanBuilder.buildSetOpr L1
     pub fn build_set_opr(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -2997,7 +3012,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
             let mut proj = LogicalProjection::init(exprs, ctx, self.get_select_offset());
             proj.set_children(vec![set_opr_plan]);
-            proj.sp.set_output_names(src_names);
+            proj.sp.set_output_names(src_names.into());
             proj.sp.set_schema(Some(new_schema(new_cols)));
             return Ok(ctx.arena.alloc(Box::new(proj)));
         }
@@ -3023,7 +3038,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.join_type = join_type;
         join_plan.set_children(vec![left_plan, right_plan]);
         join_plan.sp.set_schema(Some(left_schema.clone_schema()));
-        join_plan.sp.set_output_names(left_names);
+        join_plan.sp.set_output_names(left_names.into());
 
         for (j, right_col) in right_cols.iter().enumerate() {
             let left_col = &left_schema.columns[j];
@@ -3628,7 +3643,8 @@ impl<'ast> PlanBuilder<'ast> {
             proj.exprs
                 .push(PExpr::Column(Column::clone(col)).into_ref());
         }
-        let mut distinct_gby_col_names: NameSlice = Vec::with_capacity(distinct_gby_exprs.len());
+        let mut distinct_gby_col_names: NameSlice =
+            NameSlice::with_capacity(distinct_gby_exprs.len());
         let mut distinct_gby_cols: Vec<Arc<Column>> = Vec::with_capacity(distinct_gby_exprs.len());
         for expr in &distinct_gby_exprs {
             // distinct group expr has been resolved in resolveGby.
@@ -3914,7 +3930,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         let p_schema_len = schema_of(&ctx.arena, p).len();
         let mut schema4_agg = new_schema(Vec::with_capacity(agg_func_list.len() + p_schema_len));
-        let mut names: NameSlice = Vec::with_capacity(agg_func_list.len() + p_schema_len);
+        let mut names: NameSlice = NameSlice::with_capacity(agg_func_list.len() + p_schema_len);
         // aggIdxMap maps the old index to new index after applying common aggregation functions elimination.
         let mut agg_index_map: HashMap<usize, usize> = HashMap::new();
 
@@ -4027,7 +4043,7 @@ impl<'ast> PlanBuilder<'ast> {
                 }
             }
         }
-        let p_cols: Vec<Arc<Column>> = schema_of(&ctx.arena, p).columns.clone();
+        let p_cols: Vec<Arc<Column>> = schema_of(&ctx.arena, p).columns.to_vec();
         let p_names: NameSlice = names_of(&ctx.arena, p).clone();
         for (i, col) in p_cols.iter().enumerate() {
             let new_func = new_agg_func_desc(
@@ -6697,6 +6713,146 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
     }
 }
 
+/// Collects top-level subquery AST expressions (`Subquery`, `ExistsSubquery`,
+/// `CompareSubquery`, `PatternIn` with a subquery `sel`) without descending into them.
+struct SubqueryExprExtractor<'a> {
+    exprs: Vec<&'a Expr>,
+}
+
+impl<'a> SubqueryExprExtractor<'a> {
+    /// Enter implements Visitor interface. Returns `skip_children`.
+    // go: subqueryExprExtractor.Enter L1
+    fn enter(&mut self, n: &'a Expr) -> bool {
+        match n {
+            Expr::Subquery(_) | Expr::Exists(_) | Expr::CompareSubquery(_) => {
+                self.exprs.push(n);
+                true
+            }
+            Expr::PatternIn(subq) => {
+                if subq.sel.is_none() {
+                    return false;
+                }
+                self.exprs.push(n);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Leave implements Visitor interface.
+    // go: subqueryExprExtractor.Leave L1
+    fn leave(&mut self, _n: &'a Expr) -> bool {
+        true
+    }
+
+    // glue: immutable-AST recursive driver calling Enter/Leave on Expr subtrees
+    fn walk(&mut self, n: &'a Expr) {
+        if self.enter(n) {
+            let _ = self.leave(n);
+            return;
+        }
+        match n {
+            Expr::Binary(b) => {
+                self.walk(&b.l);
+                self.walk(&b.r);
+            }
+            Expr::Unary(u) => self.walk(&u.v),
+            Expr::Paren(inner) => self.walk(inner),
+            Expr::Between(b) => {
+                self.walk(&b.expr);
+                self.walk(&b.left);
+                self.walk(&b.right);
+            }
+            Expr::IsNull(x) => self.walk(&x.expr),
+            Expr::IsTruth(x) => self.walk(&x.expr),
+            Expr::FuncCall(f) => {
+                for a in &f.args {
+                    self.walk(a);
+                }
+            }
+            Expr::FuncCast(f) => self.walk(&f.expr),
+            Expr::Aggregate(a) => {
+                for arg in &a.args {
+                    self.walk(arg);
+                }
+                if let Some(ob) = &a.order {
+                    for item in &ob.items {
+                        self.walk(&item.expr);
+                    }
+                }
+            }
+            Expr::Window(w) => {
+                for arg in &w.args {
+                    self.walk(arg);
+                }
+                if let Some(pb) = &w.spec.partition_by {
+                    for item in &pb.items {
+                        self.walk(&item.expr);
+                    }
+                }
+                if let Some(ob) = &w.spec.order_by {
+                    for item in &ob.items {
+                        self.walk(&item.expr);
+                    }
+                }
+            }
+            Expr::Case(c) => {
+                if let Some(v) = &c.value {
+                    self.walk(v);
+                }
+                for w in &c.when_clauses {
+                    self.walk(&w.expr);
+                    self.walk(&w.result);
+                }
+                if let Some(e) = &c.else_clause {
+                    self.walk(e);
+                }
+            }
+            Expr::PatternIn(p) => {
+                self.walk(&p.expr);
+                for item in &p.list {
+                    self.walk(item);
+                }
+            }
+            Expr::PatternLike(p) => {
+                self.walk(&p.expr);
+                self.walk(&p.pattern);
+            }
+            Expr::PatternRegexp(p) => {
+                self.walk(&p.expr);
+                self.walk(&p.pattern);
+            }
+            Expr::Row(r) => {
+                for v in &r.values {
+                    self.walk(v);
+                }
+            }
+            Expr::SetCollation(s) => self.walk(&s.expr),
+            Expr::Variable(v) => {
+                if let Some(e) = &v.value {
+                    self.walk(e);
+                }
+            }
+            Expr::MatchAgainst(m) => self.walk(&m.against),
+            Expr::Value(_)
+            | Expr::ParamMarker(_)
+            | Expr::Column(_)
+            | Expr::Position(_)
+            | Expr::Default(_)
+            | Expr::Values(_)
+            | Expr::TableName(_)
+            | Expr::TrimDirection(_)
+            | Expr::TimeUnit(_)
+            | Expr::GetFormatSelector(_)
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::CompareSubquery(_)
+            | Expr::Unported(_) => {}
+        }
+        let _ = self.leave(n);
+    }
+}
+
 /// findColumnNameByUniqueID finds the name of an outer column referred by a subquery.
 // go: findColumnNameByUniqueID L1 [M-PLAN]
 pub fn find_column_name_by_unique_id(
@@ -6742,6 +6898,61 @@ pub fn find_column_name_by_unique_id(
     None
 }
 
+impl<'a> PlanBuilder<'a> {
+    /// Extracts correlated outer columns referenced by subqueries in `nodes` and appends
+    /// missing ones as auxiliary select fields so deferred expressions can resolve them.
+    // go: PlanBuilder.appendAuxiliaryFieldsForSubqueries L1 [M-PLAN, M-CTX]
+    pub fn append_auxiliary_fields_for_subqueries(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        mut select_fields: Vec<SelectFieldW<'a>>,
+        nodes: &[&'a Expr],
+    ) -> Result<Vec<SelectFieldW<'a>>, Error> {
+        for &node in nodes {
+            let mut extractor = SubqueryExprExtractor { exprs: Vec::new() };
+            extractor.walk(node);
+            for expr in extractor.exprs {
+                // Correlated aggregates are handled separately; here we only need the outer columns
+                // so subqueries inside deferred window expressions can still resolve against this query block.
+                let (_, np) = self.rewrite_in_plan(ctx, VisitExpr::Ast(expr), p, None, true)?;
+                let correlated_cols =
+                    crate::util::coreusage::extract_correlated_cols4_logical_plan(&ctx.arena, np);
+                for cor_col in correlated_cols {
+                    let Some(col_name) =
+                        find_column_name_by_unique_id(&ctx.arena, p, cor_col.column.unique_id)
+                    else {
+                        continue;
+                    };
+                    let mut duplicate = false;
+                    for field in &select_fields {
+                        if let Some(Expr::Column(c)) = field.expr()
+                            && column_name_match(c, &col_name)
+                            && field.as_name.l().is_empty()
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if !duplicate {
+                        select_fields.push(SelectFieldW::auxiliary(FieldExpr::Built(Box::new(
+                            Expr::Column(Box::new(col_name)),
+                        ))));
+                    }
+                }
+            }
+        }
+        Ok(select_fields)
+    }
+}
+
+/// `aggColNameResolver.Enter`: stops AST descent at column-name leaves so only the
+/// column reference itself is resolved (`pkg/planner/core/logical_plan_builder.go:4055-4060`).
+// go: aggColNameResolver.Enter L1
+fn agg_col_name_resolver_enter(n: &Expr) -> bool {
+    matches!(n, Expr::Column(_))
+}
+
 /// allColFromAggExprNode collects every outer column name referenced inside `n`.
 // go: allColFromAggExprNode L1 [M-PLAN]
 pub fn all_col_from_agg_expr_node(
@@ -6751,14 +6962,16 @@ pub fn all_col_from_agg_expr_node(
     seen: &mut HashSet<FieldNamePtr>,
     names: &mut Vec<Arc<FieldName>>,
 ) {
-    if let Expr::Column(v) = n {
-        let out_names = names_of(arena, p);
-        if let Ok(idx) = find_field_name(out_names, v)
-            && idx >= 0
-        {
-            let f = &out_names[idx as usize];
-            if seen.insert(field_name_ptr(f)) {
-                names.push(Arc::clone(f));
+    if agg_col_name_resolver_enter(n) {
+        if let Expr::Column(v) = n {
+            let out_names = names_of(arena, p);
+            if let Ok(idx) = find_field_name(out_names, v)
+                && idx >= 0
+            {
+                let f = &out_names[idx as usize];
+                if seen.insert(field_name_ptr(f)) {
+                    names.push(Arc::clone(f));
+                }
             }
         }
         return;
@@ -7555,7 +7768,7 @@ impl<'ast> PlanBuilder<'ast> {
         let mut proj =
             LogicalProjection::init(Vec::with_capacity(proj_len), ctx, self.get_select_offset());
         let mut proj_schema = new_schema(Vec::with_capacity(proj_len));
-        let mut proj_names = Vec::with_capacity(proj_len);
+        let mut proj_names = NameSlice::with_capacity(proj_len);
         for col in &p_schema_cols {
             proj.exprs
                 .push(PExpr::Column(Column::clone(col)).into_ref());
@@ -9036,7 +9249,7 @@ impl<'ast> PlanBuilder<'ast> {
                 Arc::make_mut(col).unique_id = ctx.vars.alloc_plan_column_id();
             }
             proj.sp
-                .set_output_names(names_of(&ctx.arena, p)[..old_len].to_vec());
+                .set_output_names(names_of(&ctx.arena, p)[..old_len].into());
             proj.sp.set_schema(Some(schema));
             return Ok(ctx.arena.alloc(Box::new(proj)));
         }
@@ -9048,7 +9261,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// `INFORMATION_SCHEMA` tables (`D12.13` IS1); the other memory tables remain at the
     /// existing boundary stub, checked first so their extractors and retrievers are
     /// never needed.
-    // go: PlanBuilder.buildMemTable L2 (statements summary + core 8 IS tables; the others are blocked-by:D10.11)
+    // go: PlanBuilder.buildMemTable L1
     pub fn build_mem_table(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -9062,7 +9275,7 @@ impl<'ast> PlanBuilder<'ast> {
             InfoSchemaSchemataExtractor, InfoSchemaSequenceExtractor,
             InfoSchemaStatisticsExtractor, InfoSchemaTableConstraintsExtractor,
             InfoSchemaTablesExtractor, InfoSchemaTiDBCheckConstraintsExtractor,
-            InfoSchemaViewsExtractor,
+            InfoSchemaTiDBIndexUsageExtractor, InfoSchemaViewsExtractor,
         };
         use crate::core::memtable_predicate_extractor::{
             ClusterLogTableExtractor, ClusterTableExtractor, HotRegionsHistoryTableExtractor,
@@ -9073,171 +9286,85 @@ impl<'ast> PlanBuilder<'ast> {
             TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
         };
         use tidb_infoschema::memtables::{
-            TableAnalyzeStatus, TableAttributes, TableCharacterSets, TableCheckConstraints,
-            TableClientErrorsSummaryByHost, TableClientErrorsSummaryByUser,
-            TableClientErrorsSummaryGlobal, TableClusterConfig, TableClusterHardware,
-            TableClusterInfo, TableClusterLoad, TableClusterLog, TableClusterSystemInfo,
-            TableCollationCharacterSetApplicability, TableCollations, TableColumnPrivileges,
-            TableColumns, TableConstraints, TableDDLJobs, TableDataLockWaits, TableDeadlocks,
-            TableEngines, TableInspectionResult, TableInspectionRules, TableInspectionSummary,
-            TableKeyColumn, TableKeywords, TableMemoryUsage, TableMemoryUsageOpsHistory,
-            TableMetricSummary, TableMetricSummaryByLabel, TableMetricTables, TablePartitions,
-            TablePlacementPolicies, TableProcesslist, TableProfiling, TableReferConst,
-            TableResourceGroups, TableRunawayWatches, TableSchemaPrivileges, TableSchemata,
-            TableSequences, TableSessionVar, TableSlowQuery, TableStatementsSummary,
-            TableStatementsSummaryEvicted, TableStatementsSummaryHistory, TableStatistics,
-            TableStorageStats, TableTablePrivileges, TableTables, TableTiDBCheckConstraints,
-            TableTiDBHotRegions, TableTiDBHotRegionsHistory, TableTiDBIndexUsage, TableTiDBIndexes,
-            TableTiDBServersInfo, TableTiDBTrx, TableTiFlashIndexes, TableTiFlashSegments,
-            TableTiFlashTables, TableTiKVRegionPeers, TableTiKVRegionStatus, TableTiKVStoreStatus,
-            TableTrxSummary, TableUserAttributes, TableUserPrivileges, TableVariablesInfo,
-            TableViews, is_empty_information_schema_table,
+            TableCheckConstraints, TableClusterConfig, TableClusterHardware, TableClusterLoad,
+            TableClusterLog, TableClusterSystemInfo, TableColumns, TableConstraints, TableDDLJobs,
+            TableInspectionResult, TableInspectionRules, TableInspectionSummary, TableKeyColumn,
+            TableMetricSummary, TableMetricSummaryByLabel, TablePartitions, TableReferConst,
+            TableSchemata, TableSequences, TableSlowQuery, TableStatementsSummary,
+            TableStatementsSummaryHistory, TableStatistics, TableStorageStats, TableTables,
+            TableTiDBCheckConstraints, TableTiDBHotRegionsHistory, TableTiDBIndexUsage,
+            TableTiDBIndexes, TableTiFlashIndexes, TableTiFlashSegments, TableTiFlashTables,
+            TableTiKVRegionPeers, TableTiKVRegionStatus, TableViews,
         };
 
         let up_tbl = table_info.name.o.to_uppercase();
         let mut query_time_range = crate::util::misc::QueryTimeRange::default();
-        let (allow_mem_table, extractor_opt): (bool, Option<Box<dyn MemTablePredicateExtractor>>) =
-            if db_name.l == tidb_infoschema::metadef::MetricSchemaName.l {
-                (
-                    true,
-                    Some(Box::new(MetricTableExtractor::with_explain_ctx(
-                        ctx.vars.stmt_ctx().time_zone(),
-                        ctx.vars.fields.metric_schema_range_duration,
-                        ctx.vars.fields.metric_schema_step,
-                    ))),
-                )
-            } else if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
-                match up_tbl.as_str() {
-                    TableStatementsSummary | TableStatementsSummaryHistory => {
-                        (true, Some(Box::new(StatementsSummaryExtractor::default())))
-                    }
-                    TableInspectionResult => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (
-                            true,
-                            Some(Box::new(InspectionResultTableExtractor::default())),
-                        )
-                    }
-                    TableInspectionSummary => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (
-                            true,
-                            Some(Box::new(InspectionSummaryTableExtractor::default())),
-                        )
-                    }
-                    TableInspectionRules => (
-                        true,
-                        Some(Box::new(InspectionRuleTableExtractor::default())),
-                    ),
-                    TableMetricSummary | TableMetricSummaryByLabel => {
-                        query_time_range = self.time_range_for_summary_table(ctx);
-                        (true, Some(Box::new(MetricSummaryTableExtractor::default())))
-                    }
-                    TableColumns => (true, Some(Box::new(InfoSchemaColumnsExtractor::new()))),
-                    TableTables => (true, Some(Box::new(InfoSchemaTablesExtractor::new()))),
-                    TablePartitions => (true, Some(Box::new(InfoSchemaPartitionsExtractor::new()))),
-                    TableStatistics => (true, Some(Box::new(InfoSchemaStatisticsExtractor::new()))),
-                    TableSchemata => (true, Some(Box::new(InfoSchemaSchemataExtractor::new()))),
-                    TableReferConst => (true, Some(Box::new(InfoSchemaReferConstExtractor::new()))),
-                    TableTiDBIndexes => (true, Some(Box::new(InfoSchemaIndexesExtractor::new()))),
-                    TableKeyColumn => (
-                        true,
-                        Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
-                    ),
-                    TableViews => (true, Some(Box::new(InfoSchemaViewsExtractor::new()))),
-                    TableDDLJobs => (true, Some(Box::new(InfoSchemaDDLExtractor::new()))),
-                    TableSequences => (true, Some(Box::new(InfoSchemaSequenceExtractor::new()))),
-                    TableConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaTableConstraintsExtractor::new())),
-                    ),
-                    TableCheckConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
-                    ),
-                    TableTiDBCheckConstraints => (
-                        true,
-                        Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new())),
-                    ),
-                    TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
-                        (true, Some(Box::new(TiFlashSystemTableExtractor::default())))
-                    }
-                    TableClusterConfig
-                    | TableClusterLoad
-                    | TableClusterHardware
-                    | TableClusterSystemInfo => {
-                        (true, Some(Box::new(ClusterTableExtractor::default())))
-                    }
-                    TableClusterLog => (true, Some(Box::new(ClusterLogTableExtractor::default()))),
-                    TableTiKVRegionStatus => {
-                        (true, Some(Box::new(TiKVRegionStatusExtractor::default())))
-                    }
-                    TableTiDBHotRegionsHistory => (
-                        true,
-                        Some(Box::new(HotRegionsHistoryTableExtractor::default())),
-                    ),
-                    TableTiKVRegionPeers => {
-                        (true, Some(Box::new(TikvRegionPeersExtractor::default())))
-                    }
-                    TableStorageStats => {
-                        (true, Some(Box::new(TableStorageStatsExtractor::default())))
-                    }
-                    TableSlowQuery => (
-                        true,
-                        Some(Box::new(SlowQueryExtractor::with_explain_ctx(
-                            ctx.vars.stmt_ctx().time_zone(),
-                            ctx.vars.fields.slow_query_file.clone(),
-                        ))),
-                    ),
-                    // Ported extractor-less INFORMATION_SCHEMA tables (`p.Extractor == nil` in Go
-                    // `logical_plan_builder.go:5541-5602`, D12.13 SM1–SM4 + RL1–RL2 + CSD1/CSD2a/CSD5/CSD6).
-                    TableEngines
-                    | TableCharacterSets
-                    | TableCollations
-                    | TableCollationCharacterSetApplicability
-                    | TableProfiling
-                    | TableVariablesInfo
-                    | TableKeywords
-                    | TablePlacementPolicies
-                    | TableUserPrivileges
-                    | TableSchemaPrivileges
-                    | TableTablePrivileges
-                    | TableColumnPrivileges
-                    | TableUserAttributes
-                    | TableProcesslist
-                    | TableMemoryUsage
-                    | TableMemoryUsageOpsHistory
-                    | TableClientErrorsSummaryGlobal
-                    | TableClientErrorsSummaryByUser
-                    | TableClientErrorsSummaryByHost
-                    | TableStatementsSummaryEvicted
-                    | TableTiDBTrx
-                    | TableTrxSummary
-                    | TableDeadlocks
-                    | TableDataLockWaits
-                    | TableRunawayWatches
-                    | TableMetricTables
-                    | TableTiDBServersInfo
-                    | TableTiKVStoreStatus
-                    | TableTiDBHotRegions
-                    | TableClusterInfo
-                    | TableAnalyzeStatus
-                    | TableAttributes
-                    | TableResourceGroups
-                    | TableSessionVar
-                    | TableTiDBIndexUsage => (true, None),
-                    name if is_empty_information_schema_table(name) => (true, None),
-                    _ => (false, None),
+        let extractor_opt: Option<Box<dyn MemTablePredicateExtractor>> = if db_name.l
+            == tidb_infoschema::metadef::MetricSchemaName.l
+        {
+            Some(Box::new(MetricTableExtractor::with_explain_ctx(
+                ctx.vars.stmt_ctx().time_zone(),
+                ctx.vars.fields.metric_schema_range_duration,
+                ctx.vars.fields.metric_schema_step,
+            )))
+        } else if db_name.l == tidb_infoschema::metadef::InformationSchemaName.l {
+            match up_tbl.as_str() {
+                TableStatementsSummary | TableStatementsSummaryHistory => {
+                    Some(Box::new(StatementsSummaryExtractor::default()))
                 }
-            } else if db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
-                (true, None)
-            } else {
-                (false, None)
-            };
-        if !allow_mem_table {
-            // glue: blocked-by:D10.11 (memory tables other than statements summary + core 8 IS + SM1 tables: buildMemTable)
-            return Err(blocked("D10.11", "a memory table (buildMemTable)"));
-        }
+                TableInspectionResult => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(InspectionResultTableExtractor::default()))
+                }
+                TableInspectionSummary => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(InspectionSummaryTableExtractor::default()))
+                }
+                TableInspectionRules => Some(Box::new(InspectionRuleTableExtractor::default())),
+                TableMetricSummary | TableMetricSummaryByLabel => {
+                    query_time_range = self.time_range_for_summary_table(ctx);
+                    Some(Box::new(MetricSummaryTableExtractor::default()))
+                }
+                TableColumns => Some(Box::new(InfoSchemaColumnsExtractor::new())),
+                TableTables => Some(Box::new(InfoSchemaTablesExtractor::new())),
+                TablePartitions => Some(Box::new(InfoSchemaPartitionsExtractor::new())),
+                TableStatistics => Some(Box::new(InfoSchemaStatisticsExtractor::new())),
+                TableSchemata => Some(Box::new(InfoSchemaSchemataExtractor::new())),
+                TableReferConst => Some(Box::new(InfoSchemaReferConstExtractor::new())),
+                TableTiDBIndexes => Some(Box::new(InfoSchemaIndexesExtractor::new())),
+                TableKeyColumn => Some(Box::new(InfoSchemaKeyColumnUsageExtractor::new())),
+                TableViews => Some(Box::new(InfoSchemaViewsExtractor::new())),
+                TableDDLJobs => Some(Box::new(InfoSchemaDDLExtractor::new())),
+                TableSequences => Some(Box::new(InfoSchemaSequenceExtractor::new())),
+                TableTiDBIndexUsage => Some(Box::new(InfoSchemaTiDBIndexUsageExtractor::new())),
+                TableConstraints => Some(Box::new(InfoSchemaTableConstraintsExtractor::new())),
+                TableCheckConstraints => Some(Box::new(InfoSchemaCheckConstraintsExtractor::new())),
+                TableTiDBCheckConstraints => {
+                    Some(Box::new(InfoSchemaTiDBCheckConstraintsExtractor::new()))
+                }
+                TableTiFlashTables | TableTiFlashSegments | TableTiFlashIndexes => {
+                    Some(Box::new(TiFlashSystemTableExtractor::default()))
+                }
+                TableClusterConfig
+                | TableClusterLoad
+                | TableClusterHardware
+                | TableClusterSystemInfo => Some(Box::new(ClusterTableExtractor::default())),
+                TableClusterLog => Some(Box::new(ClusterLogTableExtractor::default())),
+                TableTiKVRegionStatus => Some(Box::new(TiKVRegionStatusExtractor::default())),
+                TableTiDBHotRegionsHistory => {
+                    Some(Box::new(HotRegionsHistoryTableExtractor::default()))
+                }
+                TableTiKVRegionPeers => Some(Box::new(TikvRegionPeersExtractor::default())),
+                TableStorageStats => Some(Box::new(TableStorageStatsExtractor::default())),
+                TableSlowQuery => Some(Box::new(SlowQueryExtractor::with_explain_ctx(
+                    ctx.vars.stmt_ctx().time_zone(),
+                    ctx.vars.fields.slow_query_file.clone(),
+                ))),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         // We can use the `TableInfo.Columns` directly because the memory table has
         // a stable schema and there is no online DDL on the memory table.
@@ -9248,7 +9375,7 @@ impl<'ast> PlanBuilder<'ast> {
             .map(Arc::clone)
             .collect();
         let mut schema = new_schema(Vec::with_capacity(table_columns.len()));
-        let mut names: NameSlice = Vec::with_capacity(table_columns.len());
+        let mut names: NameSlice = NameSlice::with_capacity(table_columns.len());
         let mut handle_cols: Option<HandleCols> = None;
         for col in &table_columns {
             names.push(Arc::new(FieldName {
@@ -9299,7 +9426,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// Parses the `TIME_RANGE(from, to)` optimizer hint for summary/inspection memory tables
     /// (Go `PlanBuilder.timeRangeForSummaryTable`, `pkg/planner/core/logical_plan_builder.go:5459-5490`).
-    // glue: Go PlanBuilder.timeRangeForSummaryTable (D10.11 HOLD; used by D12.15 P3/P4/P5)
+    // go: PlanBuilder.timeRangeForSummaryTable L1
     pub(crate) fn time_range_for_summary_table(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -9685,7 +9812,7 @@ impl<'ast> PlanBuilder<'ast> {
         ds.is_for_update_read = self.is_for_update_read;
         let mut handle_cols: Option<HandleCols> = None;
         let mut schema = new_schema(Vec::with_capacity(columns.len()));
-        let mut names: NameSlice = Vec::with_capacity(columns.len());
+        let mut names: NameSlice = NameSlice::with_capacity(columns.len());
         let mut tbl_cols_vec: Vec<Arc<Column>> = Vec::with_capacity(columns.len() + 1);
         ds.tbl_cols_by_id.reserve(columns.len() + 1);
         for (i, col) in columns.iter().enumerate() {
@@ -9806,10 +9933,16 @@ impl<'ast> PlanBuilder<'ast> {
             let schema_cols = &ds.sp.schema_opt().expect("ds schema set above").columns;
             let (cols, lens) = index_info2_full_cols(&ds.columns, schema_cols, primary_idx);
             if cols.iter().any(Option::is_none) {
-                // glue: blocked-by:D09.1 (a clustered primary key over a column that is not public)
-                return Err(blocked(
-                    "D09.1",
-                    "a clustered primary key over a column that is not public",
+                // Go keeps the nil entry that `indexInfo2ColsImpl` (pkg/planner/util/column.go)
+                // puts for a primary key column missing from the public columns. In Go v8.5.8 no
+                // DDL leaves a column of a clustered primary key in a non-public state:
+                // `onModifyColumn` cancels a reorg of a primary key column
+                // (pkg/ddl/modify_column.go:345-347, also checkModifyTypes at 1966-1968) and
+                // `isColumnCanDropWithIndex` rejects dropping it (pkg/ddl/column.go:1186-1196).
+                // A SELECT cannot reach this: an internal invariant error (D09.1 spec section 7).
+                return Err(ErrInternal.gen_with_stack(
+                    "a column of the clustered primary key is not public",
+                    vec![],
                 ));
             }
             ds.common_handle_cols = cols.into_iter().flatten().collect();
@@ -9890,7 +10023,7 @@ impl<'ast> PlanBuilder<'ast> {
         let inner_schema = schema_of(&ctx.arena, inner_plan);
         let outer_len = outer_schema.len();
         let inner_len = inner_schema.len();
-        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len);
+        let mut output_names: NameSlice = NameSlice::with_capacity(outer_len + inner_len);
         output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
         output_names.resize_with(outer_len + inner_len, || EmptyName.clone());
         let mut ap_schema =
@@ -10647,7 +10780,7 @@ impl<'ast> PlanBuilder<'ast> {
         join_plan.attach_on_conds(ctx, &on_condition)?;
         let outer_len = outer_schema.len();
         let inner_len = schema_of(&ctx.arena, inner_plan).len();
-        let mut output_names: NameSlice = Vec::with_capacity(outer_len + inner_len + 1);
+        let mut output_names: NameSlice = NameSlice::with_capacity(outer_len + inner_len + 1);
         output_names.extend_from_slice(names_of(&ctx.arena, outer_plan));
         if as_scalar {
             let mut new_schema = outer_schema.clone();
@@ -11024,8 +11157,8 @@ impl<'ast> PlanBuilder<'ast> {
         let column_info = table_info.cols();
         let src_schema = schema_of(&ctx.arena, select_logical_plan);
         let src_names = names_of(&ctx.arena, select_logical_plan);
-        let mut cols: Vec<Arc<Column>> = src_schema.columns.clone();
-        let mut output_names_of_underlying_select: NameSlice = src_names.to_vec();
+        let mut cols: Vec<Arc<Column>> = src_schema.columns.to_vec();
+        let mut output_names_of_underlying_select: NameSlice = src_names.clone();
         let view_cols = table_info.view.as_deref().and_then(|v| v.cols.as_deref());
         // In the old version of VIEW implementation, TableInfo.View.Cols is used to
         // store the origin columns' names of the underlying SelectStmt used when
@@ -11056,7 +11189,7 @@ impl<'ast> PlanBuilder<'ast> {
         let col_count = table_info.columns.as_ref().map_or(0, Vec::len);
         let mut proj_schema = new_schema(Vec::with_capacity(col_count));
         let mut proj_exprs: Vec<ExprRef> = Vec::with_capacity(col_count);
-        let mut proj_names: NameSlice = Vec::with_capacity(col_count);
+        let mut proj_names: NameSlice = NameSlice::with_capacity(col_count);
         for (i, name) in output_names_of_underlying_select.iter().enumerate() {
             let orig_col_name = match view_cols {
                 Some(vc) => vc.get(i).cloned().unwrap_or_else(|| name.col_name.clone()),
@@ -12537,7 +12670,7 @@ mod tests {
             // Check after ColumnPruner + ProjectionEliminator.
             use crate::base::LogicalOptRule;
             let opt = crate::util::optimizetrace::default_logical_optimize_option();
-            let used = ctx.arena.get(root).schema(&ctx.arena).columns.clone();
+            let used = ctx.arena.get(root).schema(&ctx.arena).columns.to_vec();
             let pruned = crate::base::prune_columns(&mut ctx, root, used, &opt).unwrap();
             let (elim, _) = crate::core::rule_eliminate_projection::ProjectionEliminator
                 .optimize(&mut ctx, pruned, &opt)
@@ -12665,6 +12798,178 @@ mod tests {
                 summary
             };
             assert_eq!(run(), run(), "repeated EXECUTE must be identical for {sql}");
+        }
+    }
+
+    #[test]
+    fn d096_subquery_expr_extractor_and_append_auxiliary_fields() {
+        let is = crate::core::preprocess::InfoSchemaHandle(Arc::new(SingleTableIS(
+            make_test_table_t(),
+        )) as _);
+
+        // 1. SubqueryExprExtractor covers Scalar, Exists, CompareSubquery, PatternIn(sel),
+        // and recurses through PatternIn(list) without extracting the list itself.
+        let extract_count = |sql: &str| -> usize {
+            let (stmt, _) = parse_and_preprocess_t(sql, &is);
+            let ast::Stmt::Select(sel) = stmt else {
+                panic!("expected select");
+            };
+            let mut ex = SubqueryExprExtractor { exprs: Vec::new() };
+            ex.walk(sel.fields.fields[0].expr.as_ref().unwrap());
+            ex.exprs.len()
+        };
+        assert_eq!(extract_count("SELECT (SELECT 1)"), 1);
+        assert_eq!(extract_count("SELECT EXISTS (SELECT 1)"), 1);
+        assert_eq!(extract_count("SELECT a = ANY (SELECT 1) FROM t"), 1);
+        assert_eq!(extract_count("SELECT a IN (SELECT 1) FROM t"), 1);
+        assert_eq!(extract_count("SELECT a IN (1, 2) FROM t"), 0);
+        assert_eq!(extract_count("SELECT a IN ((SELECT 1), 2) FROM t"), 1);
+
+        // 2. PlanBuilder::append_auxiliary_fields_for_subqueries extracts correlated outer
+        // columns, deduplicates unaliased fields, preserves aliased fields, and resolves
+        // USING-join columns via full_schema/full_names.
+        let run_append = |select_sql: &str, expr_sql: &str| -> Vec<(bool, String)> {
+            let (stmt_base, rctx_base) = parse_and_preprocess_t(select_sql, &is);
+            let (stmt_expr, _) = parse_and_preprocess_t(expr_sql, &is);
+            let ast::Stmt::Select(sel_base) = &stmt_base else {
+                panic!("expected select");
+            };
+            let ast::Stmt::Select(sel_expr) = &stmt_expr else {
+                panic!("expected select");
+            };
+            let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestAcc));
+            vars.current_db = "test".to_owned();
+            let mut builder = new_plan_builder(&[]);
+            builder.init(&mut vars, Some(is.clone()), None);
+            builder.raw_sql = select_sql.as_bytes();
+            builder.resolve_ctx = Some(rctx_base);
+            let ev = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                tidb_sessionctx::exprstatic::with_type_flags(tidb_types::context::DefaultStmtFlags),
+                tidb_sessionctx::exprstatic::with_sql_mode(SQLMode(0)),
+                tidb_sessionctx::exprstatic::with_location(Some(tidb_base::gostd::time::utc())),
+                tidb_sessionctx::exprstatic::with_current_db("test".to_owned()),
+            ]);
+            let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                tidb_sessionctx::exprstatic::with_eval_ctx(ev),
+                tidb_sessionctx::exprstatic::with_charset(
+                    "utf8mb4".to_owned(),
+                    "utf8mb4_bin".to_owned(),
+                ),
+                tidb_sessionctx::exprstatic::with_default_collation_for_utf8mb4(
+                    "utf8mb4_bin".to_owned(),
+                ),
+            ]);
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let from = sel_base.from.as_ref().unwrap();
+            let p = builder
+                .build_result_set_node(&mut ctx, ResultSetRef::Join(&from.table_refs), false)
+                .unwrap();
+            let fields: Vec<SelectFieldW<'_>> = sel_base
+                .fields
+                .fields
+                .iter()
+                .map(|f| {
+                    SelectFieldW::of_ast(
+                        f,
+                        select_sql.as_bytes(),
+                        tidb_parser::gocharset::encoding::Encoding::UTF8,
+                    )
+                })
+                .collect();
+            let node = sel_expr.fields.fields[0].expr.as_ref().unwrap();
+            let out = builder
+                .append_auxiliary_fields_for_subqueries(&mut ctx, p, fields, &[node])
+                .unwrap();
+            out.into_iter()
+                .map(|f| {
+                    let col = match f.expr() {
+                        Some(Expr::Column(c)) => c.name.l().to_owned(),
+                        _ => String::new(),
+                    };
+                    (f.auxiliary, col)
+                })
+                .collect()
+        };
+
+        // Missing outer column `b` is appended as auxiliary for EXISTS / IN / CompareSubquery.
+        for subq in [
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+            "SELECT t.a IN (SELECT t2.a FROM t t2 WHERE t2.b = t.b)",
+            "SELECT t.a = ANY (SELECT t2.a FROM t t2 WHERE t2.b = t.b)",
+        ] {
+            let res = run_append("SELECT a FROM t", subq);
+            assert_eq!(
+                res,
+                vec![(false, "a".to_owned()), (true, "b".to_owned())],
+                "subq={subq}"
+            );
+        }
+
+        // Deduplicated when `b` is already an unaliased SELECT field.
+        let res_dedup = run_append(
+            "SELECT a, b FROM t",
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+        );
+        assert_eq!(
+            res_dedup,
+            vec![(false, "a".to_owned()), (false, "b".to_owned())]
+        );
+
+        // NOT deduplicated when `b` carries an alias (`b AS bx`), matching Go.
+        let res_alias = run_append(
+            "SELECT b AS bx FROM t",
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+        );
+        assert_eq!(
+            res_alias,
+            vec![(false, "b".to_owned()), (true, "b".to_owned())]
+        );
+
+        // USING join resolves qualified column via output schema and `find_column_name_by_unique_id`
+        // resolves hidden right-side USING column via `full_schema` / `full_names`.
+        let res_using = run_append(
+            "SELECT t1.b FROM t t1 JOIN t t2 USING (a)",
+            "SELECT EXISTS (SELECT 1 FROM t t3 WHERE t3.a = t1.a)",
+        );
+        assert_eq!(
+            res_using,
+            vec![(false, "b".to_owned()), (true, "a".to_owned())]
+        );
+
+        // Directly verify `find_column_name_by_unique_id` falls back to `full_schema` / `full_names`
+        // for the hidden right-side USING column `t2.a`.
+        {
+            let sql = "SELECT t1.b FROM t t1 JOIN t t2 USING (a)";
+            let (stmt_base, rctx_base) = parse_and_preprocess_t(sql, &is);
+            let ast::Stmt::Select(sel_base) = &stmt_base else {
+                panic!("expected select");
+            };
+            let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestAcc));
+            vars.current_db = "test".to_owned();
+            let mut builder = new_plan_builder(&[]);
+            builder.init(&mut vars, Some(is.clone()), None);
+            builder.raw_sql = sql.as_bytes();
+            builder.resolve_ctx = Some(rctx_base);
+            let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let from = sel_base.from.as_ref().unwrap();
+            let p = builder
+                .build_result_set_node(&mut ctx, ResultSetRef::Join(&from.table_refs), false)
+                .unwrap();
+            let join = ctx.arena.downcast_ref::<LogicalJoin>(p).unwrap();
+            let full_schema = join.full_schema.as_ref().expect("USING join full_schema");
+            let t2_a_idx = join
+                .full_names
+                .iter()
+                .position(|n| n.tbl_name.l == "t2" && n.col_name.l == "a")
+                .expect("t2.a in full_names");
+            let t2_a_uid = full_schema.columns[t2_a_idx].unique_id;
+            let resolved =
+                find_column_name_by_unique_id(&ctx.arena, p, t2_a_uid).expect("resolved t2.a");
+            assert_eq!(resolved.table.l(), "t2");
+            assert_eq!(resolved.name.l(), "a");
         }
     }
 }

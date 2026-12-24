@@ -131,7 +131,10 @@ fn planner_expr_has_nondeterministic_func(expr: &ExprRef) -> bool {
                 .iter()
                 .any(planner_expr_has_nondeterministic_func)
         }
-        Expr::Column(_) | Expr::CorrelatedColumn(_) | Expr::Constant(_) => false,
+        Expr::Column(_)
+        | Expr::CorrelatedColumn(_)
+        | Expr::Constant(_)
+        | Expr::ScalarSubQuery(_) => false,
     }
 }
 

@@ -542,13 +542,26 @@ pub trait SessionContext: Send {
         Box::pin(async move { Ok((0, 0, 0, cap)) })
     }
     /// Loads the historical [`InfoSchemaRef`] at `snapshot_ts` from the domain when present
-    /// (`SHOW TABLE STATUS` snapshot precedence: `SnapshotTS > txn.StartTS`).
-    // glue: D12.12 SHOW6b Domain::get_snapshot_info_schema hook for ShowExec.fetchShowTableStatus
+    /// (`SHOW TABLE STATUS` snapshot precedence: `SnapshotTS > txn.StartTS`, and `SET
+    /// tidb_snapshot` / `SET tx_read_ts` `loadSnapshotInfoSchemaIfNeeded`).
+    // glue: D12.12 SHOW6b / D05.4 Domain::get_snapshot_info_schema hook
     fn get_snapshot_info_schema(
         &mut self,
         _snapshot_ts: u64,
     ) -> BoxFuture<'_, Result<Option<InfoSchemaRef>, Error>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Validates that `read_ts` does not exceed PD's current TSO (`sessionctx.ValidateSnapshotReadTS`),
+    /// setting `ValidateReadTSForTidbSnapshot` on the KV context when `for_tidb_snapshot` is true
+    /// (`pkg/executor/set.go:224-231`).
+    // glue: D05.4 sessionctx.ValidateSnapshotReadTS hook for SetExecutor.setSysVariable
+    fn validate_snapshot_read_ts(
+        &mut self,
+        _read_ts: u64,
+        _is_stale_read: bool,
+        _for_tidb_snapshot: bool,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
     }
     /// Fetches `(ddl_owner_id, owner_address, self_id)` for `ADMIN SHOW DDL` (`D12.12 Slice 4`).
     // glue: D12.12 ADMIN SHOW DDL Domain::fetch_ddl_owner_info hook

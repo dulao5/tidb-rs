@@ -55,6 +55,7 @@ fn set_coercibility(e: &Expr, val: crate::collation::Coercibility) {
         Expr::CorrelatedColumn(c) => c.column.collation_info.set_coercibility(val),
         Expr::Constant(c) => c.collation_info.set_coercibility(val),
         Expr::ScalarFunction(f) => f.set_coercibility(val),
+        Expr::ScalarSubQuery(s) => s.constant.collation_info.set_coercibility(val),
     }
 }
 
@@ -69,6 +70,7 @@ fn set_repertoire(e: &mut ExprRef, r: crate::collation::Repertoire) {
         Expr::CorrelatedColumn(c) => c.column.collation_info.set_repertoire(r),
         Expr::Constant(c) => c.collation_info.set_repertoire(r),
         Expr::ScalarFunction(f) => f.set_repertoire(r),
+        Expr::ScalarSubQuery(s) => s.constant.collation_info.set_repertoire(r),
     }
 }
 

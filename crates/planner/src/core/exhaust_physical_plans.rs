@@ -23,8 +23,8 @@
 //! - Go's candidates share the logical operator's expression slices and schema object
 //!   (`Exprs: p.Exprs`, `proj.SetSchema(p.Schema())`); here the expression `Arc`s are
 //!   shared and the schema is copied (spec §5, schema sharing).
-//! - The push-down checks read the push-down context, which is a boundary until the
-//!   planning context has a store client (D09.13): an `Err` is that boundary stub.
+//! - The push-down checks read the push-down context, which returns `blocked-by:X` when a
+//!   test planning context has no store client wired.
 //! - `Offset + Count` wraps like Go's `uint64` addition.
 
 use std::collections::{HashMap, HashSet};
@@ -1703,7 +1703,7 @@ fn construct_inner_table_scan_task(
             columns: ds.columns.clone(),
             table_as_name: ds.table_as_name.clone(),
             db_name: ds.db_name.clone(),
-            filter_condition: ds.pushed_down_conds.clone(),
+            filter_condition: ds.pushed_down_conds.clone().into(),
             ranges: ranges.to_vec(),
             range_info,
             keep_order,
@@ -1885,7 +1885,7 @@ fn construct_inner_sel(
         return nil_task(child);
     };
     let physical_sel = PhysicalSelection {
-        conditions: sel.conditions.clone(),
+        conditions: sel.conditions.clone().into(),
         ..Default::default()
     }
     .init(
@@ -1908,7 +1908,7 @@ fn construct_inner_proj(
         return nil_task(child);
     };
     let mut physical_proj = PhysicalProjection {
-        exprs: proj.exprs.clone(),
+        exprs: proj.exprs.clone().into(),
         calculate_no_delay: proj.calculate_no_delay,
         ..Default::default()
     }
@@ -2060,8 +2060,8 @@ fn construct_inner_index_scan_task(
                     .as_ref()
                     .expect("runtime error: invalid memory address or nil pointer dereference"),
             ),
-            idx_cols: path.idx_cols.clone(),
-            idx_col_lens: path.idx_col_lens.clone(),
+            idx_cols: path.idx_cols.clone().into(),
+            idx_col_lens: path.idx_col_lens.clone().into(),
             data_source_schema: Some(ds.schema(&ctx.arena).clone_schema()),
             keep_order,
             ranges: ranges.to_vec(),
@@ -3018,7 +3018,7 @@ pub fn exhaust_physical_plans4_logical_projection(
     let mut ret: Vec<PhysicalPlanRef> = Vec::with_capacity(new_props.len());
     for new_prop in new_props {
         let mut proj = PhysicalProjection {
-            exprs: p.exprs.clone(),
+            exprs: p.exprs.clone().into(),
             calculate_no_delay: p.calculate_no_delay,
             ..Default::default()
         }
@@ -3354,7 +3354,7 @@ pub fn exhaust_physical_plans4_logical_selection(
     let mut ret: Vec<PhysicalPlanRef> = Vec::with_capacity(new_props.len());
     for new_prop in new_props {
         let sel = PhysicalSelection {
-            conditions: p.conditions.clone(),
+            conditions: p.conditions.clone().into(),
             ..Default::default()
         }
         .init(
@@ -4039,6 +4039,17 @@ pub fn exhaust_physical_plans4_logical_aggregation(
     Ok((aggs, !(prefer_stream || prefer_hash)))
 }
 
+/// `GetHashJoin` constructs the inner hash-join skeleton embedded in `PhysicalApply`
+/// (`pkg/planner/core/exhaust_physical_plans.go:2530-2532`).
+// go: GetHashJoin L1 [M-CTX]
+pub(crate) fn get_hash_join_for_apply(
+    la: &crate::logicalop::LogicalApply,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> PhysicalHashJoin {
+    get_hash_join(&la.join, ctx, prop, 1, false)
+}
+
 /// exhaustPhysicalPlans4LogicalApply generates the physical plan for a logical apply.
 // go: exhaustPhysicalPlans4LogicalApply L1 [M-CTX, M-PLAN]
 pub fn exhaust_physical_plans4_logical_apply(
@@ -4061,7 +4072,7 @@ pub fn exhaust_physical_plans4_logical_apply(
         return Ok((Vec::new(), true));
     }
     disable_agg_push_down_to_cop(&mut ctx.arena, child0);
-    let join = get_hash_join(&la.join, ctx, prop, 1, false);
+    let join = get_hash_join_for_apply(la, ctx, prop);
     let columns: Vec<Arc<Column>> = la
         .cor_cols
         .iter()

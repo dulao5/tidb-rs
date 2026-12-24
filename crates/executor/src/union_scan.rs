@@ -80,12 +80,12 @@ impl UnionScanExec {
     /// Open implements the Executor Open interface (`union_scan.go:75`).
     // go: UnionScanExec.Open L1 [M-GOCTX]
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
-        let _trace_region = tidb_execdetails::tracing::util::start_region(
+        let (_trace_region, open_span) = tidb_execdetails::tracing::util::start_region_ex(
             ctx.trace_span.as_ref(),
             "UnionScanExec.Open",
         );
         let open_ctx;
-        let ctx = if let Some(span) = _trace_region.span_cloned() {
+        let ctx = if let Some(span) = open_span {
             open_ctx = ctx.with_trace_span(Some(span));
             &open_ctx
         } else {
@@ -178,8 +178,11 @@ impl UnionScanExec {
             };
             reader.get_mem_rows_iter(eval_ctx.as_ref())?
         } else if any.downcast_ref::<IndexMergeReaderExecutor>().is_some() {
-            // Go's buildUnionScanFromReader does not call handleCachedTable for IndexMerge,
-            // so cache_table is always None for IndexMergeReaderExecutor.
+            // Reachable via cached table + use_index_merge (`UnionScan -> IndexMerge`), where Go
+            // calls `buildMemIndexMergeReader(...).getMemRowsIter`, but Go's
+            // `buildUnionScanFromReader` skips `handleCachedTable` for IndexMerge
+            // (`builder.go:1517`), so it only reads txn-dirty / temp-table data (always empty on
+            // the read-only node). Returning early yields identical rows; reopen for write path.
             return Ok(());
         } else {
             return Err(tidb_base::errors::new(

@@ -514,16 +514,14 @@ pub fn is_supported_instance_scope_set(sv: &tidb_sessionctx::variable::SysVar) -
 ///   `session.SetGlobalSysVar` `session.go:1352`) and the 6 excluded `ScopeInstance` variables
 ///   (see [`is_supported_instance_scope_set`]); the 11 live `ScopeInstance` variables and
 ///   read-only `ScopeInstance` variables (which return Go's 1238), as well as unknown/removed
-///   variables (1193 / ignored), run on the new stack;
-/// - the stale-read variables (`D05.4`: `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
-///   `tidb_enable_external_ts_read`), which the stale-read slices (D05.4 SR4–SR6) own.
+///   variables (1193 / ignored) and all session stale-read variables (`tidb_snapshot`,
+///   `tx_read_ts`, `tidb_read_staleness`, `tidb_enable_external_ts_read`), run on the new stack.
 ///
 /// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
-// glue: boundary of system-variable SET (non-instance / excluded GLOBAL write X, stale-read variables D05.4)
+// glue: boundary of system-variable SET (non-instance / excluded GLOBAL write X)
 pub fn set_stmt_unported(
     var: &tidb_parser::ast::VariableAssignment,
 ) -> Option<(&'static str, &'static str)> {
-    use tidb_sessionctx::variable::names::{TiDBSnapshot, TiDBTxnReadTS};
     if var.unported.is_some() {
         return Some(("X", "this SET assignment syntax"));
     }
@@ -545,21 +543,6 @@ pub fn set_stmt_unported(
                 "SET GLOBAL (non-instance global variable write to mysql.global_variables)",
             ));
         }
-    }
-    if sys_var.as_deref().is_some_and(|sv| {
-        [
-            TiDBSnapshot,
-            TiDBTxnReadTS,
-            "tidb_read_staleness",
-            "tidb_enable_external_ts_read",
-        ]
-        .contains(&sv.name)
-    }) {
-        return Some((
-            "D05.4",
-            "SET of a stale-read variable (tidb_snapshot, tx_read_ts, tidb_read_staleness, \
-             tidb_enable_external_ts_read)",
-        ));
     }
     None
 }
@@ -679,7 +662,7 @@ impl<'ast> PlanBuilder<'ast> {
             self.get_select_offset(),
         );
         proj.sp
-            .set_output_names(vec![EmptyName.clone(); v.exprs.len()]);
+            .set_output_names(vec![EmptyName.clone(); v.exprs.len()].into());
         let mut schema = new_schema(Vec::with_capacity(v.exprs.len()));
 
         // Since DO statement only contains an expression list and may contain aggFunc, detect
@@ -742,11 +725,11 @@ impl<'ast> PlanBuilder<'ast> {
     ///
     /// User variables (`SET @var = <expr>`, including scalar subqueries via
     /// `EvalSubqueryFirstRow`), session-scope system variables (`SET x = ...`,
-    /// `SET @@session.x = ...`), instance-scope `SET GLOBAL` (with `SYSTEM_VARIABLES_ADMIN` /
-    /// `SUPER` privilege enforcement), and `SET NAMES` / `SET CHARSET` are built. Non-instance
-    /// `SET GLOBAL`, `tidb_snapshot`, and `tx_read_ts` are refused before the executor opens
-    /// ([`set_stmt_unported`]).
-    // go: PlanBuilder.buildSet L2 (non-instance GLOBAL / tidb_snapshot / tx_read_ts refused before open; no SEM check: SEM is not enabled on this node)
+    /// `SET @@session.x = ...`, including stale-read variables), instance-scope `SET GLOBAL`
+    /// (with `SYSTEM_VARIABLES_ADMIN` / `SUPER` privilege enforcement), and `SET NAMES` /
+    /// `SET CHARSET` are built. Non-instance and excluded `SET GLOBAL` assignments are refused
+    /// before the executor opens ([`set_stmt_unported`]).
+    // go: PlanBuilder.buildSet L2 (non-instance / excluded GLOBAL refused before open; no SEM check: SEM is not enabled on this node)
     pub fn build_set(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -754,7 +737,7 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<crate::core::common_plans::Set, Error> {
         let mut var_assigns = Vec::with_capacity(v.variables.len());
         for var in &v.variables {
-            // glue: stub, blocked-by:D05.4, X (stale-read variables D05.4 SR4-SR6; non-instance SET GLOBAL write X per #58)
+            // glue: stub, blocked-by:X (non-instance / excluded SET GLOBAL write X per #58)
             if let Some((block, reason)) = set_stmt_unported(var) {
                 return Err(blocked(block, reason));
             }
@@ -867,7 +850,7 @@ impl<'ast> PlanBuilder<'ast> {
 
     /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
     /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, `SET ROLE`).
-    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, UseStmt, and SetRoleStmt; ACL/BRIE/Flush/stale-read AS OF remain stubs)
+    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt incl. stale-read AS OF / tx_read_ts / external ts via async prefetch, CommitStmt, RollbackStmt, UseStmt, and SetRoleStmt; ACL/BRIE/Flush remain X stubs)
     pub fn build_simple(&mut self, ctx: &mut PlanCtx<'_>, node: &Stmt) -> Result<Simple, Error> {
         let resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         match node {
@@ -879,25 +862,52 @@ impl<'ast> PlanBuilder<'ast> {
                     .txn_read_ts
                     .as_ref()
                     .map_or(0, |t| t.peak_txn_read_ts());
-                let stale_reason = if raw.as_of.is_some() {
-                    Some("START TRANSACTION ... AS OF")
-                } else if read_ts == 0
-                    && ctx.vars.enable_external_ts_read
-                    && !ctx.vars.in_restricted_sql
-                {
-                    Some("external timestamp read in BEGIN")
-                } else {
-                    None
-                };
-                if let Some(reason) = stale_reason {
-                    return Err(blocked("D05.4", reason));
-                }
-                let stale_txn_start_ts = if read_ts > 0 {
+                let stale_txn_start_ts = if raw.as_of.is_some() {
+                    match ctx.vars.state.prefetched_begin_stale_ts.take() {
+                        Some(Ok(ts)) => ts,
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            if let Some(slot) = &ctx.plan_cache_stale_read
+                                && !slot.lock().begin_prefetched
+                            {
+                                return Err(
+                                    crate::core::plan_cache::err_plan_cache_needs_stale_read_inputs(
+                                    ),
+                                );
+                            }
+                            return Err(tidb_base::dbterror::plannererrors::ErrInternal
+                                .gen_with_stack(
+                                    "stale read: START TRANSACTION AS OF timestamp was not prefetched",
+                                    vec![],
+                                ));
+                        }
+                    }
+                } else if read_ts > 0 {
                     // consume read ts here
                     tidb_sessionctx::variable::session_state::TxnReadTS::use_txn_read_ts(
                         ctx.vars.state.txn_read_ts.as_mut(),
                     );
                     read_ts
+                } else if ctx.vars.enable_external_ts_read && !ctx.vars.in_restricted_sql {
+                    match ctx.vars.state.prefetched_begin_stale_ts.take() {
+                        Some(Ok(ts)) => ts,
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            if let Some(slot) = &ctx.plan_cache_stale_read
+                                && !slot.lock().begin_prefetched
+                            {
+                                return Err(
+                                    crate::core::plan_cache::err_plan_cache_needs_stale_read_inputs(
+                                    ),
+                                );
+                            }
+                            return Err(tidb_base::dbterror::plannererrors::ErrInternal
+                                .gen_with_stack(
+                                    "stale read: BEGIN external timestamp was not prefetched",
+                                    vec![],
+                                ));
+                        }
+                    }
                 } else {
                     0
                 };
@@ -1536,7 +1546,7 @@ impl<'ast> PlanBuilder<'ast> {
 
 /// `ast.HasWindowFlag`: whether a window function is in `e`, outside subqueries (the parser
 /// sets `FlagHasWindowFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasWindowFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasWindowFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub fn has_window_flag(e: &Expr) -> bool {
     match e {
         Expr::Window(_) => true,
@@ -1719,9 +1729,9 @@ fn check_auto_force_index_look_up_push_down(
 /// `getPossibleAccessPaths` builds the table's access paths and applies both table-level
 /// (`USE / FORCE / IGNORE INDEX`) and comment-style (`/*+ USE_INDEX(...) */`,
 /// `NO_INDEX_LOOKUP_PUSHDOWN`, `INDEX_LOOKUP_PUSHDOWN`, `HYPO_INDEX`) hints.
-/// Boundary stub (D09.1 spec §5): session-level hypothetical TiFlash replicas
-/// (EXPLAIN only) remain `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (session-level hypothetical TiFlash replicas are a D10.2 stub; paths picked by hints are indexes into publicPaths)
+/// Under `EXPLAIN`, a session-level hypothetical TiFlash replica of the table (`HypoTiFlashReplicas`,
+/// set through `SET SESSION_STATES`) adds the same TiFlash path as a real available replica.
+// go: getPossibleAccessPaths L2 (paths picked by hints are indexes into publicPaths)
 #[allow(clippy::too_many_arguments)]
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
@@ -1761,9 +1771,15 @@ pub fn get_possible_access_paths(
     }
 
     // consider hypo TiFlash replicas
-    if vars.stmt_ctx().in_explain_stmt && vars.hypo_tiflash_replicas.is_some() {
-        // glue: blocked-by:D10.2 (hypothetical TiFlash replicas of EXPLAIN)
-        return Err(blocked("D10.2", "hypothetical TiFlash replicas (EXPLAIN)"));
+    if vars.stmt_ctx().in_explain_stmt
+        && let Some(hypo_replicas) = &vars.hypo_tiflash_replicas
+    {
+        let original_table_name = &tbl_info.name.l;
+        if let Some(tables) = hypo_replicas.get(&db_name.l)
+            && tables.contains(original_table_name)
+        {
+            public_paths.push(gen_tiflash_path(tbl_info));
+        }
     }
 
     let optimizer_use_invisible_indexes = vars.optimizer_use_invisible_indexes;
@@ -2179,7 +2195,7 @@ fn is_sys_db(db_lower_name: &str) -> bool {
 
 /// `ast.HasAggFlag`: whether an aggregate function is in `e`, outside subqueries (the parser
 /// sets `FlagHasAggregateFunc` bottom-up; the Rust AST has no flags, D02.2).
-// glue: ast.HasAggFlag over the Rust AST (parser flags, D02.2)
+// go: pkg/parser/ast/flag.go HasAggFlag L2 (walks immutable Rust AST on demand instead of precomputed parser flag bits)
 pub(crate) fn has_agg_flag(e: &Expr) -> bool {
     match e {
         Expr::Aggregate(_) => true,
@@ -2292,6 +2308,7 @@ pub fn collect_str_or_user_var_list_from_vars(
     Ok(result)
 }
 
+// glue: collect_str_or_user_var_list_from_vars over the planning context's session variables
 fn collect_str_or_user_var_list(
     ctx: &PlanCtx<'_>,
     list: &[tidb_parser::ast::StringOrUserVar],
@@ -2399,7 +2416,7 @@ struct ColumnsWithNames {
 fn new_columns_with_names(_cap: usize) -> ColumnsWithNames {
     ColumnsWithNames {
         cols: Vec::with_capacity(2),
-        names: Vec::with_capacity(2),
+        names: NameSlice::with_capacity(2),
     }
 }
 
@@ -3149,7 +3166,7 @@ pub fn convert2_output_schemas_and_names(
             ..Default::default()
         }));
     }
-    (tidb_expression::new_schema(cols), output_names)
+    (tidb_expression::new_schema(cols), output_names.into())
 }
 
 /// buildShowSchema builds column info for ShowStmt including column name and type.
@@ -3899,7 +3916,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpFlushBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3910,7 +3927,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpCaptureBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3931,7 +3948,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpEvolveBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -3943,7 +3960,7 @@ impl<'ast> PlanBuilder<'ast> {
                 return Ok(Arc::new(SQLBindPlan {
                     base: new_base_physical_plan(ctx, "", 0),
                     schema: tidb_expression::Schema::default(),
-                    output_names: Vec::new(),
+                    output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpReloadBindings,
                     is_global: true,
                     details: Vec::new(),
@@ -4003,7 +4020,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: vec![SQLBindOpDetail {
@@ -4149,7 +4166,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
             is_global: v.global_scope,
             details: op_details,
@@ -4200,7 +4217,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDrop,
                 is_global: v.global_scope,
                 details: vec![detail],
@@ -4220,7 +4237,7 @@ impl<'ast> PlanBuilder<'ast> {
             SQLBindPlan {
                 base: new_base_physical_plan(ctx, "", 0),
                 schema: tidb_expression::Schema::default(),
-                output_names: Vec::new(),
+                output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDropByDigest,
                 is_global: v.global_scope,
                 details,
@@ -4288,7 +4305,7 @@ impl<'ast> PlanBuilder<'ast> {
         let plan = SQLBindPlan {
             base: new_base_physical_plan(ctx, "", 0),
             schema: tidb_expression::Schema::default(),
-            output_names: Vec::new(),
+            output_names: NameSlice::new(),
             sql_bind_op,
             is_global: true,
             details: vec![detail],
@@ -4810,6 +4827,7 @@ fn set_extra_phys_tbl_id_cols_on_data_source(
 
 /// The planbuilder helpers of ADMIN, ANALYZE, the DML statements and partitioned tables
 /// (registered with the access paths): their callers are outside the first slice.
+// glue: the error of the planbuilder helper stubs above (tidb_base::blocked)
 pub fn planbuilder_helper_boundary(what: &str, block: &str) -> Error {
     blocked(block, what)
 }

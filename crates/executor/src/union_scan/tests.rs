@@ -370,7 +370,7 @@ fn make_union_scan_over_index_reader(
         sp: PhysicalSchemaProducer::default(),
         index_plan: Some(Arc::clone(&is_ref)),
         index_plans: vec![is_ref],
-        output_columns: scols.clone(),
+        output_columns: scols.clone().into(),
         ..PhysicalIndexReader::default()
     };
     ir.sp.set_schema(Some(schema));
@@ -437,7 +437,7 @@ fn make_union_scan_over_index_lookup(
         index_plan: Some(Arc::clone(&is_ref)),
         table_plan: Some(Arc::clone(&ts_ref)),
         index_plans: vec![is_ref],
-        table_plans: vec![ts_ref],
+        table_plans: vec![ts_ref].into(),
         keep_order,
         ..PhysicalIndexLookUpReader::default()
     };
@@ -1643,7 +1643,7 @@ async fn cached_table_union_scan_common_handle_table_and_index_lookup() {
             index_plan: Some(Arc::clone(&is_ref)),
             table_plan: Some(Arc::clone(&ts_ref)),
             index_plans: vec![is_ref],
-            table_plans: vec![ts_ref],
+            table_plans: vec![ts_ref].into(),
             keep_order: true,
             ..PhysicalIndexLookUpReader::default()
         };
@@ -1767,7 +1767,7 @@ async fn cached_table_union_scan_historical_snapshot_and_table_dual() {
         let mut dual = PhysicalTableDual {
             sp: PhysicalSchemaProducer::default(),
             row_count: 0,
-            names: Vec::new(),
+            names: tidb_types::field_name::NameSlice::new(),
         };
         dual.sp.set_schema(Some(schema));
         let dual_ref: PhysicalPlanRef = Arc::new(dual);
@@ -1969,7 +1969,7 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
         let tr_ref: PhysicalPlanRef = Arc::new(tr);
 
         let mut sel = PhysicalSelection {
-            conditions: vec![Arc::clone(&cond)],
+            conditions: vec![Arc::clone(&cond)].into(),
             ..PhysicalSelection::default()
         };
         sel.base.set_children(vec![tr_ref]);
@@ -2449,7 +2449,7 @@ async fn d161_mem_index_lookup_batch_order_tombstone_common_handle_and_multipart
                 index_plan: Some(Arc::clone(&is_ref)),
                 table_plan: Some(Arc::clone(&ts_ref)),
                 index_plans: vec![is_ref],
-                table_plans: vec![ts_ref],
+                table_plans: vec![ts_ref].into(),
                 keep_order,
                 ..PhysicalIndexLookUpReader::default()
             };
@@ -3370,7 +3370,7 @@ fn make_wide_union_scan_over_index_lookup(
         index_plan: Some(Arc::clone(&is_ref)),
         table_plan: Some(Arc::clone(&ts_ref)),
         index_plans: vec![is_ref],
-        table_plans: vec![ts_ref],
+        table_plans: vec![ts_ref].into(),
         ..PhysicalIndexLookUpReader::default()
     };
     il.sp.set_schema(Some(schema));

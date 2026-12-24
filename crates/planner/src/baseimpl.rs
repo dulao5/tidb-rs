@@ -88,6 +88,19 @@ impl Plan {
         self.stats.as_ref()
     }
 
+    /// Shallow copy of `(tp, id, qb_block)` without cloning `stats` (used when `stats` is
+    /// already carried inside a parent `BasePhysicalPlan`'s `SealedNodeMeta`, `rs-native-opt`).
+    // glue: zero-Arc clone of Plan header fields when sealed (rs-native-opt)
+    #[inline]
+    pub(crate) fn clone_without_stats(&self) -> Plan {
+        Plan {
+            stats: None,
+            tp: self.tp,
+            id: self.id,
+            qb_block: self.qb_block,
+        }
+    }
+
     /// ExplainInfo is to get the explain information.
     // go: Plan.ExplainInfo L1
     pub fn explain_info(&self) -> String {

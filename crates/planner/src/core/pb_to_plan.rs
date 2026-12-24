@@ -219,7 +219,7 @@ impl<'a> PBPlanBuilder<'a> {
             &self.tps,
         )?;
         let p = PhysicalSelection {
-            conditions: conds,
+            conditions: conds.into(),
             ..PhysicalSelection::default()
         }
         .init(
@@ -395,10 +395,10 @@ impl<'a> PBPlanBuilder<'a> {
                     .expect("PhysicalSelection");
                 let child = Arc::clone(&sel.children()[0]);
                 let (conditions, new_child) =
-                    self.predicate_push_down(child, sel.conditions.clone())?;
+                    self.predicate_push_down(child, sel.conditions.to_vec())?;
                 if !conditions.is_empty() {
                     let mut cloned_sel = sel.clone();
-                    cloned_sel.conditions = conditions;
+                    cloned_sel.conditions = conditions.into();
                     cloned_sel.set_children(vec![new_child]);
                     Ok((predicates, Arc::new(cloned_sel)))
                 } else {

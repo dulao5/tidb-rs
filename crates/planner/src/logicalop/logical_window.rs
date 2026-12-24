@@ -6,7 +6,7 @@
 //! - `WindowFuncDescs` are stored by value (`Vec<WindowFuncDesc>`, matching D08.11 and D09.4).
 //! - Cascades-only methods (`EqualPartitionBy`, `EqualOrderBy`, `EqualFrame`) are not ported
 //!   (`EXC.B`).
-//! - `ExhaustPhysicalPlans` (`blocked-by:D10.3`) is a temporary boundary stub.
+//! - `ExhaustPhysicalPlans` dispatches to `core::exhaust_physical_plans::exhaust_physical_plans4_logical_window`.
 
 #![allow(non_upper_case_globals)]
 

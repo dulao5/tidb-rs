@@ -81,11 +81,30 @@ fn weak_sink(s: &Arc<RecordingSink>) -> Arc<dyn StmtCpuSink> {
     Arc::new(WeakSink(Arc::downgrade(s)))
 }
 
+/// Burn `d` of the calling thread's own CPU time.
+///
+/// Spinning for `d` of wall-clock time is not enough: on a contended CI runner the thread is
+/// descheduled part of the time and accrues less CPU than `d`, which made the ">= N ms CPU"
+/// assertions below flaky (#1550). Spin until the thread CPU clock has advanced by `d`, with a
+/// generous wall-clock cap so a broken clock cannot hang the test. Falls back to wall-clock
+/// spinning where the thread CPU clock is unavailable.
 fn busy_spin(d: Duration) {
-    let until = Instant::now() + d;
+    let wall_start = Instant::now();
+    let wall_cap = d * 50 + Duration::from_secs(1);
+    let cpu_start = crate::stall::thread_cpu_time();
     let mut x = 1u64;
-    while Instant::now() < until {
-        x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+    loop {
+        for _ in 0..1024 {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        let wall = wall_start.elapsed();
+        let done = match (cpu_start, crate::stall::thread_cpu_time()) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= d,
+            _ => wall >= d,
+        };
+        if done || wall >= wall_cap {
+            break;
+        }
     }
     let _ = std::hint::black_box(x);
 }

@@ -82,10 +82,10 @@ async fn select_impl(
         return Err(blocked("DEF.MPP", "distsql.Select with StoreType::TiFlash"));
     }
 
-    let _select_region =
-        tidb_execdetails::tracing::util::start_region(ctx.trace_span(), "distsql.Select");
+    let (_select_region, select_span) =
+        tidb_execdetails::tracing::util::start_region_ex(ctx.trace_span(), "distsql.Select");
     let ctx_with_span;
-    let ctx_ref = if let Some(span) = _select_region.span_cloned() {
+    let ctx_ref = if let Some(span) = select_span {
         ctx_with_span = ctx.with_trace_span(Some(span));
         &ctx_with_span
     } else {
@@ -189,7 +189,11 @@ fn set_chunk_memory_layout(dag_req: &mut tipb::DagRequest) {
 }
 
 /// GetSystemEndian gets the system endian.
+///
+/// Go's package `init` (distsql.go:268-276) sets `systemEndian` at start-up by reading the first
+/// byte of an `int` through `unsafe.Pointer`; here the same answer is a compile-time constant.
 // go: GetSystemEndian L2 (compile-time cfg(target_endian) instead of runtime unsafe init)
+// go: init L2 (the systemEndian probe of the package init is the cfg(target_endian) branch below)
 pub fn get_system_endian() -> tipb::Endian {
     #[cfg(target_endian = "big")]
     {

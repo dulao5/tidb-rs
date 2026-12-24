@@ -333,6 +333,7 @@ impl Transaction for MemTxn {
 struct MvccStore {
     states: RwLock<Vec<(u64, Pairs)>>,
     gc_safe_point: Arc<AtomicU64>,
+    min_safe_ts: Arc<AtomicU64>,
     data_reads: Arc<Mutex<Vec<u64>>>,
     begun_ts: Arc<Mutex<Vec<u64>>>,
     snapshot_ts: Arc<Mutex<Vec<u64>>>,
@@ -406,7 +407,7 @@ impl Storage for MvccStore {
         "mem".to_owned()
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
-        0
+        self.min_safe_ts.load(Ordering::SeqCst)
     }
     fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
         Some(self)
@@ -519,6 +520,34 @@ impl Oracle for CountingOracle {
             0 => Err(tidb_base::errors::new("no stale ts")),
             ts => Ok(ts),
         }
+    }
+    fn validate_read_ts<'a>(
+        &'a self,
+        ctx: &'a Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        _txn_scope: &'a str,
+    ) -> KvFuture<'a, ()> {
+        if read_ts >= i64::MAX as u64 && read_ts < u64::MAX {
+            return Box::pin(async move {
+                Err(Error::plain(format!(
+                    "MaxInt64 <= readTS < MaxUint64, readTS={read_ts}"
+                )))
+            });
+        }
+        if !ctx.validate_read_ts_for_tidb_snapshot() && !is_stale_read {
+            return Box::pin(async { Ok(()) });
+        }
+        let current = self.next_ts.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if read_ts > current {
+                Err(Error::plain(format!(
+                    "cannot set read timestamp to a future time, readTS: {read_ts}, currentTS: {current}"
+                )))
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -1426,7 +1455,7 @@ async fn external_pinned_explicit_txn_after_plain_begin_cached_snapshot_and_mins
             .await
             .unwrap();
         assert_eq!(v1, 111, "isolation={isolation}");
-        assert!(!session.vars().state.snapshot_infoschema);
+        assert!(session.vars().state.snapshot_infoschema.is_none());
         let report = session.last_external_read_report().unwrap();
         assert!(report.used_cached_snapshot_schema);
         assert_eq!(report.compiled_schema_version, Some(1));
@@ -2121,4 +2150,314 @@ async fn prefetch_evaluates_an_as_of_after_an_unrelated_error() {
     );
     // Go: @a is not set.
     assert!(user_var_is_set(&session, "a"));
+}
+
+/// Helper: execute a non-row SQL statement (`SET`, `BEGIN`, `START TRANSACTION`, `COMMIT`).
+async fn exec_cmd(session: &mut Session, sql: &str) -> Result<(), Error> {
+    let stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .into_iter()
+        .next()
+        .unwrap();
+    let rs = session.execute_stmt(stmt, sql).await?;
+    if let Some(rs) = rs {
+        rs.close(session).await?;
+    }
+    Ok(())
+}
+
+/// D05.4 SR4/SR5: `START TRANSACTION READ ONLY AS OF`, `SET TRANSACTION READ ONLY AS OF`
+/// (`tx_read_ts`), `tidb_read_staleness`, and `tidb_enable_external_ts_read` read the historical
+/// v1 schema (`id`, `v`) and v1 row (`v = 1000`) with 0 PD TSO RPCs, and return Go's verbatim
+/// errors for future ts, forbidden combinations, and write/locking statements in stale mode.
+#[tokio::test]
+async fn d054_stale_txn_tx_read_ts_read_staleness_and_external_ts_read_old_schema() {
+    let _mdl = pin_mdl(true).await;
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+
+    // 1. START TRANSACTION READ ONLY AS OF TIMESTAMP reads v1 schema (2 cols) & v1 row (1000), 0 TSO.
+    oracle.reset_counts();
+    exec_cmd(
+        &mut session,
+        &format!("START TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})"),
+    )
+    .await
+    .unwrap();
+    assert!(session.vars().in_txn());
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (rows, fields) = stale_query(&mut session, "SELECT * FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    let col_names: Vec<&str> = fields.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(col_names, vec!["id", "v"]);
+    assert_eq!(rows, vec![1]);
+    let (v_rows, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v_rows, vec![1000]);
+    assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
+
+    // Locking read inside stale txn returns Go's exact 1105 error.
+    let lock_err = stale_query(
+        &mut session,
+        "SELECT v FROM test.t1 WHERE id = 1 FOR UPDATE",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&lock_err).code,
+        1105,
+        "{lock_err}"
+    );
+    assert!(
+        lock_err
+            .to_string()
+            .contains("select lock hasn't been supported in stale read yet"),
+        "{lock_err}"
+    );
+
+    // SET tidb_snapshot inside stale txn returns 1568.
+    let set_snap_err = exec_cmd(
+        &mut session,
+        &format!("SET @@tidb_snapshot = '{STALE_TS1}'"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&set_snap_err).code,
+        1568,
+        "{set_snap_err}"
+    );
+
+    // COMMIT ends stale txn; next SELECT sees v2 schema (id, v, extra) & v2 row (2000).
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+    assert!(!session.vars().in_txn());
+    let (_, fields_v2) = stale_query(&mut session, "SELECT * FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    let col_names_v2: Vec<&str> = fields_v2.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(col_names_v2, vec!["id", "v", "extra"]);
+
+    // 2. Future timestamp on START TRANSACTION READ ONLY AS OF fails ValidateSnapshotReadTS.
+    let future_ts = STALE_NOW + (10_000 << 18);
+    let err = exec_cmd(
+        &mut session,
+        &format!("START TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({future_ts})"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot set read timestamp to a future time"),
+        "{err}"
+    );
+
+    // 3. SET TRANSACTION READ ONLY AS OF TIMESTAMP + BEGIN + SELECT reads v1 schema & row.
+    exec_cmd(
+        &mut session,
+        &format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})"),
+    )
+    .await
+    .unwrap();
+    // Mixing SET TRANSACTION READ ONLY AS OF with START TRANSACTION READ ONLY AS OF returns Go's exact error.
+    let mix_err = exec_cmd(
+        &mut session,
+        &format!("START TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        mix_err.to_string().contains(
+            "start transaction read only as of is forbidden after set transaction read only as of"
+        ),
+        "{mix_err}"
+    );
+    // Plain BEGIN consumes tx_read_ts and enters stale txn at STALE_TS1 with 0 TSO RPCs.
+    oracle.reset_counts();
+    exec_cmd(&mut session, "BEGIN").await.unwrap();
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (v_rows, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v_rows, vec![1000]);
+    assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+
+    // 4. One-shot autocommit SELECT after SET TRANSACTION READ ONLY AS OF reads v1 once, then resets to v2.
+    exec_cmd(
+        &mut session,
+        &format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})"),
+    )
+    .await
+    .unwrap();
+    let (v1_once, fields_once) = stale_query(&mut session, "SELECT * FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v1_once, vec![1]);
+    let names_once: Vec<&str> = fields_once.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(names_once, vec!["id", "v"]);
+    assert!(session.vars().state.snapshot_infoschema.is_none());
+    let (v2_after, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v2_after, vec![2000]);
+
+    // 5. SET tidb_read_staleness = -5 reads v1 (using current wall-clock window), then clearing back to 0 reads v2.
+    {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ts1_now = tso_at_ms(now_ms - 3_600_000);
+        let (store_now, oracle_now, domain_now) = stale_read_store_at(
+            ts1_now,
+            tso_at_ms(now_ms + 3_600_000),
+            tso_at_ms(now_ms + 7_200_000),
+        )
+        .await;
+        oracle_now.stale_ts.store(ts1_now, Ordering::SeqCst);
+        let mut session_now = stale_session(&store_now, &oracle_now, &domain_now);
+        exec_cmd(&mut session_now, "SET @@tidb_read_staleness = -5")
+            .await
+            .unwrap();
+        let (v_stale, fields_stale) =
+            stale_query(&mut session_now, "SELECT * FROM test.t1 WHERE id = 1")
+                .await
+                .unwrap();
+        assert_eq!(v_stale, vec![1]);
+        let names_stale: Vec<&str> = fields_stale.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names_stale, vec!["id", "v"]);
+        exec_cmd(&mut session_now, "SET @@tidb_read_staleness = 0")
+            .await
+            .unwrap();
+        let (_, fields_v2_now) =
+            stale_query(&mut session_now, "SELECT * FROM test.t1 WHERE id = 1")
+                .await
+                .unwrap();
+        let names_v2_now: Vec<&str> = fields_v2_now.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(names_v2_now, vec!["id", "v", "extra"]);
+    }
+
+    // 6. SET tidb_enable_external_ts_read = ON + BEGIN reads external timestamp STALE_TS1.
+    let prev_ext = tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+        .read()
+        .clone();
+    *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() =
+        Some(Arc::new(|| Ok(STALE_TS1)));
+    let ext_res = async {
+        exec_cmd(&mut session, "SET @@tidb_enable_external_ts_read = ON").await?;
+        exec_cmd(&mut session, "BEGIN").await?;
+        assert!(session.vars().state.txn_ctx.is_staleness);
+        assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+        let (v_ext, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1").await?;
+        assert_eq!(v_ext, vec![1000]);
+        exec_cmd(&mut session, "COMMIT").await?;
+        exec_cmd(&mut session, "SET @@tidb_enable_external_ts_read = OFF").await?;
+        Ok::<(), Error>(())
+    }
+    .await;
+    *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext;
+    ext_res.unwrap();
+}
+
+#[tokio::test]
+async fn d054_prepared_begin_as_of_prefetch() {
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+
+    // 1. PREPARE with bare `?` evaluates `?` as NULL during PREPARE and returns 8135 (matching Go).
+    let err = exec_cmd(
+        &mut session,
+        "PREPARE p_null FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP ?'",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tidb_base::terror::to_sql_error(&err).code, 8135, "{err}");
+
+    // 2. Text-protocol PREPARE + EXECUTE with parameterized COALESCE(?, TIDB_PARSE_TSO(...))
+    // prefetches the bound parameter timestamp during EXECUTE and reads v1 schema & row.
+    exec_cmd(
+        &mut session,
+        &format!(
+            "PREPARE p_coalesce FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP COALESCE(?, TIDB_PARSE_TSO({STALE_TS2}))'"
+        ),
+    )
+    .await
+    .unwrap();
+    // STALE_TS1 = 1_700_000_000_000 ms = 2023-11-14 22:13:20 UTC.
+    let ts1_str = "2023-11-14 22:13:20.000000".to_owned();
+    exec_cmd(&mut session, &format!("SET @ts1 = '{ts1_str}'"))
+        .await
+        .unwrap();
+    exec_cmd(&mut session, "EXECUTE p_coalesce USING @ts1")
+        .await
+        .unwrap();
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (v_rows, fields_v1) = stale_query(&mut session, "SELECT * FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    let col_names_v1: Vec<&str> = fields_v1.iter().map(|f| f.0.as_str()).collect();
+    assert_eq!(col_names_v1, vec!["id", "v"]);
+    assert_eq!(v_rows, vec![1]);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+
+    // 3. Text-protocol EXECUTE with a future bound timestamp rejects with 1105.
+    // STALE_NOW = 1_700_000_002_000 ms (22:13:22 UTC); +10s is 22:13:32 UTC.
+    exec_cmd(
+        &mut session,
+        "SET @ts_future = '2023-11-14 22:13:32.000000'",
+    )
+    .await
+    .unwrap();
+    let err = exec_cmd(&mut session, "EXECUTE p_coalesce USING @ts_future")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot set read timestamp to a future time"),
+        "{err}"
+    );
+
+    // 4. Text-protocol PREPARE + EXECUTE with literal AS OF timestamp (0 params).
+    exec_cmd(
+        &mut session,
+        &format!(
+            "PREPARE p_lit FROM 'START TRANSACTION READ ONLY AS OF TIMESTAMP TIDB_PARSE_TSO({STALE_TS1})'"
+        ),
+    )
+    .await
+    .unwrap();
+    exec_cmd(&mut session, "EXECUTE p_lit").await.unwrap();
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
+
+    // 5. Binary-protocol COM_STMT_PREPARE + COM_STMT_EXECUTE with bound parameter.
+    let prep = session
+        .prepare_stmt(&format!(
+            "START TRANSACTION READ ONLY AS OF TIMESTAMP COALESCE(?, TIDB_PARSE_TSO({STALE_TS2}))"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(prep.param_count, 1);
+    let rs = session
+        .execute_prepared_stmt(
+            prep.stmt_id,
+            vec![tidb_types::datum::new_string_datum(ts1_str)],
+        )
+        .await
+        .unwrap();
+    assert!(rs.is_none());
+    assert!(session.vars().state.txn_ctx.is_staleness);
+    assert_eq!(session.vars().state.txn_ctx.start_ts, STALE_TS1);
+    let (v_bin, _) = stale_query(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(v_bin, vec![1000]);
+    exec_cmd(&mut session, "COMMIT").await.unwrap();
 }

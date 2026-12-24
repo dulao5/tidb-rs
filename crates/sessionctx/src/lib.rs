@@ -20,6 +20,7 @@ pub mod errctx;
 pub mod exprctx;
 pub mod expropt;
 pub mod exprstatic;
+pub mod gcutil;
 pub mod globalconn;
 pub mod hint;
 pub mod kvcache;
