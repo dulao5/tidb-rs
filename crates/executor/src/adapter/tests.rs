@@ -620,22 +620,29 @@ async fn exec_returns_a_record_set_or_runs_without_delay() {
         assert!(stmt.exec(&mut s).await.unwrap().is_none());
     }
 
-    // A plan without an executor case hits Go's `default` branch (`ErrUnknownPlan`).
-    {
-        let mut stmt = crate::testutil::TestExecStmt::new(
-            "select".to_owned(),
-            Some(test_plan(PhysicalKind::NominalSort)),
-            None,
-        )
-        .await;
+    // Plans without an executor case hit Go's `default` branch (`ErrUnknownPlan`) with Go `%T`.
+    for (kind, expected_type) in [
+        (PhysicalKind::NominalSort, "Unknown Plan *core.NominalSort"),
+        (
+            PhysicalKind::ScalarSubQuery,
+            "Unknown Plan *core.ScalarSubqueryEvalCtx",
+        ),
+        (
+            PhysicalKind::CTEDefinition,
+            "Unknown Plan *core.CTEDefinition",
+        ),
+    ] {
+        let mut stmt =
+            crate::testutil::TestExecStmt::new("select".to_owned(), Some(test_plan(kind)), None)
+                .await;
         let err = stmt.exec(&mut s).await.err().unwrap();
         assert!(
             tidb_base::dbterror::exeerrors::ErrUnknownPlan.equal(&err),
-            "expected ErrUnknownPlan, got: {err}"
+            "expected ErrUnknownPlan for {kind:?}, got: {err}"
         );
         assert!(
-            err.to_string().contains("Unknown Plan *core.NominalSort"),
-            "unexpected ErrUnknownPlan text: {err}"
+            err.to_string().contains(expected_type),
+            "unexpected ErrUnknownPlan text for {kind:?}: {err}"
         );
     }
 }

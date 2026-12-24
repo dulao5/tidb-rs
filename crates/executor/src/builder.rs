@@ -738,14 +738,32 @@ impl ExecutorBuilder {
             }
             // Go `builder.go:335` default branch: plans never built directly as an executor
             // (`PhysicalTableScan`, `PhysicalIndexScan`, `PhysicalLocalIndexLookUp`,
-            // `NominalSort`, `CTEDefinition`, `ScalarSubQuery`) return `ErrUnknownPlan`.
-            other => {
+            // `NominalSort`, `CTEDefinition`, `ScalarSubqueryEvalCtx`) return `ErrUnknownPlan`.
+            other @ (PhysicalKind::TableScan
+            | PhysicalKind::IndexScan
+            | PhysicalKind::LocalIndexLookUp
+            | PhysicalKind::NominalSort
+            | PhysicalKind::CTEDefinition
+            | PhysicalKind::ScalarSubQuery) => {
                 self.err = Some(
                     tidb_base::dbterror::exeerrors::ErrUnknownPlan.gen_with_stack(
                         "Unknown Plan %T",
                         vec![tidb_base::gofmt::Arg::Stringer(
                             Vec::new(),
                             go_unknown_plan_type_name(other),
+                        )],
+                    ),
+                );
+                None
+            }
+            // `PhysicalKind` is `#[non_exhaustive]`: any future variant added without a
+            // builder arm falls into Go `builder.go:335`'s default `ErrUnknownPlan` branch.
+            other => {
+                self.err = Some(
+                    tidb_base::dbterror::exeerrors::ErrUnknownPlan.gen_with_stack(
+                        "Unknown Plan %T",
+                        vec![tidb_base::gofmt::Arg::go_string(
+                            format!("*core.{other:?}").into_bytes(),
                         )],
                     ),
                 );
@@ -765,8 +783,8 @@ fn go_unknown_plan_type_name(kind: PhysicalKind) -> &'static str {
         PhysicalKind::LocalIndexLookUp => "*core.PhysicalLocalIndexLookUp",
         PhysicalKind::NominalSort => "*core.NominalSort",
         PhysicalKind::CTEDefinition => "*core.CTEDefinition",
-        PhysicalKind::ScalarSubQuery => "*core.ScalarSubQuery",
-        _ => "*core.PhysicalPlan",
+        PhysicalKind::ScalarSubQuery => "*core.ScalarSubqueryEvalCtx",
+        other => unreachable!("executable PhysicalKind reached unknown-plan helper: {other:?}"),
     }
 }
 
