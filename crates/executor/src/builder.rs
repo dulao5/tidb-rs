@@ -3277,7 +3277,7 @@ impl AggBuildEnv {
 /// aggregate function that `aggfuncs.Build` cannot build yet is an error; Go's `Build` has no
 /// error. The executor counter (`executor_metrics.ExecutorStreamAggExec`) is not ported (the
 /// metric vectors of D14.1), as `buildSort`'s.
-// go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned; executor counter not ported)
+// go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned)
 pub fn build_stream_agg_from_child_exec_with_env(
     env: &AggBuildEnv,
     child_exec: Option<Box<dyn Executor>>,
@@ -3331,7 +3331,7 @@ pub fn build_stream_agg_from_child_exec_with_env(
 /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
 /// by unit/govec tests with synthetic plans); the session values from `env`. The executor
 /// counter (`ExecutorCounterHashAggExec`) is not ported (D14.1 metrics).
-// go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned; executor counter not ported)
+// go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned)
 pub fn build_hash_agg_from_child_exec_with_env(
     env: &AggBuildEnv,
     child_exec: Option<Box<dyn Executor>>,
@@ -6351,7 +6351,7 @@ impl ExecutorBuilder {
     /// returned now, before any executor is opened. The session values the workers read are
     /// taken here (N2). The executor counter (`ExecutorCounterIndexLookUpJoin`) is not ported
     /// (D14.1 metrics).
-    // go: executorBuilder.buildIndexLookUpJoin L2 (the inner side's session part is prepared at build time; the workers' session values are taken here; executor counter not ported [M-CTX])
+    // go: executorBuilder.buildIndexLookUpJoin L2 (the inner side's session part is prepared at build time; the workers' session values are taken here [M-CTX])
     pub async fn build_index_look_up_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6578,7 +6578,7 @@ impl ExecutorBuilder {
     /// is an empty `DefaultValues` (the planner never sets an empty non-nil slice). The
     /// executor counter (`ExecutorCounterMergeJoinExec`) is not ported (D14.1 metrics), and
     /// the `StmtCtx` field is not kept (never read).
-    // go: executorBuilder.buildMergeJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    // go: executorBuilder.buildMergeJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics)
     pub async fn build_merge_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6739,7 +6739,7 @@ impl ExecutorBuilder {
     }
 
     /// Builds `IndexLookUpMergeJoin` from a `PhysicalIndexMergeJoin` plan.
-    // go: executorBuilder.buildIndexLookUpMergeJoin L2 (session values taken here [M-CTX]; executor counter not ported)
+    // go: executorBuilder.buildIndexLookUpMergeJoin L2 (session values taken here [M-CTX])
     pub async fn build_index_look_up_merge_join(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -6942,6 +6942,7 @@ impl ExecutorBuilder {
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
+        tidb_metrics::expensive(tidb_metrics::ExpensiveExec::IndexLookUpJoin);
         Some(new_index_look_up_merge_join(parts))
     }
 
