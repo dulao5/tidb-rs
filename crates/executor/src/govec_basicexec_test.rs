@@ -1197,5 +1197,5 @@ async fn govec_basicexec_prepare_exec() {
             (err, Err(e)) => assert_eq!(e.to_string(), err["msg"].as_str().unwrap(), "{line}"),
         }
     }
-    assert!(ran > 0, "expected at least one prepare_exec govec vector");
+    assert_eq!(ran, 18, "expected all 18 prepare_exec govec vectors to run");
 }
