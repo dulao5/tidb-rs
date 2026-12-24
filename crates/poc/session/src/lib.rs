@@ -4215,10 +4215,11 @@ pub struct TidbTable {
 }
 
 impl TidbTable {
-    /// Reads `mysql.tidb` at a fresh TSO.
-    pub async fn read(kv: &KvClient, schema: &SchemaCache) -> Result<TidbTable, SqlError> {
+    /// Reads `mysql.tidb` at a fresh TSO, loading only the `mysql` database's metadata and
+    /// dropping the temporary `InfoSchema` immediately (#1611).
+    pub async fn read(kv: &KvClient) -> Result<TidbTable, SqlError> {
         Ok(TidbTable {
-            rows: tidb_table_rows(kv, schema).await?,
+            rows: tidb_table_rows(kv).await?,
         })
     }
 
@@ -4300,8 +4301,8 @@ impl TidbTable {
 }
 
 /// Reads `new_collation_enabled` from `mysql.tidb` ([`TidbTable::new_collation_enabled`]).
-pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result<bool, SqlError> {
-    TidbTable::read(kv, schema).await?.new_collation_enabled()
+pub async fn detect_new_collation(kv: &KvClient) -> Result<bool, SqlError> {
+    TidbTable::read(kv).await?.new_collation_enabled()
 }
 
 /// Whether a startup `mysql.tidb` read failure is transient (e.g. busy TiKV / per-try read
@@ -4335,12 +4336,22 @@ where
 }
 
 /// The rows `(VARIABLE_NAME, VARIABLE_VALUE)` of `mysql.tidb` at a fresh TSO.
-async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<Value>>, SqlError> {
+///
+/// Loads only the `mysql` database's metadata via [`tidb_meta::InfoSchema::load_single_db`]
+/// and drops it immediately after reading `mysql.tidb` — never populating a persistent
+/// [`SchemaCache`] or scanning user databases (#1611).
+async fn tidb_table_rows(kv: &KvClient) -> Result<Vec<Vec<Value>>, SqlError> {
     let policy = tidb_domain::MetaReadPolicy::default();
     let per_try_timeout = policy.timeout_for(tidb_domain::MetaReadTier::FullLoad);
     read_tidb_table_rows_with_policy(&policy, tidb_domain::DEFAULT_SCHEMA_LEASE, || async {
         let ts = kv.current_ts().await.map_err(kv_error)?;
-        let is = schema.info_schema_at(ts).await.map_err(kv_error)?;
+        let mut meta_snapshot = kv.snapshot_with_options(
+            ts,
+            poc_kv::ReadOptions::internal_meta(Some(per_try_timeout)),
+        );
+        let is = InfoSchema::load_single_db(&mut meta_snapshot, "mysql")
+            .await
+            .map_err(kv_error)?;
         let lowered =
             tidb_sql::parse_and_lower("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM mysql.tidb")?;
         let Statement::Select(sel) = &lowered.stmt else {
