@@ -773,6 +773,48 @@ impl Data {
             .set_capacity_and_wait_evict(schema_cache_capacity(capacity));
     }
 
+    /// Number of table entries currently resident in the SIEVE table cache (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.Len)
+    #[doc(hidden)]
+    pub fn cache_len(&self) -> usize {
+        self.table_cache.len()
+    }
+
+    /// Accounted byte size of entries currently resident in the SIEVE table cache (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.Size)
+    #[doc(hidden)]
+    pub fn cache_size(&self) -> u64 {
+        self.table_cache.size()
+    }
+
+    /// Total multi-version entries currently stored across `Data::by_name` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.byName.Load().Len)
+    #[doc(hidden)]
+    pub fn by_name_entry_count(&self) -> usize {
+        self.by_name_entries.load(Ordering::Relaxed)
+    }
+
+    /// Total multi-version entries currently stored in `Data::table_info_resident` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableInfoResident.Load().Len)
+    #[doc(hidden)]
+    pub fn table_info_resident_entry_count(&self) -> usize {
+        self.table_info_resident.read().len()
+    }
+
+    /// Total multi-version entries currently stored in `Data::pid2tid` (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.pid2tid.Load().Len)
+    #[doc(hidden)]
+    pub fn pid2tid_entry_count(&self) -> usize {
+        self.pid2tid.read().len()
+    }
+
+    /// Replaces the SIEVE table cache status hook (bench/diagnostics only).
+    // glue: bench/diagnostics only (not a Go-mapped API; mirrors Go data.tableCache.SetStatusHook)
+    #[doc(hidden)]
+    pub fn set_cache_status_hook(&self, hook: Box<dyn crate::sieve::SieveStatusHook>) {
+        self.table_cache.set_status_hook(hook);
+    }
+
     // glue: intern per-database `(id, CIStr, Arc<str>)` via Weak refs so live tables share one Arc
     // while dropped/renamed databases do not leak across churn
     fn intern_db(&self, db_id: i64, db: &CIStr) -> Arc<InternedDb> {
