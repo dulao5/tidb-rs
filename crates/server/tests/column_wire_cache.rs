@@ -1826,7 +1826,7 @@ fn expected_col_def_packets(cols: &[Info], charset: &str) -> Vec<(u8, Vec<u8>)> 
     out
 }
 
-/// Maya Point 1: same parameter type with different lengths (`VARCHAR`) or precision/scale
+/// Same parameter type with different lengths (`VARCHAR`) or precision/scale
 /// (`DECIMAL`) in `SELECT ?`, `SELECT ? FROM all_types WHERE id = ?`,
 /// `CONCAT(c_vc, ?)`, and `SELECT ? + 0 FROM all_types WHERE id = ?`.
 /// Verifies cached wire packets match `main` (same `InstancePlanCache` plan-hit semantics,
@@ -1834,7 +1834,7 @@ fn expected_col_def_packets(cols: &[Info], charset: &str) -> Vec<(u8, Vec<u8>)> 
 /// (same/narrower precision), and cache misses (widening DECIMAL precision allocates a new
 /// `PlanCacheValue` + fresh column metadata).
 #[tokio::test]
-async fn maya_p1_same_param_type_different_len_and_decimal_parity() {
+async fn same_param_type_different_len_and_decimal_parity() {
     let is = build_all_types_is(1, 100, false, 0).await;
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
     let ipc = Arc::new(new_instance_plan_cache(8 << 20, 16 << 20));
@@ -1979,12 +1979,12 @@ async fn maya_p1_same_param_type_different_len_and_decimal_parity() {
     );
 }
 
-/// Maya Point 2: non-prepared plan cache column-name isolation across expressions (`id+1` vs
+/// Non-prepared plan cache column-name isolation across expressions (`id+1` vs
 /// `id+2`), alias case (`AS Foo` vs `AS foo`), whitespace (`id + 1` vs `id+1`), and column case
 /// (`id` vs `ID`). Verifies cached wire output matches uncached (`InstancePlanCache` off)
 /// byte-for-byte and never leaks the prior query's column name.
 #[tokio::test]
-async fn maya_p2_non_prepared_plan_cache_column_names_expressions_alias_whitespace() {
+async fn non_prepared_plan_cache_column_names_expressions_alias_whitespace() {
     let is = build_all_types_is(1, 100, false, 0).await;
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
     let ipc = Arc::new(new_instance_plan_cache(8 << 20, 16 << 20));
@@ -2026,13 +2026,13 @@ async fn maya_p2_non_prepared_plan_cache_column_names_expressions_alias_whitespa
     }
 }
 
-/// Maya Point 4: concurrent multi-charset population on a single shared `CachedColumnMeta`.
+/// Concurrent multi-charset population on a single shared `CachedColumnMeta`.
 /// Spawns 12 threads behind a barrier requesting 8 distinct charsets simultaneously; verifies:
 /// - `wire_cache` never exceeds `MAX_CACHED_WIRE_CHARSETS` (= 2)
 /// - every returned `CachedColumnWire` matches a fresh `CachedColumnWire::build` byte-for-byte
 ///   (never half-initialized or corrupted).
 #[test]
-fn maya_p4_concurrent_multi_charset_wire_cache_cap_and_integrity() {
+fn concurrent_multi_charset_wire_cache_cap_and_integrity() {
     use std::sync::Barrier;
     use tidb_server::column::{CachedColumnWire, MAX_CACHED_WIRE_CHARSETS};
 
@@ -2101,10 +2101,10 @@ fn maya_p4_concurrent_multi_charset_wire_cache_cap_and_integrity() {
     assert_eq!(meta.cached_wire_count(), MAX_CACHED_WIRE_CHARSETS);
 }
 
-/// Maya Point 5: wire framing invariants — traffic accounting (`packet_out` + `out_packet_bytes`),
+/// Wire framing invariants: traffic accounting (`packet_out` + `out_packet_bytes`),
 /// MySQL protocol compression (`zlib` and `zstd`), and `>= MaxPayloadLen` (`0xffffff`) fallback.
 #[tokio::test]
-async fn maya_p5_wire_framing_metrics_compression_and_max_payload_fallback() {
+async fn wire_framing_metrics_compression_and_max_payload_fallback() {
     use tidb_server::column::CachedColumnWire;
     use tidb_server::packetio::PacketIO;
     use tokio::io::AsyncReadExt;
