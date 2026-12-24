@@ -8,7 +8,6 @@
 
 mod govec_plan;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
@@ -108,8 +107,13 @@ fn col(
 }
 
 /// `CREATE TABLE t (a VARCHAR(32), b BIGINT, c BIGINT, PRIMARY KEY (a, b) CLUSTERED)`, with the
-/// state of `b` (a column of the clustered primary key) given.
-fn clustered_table(b_state: SchemaState) -> Arc<TableInfo> {
+/// state of `b` (a column of the clustered primary key) and of the primary key given.
+///
+/// With a public primary key over a non-public column, Go (and tidb-rs, which follows it) stops
+/// earlier: the generated-column check of `buildDataSource` (logical_plan_builder.go:5237-5248)
+/// reads `tbl.Cols()[indexCol.Offset]`, a nil column, and dereferences it. Only metadata whose
+/// primary key is not public either reaches the `CommonHandleCols` step.
+fn clustered_table(b_state: SchemaState, pk_state: SchemaState) -> Arc<TableInfo> {
     let pk = Arc::new(IndexInfo {
         id: 1,
         name: CIStr::new("PRIMARY"),
@@ -130,7 +134,7 @@ fn clustered_table(b_state: SchemaState) -> Arc<TableInfo> {
         ]),
         primary: true,
         unique: true,
-        state: StatePublic,
+        state: pk_state,
         ..Default::default()
     });
     Arc::new(TableInfo {
@@ -168,13 +172,17 @@ fn plan(table: Arc<TableInfo>, sql: &str) -> Result<(), Error> {
 
 #[test]
 fn clustered_primary_key_over_a_non_public_column_is_an_internal_error() {
-    plan(clustered_table(StatePublic), "SELECT c FROM t").expect("public primary key columns");
+    plan(clustered_table(StatePublic, StatePublic), "SELECT c FROM t")
+        .expect("public primary key columns");
 
-    let err = plan(clustered_table(StateWriteOnly), "SELECT c FROM t")
-        .expect_err("a clustered primary key column that is not public");
+    let err = plan(
+        clustered_table(StateWriteOnly, StateWriteOnly),
+        "SELECT c FROM t",
+    )
+    .expect_err("a clustered primary key column that is not public");
     assert_eq!(err.code(), 1815, "{err}");
     assert_eq!(
         err.to_string(),
-        "[planner:1815]Internal : a column of the clustered primary key is not public"
+        "[planner:1815]a column of the clustered primary key is not public"
     );
 }
