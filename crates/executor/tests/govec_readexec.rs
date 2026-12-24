@@ -1230,7 +1230,7 @@ fn build_index_table_and_plan(spec: &IndexReaderSpec) -> (Arc<TableInfo>, Physic
     let mut reader = PhysicalIndexReader {
         index_plan: Some(Arc::clone(&scan_ref)),
         index_plans: vec![scan_ref],
-        output_columns: out_cols,
+        output_columns: out_cols.into(),
         ..Default::default()
     };
     reader.set_id(2);
@@ -2456,7 +2456,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
             tidb_planner::core::physical_plans::PhysPlanPartInfo {
                 partition_names,
                 columns: all_cols.into(),
-                column_names: all_names.into(),
+                column_names: all_names,
                 ..Default::default()
             },
         ))
@@ -2469,7 +2469,7 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         table_plan: Some(Arc::clone(table_plans.last().unwrap())),
         index_plans,
         index_plans_un_nature_orders: un_nature,
-        table_plans,
+        table_plans: table_plans.into(),
         paging: std::sync::atomic::AtomicBool::new(index_paging),
         extra_handle_col,
         common_handle_cols: common_handle_cols.clone(),

@@ -28,7 +28,7 @@ pub const InvalidURLPlaceholder: &str = "(invalid URL)";
 /// redacts sensitive values, and removes fragments.
 /// Queries for other schemes are removed entirely.
 /// Plain local paths are unchanged; an invalid URL is replaced by InvalidURLPlaceholder.
-// go: RedactURL L1 (failpoint "forceRedactURL" not ported)
+// go: RedactURL L2 (failpoint "forceRedactURL" not ported)
 // go-fix: pingcap/tidb@4f61995df8 #71844
 // go-fix: pingcap/tidb@84040e1f0a #72214
 pub fn redact_url(str: &str) -> String {
