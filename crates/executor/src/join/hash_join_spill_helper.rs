@@ -1124,7 +1124,7 @@ impl HashJoinSpillHelper {
 
     /// Pushes all partitions spilled in `last_round` onto the LIFO restore stack and resets
     /// per-round tracking for the next restore round (Go `hashJoinSpillHelper.prepareForRestoring`).
-    // go: hashJoinSpillHelper.prepareForRestoring L1 (triggerIntest not ported)
+    // go: hashJoinSpillHelper.prepareForRestoring L2 (triggerIntest not ported)
     pub fn prepare_for_restoring(
         &self,
         last_round: usize,
