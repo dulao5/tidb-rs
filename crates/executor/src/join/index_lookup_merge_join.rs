@@ -29,7 +29,7 @@ use tidb_chunk::iterator::{Iterator, new_iterator4_slice};
 use tidb_chunk::list::{List, RowPtr, new_list as chunk_new_list};
 use tidb_chunk::row::Row;
 use tidb_execdetails::execdetails::{
-    ConcurrencyInfo, RuntimeStatsColl, RuntimeStatsWithConcurrencyInfo,
+    ConcurrencyInfo, RuntimeStats as _, RuntimeStatsColl, RuntimeStatsWithConcurrencyInfo,
 };
 use tidb_expression::builtin_compare::CompareFunc;
 use tidb_expression::chunk_executor::vectorized_filter;
@@ -1225,7 +1225,15 @@ impl Executor for IndexLookUpMergeJoin {
         self.mem_tracker = None;
         self.final_detach = None;
         self.prepared = false;
-        self.base.base.close().await
+        let res = self.base.base.close().await;
+        // Match Go's `defer e.Ctx().GetSessionVars().StmtCtx.RuntimeStatsColl.RegisterStats(e.ID(), e.RuntimeStats())`
+        // so `EXPLAIN ANALYZE` prints `time:..., loops:N, Concurrency:C, time:..., loops:N`.
+        if let Some(rs) = self.runtime_stats()
+            && let Some(coll) = &self.stmt_runtime_stats_coll
+        {
+            coll.register_stats(self.base.base.meta.id() as i64, rs.clone_stats());
+        }
+        res
     }
 
     // glue: dynamic downcast

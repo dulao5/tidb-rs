@@ -2421,4 +2421,64 @@ fn index_merge_join_runs_with_sysvar_and_hint_matching_index_join() {
     );
     assert_eq!(&run_sorted(&mut s, sysvar_sql), &baselines[0], "sysvar=ON");
     assert!(s.is_idle(), "sysvar=ON");
+
+    // 4. Verify `EXPLAIN ANALYZE` execution info matches Go's `IndexLookUpMergeJoin.Close`
+    // (`defer RuntimeStatsColl.RegisterStats(e.ID(), e.RuntimeStats())`):
+    // - when `IndexMergeJoin` is root: `time:<d>, loops:<n>, Concurrency:<c>, RU:<r>, time:<d>, loops:<n>`
+    // - when `IndexMergeJoin` is non-root (under `Projection`): `time:<d>, loops:<n>, Concurrency:<c>, time:<d>, loops:<n>`
+    let (analyze_cols, analyze_rows) =
+        run_text(&mut s, &format!("EXPLAIN ANALYZE {sysvar_sql}")).unwrap();
+    assert_eq!(analyze_cols[5].name, "execution info");
+    let imj_row = analyze_rows
+        .iter()
+        .find(|r| r[0].contains("IndexMergeJoin_"))
+        .unwrap_or_else(|| panic!("expected IndexMergeJoin_ in EXPLAIN ANALYZE: {analyze_rows:?}"));
+    let exec_info = &imj_row[5];
+    let parts: Vec<&str> = exec_info.split(", ").collect();
+    assert_eq!(
+        parts.len(),
+        6,
+        "expected `time:..., loops:N, Concurrency:C, RU:..., time:..., loops:N`, got `{exec_info}`"
+    );
+    assert!(
+        parts[0].starts_with("time:")
+            && parts[1].starts_with("loops:")
+            && parts[2].starts_with("Concurrency:")
+            && parts[3].starts_with("RU:"),
+        "unexpected root IndexMergeJoin execution info `{exec_info}`"
+    );
+    assert_eq!(
+        (parts[4], parts[5]),
+        (parts[0], parts[1]),
+        "expected trailing re-registered basic stats to match leading stats in `{exec_info}`"
+    );
+    assert!(s.is_idle(), "EXPLAIN ANALYZE (root)");
+
+    let non_root_sql = "SELECT /*+ NO_HASH_JOIN(s1, s2) NO_MERGE_JOIN(s1, s2) NO_INDEX_JOIN(s1, s2) NO_INDEX_HASH_JOIN(s1, s2) */ s1.id + 10, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id + 1 = s2.id WHERE s1.c = 'c03'";
+    let (_, non_root_rows) = run_text(&mut s, &format!("EXPLAIN ANALYZE {non_root_sql}")).unwrap();
+    let imj_non_root = non_root_rows
+        .iter()
+        .find(|r| r[0].contains("IndexMergeJoin_"))
+        .unwrap_or_else(|| {
+            panic!("expected IndexMergeJoin_ in EXPLAIN ANALYZE: {non_root_rows:?}")
+        });
+    let non_root_info = &imj_non_root[5];
+    let nr_parts: Vec<&str> = non_root_info.split(", ").collect();
+    assert_eq!(
+        nr_parts.len(),
+        5,
+        "expected `time:..., loops:N, Concurrency:C, time:..., loops:N`, got `{non_root_info}`"
+    );
+    assert!(
+        nr_parts[0].starts_with("time:")
+            && nr_parts[1].starts_with("loops:")
+            && nr_parts[2].starts_with("Concurrency:"),
+        "unexpected non-root IndexMergeJoin execution info `{non_root_info}`"
+    );
+    assert_eq!(
+        (nr_parts[3], nr_parts[4]),
+        (nr_parts[0], nr_parts[1]),
+        "expected trailing re-registered basic stats to match leading stats in `{non_root_info}`"
+    );
+    assert!(s.is_idle(), "EXPLAIN ANALYZE (non-root)");
 }
