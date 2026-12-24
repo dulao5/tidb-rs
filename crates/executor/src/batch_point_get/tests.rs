@@ -503,6 +503,32 @@ mod cached_table_point_get_tests {
         ms << 18
     }
 
+    pub(super) fn make_bench_runtime(
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+        now_ts: u64,
+        handle: tokio::runtime::Handle,
+    ) -> Arc<TableCacheRuntime> {
+        let meta_store = Arc::new(MockMetaStore {
+            lock_calls: AtomicUsize::new(0),
+            now_ts,
+        });
+        let (entered_tx, _entered_rx) = watch::channel(false);
+        let (_release_tx, release_rx) = watch::channel(true);
+        let loader = Arc::new(GatedSnapshotLoader {
+            pairs,
+            scan_start_ts: now_ts,
+            use_gate: AtomicBool::new(false),
+            entered_tx,
+            release_rx: parking_lot::Mutex::new(release_rx),
+        });
+        Arc::new(TableCacheRuntime::new(
+            meta_store as Arc<dyn TableCacheMetaStore>,
+            loader as Arc<dyn TableSnapshotLoader>,
+            handle,
+            CancellationToken::new(),
+        ))
+    }
+
     struct MockMetaStore {
         lock_calls: AtomicUsize,
         now_ts: u64,
@@ -671,7 +697,7 @@ mod cached_table_point_get_tests {
         );
     }
 
-    fn make_point_get_plan(tbl: &Arc<TableInfo>, handle: i64) -> PointGetPlan {
+    pub(super) fn make_point_get_plan(tbl: &Arc<TableInfo>, handle: i64) -> PointGetPlan {
         let cols = tbl.columns.as_deref().unwrap();
         let schema = new_schema(
             [0usize, 1]
@@ -989,6 +1015,86 @@ mod cached_table_point_get_tests {
             );
         }
 
+        // 5c. Missing keys on PointGet (PK & Unique Index) and BatchPointGet (mixed hit/miss +
+        // duplicate handles + multi-chunk pagination + close/re-open) via zero-copy cache path.
+        {
+            // PointGet PK miss & Unique Index miss -> 0 rows, 0 TiKV RPCs.
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_point_snap) as Arc<dyn Snapshot>);
+            let gets_before = tikv_point_snap.gets.lock().len();
+            let mut e_pk_miss = build_pg(&mut s, &is, make_point_get_plan(&tbl, 999))
+                .await
+                .unwrap();
+            assert!(rows(e_pk_miss.as_mut(), &s).await.unwrap().is_empty());
+            let mut e_idx_miss = build_pg(&mut s, &is, make_point_get_index_plan(&tbl, 999))
+                .await
+                .unwrap();
+            assert!(rows(e_idx_miss.as_mut(), &s).await.unwrap().is_empty());
+            assert_eq!(tikv_point_snap.gets.lock().len(), gets_before);
+
+            // BatchPointGet mixed hit/miss + duplicate handle [2, 999, 1, 2], paginated 1 row per
+            // chunk, then closed and re-opened to verify cached_value_indices reset cleanly.
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_batch_snap) as Arc<dyn Snapshot>);
+            let calls_before = tikv_batch_snap.batch_gets.lock().len();
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut e = b
+                .build_batch_point_get(&mut s, &plan(&tbl, &[2, 999, 1, 2]))
+                .await
+                .unwrap();
+            assert!(b.err.is_none());
+            for pass in 0..2 {
+                let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+                exec::open(&ctx, e.as_mut()).await.unwrap();
+                let mut got = Vec::new();
+                loop {
+                    let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(
+                        e.base().meta.ret_field_types(),
+                        1,
+                    );
+                    exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+                    if chk.num_rows() == 0 {
+                        break;
+                    }
+                    assert_eq!(chk.num_rows(), 1);
+                    let r = chk.get_row(0);
+                    got.push(format!(
+                        "{}:{}",
+                        r.get_int64(0),
+                        std::str::from_utf8(r.get_string(1)).unwrap()
+                    ));
+                }
+                exec::close(e.as_mut()).await.unwrap();
+                assert_eq!(
+                    got,
+                    vec!["2:beta", "1:alpha"],
+                    "pass {pass} mismatch on paginated cached BatchPointGet"
+                );
+            }
+            assert_eq!(tikv_batch_snap.batch_gets.lock().len(), calls_before);
+
+            // BatchPointGet Unique Index mixed hit/miss [999, 20, 10, 20] (deduped).
+            let mut s = MockSession::new(ts_ms(10_200));
+            s.snapshot = Some(Arc::clone(&tikv_batch_snap) as Arc<dyn Snapshot>);
+            let mut b = new_executor_builder(
+                &s,
+                Some(Arc::clone(&is)),
+                Arc::new(TelemetryInfo::default()),
+            );
+            let mut e = b
+                .build_batch_point_get(&mut s, &index_plan(&tbl, &[999, 20, 10, 20]))
+                .await
+                .unwrap();
+            assert!(b.err.is_none());
+            let out = rows(e.as_mut(), &s).await.unwrap();
+            assert_eq!(out, vec!["2:beta", "1:alpha"]);
+            assert_eq!(tikv_batch_snap.batch_gets.lock().len(), calls_before);
+        }
+
         // 6. TableCacheStatusSwitching skips cache and reads TiKV directly.
         {
             let mut sw_tbl = (*tbl).clone();
@@ -1193,5 +1299,279 @@ async fn explain_analyze_and_explain_for_connection_render_batch_point_get_snaps
     assert_eq!(
         std::str::from_utf8(chk_obs.get_row(0).get_string(5)).unwrap(),
         exec_info
+    );
+}
+
+/// Release microbenchmark for #658 P2: compares `PointGetExecutor` and `BatchPointGetExec`
+/// (10-key) on a 10,000-row cached table BEFORE (`CacheTableSnapshot` wrapper) vs AFTER
+/// (direct zero-copy `ImmutableKvCache` read) at `t = 1, 4, 8` (3-run median).
+#[test]
+#[ignore]
+fn bench_658_p2_cached_table_point_and_batch_point_get() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use tidb_infoschema::autoid::Allocators;
+    use tidb_infoschema::table::ImmutableKvCacheBuilder;
+    use tidb_infoschema::tables::table_from_meta;
+    use tidb_kv::key::{Handle, IntHandle};
+    use tidb_kv::kv::Snapshot;
+
+    const ROWS: i64 = 10_000;
+    const BATCH_KEYS: usize = 10;
+    const THREADS: [usize; 3] = [1, 4, 8];
+    const RUNS: usize = 3;
+    const SECS: f64 = 1.5;
+
+    let tbl = table();
+    let mut mem = MemSnapshot::default();
+    for id in 1..=ROWS {
+        let val_str = format!("row-payload-value-{id:06}-padding-for-realistic-size");
+        put_row(&mut mem, id, &val_str);
+    }
+    let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = mem
+        .data
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    kvs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut builder = ImmutableKvCacheBuilder::new(64 * 1024 * 1024);
+    for (k, v) in &kvs {
+        builder.push(k, v).unwrap();
+    }
+    let cache = Arc::new(builder.finish());
+    let base_snap: Arc<dyn Snapshot> = Arc::new(MemSnapshot::default());
+    let wrapped_snap: Arc<dyn Snapshot> = Arc::new(CacheTableSnapshot::new(
+        Arc::clone(&base_snap),
+        Some(Arc::clone(&cache)),
+    ));
+
+    let median = |mut v: Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    let run_mt = |name: &str, make_worker: &(dyn Fn(usize) -> Box<dyn FnMut() + Send> + Sync)| {
+        println!("\n--- {name} ---");
+        let mut meds = Vec::new();
+        for &t in &THREADS {
+            let mut runs = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let barrier = Arc::new(Barrier::new(t + 1));
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut hs = Vec::with_capacity(t);
+                for tid in 0..t {
+                    let b = Arc::clone(&barrier);
+                    let st = Arc::clone(&stop);
+                    let mut step = make_worker(tid);
+                    hs.push(std::thread::spawn(move || {
+                        b.wait();
+                        let mut ops = 0u64;
+                        while !st.load(Ordering::Relaxed) {
+                            for _ in 0..32 {
+                                step();
+                                ops += 1;
+                            }
+                        }
+                        ops
+                    }));
+                }
+                barrier.wait();
+                let t0 = Instant::now();
+                // Synchronous OS-thread benchmark driver (not a Tokio worker).
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_secs_f64(SECS));
+                stop.store(true, Ordering::Relaxed);
+                let total: u64 = hs.into_iter().map(|h| h.join().unwrap()).sum();
+                runs.push(total as f64 / t0.elapsed().as_secs_f64());
+            }
+            let med = median(runs.clone());
+            meds.push(med);
+            println!(
+                "  t={t}: {:>9.1} kops/s (runs: {:.1}/{:.1}/{:.1})",
+                med / 1e3,
+                runs[0] / 1e3,
+                runs[1] / 1e3,
+                runs[2] / 1e3
+            );
+        }
+        println!("  summary: t8/t1 = {:.2}x", meds[2] / meds[0]);
+        meds
+    };
+
+    // 1. PointGetExecutor BEFORE (CacheTableSnapshot) vs AFTER (direct zero-copy cache_table).
+    let make_pg_worker = |use_direct: bool| {
+        let tbl = Arc::clone(&tbl);
+        let cache = Arc::clone(&cache);
+        let base_snap = Arc::clone(&base_snap);
+        let wrapped_snap = Arc::clone(&wrapped_snap);
+        move |tid: usize| -> Box<dyn FnMut() + Send> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut s = MockSession::new(u64::MAX);
+            s.snapshot = Some(if use_direct {
+                Arc::clone(&base_snap)
+            } else {
+                Arc::clone(&wrapped_snap)
+            });
+            let mut p = cached_table_point_get_tests::make_point_get_plan(&tbl, 1);
+            let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+            let mut exec_box = rt.block_on(b.build_point_get(&mut s, &p)).unwrap();
+            if use_direct {
+                let pg = exec_box
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<crate::point_get::PointGetExecutor>()
+                    .unwrap();
+                pg.set_cache_table_for_bench(Arc::clone(&cache));
+            }
+            let mut chk = exec::new_first_chunk(exec_box.as_ref());
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            let mut state = ((tid as u64 + 1) * 0x9E37_79B9_7F4A_7C15) | 1;
+            Box::new(move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let id = ((state >> 33) as i64 % ROWS) + 1;
+                p.handle = Some(Handle::Int(IntHandle(id)));
+                exec_box
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<crate::point_get::PointGetExecutor>()
+                    .unwrap()
+                    .init(&mut s, &p);
+                rt.block_on(async {
+                    exec::open(&ctx, exec_box.as_mut()).await.unwrap();
+                    exec::next(&ctx, exec_box.as_mut(), &mut chk).await.unwrap();
+                    exec::close(exec_box.as_mut()).await.unwrap();
+                });
+                std::hint::black_box(chk.num_rows());
+            })
+        }
+    };
+
+    let pg_before = run_mt(
+        "PointGetExecutor (10k cached rows) BEFORE: CacheTableSnapshot",
+        &make_pg_worker(false),
+    );
+    let pg_after = run_mt(
+        "PointGetExecutor (10k cached rows) AFTER: direct zero-copy ImmutableKvCache",
+        &make_pg_worker(true),
+    );
+    println!(
+        "\nPointGet speedup: t1={:.2}x  t4={:.2}x  t8={:.2}x",
+        pg_after[0] / pg_before[0],
+        pg_after[1] / pg_before[1],
+        pg_after[2] / pg_before[2]
+    );
+
+    // 2. BatchPointGetExec (10 keys) BEFORE (CacheTableSnapshot) vs AFTER (direct zero-copy).
+    let make_bpg_worker = |use_direct: bool| {
+        let tbl = Arc::clone(&tbl);
+        let cache = Arc::clone(&cache);
+        let base_snap = Arc::clone(&base_snap);
+        let wrapped_snap = Arc::clone(&wrapped_snap);
+        move |tid: usize| -> Box<dyn FnMut() + Send> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut s = MockSession::new(u64::MAX);
+            s.snapshot = Some(if use_direct {
+                Arc::clone(&base_snap)
+            } else {
+                Arc::clone(&wrapped_snap)
+            });
+            let base_id = ((tid as i64 * 977) % (ROWS - BATCH_KEYS as i64)) + 1;
+            let handles: Vec<i64> = (0..BATCH_KEYS as i64).map(|i| base_id + i).collect();
+            let bp = plan(&tbl, &handles);
+            let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+            let mut exec_box = rt.block_on(b.build_batch_point_get(&mut s, &bp)).unwrap();
+            if use_direct {
+                let bpg = exec_box
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<BatchPointGetExec>()
+                    .unwrap();
+                bpg.set_cache_table_for_bench(Arc::clone(&cache));
+            }
+            let mut chk = exec::new_first_chunk(exec_box.as_ref());
+            let ctx = ExecCtx::new(s.vars.stmt_ctx_arc());
+            Box::new(move || {
+                rt.block_on(async {
+                    exec::open(&ctx, exec_box.as_mut()).await.unwrap();
+                    exec::next(&ctx, exec_box.as_mut(), &mut chk).await.unwrap();
+                    exec::close(exec_box.as_mut()).await.unwrap();
+                });
+                std::hint::black_box(chk.num_rows());
+            })
+        }
+    };
+
+    let bpg_before = run_mt(
+        "BatchPointGetExec (10 keys, 10k cached rows) BEFORE: CacheTableSnapshot",
+        &make_bpg_worker(false),
+    );
+    let bpg_after = run_mt(
+        "BatchPointGetExec (10 keys, 10k cached rows) AFTER: direct zero-copy ImmutableKvCache",
+        &make_bpg_worker(true),
+    );
+    println!(
+        "\nBatchPointGet(10) speedup: t1={:.2}x  t4={:.2}x  t8={:.2}x",
+        bpg_after[0] / bpg_before[0],
+        bpg_after[1] / bpg_before[1],
+        bpg_after[2] / bpg_before[2]
+    );
+
+    // 3. CachedTableImpl::try_read_from_cache (ArcSwap Guard) scaling at t=1/4/8.
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut cached_tbl_info = (*tbl).clone();
+    cached_tbl_info.table_cache_status_type = tidb_model::TableCacheStatusEnable;
+    let ts_ms = |ms: u64| ms << 18;
+    let runtime = cached_table_point_get_tests::make_bench_runtime(
+        kvs,
+        ts_ms(10_000),
+        ct_rt.handle().clone(),
+    );
+    let tbl_ref = table_from_meta(Allocators::default(), Arc::new(cached_tbl_info)).unwrap();
+    let ct = tbl_ref.as_cached_table().unwrap();
+    ct.init(runtime).unwrap();
+    ct.update_lock_for_read(ts_ms(10_000), Duration::from_secs(60));
+    ct_rt.block_on(async {
+        for _ in 0..200 {
+            if ct
+                .try_read_from_cache(ts_ms(10_100), Duration::from_secs(60))
+                .0
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(
+        ct.try_read_from_cache(ts_ms(10_100), Duration::from_secs(60))
+            .0
+            .is_some()
+    );
+    let make_try_read_worker = {
+        let tbl_ref = Arc::clone(&tbl_ref);
+        move |_tid: usize| -> Box<dyn FnMut() + Send> {
+            let tbl_ref = Arc::clone(&tbl_ref);
+            Box::new(move || {
+                let (snap, _) = tbl_ref
+                    .as_cached_table()
+                    .unwrap()
+                    .try_read_from_cache(ts_ms(10_100), Duration::from_secs(60));
+                std::hint::black_box(snap);
+            })
+        }
+    };
+    run_mt(
+        "CachedTableImpl::try_read_from_cache AFTER: ArcSwap::load() guard",
+        &make_try_read_worker,
     );
 }

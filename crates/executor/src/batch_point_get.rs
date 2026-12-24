@@ -66,7 +66,7 @@ use crate::internal::exec::executor::{
 use crate::internal::exec::indexusage::IndexUsageReporter;
 use crate::point_get::{
     RuntimeStatsWithSnapshot, SessionState, decode_row_val_to_chunk, fill_row_checksum,
-    match_partition_names,
+    match_partition_names, should_fill_row_checksum,
 };
 use crate::select::{TableDualExec, set_option_for_top_sql};
 use crate::table_reader::build_virtual_column_index;
@@ -243,9 +243,10 @@ impl ExecutorBuilder {
         };
         if plan.tbl_info.table_cache_status_type == TableCacheStatusEnable {
             if let Some(cache_table) = b.get_cache_table(sctx, &plan.tbl_info, snapshot_ts).await {
-                if let Some(snap) = e.snapshot.take() {
-                    e.snapshot = Some(Arc::new(CacheTableSnapshot::new(snap, Some(cache_table))));
-                }
+                // rs-native-opt (#658): keep the cached table snapshot directly on the executor
+                // instead of wrapping `e.snapshot` in `CacheTableSnapshot` so `initialize` and
+                // `next` avoid `HashMap` + key-clone + double value-clone overhead.
+                e.cache_table = Some(cache_table);
             } else if b.err.is_some() {
                 return None;
             }
@@ -322,7 +323,7 @@ impl BatchGetter for CacheTableSnapshot {
                 ))
             });
         }
-        let mut values = HashMap::new();
+        let mut values = HashMap::with_capacity(keys.len());
         if let Some(cache) = self.cache.as_deref() {
             for key in keys {
                 if let Some(val) = cache.get(&key.0)
@@ -420,6 +421,10 @@ pub struct BatchPointGetExec {
     /// Go's atomic `inited` (`Next` takes `&mut self`: no race to guard).
     inited: bool,
     values: Vec<Vec<u8>>,
+    /// Direct handle to a cached table's immutable KV snapshot (`rs-native-opt`, #658).
+    cache_table: Option<Arc<ImmutableKvCache>>,
+    /// Entry indices into `cache_table` matching `self.handles` 1-to-1 on cached reads (`rs-native-opt`, #658).
+    cached_value_indices: Vec<usize>,
     index: usize,
     row_decoder: ChunkDecoder,
     keep_order: bool,
@@ -481,6 +486,8 @@ impl BatchPointGetExec {
             wait_time: plan.lock_wait_time,
             inited: false,
             values: Vec::new(),
+            cache_table: None,
+            cached_value_indices: Vec::new(),
             index: 0,
             row_decoder: decoder,
             keep_order: plan.keep_order,
@@ -509,15 +516,17 @@ impl BatchPointGetExec {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_cache_table_for_bench(&mut self, cache: Arc<ImmutableKvCache>) {
+        self.cache_table = Some(cache);
+    }
+
     // go: BatchPointGetExec.initialize L2 (locking is blocked-by:X; the repeatable-read failpoints are not ported; Go's ctx carries ExecDetails/Cancel, M-GOCTX)
     async fn initialize(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let kv_ctx = ctx.kv_context();
         let mut index_keys: Vec<Key> = Vec::new();
-        let batch_getter = Arc::clone(
-            self.batch_getter
-                .as_ref()
-                .expect("Open set the batch getter"),
-        );
+        self.values.clear();
+        self.cached_value_indices.clear();
         let rc = self.sess.pessimistic_read_consistency;
         if let Some(idx_info) = self.idx_info.clone()
             && !is_common_handle_read(&self.tbl_info, &idx_info)
@@ -590,28 +599,51 @@ impl BatchPointGetExec {
             }
 
             // Fetch all handles.
-            let handle_vals = batch_getter
-                .batch_get(&kv_ctx, &to_fetch_index_keys, &[])
-                .await?;
+            let handle_vals = if self.cache_table.is_some() {
+                None
+            } else {
+                let batch_getter = Arc::clone(
+                    self.batch_getter
+                        .as_ref()
+                        .expect("Open set the batch getter"),
+                );
+                Some(
+                    batch_getter
+                        .batch_get(&kv_ctx, &to_fetch_index_keys, &[])
+                        .await?,
+                )
+            };
 
             self.handles = Vec::with_capacity(to_fetch_index_keys.len());
             if self.tbl_info.partition.is_some() {
                 self.plan_phys_ids.clear();
             }
             for key in &to_fetch_index_keys {
-                let Some(handle_val) = handle_vals.get(&key.0).filter(|v| !v.value.is_empty())
-                else {
-                    continue;
+                let handle_val: &[u8] = if let Some(cache) = self.cache_table.as_deref() {
+                    let Some(v) = cache.get(&key.0).filter(|v| !v.is_empty()) else {
+                        continue;
+                    };
+                    v
+                } else {
+                    let Some(v) = handle_vals
+                        .as_ref()
+                        .unwrap()
+                        .get(&key.0)
+                        .filter(|v| !v.value.is_empty())
+                    else {
+                        continue;
+                    };
+                    &v.value
                 };
                 // Go keeps a nil handle and dereferences it when encoding the row key.
-                let handle = tablecodec::decode_handle_in_index_value(&handle_val.value)?
+                let handle = tablecodec::decode_handle_in_index_value(handle_val)?
                     .expect("a unique index value holds the handle of its row");
                 if self.tbl_info.partition.is_some() {
                     let pid;
                     if idx_info.global {
                         // Go's nil PartitionID decodes to an error, as an empty slice does.
                         (_, pid) = tidb_codec::decode_int(
-                            tablecodec::split_index_value(&handle_val.value)
+                            tablecodec::split_index_value(handle_val)
                                 .partition_id
                                 .unwrap_or(&[]),
                         )?;
@@ -708,6 +740,58 @@ impl BatchPointGetExec {
             lock_keys_of_batch_point_get(self.wait_time, lock_keys)?;
         }
         // Fetch all values.
+        if let Some(cache) = self.cache_table.as_deref() {
+            let mut handles: Vec<Handle> = Vec::with_capacity(keys.len());
+            let mut exist_keys: Vec<Key> = Vec::new();
+            if self.lock && rc {
+                exist_keys = Vec::with_capacity(2 * keys.len());
+            }
+            self.cached_value_indices = Vec::with_capacity(keys.len());
+            for (i, key) in keys.iter().enumerate() {
+                let Some(cache_idx) = cache
+                    .find_index(&key.0)
+                    .filter(|&idx| !cache.val_at(idx).is_empty())
+                else {
+                    if let Some(idx_info) = &self.idx_info
+                        && (!self.tbl_info.is_common_handle || !idx_info.primary)
+                        && !ctx.stmt.weak_consistency
+                    {
+                        return Err(Reporter {
+                            tbl: &self.tbl_info,
+                            idx: idx_info,
+                            enable_redact_log: self.sess.enable_redact_log.clone(),
+                        }
+                        .report_lookup_inconsistent(
+                            1,
+                            0,
+                            &self.handles[i..i + 1],
+                            &self.handles,
+                            1,
+                        ));
+                    }
+                    continue;
+                };
+                self.cached_value_indices.push(cache_idx);
+                handles.push(self.handles[i].clone());
+                if self.lock && rc {
+                    exist_keys.push(key.clone());
+                    if !index_keys.is_empty() {
+                        exist_keys.push(index_keys[i].clone());
+                    }
+                }
+            }
+            if self.lock && rc {
+                lock_keys_of_batch_point_get(self.wait_time, exist_keys)?;
+            }
+            self.handles = handles;
+            return Ok(());
+        }
+
+        let batch_getter = Arc::clone(
+            self.batch_getter
+                .as_ref()
+                .expect("Open set the batch getter"),
+        );
         let values = batch_getter.batch_get(&kv_ctx, &keys, &[]).await?;
         let mut handles: Vec<Handle> = Vec::with_capacity(values.len());
         let mut exist_keys: Vec<Key> = Vec::new();
@@ -800,12 +884,6 @@ impl Executor for BatchPointGetExec {
         let txn_valid = self.txn_valid.clone()?;
 
         set_option_for_top_sql(&ctx.stmt, self.snapshot.as_deref());
-        let snapshot = Arc::clone(
-            self.snapshot
-                .as_ref()
-                .expect("buildBatchPointGet set the snapshot"),
-        );
-        let mut batch_getter = Arc::clone(&snapshot);
         if txn_valid {
             let lock = &self.tbl_info.lock;
             if self.lock {
@@ -824,13 +902,18 @@ impl Executor for BatchPointGetExec {
                     "X",
                     "the batch point get cache of a table locked by LOCK TABLES",
                 ));
-            } else {
-                // driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot): the mem
-                // buffer of a tidb-rs transaction is empty, so it reads the snapshot.
-                batch_getter = snapshot;
             }
         }
-        self.batch_getter = Some(batch_getter);
+        if self.cache_table.is_none() {
+            // driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, e.snapshot): the mem
+            // buffer of a tidb-rs transaction is empty, so it reads the snapshot.
+            let snapshot = Arc::clone(
+                self.snapshot
+                    .as_ref()
+                    .expect("buildBatchPointGet set the snapshot"),
+            );
+            self.batch_getter = Some(snapshot);
+        }
         Ok(())
     }
 
@@ -896,6 +979,8 @@ impl Executor for BatchPointGetExec {
         }
         self.inited = false;
         self.index = 0;
+        self.values.clear();
+        self.cached_value_indices.clear();
         Ok(())
     }
 
@@ -911,15 +996,25 @@ impl Executor for BatchPointGetExec {
             }
         }
 
-        if self.index >= self.values.len() {
+        let total_rows = if self.cache_table.is_some() {
+            self.cached_value_indices.len()
+        } else {
+            self.values.len()
+        };
+        if self.index >= total_rows {
             return Ok(());
         }
 
         let schema = self.base.base.meta.schema();
         let expr_ctx = Arc::clone(&self.sess.expr_ctx);
         let start = self.index;
-        while !req.is_full() && self.index < self.values.len() {
-            let (handle, val) = (&self.handles[self.index], &self.values[self.index]);
+        while !req.is_full() && self.index < total_rows {
+            let handle = &self.handles[self.index];
+            let val: &[u8] = if let Some(cache) = self.cache_table.as_deref() {
+                cache.val_at(self.cached_value_indices[self.index])
+            } else {
+                &self.values[self.index]
+            };
             decode_row_val_to_chunk(
                 &*expr_ctx,
                 &self.sess.location,
@@ -933,21 +1028,30 @@ impl Executor for BatchPointGetExec {
             self.index += 1;
         }
 
-        let values: Vec<&[u8]> = self.values.iter().map(Vec::as_slice).collect();
-        let handles: Vec<&Handle> = self.handles.iter().collect();
-        // Go: `sctx.GetSessionVars().TimeZone`; `Location()` here (see fill_row_checksum).
-        fill_row_checksum(
-            &*expr_ctx,
-            &self.sess.location,
-            start,
-            self.index,
-            &schema,
-            &self.tbl_info,
-            &values,
-            &handles,
-            req,
-            Vec::new(),
-        )?;
+        if should_fill_row_checksum(&schema).1 {
+            let values: Vec<&[u8]> = if let Some(cache) = self.cache_table.as_deref() {
+                self.cached_value_indices
+                    .iter()
+                    .map(|&idx| cache.val_at(idx))
+                    .collect()
+            } else {
+                self.values.iter().map(Vec::as_slice).collect()
+            };
+            let handles: Vec<&Handle> = self.handles.iter().collect();
+            // Go: `sctx.GetSessionVars().TimeZone`; `Location()` here (see fill_row_checksum).
+            fill_row_checksum(
+                &*expr_ctx,
+                &self.sess.location,
+                start,
+                self.index,
+                &schema,
+                &self.tbl_info,
+                &values,
+                &handles,
+                req,
+                Vec::new(),
+            )?;
+        }
         fill_virtual_column_value(
             &self.virtual_column_ret_field_types,
             &self.virtual_column_index,
