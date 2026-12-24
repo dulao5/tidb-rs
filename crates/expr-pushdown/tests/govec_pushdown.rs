@@ -715,7 +715,9 @@ fn pb_dump(e: &Expr) -> Value {
             json!({"f": [f.func_name.o, f.function.sig.name, ft_dump(f.ret_type()), args,
                 f.function.pb_code(), chs, coll, fields]})
         }
-        Expr::CorrelatedColumn(_) => unreachable!("PBToExpr builds no correlated column"),
+        Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
+            unreachable!("PBToExpr builds no correlated column or scalar subquery")
+        }
     }
 }
 

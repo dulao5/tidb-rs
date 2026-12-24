@@ -291,7 +291,7 @@ pub fn expr_reference_schema(expr: &Expr, schema: &Schema) -> bool {
             }
             false
         }
-        Expr::CorrelatedColumn(_) | Expr::Constant(_) => false,
+        Expr::CorrelatedColumn(_) | Expr::Constant(_) | Expr::ScalarSubQuery(_) => false,
     }
 }
 
@@ -308,7 +308,7 @@ pub fn expr_from_schema(expr: &Expr, schema: &Schema) -> bool {
             }
             true
         }
-        Expr::CorrelatedColumn(_) | Expr::Constant(_) => true,
+        Expr::CorrelatedColumn(_) | Expr::Constant(_) | Expr::ScalarSubQuery(_) => true,
     }
 }
 

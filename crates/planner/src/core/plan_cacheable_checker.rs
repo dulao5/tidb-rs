@@ -900,7 +900,7 @@ pub fn is_physical_plan_cacheable(
                 ));
             }
         }
-        PhysicalKind::Apply => {
+        PhysicalKind::Apply | PhysicalKind::ScalarSubQuery => {
             return Ok((false, "PhysicalApply plan is un-cacheable".to_owned()));
         }
         PhysicalKind::Shuffle | PhysicalKind::ShuffleReceiverStub => {

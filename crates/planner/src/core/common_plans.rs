@@ -45,9 +45,7 @@ use tidb_types::field_name::NameSlice;
 use crate::PhysicalPlanRef;
 use crate::base::{AccessObject, PhysicalKind, PhysicalPlan};
 use crate::core::explain::{index_scan_operator_info, table_scan_operator_info};
-use crate::core::flat_plan::{
-    FlatOperator, FlatPhysicalPlan, FlatPlanTree, OperatorLabel, flatten_physical_plan,
-};
+use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan, FlatPlanTree, OperatorLabel};
 use crate::core::physical_plans::{
     BatchCop, Cop, MPP, PhysicalIndexLookUpReader, PhysicalIndexMergeReader, PhysicalIndexReader,
     PhysicalIndexScan, PhysicalProjection, PhysicalShuffle, PhysicalShuffleReceiverStub,
@@ -1179,6 +1177,7 @@ fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
             | PhysicalKind::ShowSlow
             | PhysicalKind::SQLBindPlan
             | PhysicalKind::CTEDefinition
+            | PhysicalKind::ScalarSubQuery
     )
 }
 
@@ -2011,7 +2010,11 @@ impl Explain {
             | ExplainFormatCostTrace
             | ExplainFormatPlanCache => {
                 if self.rows.is_none() || self.analyze {
-                    if let Some(flat) = flatten_physical_plan(Some(render_target), true) {
+                    if let Some(flat) = crate::core::flat_plan::flatten_physical_plan_with_vars(
+                        Some(render_target),
+                        true,
+                        Some(ctx.vars),
+                    ) {
                         self.explain_flat_plan_in_row_format(ctx, &flat, &mut out)?;
                     }
                     if memory_debug_mode {
@@ -2023,7 +2026,11 @@ impl Explain {
                 self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
             }
             ExplainFormatHint => {
-                let mut hints = match flatten_physical_plan(Some(target_plan), false) {
+                let mut hints = match crate::core::flat_plan::flatten_physical_plan_with_vars(
+                    Some(target_plan),
+                    false,
+                    Some(ctx.vars),
+                ) {
                     Some(flat) => {
                         crate::core::hint_utils::gen_hints_from_flat_plan(ctx.vars, &flat)
                     }
@@ -2040,7 +2047,11 @@ impl Explain {
                 ));
             }
             ExplainFormatTiDBJSON => {
-                let encodes = match flatten_physical_plan(Some(target_plan), true) {
+                let encodes = match crate::core::flat_plan::flatten_physical_plan_with_vars(
+                    Some(target_plan),
+                    true,
+                    Some(ctx.vars),
+                ) {
                     Some(flat) => self.explain_flat_plan_in_json_format(ctx, &flat)?,
                     None => None,
                 };

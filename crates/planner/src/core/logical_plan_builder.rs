@@ -627,7 +627,7 @@ impl TraverseAction for ResolveGroupingTraverseAction<'_> {
                     .0
             }
             // constant just keep it real: select 1 from t group by a, b with rollup.
-            PExpr::Constant(_) => Arc::clone(expr),
+            PExpr::Constant(_) | PExpr::ScalarSubQuery(_) => Arc::clone(expr),
             // scalar function just try to resolve itself first, then if not changed, trying resolve its children.
             PExpr::ScalarFunction(_) => {
                 let (res, substituted) = self
@@ -1092,8 +1092,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// - The `LogicalApply` arms of the full-schema merge: there is no `LogicalApply` yet
     ///   (the apply builder, D09.3 part C; correlated subqueries, D09.6).
     /// - `newPlan != joinPlan` after the ON rewrite (1105 "ON condition doesn't support
-    ///   subqueries yet"): the Rust rewriter never returns a new plan; a subquery in ON stops
-    ///   in the rewriter at `blocked-by:D09.6`.
+    ///   subqueries yet"): checked directly when the rewriter returns a modified plan.
     /// - The join is put into the arena before the ON rewrite, because the rewriter resolves
     ///   names against it (its full schema included); the plan ids are allocated in Go's
     ///   order (left, right, join, then the selection of an inner join's ON).
@@ -6714,6 +6713,146 @@ impl<'ast> CorrelatedAggregateResolver<'_, 'ast> {
     }
 }
 
+/// Collects top-level subquery AST expressions (`Subquery`, `ExistsSubquery`,
+/// `CompareSubquery`, `PatternIn` with a subquery `sel`) without descending into them.
+struct SubqueryExprExtractor<'a> {
+    exprs: Vec<&'a Expr>,
+}
+
+impl<'a> SubqueryExprExtractor<'a> {
+    /// Enter implements Visitor interface. Returns `skip_children`.
+    // go: subqueryExprExtractor.Enter L1
+    fn enter(&mut self, n: &'a Expr) -> bool {
+        match n {
+            Expr::Subquery(_) | Expr::Exists(_) | Expr::CompareSubquery(_) => {
+                self.exprs.push(n);
+                true
+            }
+            Expr::PatternIn(subq) => {
+                if subq.sel.is_none() {
+                    return false;
+                }
+                self.exprs.push(n);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Leave implements Visitor interface.
+    // go: subqueryExprExtractor.Leave L1
+    fn leave(&mut self, _n: &'a Expr) -> bool {
+        true
+    }
+
+    // glue: immutable-AST recursive driver calling Enter/Leave on Expr subtrees
+    fn walk(&mut self, n: &'a Expr) {
+        if self.enter(n) {
+            let _ = self.leave(n);
+            return;
+        }
+        match n {
+            Expr::Binary(b) => {
+                self.walk(&b.l);
+                self.walk(&b.r);
+            }
+            Expr::Unary(u) => self.walk(&u.v),
+            Expr::Paren(inner) => self.walk(inner),
+            Expr::Between(b) => {
+                self.walk(&b.expr);
+                self.walk(&b.left);
+                self.walk(&b.right);
+            }
+            Expr::IsNull(x) => self.walk(&x.expr),
+            Expr::IsTruth(x) => self.walk(&x.expr),
+            Expr::FuncCall(f) => {
+                for a in &f.args {
+                    self.walk(a);
+                }
+            }
+            Expr::FuncCast(f) => self.walk(&f.expr),
+            Expr::Aggregate(a) => {
+                for arg in &a.args {
+                    self.walk(arg);
+                }
+                if let Some(ob) = &a.order {
+                    for item in &ob.items {
+                        self.walk(&item.expr);
+                    }
+                }
+            }
+            Expr::Window(w) => {
+                for arg in &w.args {
+                    self.walk(arg);
+                }
+                if let Some(pb) = &w.spec.partition_by {
+                    for item in &pb.items {
+                        self.walk(&item.expr);
+                    }
+                }
+                if let Some(ob) = &w.spec.order_by {
+                    for item in &ob.items {
+                        self.walk(&item.expr);
+                    }
+                }
+            }
+            Expr::Case(c) => {
+                if let Some(v) = &c.value {
+                    self.walk(v);
+                }
+                for w in &c.when_clauses {
+                    self.walk(&w.expr);
+                    self.walk(&w.result);
+                }
+                if let Some(e) = &c.else_clause {
+                    self.walk(e);
+                }
+            }
+            Expr::PatternIn(p) => {
+                self.walk(&p.expr);
+                for item in &p.list {
+                    self.walk(item);
+                }
+            }
+            Expr::PatternLike(p) => {
+                self.walk(&p.expr);
+                self.walk(&p.pattern);
+            }
+            Expr::PatternRegexp(p) => {
+                self.walk(&p.expr);
+                self.walk(&p.pattern);
+            }
+            Expr::Row(r) => {
+                for v in &r.values {
+                    self.walk(v);
+                }
+            }
+            Expr::SetCollation(s) => self.walk(&s.expr),
+            Expr::Variable(v) => {
+                if let Some(e) = &v.value {
+                    self.walk(e);
+                }
+            }
+            Expr::MatchAgainst(m) => self.walk(&m.against),
+            Expr::Value(_)
+            | Expr::ParamMarker(_)
+            | Expr::Column(_)
+            | Expr::Position(_)
+            | Expr::Default(_)
+            | Expr::Values(_)
+            | Expr::TableName(_)
+            | Expr::TrimDirection(_)
+            | Expr::TimeUnit(_)
+            | Expr::GetFormatSelector(_)
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::CompareSubquery(_)
+            | Expr::Unported(_) => {}
+        }
+        let _ = self.leave(n);
+    }
+}
+
 /// findColumnNameByUniqueID finds the name of an outer column referred by a subquery.
 // go: findColumnNameByUniqueID L1 [M-PLAN]
 pub fn find_column_name_by_unique_id(
@@ -6757,6 +6896,54 @@ pub fn find_column_name_by_unique_id(
         return find_column_name_by_unique_id(arena, children[0], unique_id);
     }
     None
+}
+
+impl<'a> PlanBuilder<'a> {
+    /// Extracts correlated outer columns referenced by subqueries in `nodes` and appends
+    /// missing ones as auxiliary select fields so deferred expressions can resolve them.
+    // go: PlanBuilder.appendAuxiliaryFieldsForSubqueries L1 [M-PLAN, M-CTX]
+    pub fn append_auxiliary_fields_for_subqueries(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        p: PlanId,
+        mut select_fields: Vec<SelectFieldW<'a>>,
+        nodes: &[&'a Expr],
+    ) -> Result<Vec<SelectFieldW<'a>>, Error> {
+        for &node in nodes {
+            let mut extractor = SubqueryExprExtractor { exprs: Vec::new() };
+            extractor.walk(node);
+            for expr in extractor.exprs {
+                // Correlated aggregates are handled separately; here we only need the outer columns
+                // so subqueries inside deferred window expressions can still resolve against this query block.
+                let (_, np) = self.rewrite_in_plan(ctx, VisitExpr::Ast(expr), p, None, true)?;
+                let correlated_cols =
+                    crate::util::coreusage::extract_correlated_cols4_logical_plan(&ctx.arena, np);
+                for cor_col in correlated_cols {
+                    let Some(col_name) =
+                        find_column_name_by_unique_id(&ctx.arena, p, cor_col.column.unique_id)
+                    else {
+                        continue;
+                    };
+                    let mut duplicate = false;
+                    for field in &select_fields {
+                        if let Some(Expr::Column(c)) = field.expr()
+                            && column_name_match(c, &col_name)
+                            && field.as_name.l().is_empty()
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if !duplicate {
+                        select_fields.push(SelectFieldW::auxiliary(FieldExpr::Built(Box::new(
+                            Expr::Column(Box::new(col_name)),
+                        ))));
+                    }
+                }
+            }
+        }
+        Ok(select_fields)
+    }
 }
 
 /// `aggColNameResolver.Enter`: stops AST descent at column-name leaves so only the
@@ -12691,6 +12878,178 @@ mod tests {
                 summary
             };
             assert_eq!(run(), run(), "repeated EXECUTE must be identical for {sql}");
+        }
+    }
+
+    #[test]
+    fn d096_subquery_expr_extractor_and_append_auxiliary_fields() {
+        let is = crate::core::preprocess::InfoSchemaHandle(Arc::new(SingleTableIS(
+            make_test_table_t(),
+        )) as _);
+
+        // 1. SubqueryExprExtractor covers Scalar, Exists, CompareSubquery, PatternIn(sel),
+        // and recurses through PatternIn(list) without extracting the list itself.
+        let extract_count = |sql: &str| -> usize {
+            let (stmt, _) = parse_and_preprocess_t(sql, &is);
+            let ast::Stmt::Select(sel) = stmt else {
+                panic!("expected select");
+            };
+            let mut ex = SubqueryExprExtractor { exprs: Vec::new() };
+            ex.walk(sel.fields.fields[0].expr.as_ref().unwrap());
+            ex.exprs.len()
+        };
+        assert_eq!(extract_count("SELECT (SELECT 1)"), 1);
+        assert_eq!(extract_count("SELECT EXISTS (SELECT 1)"), 1);
+        assert_eq!(extract_count("SELECT a = ANY (SELECT 1) FROM t"), 1);
+        assert_eq!(extract_count("SELECT a IN (SELECT 1) FROM t"), 1);
+        assert_eq!(extract_count("SELECT a IN (1, 2) FROM t"), 0);
+        assert_eq!(extract_count("SELECT a IN ((SELECT 1), 2) FROM t"), 1);
+
+        // 2. PlanBuilder::append_auxiliary_fields_for_subqueries extracts correlated outer
+        // columns, deduplicates unaliased fields, preserves aliased fields, and resolves
+        // USING-join columns via full_schema/full_names.
+        let run_append = |select_sql: &str, expr_sql: &str| -> Vec<(bool, String)> {
+            let (stmt_base, rctx_base) = parse_and_preprocess_t(select_sql, &is);
+            let (stmt_expr, _) = parse_and_preprocess_t(expr_sql, &is);
+            let ast::Stmt::Select(sel_base) = &stmt_base else {
+                panic!("expected select");
+            };
+            let ast::Stmt::Select(sel_expr) = &stmt_expr else {
+                panic!("expected select");
+            };
+            let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestAcc));
+            vars.current_db = "test".to_owned();
+            let mut builder = new_plan_builder(&[]);
+            builder.init(&mut vars, Some(is.clone()), None);
+            builder.raw_sql = select_sql.as_bytes();
+            builder.resolve_ctx = Some(rctx_base);
+            let ev = tidb_sessionctx::exprstatic::new_eval_context(vec![
+                tidb_sessionctx::exprstatic::with_type_flags(tidb_types::context::DefaultStmtFlags),
+                tidb_sessionctx::exprstatic::with_sql_mode(SQLMode(0)),
+                tidb_sessionctx::exprstatic::with_location(Some(tidb_base::gostd::time::utc())),
+                tidb_sessionctx::exprstatic::with_current_db("test".to_owned()),
+            ]);
+            let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(vec![
+                tidb_sessionctx::exprstatic::with_eval_ctx(ev),
+                tidb_sessionctx::exprstatic::with_charset(
+                    "utf8mb4".to_owned(),
+                    "utf8mb4_bin".to_owned(),
+                ),
+                tidb_sessionctx::exprstatic::with_default_collation_for_utf8mb4(
+                    "utf8mb4_bin".to_owned(),
+                ),
+            ]);
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let from = sel_base.from.as_ref().unwrap();
+            let p = builder
+                .build_result_set_node(&mut ctx, ResultSetRef::Join(&from.table_refs), false)
+                .unwrap();
+            let fields: Vec<SelectFieldW<'_>> = sel_base
+                .fields
+                .fields
+                .iter()
+                .map(|f| {
+                    SelectFieldW::of_ast(
+                        f,
+                        select_sql.as_bytes(),
+                        tidb_parser::gocharset::encoding::Encoding::UTF8,
+                    )
+                })
+                .collect();
+            let node = sel_expr.fields.fields[0].expr.as_ref().unwrap();
+            let out = builder
+                .append_auxiliary_fields_for_subqueries(&mut ctx, p, fields, &[node])
+                .unwrap();
+            out.into_iter()
+                .map(|f| {
+                    let col = match f.expr() {
+                        Some(Expr::Column(c)) => c.name.l().to_owned(),
+                        _ => String::new(),
+                    };
+                    (f.auxiliary, col)
+                })
+                .collect()
+        };
+
+        // Missing outer column `b` is appended as auxiliary for EXISTS / IN / CompareSubquery.
+        for subq in [
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+            "SELECT t.a IN (SELECT t2.a FROM t t2 WHERE t2.b = t.b)",
+            "SELECT t.a = ANY (SELECT t2.a FROM t t2 WHERE t2.b = t.b)",
+        ] {
+            let res = run_append("SELECT a FROM t", subq);
+            assert_eq!(
+                res,
+                vec![(false, "a".to_owned()), (true, "b".to_owned())],
+                "subq={subq}"
+            );
+        }
+
+        // Deduplicated when `b` is already an unaliased SELECT field.
+        let res_dedup = run_append(
+            "SELECT a, b FROM t",
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+        );
+        assert_eq!(
+            res_dedup,
+            vec![(false, "a".to_owned()), (false, "b".to_owned())]
+        );
+
+        // NOT deduplicated when `b` carries an alias (`b AS bx`), matching Go.
+        let res_alias = run_append(
+            "SELECT b AS bx FROM t",
+            "SELECT EXISTS (SELECT 1 FROM t t2 WHERE t2.b = t.b)",
+        );
+        assert_eq!(
+            res_alias,
+            vec![(false, "b".to_owned()), (true, "b".to_owned())]
+        );
+
+        // USING join resolves qualified column via output schema and `find_column_name_by_unique_id`
+        // resolves hidden right-side USING column via `full_schema` / `full_names`.
+        let res_using = run_append(
+            "SELECT t1.b FROM t t1 JOIN t t2 USING (a)",
+            "SELECT EXISTS (SELECT 1 FROM t t3 WHERE t3.a = t1.a)",
+        );
+        assert_eq!(
+            res_using,
+            vec![(false, "b".to_owned()), (true, "a".to_owned())]
+        );
+
+        // Directly verify `find_column_name_by_unique_id` falls back to `full_schema` / `full_names`
+        // for the hidden right-side USING column `t2.a`.
+        {
+            let sql = "SELECT t1.b FROM t t1 JOIN t t2 USING (a)";
+            let (stmt_base, rctx_base) = parse_and_preprocess_t(sql, &is);
+            let ast::Stmt::Select(sel_base) = &stmt_base else {
+                panic!("expected select");
+            };
+            let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestAcc));
+            vars.current_db = "test".to_owned();
+            let mut builder = new_plan_builder(&[]);
+            builder.init(&mut vars, Some(is.clone()), None);
+            builder.raw_sql = sql.as_bytes();
+            builder.resolve_ctx = Some(rctx_base);
+            let expr_ctx = tidb_sessionctx::exprstatic::new_expr_context(Vec::new());
+            let mut ctx = PlanCtx::new(&mut vars, expr_ctx);
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            let from = sel_base.from.as_ref().unwrap();
+            let p = builder
+                .build_result_set_node(&mut ctx, ResultSetRef::Join(&from.table_refs), false)
+                .unwrap();
+            let join = ctx.arena.downcast_ref::<LogicalJoin>(p).unwrap();
+            let full_schema = join.full_schema.as_ref().expect("USING join full_schema");
+            let t2_a_idx = join
+                .full_names
+                .iter()
+                .position(|n| n.tbl_name.l == "t2" && n.col_name.l == "a")
+                .expect("t2.a in full_names");
+            let t2_a_uid = full_schema.columns[t2_a_idx].unique_id;
+            let resolved =
+                find_column_name_by_unique_id(&ctx.arena, p, t2_a_uid).expect("resolved t2.a");
+            assert_eq!(resolved.table.l(), "t2");
+            assert_eq!(resolved.name.l(), "a");
         }
     }
 }

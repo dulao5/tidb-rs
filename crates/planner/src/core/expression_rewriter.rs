@@ -12,7 +12,8 @@
 //! - The AST-node-keyed maps (`aggMapper`, `windowMapper`, `colMapper`) key by
 //!   [`ByAddr`]: the node's identity, borrowed so that a key cannot outlive its node
 //!   (spec §3 item 4).
-//! - Subqueries are boundary stubs `blocked-by:D09.6` (spec §4).
+//! - Subqueries (correlated `Apply`, uncorrelated `EvalSubqueryFirstRow`, and
+//!   `ExplainNonEvaledSubQuery` placeholders) are rewritten here (D09.6).
 
 #![allow(non_upper_case_globals)]
 
@@ -1261,6 +1262,7 @@ fn set_coercibility(e: &Expr, c: Coercibility) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_coercibility(c),
         Expr::Constant(v) => v.collation_info.set_coercibility(c),
         Expr::ScalarFunction(v) => v.set_coercibility(c),
+        Expr::ScalarSubQuery(v) => v.constant.collation_info.set_coercibility(c),
     }
 }
 
@@ -1273,6 +1275,7 @@ fn set_repertoire(e: &mut ExprRef, r: Repertoire) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_repertoire(r),
         Expr::Constant(v) => v.collation_info.set_repertoire(r),
         Expr::ScalarFunction(v) => v.set_repertoire(r),
+        Expr::ScalarSubQuery(v) => v.constant.collation_info.set_repertoire(r),
     }
 }
 
@@ -1284,6 +1287,10 @@ fn set_charset_and_collation(e: &mut ExprRef, chs: &str, coll: &str) {
         Expr::CorrelatedColumn(v) => v.column.collation_info.set_charset_and_collation(chs, coll),
         Expr::Constant(v) => v.collation_info.set_charset_and_collation(chs, coll),
         Expr::ScalarFunction(v) => v.set_charset_and_collation(chs, coll),
+        Expr::ScalarSubQuery(v) => v
+            .constant
+            .collation_info
+            .set_charset_and_collation(chs, coll),
     }
 }
 
@@ -4109,19 +4116,53 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
             && pctx.vars.explain_non_evaled_sub_query
         {
-            // glue: blocked-by:D09.6 (ExplainNonEvaledSubQuery: ScalarSubQueryExpr in EXPLAIN)
-            return Err(blocked(
-                "D09.6",
-                "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
-            ));
+            let new_col_id = pctx.vars.alloc_plan_column_id();
+            let np_offset = pctx.arena.get(np).query_block_offset();
+            let (ret_tp, coercibility) = pctx
+                .arena
+                .get(np)
+                .schema(&pctx.arena)
+                .columns
+                .first()
+                .map(|c| ((*c.ret_type).clone(), c.collation_info.coercibility()))
+                .unwrap_or_else(|| {
+                    (
+                        new_field_type(TypeTiny),
+                        tidb_expression::CoercibilityNumeric,
+                    )
+                });
+            let subquery_ctx = Arc::new(
+                crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx::new(
+                    physical_plan,
+                    pc.builder.is.clone(),
+                    vec![new_col_id],
+                )
+                .init(pctx, np_offset),
+            );
+            pctx.vars
+                .register_scalar_sub_q(Arc::clone(&subquery_ctx) as _);
+            let scalar_sub_q = Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
+                new_col_id,
+                ret_tp,
+                coercibility,
+            ))
+            .into_ref();
+            if v.not {
+                let not_wrapped = new_function(
+                    self.sctx,
+                    fnames::UnaryNot,
+                    new_field_type(TypeTiny),
+                    vec![scalar_sub_q],
+                )?;
+                self.ctx_stack_append(not_wrapped, empty_name());
+            } else {
+                self.ctx_stack_append(scalar_sub_q, empty_name());
+            }
+            return Ok(true);
         }
 
         let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
-            // glue: blocked-by:D09.6 (EvalSubqueryFirstRow executor callback)
-            blocked(
-                "D09.6",
-                "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
-            )
+            tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
         })?;
         let row = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?;
         if (row.is_some() && !v.not) || (row.is_none() && v.not) {
@@ -4326,6 +4367,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
             ApplyMulti(Vec<ExprRef>),
             EvalSingle(Box<Constant>),
             EvalMulti(Vec<ExprRef>),
+            ExplainNonEvaledSingle(ExprRef),
+            ExplainNonEvaledMulti(Vec<ExprRef>),
         }
 
         let outcome = {
@@ -4384,51 +4427,80 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     && !pctx.vars.stmt_ctx().in_explain_analyze_stmt
                     && pctx.vars.explain_non_evaled_sub_query
                 {
-                    return Err(blocked(
-                        "D09.6",
-                        "ExplainNonEvaledSubQuery (ScalarSubQueryExpr)",
-                    ));
-                }
-
-                let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
-                    blocked(
-                        "D09.6",
-                        "EvalSubqueryFirstRow (uncorrelated subquery evaluation)",
-                    )
-                })?;
-                let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
-                    .unwrap_or_default()
-                    .into_iter();
-                let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
-                if np_cols.len() > 1 {
-                    let mut new_cols = Vec::with_capacity(np_cols.len());
+                    let np_offset = pctx.arena.get(np).query_block_offset();
+                    let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                    let mut new_col_ids = Vec::with_capacity(np_cols.len());
+                    let mut new_exprs = Vec::with_capacity(np_cols.len());
                     for col in &np_cols {
-                        let data = row_iter.next().unwrap_or_default();
-                        let c = Constant::new(data, (*col.ret_type).clone());
-                        c.collation_info
-                            .set_coercibility(col.collation_info.coercibility());
-                        new_cols.push(Expr::Constant(c).into_ref());
+                        let new_col_id = pctx.vars.alloc_plan_column_id();
+                        new_col_ids.push(new_col_id);
+                        new_exprs.push(
+                            Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
+                                new_col_id,
+                                (*col.ret_type).clone(),
+                                col.collation_info.coercibility(),
+                            ))
+                            .into_ref(),
+                        );
                     }
-                    ScalarOutcome::EvalMulti(new_cols)
+                    let subquery_ctx = Arc::new(
+                        crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx::new(
+                            physical_plan,
+                            pc.builder.is.clone(),
+                            new_col_ids,
+                        )
+                        .init(pctx, np_offset),
+                    );
+                    pctx.vars
+                        .register_scalar_sub_q(Arc::clone(&subquery_ctx) as _);
+                    if new_exprs.len() == 1 {
+                        ScalarOutcome::ExplainNonEvaledSingle(new_exprs.remove(0))
+                    } else {
+                        ScalarOutcome::ExplainNonEvaledMulti(new_exprs)
+                    }
                 } else {
-                    let datum = row_iter.next().unwrap_or_default();
-                    let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
-                    c.collation_info
-                        .set_coercibility(np_cols[0].collation_info.coercibility());
-                    ScalarOutcome::EvalSingle(Box::new(c))
+                    let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
+                        tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
+                    })?;
+                    let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
+                        .unwrap_or_default()
+                        .into_iter();
+                    let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();
+                    if np_cols.len() > 1 {
+                        let mut new_cols = Vec::with_capacity(np_cols.len());
+                        for col in &np_cols {
+                            let data = row_iter.next().unwrap_or_default();
+                            let c = Constant::new(data, (*col.ret_type).clone());
+                            c.collation_info
+                                .set_coercibility(col.collation_info.coercibility());
+                            new_cols.push(Expr::Constant(c).into_ref());
+                        }
+                        ScalarOutcome::EvalMulti(new_cols)
+                    } else {
+                        let datum = row_iter.next().unwrap_or_default();
+                        let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
+                        c.collation_info
+                            .set_coercibility(np_cols[0].collation_info.coercibility());
+                        ScalarOutcome::EvalSingle(Box::new(c))
+                    }
                 }
             }
         };
 
         match outcome {
             ScalarOutcome::ApplySingle(col, name) => self.ctx_stack_append(col, name),
-            ScalarOutcome::ApplyMulti(new_cols) | ScalarOutcome::EvalMulti(new_cols) => {
+            ScalarOutcome::ApplyMulti(new_cols)
+            | ScalarOutcome::EvalMulti(new_cols)
+            | ScalarOutcome::ExplainNonEvaledMulti(new_cols) => {
                 let ret_tp = new_cols[0].get_type(&*eval_ctx).into_owned();
                 let row_expr = self.new_function(fnames::RowFunc, ret_tp, new_cols)?;
                 self.ctx_stack_append(row_expr, empty_name());
             }
             ScalarOutcome::EvalSingle(c) => {
                 self.ctx_stack_append(Expr::Constant(*c).into_ref(), empty_name());
+            }
+            ScalarOutcome::ExplainNonEvaledSingle(expr) => {
+                self.ctx_stack_append(expr, empty_name());
             }
         }
         Ok(true)
@@ -4686,6 +4758,7 @@ fn set_type_collate(e: &mut ExprRef, collate: &str) {
             }
         }
         Expr::ScalarFunction(sf) => sf.ret_type_mut().set_collate(collate),
+        Expr::ScalarSubQuery(s) => s.constant.ret_type.set_collate(collate),
     }
 }
 

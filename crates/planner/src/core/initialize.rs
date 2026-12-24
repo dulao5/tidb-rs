@@ -898,3 +898,13 @@ impl PhysicalShuffleReceiverStub {
         self
     }
 }
+
+impl crate::core::scalar_subq_expression::ScalarSubqueryEvalCtx {
+    /// Init initializes ScalarSubqueryEvalCtx.
+    // go: ScalarSubqueryEvalCtx.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>, offset: isize) -> Self {
+        self.base =
+            new_base_physical_plan(ctx, tidb_observe::plancodec::id::TypeScalarSubQuery, offset);
+        self
+    }
+}

@@ -347,12 +347,12 @@ impl TableReaderExecutor {
     /// Open initializes necessary variables for using this executor.
     // go: TableReaderExecutor.Open L2 (Drop closes partial SelectResults on error; correlated column values come from ExecCtx.eval_state, N4 §3.4)
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
-        let _trace_region = tidb_execdetails::tracing::util::start_region(
+        let (_trace_region, open_span) = tidb_execdetails::tracing::util::start_region_ex(
             ctx.trace_span.as_ref(),
             "TableReaderExecutor.Open",
         );
         let open_ctx;
-        let ctx = if let Some(span) = _trace_region.span_cloned() {
+        let ctx = if let Some(span) = open_span {
             open_ctx = ctx.with_trace_span(Some(span));
             &open_ctx
         } else {
