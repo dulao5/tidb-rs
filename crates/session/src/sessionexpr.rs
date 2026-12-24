@@ -40,8 +40,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use tidb_base::Error;
@@ -58,16 +58,18 @@ use tidb_privilege::PrivilegeManagerRef;
 use tidb_sessionctx::errctx;
 use tidb_sessionctx::exprctx::{
     BuildContext, EvalContext as EvalContextTrait, EvalContextRef, ExprContext as ExprContextTrait,
-    MysqlRngRef, OptionalEvalPropKey, OptionalEvalPropKeySet, OptionalEvalPropProviderRef,
+    MysqlRngRef, OptPropAdvisoryLock, OptPropCurrentUser, OptPropDDLOwnerInfo, OptPropInfoSchema,
+    OptPropKVStore, OptPropPrivilegeChecker, OptPropSQLExecutor, OptPropSequenceOperator,
+    OptPropSessionVars, OptionalEvalPropKey, OptionalEvalPropKeySet, OptionalEvalPropProviderRef,
     ParamValues, StaticConvertibleEvalContext, StaticConvertibleEvalContextRef,
     StaticConvertibleExprContext, WarnHandlerRef, err_param_index_exceed_param_counts,
 };
 use tidb_sessionctx::expropt::{
     AdvisoryLockContext, CurrentUserPropProvider, DDLOwnerInfoProvider, ExprSessionVarsRef,
-    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, OptionalEvalPropProviders,
-    PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef,
-    SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef,
-    new_advisory_lock_prop_provider, new_session_vars_provider,
+    InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, PrivilegeChecker,
+    PrivilegeCheckerProvider, SQLExecutorPropProvider, SQLExecutorRef, SequenceOperator,
+    SequenceOperatorProvider, SequenceOperatorRef, new_advisory_lock_prop_provider,
+    new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -772,11 +774,35 @@ impl StaticConvertibleExprContext for ExprContext {
     }
 }
 
+/// Bitmask of all 9 optional eval properties exposed by `sessionexpr::EvalContext` (#658 PR-c).
+const ALL_SESSION_PROP_KEYS: OptionalEvalPropKeySet = OptionalEvalPropKeySet(
+    (1u64 << OptPropCurrentUser.0)
+        | (1u64 << OptPropSessionVars.0)
+        | (1u64 << OptPropInfoSchema.0)
+        | (1u64 << OptPropKVStore.0)
+        | (1u64 << OptPropSQLExecutor.0)
+        | (1u64 << OptPropSequenceOperator.0)
+        | (1u64 << OptPropAdvisoryLock.0)
+        | (1u64 << OptPropDDLOwnerInfo.0)
+        | (1u64 << OptPropPrivilegeChecker.0),
+);
+
 /// EvalContext implements the `expression.EvalContext` interface to provide evaluation
 /// context in session.
+///
+/// The 5 session-dependent optional property providers (`CurrentUser`, `SessionVars`,
+/// `InfoSchema`, `SequenceOperator`, `PrivilegeChecker`) are initialized lazily via `OnceLock`
+/// on first `get_optional_prop_provider` call so ordinary OLTP queries avoid ~9–11 heap `Arc`
+/// allocations per statement while preserving exact `get_optional_prop_set` and provider
+/// semantics (#658 PR-c).
 pub struct EvalContext {
     sctx: Arc<SessionView>,
-    props: OptionalEvalPropProviders,
+    kv_store_prop: OptionalEvalPropProviderRef,
+    lazy_current_user: OnceLock<OptionalEvalPropProviderRef>,
+    lazy_session_vars: OnceLock<OptionalEvalPropProviderRef>,
+    lazy_info_schema: OnceLock<OptionalEvalPropProviderRef>,
+    lazy_sequence_operator: OnceLock<OptionalEvalPropProviderRef>,
+    lazy_privilege_checker: OnceLock<OptionalEvalPropProviderRef>,
 }
 
 /// NewEvalContext creates a new EvalContext.
@@ -790,32 +816,20 @@ pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
     new_eval_context_with_kv_store_prop(sctx, kv_store_prop)
 }
 
-// glue: NewEvalContext reusing session-scoped KVStorePropProvider and shared FixedProps
+// glue: NewEvalContext reusing session-scoped KVStorePropProvider and lazy session-dependent providers (#658 PR-c)
 fn new_eval_context_with_kv_store_prop(
     sctx: Arc<SessionView>,
     kv_store_prop: OptionalEvalPropProviderRef,
 ) -> Arc<EvalContext> {
-    let fixed = &*FIXED_PROPS;
-    let mut ctx = EvalContext {
-        sctx: Arc::clone(&sctx),
-        props: OptionalEvalPropProviders::default(),
-    };
-    // set all optional properties
-    ctx.set_optional_prop(Arc::new(current_user_prop(Arc::clone(&sctx))));
-    ctx.set_optional_prop(Arc::new(new_session_vars_provider(
-        Arc::clone(&sctx) as ExprSessionVarsRef
-    )));
-    ctx.set_optional_prop(Arc::new(info_schema_prop(Arc::clone(&sctx))));
-    ctx.set_optional_prop(kv_store_prop);
-    ctx.set_optional_prop(Arc::clone(&fixed.sql_executor));
-    ctx.set_optional_prop(Arc::new(sequence_operator_prop(Arc::clone(&sctx))));
-    ctx.set_optional_prop(Arc::clone(&fixed.advisory_lock));
-    ctx.set_optional_prop(Arc::clone(&fixed.ddl_owner));
-    let priv_checker: Arc<dyn PrivilegeChecker> = Arc::new(SessionPrivilegeChecker(sctx));
-    ctx.set_optional_prop(Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
-        Arc::clone(&priv_checker)
-    }))));
-    Arc::new(ctx)
+    Arc::new(EvalContext {
+        sctx,
+        kv_store_prop,
+        lazy_current_user: OnceLock::new(),
+        lazy_session_vars: OnceLock::new(),
+        lazy_info_schema: OnceLock::new(),
+        lazy_sequence_operator: OnceLock::new(),
+        lazy_privilege_checker: OnceLock::new(),
+    })
 }
 
 /// Per-session `PrivilegeChecker` backed by [`SessionView`]'s `privilege_manager` and
@@ -915,12 +929,6 @@ static FIXED_PROPS: std::sync::LazyLock<FixedProps> = std::sync::LazyLock::new(|
 });
 
 impl EvalContext {
-    // go: EvalContext.setOptionalProp L1
-    fn set_optional_prop(&mut self, prop: OptionalEvalPropProviderRef) {
-        debug_assert!(!self.props.contains(prop.desc().key()));
-        self.props.add(prop);
-    }
-
     /// Sctx returns the innert session context (here the view of the session the context
     /// was built from, module doc).
     // go: EvalContext.Sctx L2 (the view of the session, N2)
@@ -1078,16 +1086,53 @@ impl EvalContextTrait for EvalContext {
     /// GetOptionalPropSet gets the optional property set from context
     // go: EvalContext.GetOptionalPropSet L1
     fn get_optional_prop_set(&self) -> OptionalEvalPropKeySet {
-        self.props.prop_key_set()
+        ALL_SESSION_PROP_KEYS
     }
 
     /// GetOptionalPropProvider gets the optional property provider by key
+    // go: EvalContext.setOptionalProp L2 (lazy OnceLock init on first lookup replaces eager provider-map population)
     // go: EvalContext.GetOptionalPropProvider L1
+    #[allow(non_upper_case_globals)]
     fn get_optional_prop_provider(
         &self,
         key: OptionalEvalPropKey,
     ) -> Option<OptionalEvalPropProviderRef> {
-        self.props.get(key)
+        match key {
+            OptPropKVStore => Some(Arc::clone(&self.kv_store_prop)),
+            OptPropSQLExecutor => Some(Arc::clone(&FIXED_PROPS.sql_executor)),
+            OptPropAdvisoryLock => Some(Arc::clone(&FIXED_PROPS.advisory_lock)),
+            OptPropDDLOwnerInfo => Some(Arc::clone(&FIXED_PROPS.ddl_owner)),
+            OptPropCurrentUser => {
+                Some(Arc::clone(self.lazy_current_user.get_or_init(|| {
+                    Arc::new(current_user_prop(Arc::clone(&self.sctx)))
+                })))
+            }
+            OptPropSessionVars => Some(Arc::clone(self.lazy_session_vars.get_or_init(|| {
+                Arc::new(new_session_vars_provider(
+                    Arc::clone(&self.sctx) as ExprSessionVarsRef
+                ))
+            }))),
+            OptPropInfoSchema => {
+                Some(Arc::clone(self.lazy_info_schema.get_or_init(|| {
+                    Arc::new(info_schema_prop(Arc::clone(&self.sctx)))
+                })))
+            }
+            OptPropSequenceOperator => {
+                Some(Arc::clone(self.lazy_sequence_operator.get_or_init(|| {
+                    Arc::new(sequence_operator_prop(Arc::clone(&self.sctx)))
+                })))
+            }
+            OptPropPrivilegeChecker => {
+                Some(Arc::clone(self.lazy_privilege_checker.get_or_init(|| {
+                    let priv_checker: Arc<dyn PrivilegeChecker> =
+                        Arc::new(SessionPrivilegeChecker(Arc::clone(&self.sctx)));
+                    Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+                        Arc::clone(&priv_checker)
+                    })))
+                })))
+            }
+            _ => None,
+        }
     }
 
     // glue: M-IFACE hook implementing Go `(*sessionexpr.EvalContext).IntoStatic()` for detach.go
