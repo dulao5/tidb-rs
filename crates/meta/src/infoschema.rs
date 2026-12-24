@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -82,6 +83,7 @@ impl InfoSchema {
     /// Load every database and table at the snapshot's timestamp. The version is the one
     /// whose changes are completely visible at that timestamp.
     pub async fn load(snapshot: &mut KvSnapshot) -> Result<InfoSchema> {
+        let start = Instant::now();
         let mut reader = MetaReader::new(snapshot);
         let version = reader.schema_version_with_non_empty_diff().await?;
         let mut dbs = Vec::new();
@@ -92,7 +94,16 @@ impl InfoSchema {
             let tables = reader.list_tables(db.id).await?;
             dbs.push((db, tables));
         }
-        Ok(InfoSchema::new(version, dbs))
+        let is = InfoSchema::new(version, dbs);
+        tidb_metrics::inc_poc_schema_full_load();
+        tidb_base::log_warn!(
+            "legacy PoC InfoSchema::load performed a full catalog scan",
+            "schema_version" => is.version,
+            "dbs" => is.schemas.len(),
+            "tables" => is.tables_by_id.len(),
+            "elapsed_ms" => start.elapsed().as_millis() as u64,
+        );
+        Ok(is)
     }
 
     /// The schema version this snapshot corresponds to.

@@ -523,6 +523,12 @@ impl NewSession {
             ts_guards_dirty,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_domain_for_test(&mut self, domain: Arc<tidb_domain::Domain>) {
+        self.ctx.session_mut().set_domain(Some(Arc::clone(&domain)));
+        self.domain = Some(domain);
+    }
 }
 
 #[cfg(test)]
