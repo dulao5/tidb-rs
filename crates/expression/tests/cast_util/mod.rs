@@ -292,10 +292,7 @@ fn exec_x(
         "consteq".into(),
         ex_try(|| dump_list(&extract_constant_eq_columns_or_scalar(bctx, Vec::new(), es))),
     );
-    all.insert(
-        "set".into(),
-        json!(extract_column_set(es).into_iter().collect::<Vec<_>>()),
-    );
+    all.insert("set".into(), json!(extract_column_set(es).sorted_array()));
     if !es.is_empty() {
         all.insert(
             "contains".into(),
