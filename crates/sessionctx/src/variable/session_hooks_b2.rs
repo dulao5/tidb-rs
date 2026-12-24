@@ -259,7 +259,11 @@ pub(super) fn gg_tidb_store_limit(_s: &mut SessionVars) -> Result<String, Error>
 
 // go-part: defaultSysVars (sysvar.go:L887 tidb_store_limit SetGlobal closure) L1
 pub(super) fn sg_tidb_store_limit(_s: &mut SessionVars, val: &str) -> Result<(), Error> {
-    StoreLimit.store(tidb_opt_int64(val, DefTiDBStoreLimit), SeqCst);
+    let limit = tidb_opt_int64(val, DefTiDBStoreLimit);
+    StoreLimit.store(limit, SeqCst);
+    if let Some(cb) = SetStoreLimit.read().clone() {
+        cb(limit);
+    }
     Ok(())
 }
 

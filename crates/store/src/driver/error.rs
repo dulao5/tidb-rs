@@ -129,6 +129,8 @@ pub(crate) enum ClientGoError<'a> {
     /// `tikverr.ErrRegionUnavailable` (a `regionMiss` / `regionScheduling` budget ran out,
     /// or client-rust returned a region error it did not retry).
     RegionUnavailable,
+    /// `*tikverr.ErrTokenLimit` (per-store in-flight request limit `tidb_store_limit` exceeded).
+    TokenLimit(u64),
     /// `tikverr.ErrResultUndetermined`.
     Undetermined,
     /// `*pderr.ErrClientGetResourceGroup` (PD resource group lookup failed / missing).
@@ -207,6 +209,7 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             &[Arg::from(t.start_ts)],
         )),
         E::ResourceGroupError { name, .. } => ClientGoError::ResourceGroupNotExists(name),
+        E::TokenLimit { store_id } => ClientGoError::TokenLimit(*store_id),
         _ => ClientGoError::Other(Error::plain(e.to_string())),
     }
 }
@@ -379,7 +382,10 @@ pub fn to_tidb_err(err: TiKVError) -> Error {
         return ErrRegionUnavailable.clone();
     }
 
-    // *tikverr.ErrTokenLimit: client-rust has no store token limit.
+    if let ClientGoError::TokenLimit(store_id) = e {
+        return ErrTokenLimit.gen_with_stack_by_args(vec![Arg::from(store_id)]);
+    }
+
     // tikverr.ErrUnknown: not returned by client-rust.
 
     if matches!(e, ClientGoError::Undetermined) {
@@ -656,5 +662,16 @@ mod tests {
         );
         assert!(ErrResourceGroupNotExists.equal(&err));
         assert_eq!(err.to_string(), "[tikv:8249]Unknown resource group 'RG2'");
+    }
+
+    #[test]
+    fn token_limit_error_maps_to_9008_tikv_store_limit() {
+        let err = to_tidb_err(tikv_client::Error::TokenLimit { store_id: 42 }.into());
+        assert!(ErrTokenLimit.equal(&err));
+        assert_eq!(err.code(), errno::ErrTiKVStoreLimit as isize);
+        assert_eq!(
+            err.to_string(),
+            "[tikv:9008]Store token is up to the limit, store id = 42"
+        );
     }
 }

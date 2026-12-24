@@ -140,6 +140,13 @@ pub static ResizeSchemaVersionCache: Callback<dyn Fn(usize) + Send + Sync> = RwL
 pub static ChangePDMetadataCircuitBreakerErrorRateThresholdRatio: Callback<
     dyn Fn(u32) + Send + Sync,
 > = RwLock::new(None);
+/// Dynamic `tidb_store_limit` fan-out callback registered by `tidb-store` (nil-checked).
+///
+/// Unlike Go (where every `client-go` client reads the single process-global `kv.StoreLimit`),
+/// each `client-rust` `TransactionClient` owns its own `StoreLimiter`; `sg_tidb_store_limit`
+/// updates [`StoreLimit`] and notifies this callback to push the new limit to every live client.
+// glue: bridge from StoreLimit SetGlobal hook to client-rust per-client StoreLimiter registry
+pub static SetStoreLimit: Callback<dyn Fn(i64) + Send + Sync> = RwLock::new(None);
 
 /// The options of `stmtsummary.StmtSummaryByDigestMap` (statement summary v1):
 /// `optEnabled`, `optEnableInternalQuery`, `optRefreshInterval`, `optHistorySize`,

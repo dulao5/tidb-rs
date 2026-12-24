@@ -272,6 +272,7 @@ impl ClientRustStore {
         client: Arc<TransactionClient>,
         safe_point: Arc<SafePointCache>,
     ) -> Result<ClientRustStore, Error> {
+        crate::driver::register_store_limit_client(&client);
         let cache_sender = client
             .snapshot(
                 Timestamp::from_version(0),
