@@ -45,6 +45,23 @@ pub struct GroupingMeta {
 }
 
 impl GroupingMeta {
+    /// Owned heap bytes of `grouping_marks` and its `BTreeSet<u64>` nodes.
+    // glue: A3 (recursive Expr heap accounting for SigExtra::Grouping)
+    pub(crate) fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        let mut n = self.grouping_marks.capacity() * size_of::<BTreeSet<u64>>();
+        for set in &self.grouping_marks {
+            let len = set.len();
+            if len > 0 {
+                // `std::collections::BTreeSet<u64>` uses B=6 (up to 11 keys per leaf node).
+                let leaf_node = 11 * size_of::<u64>() + 32;
+                let nodes = if len <= 11 { 1 } else { len.div_ceil(6) };
+                n += nodes * leaf_node;
+            }
+        }
+        n
+    }
+
     /// `SetMetadata` fills the grouping function with comparison `grouping_marks` when
     /// rewriting a grouping function.
     // go: BuiltinGroupingImplSig.SetMetadata L1
