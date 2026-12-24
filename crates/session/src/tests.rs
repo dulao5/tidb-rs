@@ -15836,3 +15836,91 @@ async fn d0916_explain_for_connection_end_to_end_matches_go() {
     rs.close(&mut admin).await.unwrap();
     assert!(!rows.is_empty());
 }
+
+/// D02.1 M1 end-to-end session regression:
+/// 1. `SET tidb_cloud_storage_uri = 's3://...?access-key=...&secret-access-key=...'` fails on the
+///    new stack with error 1229 (GLOBAL-only variable), and even on this error path ProcessInfo,
+///    `PrevStmt`, and `statements_summary` record Go's redacted `SecureText()` with no secret keys.
+/// 2. Ordinary session-scope `SET` records Go's restored text in ProcessInfo and `PrevStmt`.
+#[test]
+fn d021_set_stmt_redacts_cloud_storage_uri_on_error_and_restores_ordinary_set() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    // Unique schema isolates this test's rows in the process-wide statements_summary.
+    s.vars_mut().current_db = "D021SetSecureTextTest".to_owned();
+    s.core.sctx.vars.user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "%".to_owned(),
+        ..Default::default()
+    });
+
+    let secret_sql = "SET tidb_cloud_storage_uri = 's3://bucket/path?access-key=AKIAE2EKEY&secret-access-key=SUPERSECRETKEY&region=us-east-1'";
+    let expected_redacted = "SET @@SESSION.`tidb_cloud_storage_uri`=s3://bucket/path?access-key=xxxxxx&region=us-east-1&secret-access-key=xxxxxx";
+    let err = rt
+        .block_on(s.execute_stmt(parse(secret_sql), secret_sql))
+        .err()
+        .expect("session-scope SET of GLOBAL-only tidb_cloud_storage_uri must error 1229");
+    assert_eq!(
+        tidb_base::terror::to_sql_error(&err).code,
+        tidb_base::errno::ErrGlobalVariable,
+        "unexpected error: {err}"
+    );
+
+    // 1. ProcessInfo must contain the redacted restored SQL, never raw keys.
+    let pi = s.core().show_process_info().expect("process info");
+    assert_eq!(pi.info, expected_redacted);
+    assert!(!pi.info.contains("AKIAE2EKEY") && !pi.info.contains("SUPERSECRETKEY"));
+
+    // 2. PrevStmt (updated on error path by finish_execute_stmt -> update_prev_stmt) must be redacted.
+    let prev = String::from_utf8(tidb_sessionctx::variable::lazy_text::LazyStmtText::string(
+        s.vars_mut().prev_stmt.as_mut(),
+    ))
+    .unwrap();
+    assert_eq!(prev, expected_redacted);
+    assert!(!prev.contains("AKIAE2EKEY") && !prev.contains("SUPERSECRETKEY"));
+
+    // 3. Statement summary (recorded on error path by finish_execute_stmt -> summary_stmt) must
+    //    never contain raw keys and must store the redacted restored SQL as QUERY_SAMPLE_TEXT.
+    let q_summary = "SELECT QUERY_SAMPLE_TEXT FROM information_schema.statements_summary \
+                     WHERE SCHEMA_NAME = 'd021setsecuretexttest'";
+    let mut rs = rt
+        .block_on(s.execute_stmt(parse(q_summary), q_summary))
+        .expect("query statements_summary")
+        .expect("record set");
+    let rows = drain_text(&mut s, &mut rs);
+    rt.block_on(rs.close(&mut s)).unwrap();
+    let sample_sql = rows
+        .iter()
+        .find_map(|r| {
+            r.first()
+                .filter(|txt| txt.contains("tidb_cloud_storage_uri"))
+        })
+        .unwrap_or_else(|| {
+            panic!("failed SET tidb_cloud_storage_uri not found in statements_summary: {rows:?}")
+        });
+    assert_eq!(sample_sql, expected_redacted);
+    assert!(!sample_sql.contains("AKIAE2EKEY") && !sample_sql.contains("SUPERSECRETKEY"));
+
+    // 4. Ordinary SET records restored text in ProcessInfo and PrevStmt, matching Go.
+    let plain_sql = "SET sql_mode = 'STRICT_TRANS_TABLES'";
+    let expected_plain = "SET @@SESSION.`sql_mode`=_UTF8MB4'STRICT_TRANS_TABLES'";
+    let res = rt
+        .block_on(s.execute_stmt(parse(plain_sql), plain_sql))
+        .expect("ordinary SET must succeed");
+    assert!(res.is_none());
+    let pi_plain = s.core().show_process_info().expect("process info");
+    assert_eq!(pi_plain.info, expected_plain);
+    let prev_plain = String::from_utf8(tidb_sessionctx::variable::lazy_text::LazyStmtText::string(
+        s.vars_mut().prev_stmt.as_mut(),
+    ))
+    .unwrap();
+    assert_eq!(prev_plain, expected_plain);
+}
