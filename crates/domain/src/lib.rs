@@ -37,6 +37,7 @@ pub mod schema_validator;
 pub mod server_id;
 pub mod stats_history;
 pub mod stats_kv;
+pub mod status_vars;
 pub mod syncer;
 pub mod sysvar_sync;
 pub mod topn_slow_query;
@@ -139,6 +140,11 @@ pub use server_id::{
 pub use server_id::{ServerIdLease, find_server_rpc_url};
 pub use stats_history::table_historical_stats_to_json;
 pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
+pub use status_vars::{
+    DdlStatusProvider, GcStatusProvider, STATUS_VAR_DDL_SCHEMA_VERSION, STATUS_VAR_SERVER_ID,
+    STATUS_VAR_TIDB_GC_LAST_RUN_TIME, STATUS_VAR_TIDB_GC_LEADER_DESC,
+    STATUS_VAR_TIDB_GC_LEADER_LEASE, STATUS_VAR_TIDB_GC_LEADER_UUID, STATUS_VAR_TIDB_GC_SAFE_POINT,
+};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,
