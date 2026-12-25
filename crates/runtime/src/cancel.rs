@@ -9,11 +9,14 @@
 //! - [`ChildToken`]: one-shot, non-resettable operator-internal token (Go's private `closeCh` /
 //!   `finishCh`, e.g. `Limit` early completion or `FinishResultSet`).
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
+use std::task::Poll;
 
 use tokio::sync::watch;
 
@@ -118,6 +121,51 @@ impl KillCancel {
             }
         }
     }
+
+    /// Runs `fut` until it finishes (`Some`) or the session is killed (`None`), like
+    /// `select! { biased; _ = self.cancelled() => None, v = fut => Some(v) }`, but waits for the
+    /// kill only once `fut` has to wait: see [`run_unless`].
+    // glue: N3 §3.3 item 2
+    pub async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
+        run_unless(|| self.is_killed(), || self.cancelled(), fut).await
+    }
+}
+
+/// Polls `fut` and starts `wait` only after `fut` returned `Pending` for the first time.
+///
+/// Waiting for a cancellation registers a waker in a shared list, under a lock, and removes it
+/// again. Most of the futures run here finish at their first poll (a packet copied into the
+/// write buffer, a read of buffered bytes) and need no registration. The cancellation is
+/// checked before every poll of `fut`, and `wait` checks it again after it registered, so none
+/// is missed.
+// glue: shared body of KillCancel::run and ChildToken::run
+async fn run_unless<F, W>(
+    stopped: impl Fn() -> bool,
+    wait: impl Fn() -> W,
+    fut: F,
+) -> Option<F::Output>
+where
+    F: Future,
+    W: Future<Output = ()>,
+{
+    let mut fut = pin!(fut);
+    let mut waiter = pin!(None);
+    poll_fn(|cx| {
+        if stopped() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        if waiter.is_none() {
+            waiter.set(Some(wait()));
+        }
+        match waiter.as_mut().as_pin_mut() {
+            Some(waiter) => waiter.poll(cx).map(|()| None),
+            None => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Operator-internal, one-shot non-resettable cancellation token (Go's `closeCh` / `finishCh`).
@@ -170,6 +218,13 @@ impl ChildToken {
         }
         let mut rx = self.0.tx.subscribe();
         let _ = rx.wait_for(|_| self.is_cancelled()).await;
+    }
+
+    /// Runs `fut` until it finishes (`Some`) or the token is cancelled (`None`), as
+    /// [`KillCancel::run`].
+    // glue: N3 §3.3 item 4
+    pub async fn run<F: Future>(&self, fut: F) -> Option<F::Output> {
+        run_unless(|| self.is_cancelled(), || self.cancelled(), fut).await
     }
 }
 
@@ -299,5 +354,49 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(50), tok.cancelled())
             .await
             .unwrap();
+    }
+
+    /// `run` returns the value of a future that is ready at once without registering a waiter,
+    /// stops a waiting future when it is cancelled, and does not start one after a cancellation.
+    #[tokio::test]
+    async fn run_registers_a_waiter_only_when_the_future_waits() {
+        let tok = ChildToken::new();
+        assert_eq!(tok.run(async { 7 }).await, Some(7));
+        let (t2, receivers) = (tok.clone(), || tok.0.tx.receiver_count());
+        let ready = tok.run(poll_fn(|_| Poll::Ready(receivers()))).await;
+        assert_eq!(ready, Some(0), "no waiter while the future is polled first");
+        let h = tokio::spawn(async move { t2.run(std::future::pending::<()>()).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(receivers(), 1, "a waiting future has a waiter");
+        tok.cancel();
+        let stopped = tokio::time::timeout(Duration::from_millis(500), h).await;
+        assert_eq!(stopped.expect("cancel wakes it").unwrap(), None);
+        let polled = AtomicBool::new(false);
+        let after = tok.run(async { polled.store(true, SeqCst) }).await;
+        assert_eq!((after, polled.load(SeqCst)), (None, false));
+    }
+
+    #[tokio::test]
+    async fn run_stops_on_a_kill_and_finishes_after_waiting() {
+        let sig = Arc::new(AtomicU32::new(0));
+        let cancel = KillCancel::new(Arc::clone(&sig));
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            1
+        };
+        assert_eq!(cancel.run(slow).await, Some(1));
+        let c = cancel.clone();
+        let h = tokio::spawn(async move { c.run(std::future::pending::<()>()).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        // A reset (signal back to 0) before the task runs again does not stop it.
+        sig.store(1, SeqCst);
+        cancel.notify();
+        sig.store(0, SeqCst);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!h.is_finished());
+        sig.store(3, SeqCst);
+        cancel.notify();
+        let stopped = tokio::time::timeout(Duration::from_millis(500), h).await;
+        assert_eq!(stopped.expect("the kill wakes it").unwrap(), None);
     }
 }

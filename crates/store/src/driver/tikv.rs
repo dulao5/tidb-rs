@@ -956,23 +956,15 @@ where
     }
 
     match (kill_cancel, timeout) {
-        (Some(kc), Some(d)) => {
-            tokio::select! {
-                biased;
-                _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
-                timed = tokio::time::timeout(d, scope.run(fut)) => match timed {
-                    Ok(res) => res.map_err(TiKVError::from),
-                    Err(_) => Err(timed_out_err(d)),
-                },
-            }
-        }
-        (Some(kc), None) => {
-            tokio::select! {
-                biased;
-                _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
-                res = scope.run(fut) => res.map_err(TiKVError::from),
-            }
-        }
+        (Some(kc), Some(d)) => match kc.run(tokio::time::timeout(d, scope.run(fut))).await {
+            None => Err(killed_err(Some(kc), 0)),
+            Some(Ok(res)) => res.map_err(TiKVError::from),
+            Some(Err(_)) => Err(timed_out_err(d)),
+        },
+        (Some(kc), None) => match kc.run(scope.run(fut)).await {
+            None => Err(killed_err(Some(kc), 0)),
+            Some(res) => res.map_err(TiKVError::from),
+        },
         (None, Some(d)) => match tokio::time::timeout(d, scope.run(fut)).await {
             Ok(res) => res.map_err(TiKVError::from),
             Err(_) => Err(timed_out_err(d)),
