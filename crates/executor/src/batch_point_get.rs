@@ -163,7 +163,7 @@ impl ExecutorBuilder {
         let pruned = {
             let parts = sctx.get_plan_ctx();
             let vars = sctx.get_session_vars_mut();
-            let plan_ctx = parts.plan_ctx(vars);
+            let plan_ctx = parts.into_plan_ctx(vars);
             plan.prune_partitions_and_values(&plan_ctx, pt_override)
         };
         let (values, is_table_dual) = match pruned {

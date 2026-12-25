@@ -2738,6 +2738,17 @@ pub struct InfoSchemaV2 {
     hot: Arc<VersionHotCache>,
 }
 
+impl InfoSchemaV2 {
+    /// Whether both are copies of the same schema snapshot. Copies share `hot`, and no two
+    /// schema versions do. `ts` must match too: the domain publishes an unchanged schema again
+    /// with a newer timestamp ([`Self::clone_and_update_ts`]), so that tables loaded later are
+    /// not read below the GC safe point.
+    // glue: Go infoschema pointer equality, across the copies sessions hold
+    pub fn is_same_snapshot(&self, other: &InfoSchemaV2) -> bool {
+        Arc::ptr_eq(&self.hot, &other.hot) && self.ts == other.ts
+    }
+}
+
 /// NewInfoSchemaV2 create infoschemaV2.
 // go: NewInfoSchemaV2 L1
 pub fn new_info_schema_v2(

@@ -11510,42 +11510,6 @@ fn issue_1612_concurrent_ddl_between_refresh_and_schema_check_stays_on_new_stack
         }
     }
 
-    fn build_is(rt: &tokio::runtime::Runtime, version: i64) -> Arc<tidb_infoschema::InfoSchemaV2> {
-        let mut id_ft = FieldType::new(tidb_base::mysql::TypeLonglong);
-        id_ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
-        let t = TableInfo {
-            id: 110,
-            dbid: 2,
-            name: CIStr::new("sbtest1"),
-            columns: Some(vec![Arc::new(ColumnInfo {
-                id: 1,
-                name: CIStr::new("id"),
-                offset: 0,
-                field_type: id_ft,
-                state: StatePublic,
-                ..Default::default()
-            })]),
-            pk_is_handle: true,
-            state: StatePublic,
-            version: 5,
-            max_column_id: 1,
-            ..Default::default()
-        };
-        let mut db = DBInfo {
-            id: 2,
-            name: CIStr::new("test"),
-            charset: "utf8mb4".to_owned(),
-            collate: "utf8mb4_bin".to_owned(),
-            state: StatePublic,
-            ..Default::default()
-        };
-        db.deprecated.tables = Some(vec![Arc::new(t)]);
-        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
-        rt.block_on(b.init_with_db_infos(vec![db], vec![], vec![], version))
-            .unwrap();
-        Arc::new(rt.block_on(b.build(version as u64)))
-    }
-
     /// Wrapper that deterministically advances `domain` by +1 version immediately *after*
     /// `inner.refresh_info_schema()` pins statement-start version `N`, so `Router::schema_check`
     /// always sees `self.new.info_schema_version() == Some(N)` while
@@ -11956,4 +11920,91 @@ fn issue_1612_concurrent_ddl_between_refresh_and_schema_check_stays_on_new_stack
             "mode={mode:?}: tidbrs_poc_schema_full_load_total must remain unchanged"
         );
     }
+}
+
+fn build_is(rt: &tokio::runtime::Runtime, version: i64) -> Arc<tidb_infoschema::InfoSchemaV2> {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+    let mut id_ft = FieldType::new(tidb_base::mysql::TypeLonglong);
+    id_ft.add_flag(tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag);
+    let t = TableInfo {
+        id: 110,
+        dbid: 2,
+        name: CIStr::new("sbtest1"),
+        columns: Some(vec![Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            field_type: id_ft,
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 1,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        charset: "utf8mb4".to_owned(),
+        collate: "utf8mb4_bin".to_owned(),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(t)]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    rt.block_on(b.init_with_db_infos(vec![db], vec![], vec![], version))
+        .unwrap();
+    Arc::new(rt.block_on(b.build(version as u64)))
+}
+
+/// A session reads its own copy of the domain's InfoSchema: statements must not write the
+/// reference count of the one object that every session shares, and a new version still reaches
+/// the session at the next refresh.
+#[test]
+fn sessions_hold_their_own_copy_of_the_domain_info_schema() {
+    use std::time::Duration;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut new_sess = NewSession::new_with_empty_store(compiled_defaults_cache());
+    let domain = Arc::new(tidb_domain::new_domain_with_lease(
+        new_sess.session().sctx().get_store(),
+        Duration::from_secs(45),
+    ));
+    let shared = build_is(&rt, 1);
+    domain.info_cache().insert(Arc::clone(&shared), 1 << 18);
+    new_sess.set_domain_for_test(Arc::clone(&domain));
+
+    let idle_count = Arc::strong_count(&shared);
+    new_sess.refresh_info_schema();
+    let copy = new_sess.session().sctx().get_domain_info_schema();
+    assert!(copy.is_same_snapshot(&shared));
+    assert_eq!(copy.schema_meta_version(), 1);
+    assert_eq!(Arc::strong_count(&shared), idle_count);
+
+    // An unchanged schema keeps the copy, so what is cached per InfoSchema stays valid.
+    new_sess.refresh_info_schema();
+    assert!(Arc::ptr_eq(
+        &copy,
+        &new_sess.session().sctx().get_domain_info_schema()
+    ));
+
+    // The domain publishes an unchanged schema again with a newer read timestamp. A session that
+    // kept the old one would load tables below the GC safe point.
+    let refreshed = Arc::new(shared.clone_and_update_ts(9 << 18));
+    assert!(!refreshed.is_same_snapshot(&shared));
+    domain.info_cache().insert(Arc::clone(&refreshed), 1 << 18);
+    new_sess.refresh_info_schema();
+    let copy = new_sess.session().sctx().get_domain_info_schema();
+    assert!(copy.is_same_snapshot(&refreshed));
+    assert_eq!(copy.schema_meta_version(), 1);
+
+    let newer = build_is(&rt, 2);
+    domain.info_cache().insert(Arc::clone(&newer), 2 << 18);
+    new_sess.refresh_info_schema();
+    let copy = new_sess.session().sctx().get_domain_info_schema();
+    assert!(copy.is_same_snapshot(&newer) && !copy.is_same_snapshot(&shared));
+    assert_eq!(copy.schema_meta_version(), 2);
 }

@@ -58,7 +58,7 @@ fn preprocess(
     domain_is: Option<&Arc<dyn InfoSchemaLookup>>,
 ) -> Result<(), Error> {
     let ret = PreprocessorReturn {
-        info_schema: txn_is.map(|is| InfoSchemaHandle(is.snapshot())),
+        info_schema: txn_is.map(|is| InfoSchemaHandle(Arc::clone(is))),
         ..Default::default()
     };
     let mut opts: Vec<PreprocessOpt> = vec![
@@ -67,13 +67,13 @@ fn preprocess(
         with_stale_read_inputs(sctx.take_stale_read_inputs()),
     ];
     if let Some(d) = domain_is {
-        opts.push(with_domain_info_schema(d.snapshot()));
+        opts.push(with_domain_info_schema(Arc::clone(d)));
     }
-    let plan_ctx = sctx.get_plan_ctx();
-    if let Some(da) = plan_ctx.domain_accessor {
+    let (domain_accessor, privilege_manager) = sctx.preprocess_services();
+    if let Some(da) = domain_accessor {
         opts.push(tidb_planner::core::preprocess::with_domain_accessor(da));
     }
-    if let Some(pm) = plan_ctx.privilege_manager {
+    if let Some(pm) = privilege_manager {
         opts.push(tidb_planner::core::preprocess::with_privilege_manager(pm));
     }
     if let Some(span) = sctx.trace_span() {
@@ -116,16 +116,21 @@ fn planner_optimize(
     node_w: &mut NodeW<'_>,
     is: Option<&Arc<dyn InfoSchemaLookup>>,
     domain_is: Option<&Arc<dyn InfoSchemaLookup>>,
+    prepared: Option<&PlanCacheStmtRef>,
 ) -> Result<(OptimizedPlan, NameSlice), Error> {
     let Some(is) = is else {
         return Err(ErrInternal.gen_with_stack("the session has no transaction InfoSchema", vec![]));
     };
     let mut parts = sctx.get_plan_ctx();
-    if stmt_may_eval_subquery(node_w) {
+    let may_eval_subquery = match prepared {
+        Some(prepared) => prepared_may_eval_subquery(&prepared.lock(), is.schema_meta_version()),
+        None => stmt_may_eval_subquery(node_w),
+    };
+    if may_eval_subquery {
         parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
     }
     let trace_span = sctx.trace_span();
-    let mut ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+    let mut ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
     ctx.trace_span = trace_span;
     let (p, names) = optimize_stmt(&mut ctx, node_w, is.as_ref(), domain_is.map(|d| d.as_ref()))?;
     Ok((p, names))
@@ -149,6 +154,30 @@ pub(crate) fn stmt_may_eval_subquery(node_w: &NodeW<'_>) -> bool {
         return true;
     }
     stmt_has_subquery(node_w.node)
+}
+
+/// [`stmt_may_eval_subquery`] for an `EXECUTE`, over the prepared statement it runs. After a
+/// schema change the answer is always yes: a table the statement names may have become a view,
+/// which is only seen when the plan cache preprocesses the statement again. Statements other
+/// than a plain `SELECT` are not looked into.
+// glue: N2 lazy EvalSubqueryFirstRow guard of a prepared statement
+fn prepared_may_eval_subquery(
+    prepared: &tidb_planner::core::plan_cache_utils::PlanCacheStmt,
+    schema_version: i64,
+) -> bool {
+    prepared.schema_version != schema_version
+        || prepared
+            .resolve_ctx
+            .lock()
+            .get_table_names()
+            .values()
+            .any(|tw| tw.table_info.is_view())
+        || *prepared
+            .ast_has_subquery
+            .get_or_init(|| match prepared.prepared_ast.stmt.as_ref() {
+                ast::Stmt::Select(sel) => select_has_subquery(sel),
+                _ => true,
+            })
 }
 
 fn order_by_has_subquery(order_by: Option<&ast::OrderByClause>) -> bool {
@@ -477,6 +506,7 @@ impl Compiler {
                 &mut node_w,
                 is_lookup.as_ref(),
                 domain_lookup.as_ref(),
+                prepared_obj.as_ref(),
             ) {
                 Ok(v) => v,
                 Err(e) => {
