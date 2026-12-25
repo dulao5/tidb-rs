@@ -210,9 +210,15 @@ fn executor_tasks_run_on_the_session_exec_pool() {
             "{topology:?}"
         );
         assert_eq!(c.work_loops.load(SeqCst), ROWS as usize, "{topology:?}");
+        // Only Linux has the per-thread switch counts that tell `blocked` from `off_cpu`.
+        let cause = if cfg!(target_os = "linux") {
+            StallCause::Blocked
+        } else {
+            StallCause::OffCpu
+        };
         assert!(
-            check.stalls_by(StallCause::Blocked) >= 1,
-            "{topology:?}: no blocked stall reported for {ROWS} blocking calls"
+            check.stalls_by(cause) >= 1,
+            "{topology:?}: no {cause:?} stall reported for {ROWS} blocking calls"
         );
 
         // Without a pool (the session before #363): the 2 inline probe calls run on the

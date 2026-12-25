@@ -67,6 +67,8 @@
 # Exit status: the part's own (0 ok, 1 wrong results / new inconsistencies / gate failed,
 # 2 incomplete); the JSON carries the same as "status".
 set -uo pipefail
+# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+unset TIDB_RS_NEW_STACK
 
 part=${1:?part}
 out=${2:?out-dir}
@@ -423,7 +425,7 @@ faults)
         >"$out/faults.log" 2>&1; worst $?
     cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs/playground.log" 2>/dev/null || true
     # No results at all: the cluster or tidb-rs did not come up. Incomplete, not a failure.
-    [ -f "$out/faults-raw.json" ] || rc=2
+    [ -f "$out/faults-raw.json" ] || worst 2
     for when in start end; do
         for server in go tidb-rs; do
             cpu_line "$server" "$when" "$(cpu_seconds 2>/dev/null <"$out/metrics/$when-$server.prom")"
@@ -601,7 +603,7 @@ metrics)
         --dump-dir "$out/metrics-pages" >"$out/metrics.log" 2>&1 || rc=$?
     # 1: a difference expected.json does not list; 2 (or anything else): incomplete.
     [ "$rc" = 0 ] || [ "$rc" = 1 ] || rc=2
-    [ -f "$out/metrics-raw.json" ] || rc=2
+    [ -f "$out/metrics-raw.json" ] || worst 2
     save_routes
     write_status "$(status_of "$rc")" "{\"raw\": \"metrics-raw.json\", \"exit\": $rc}"
     exit "$rc"

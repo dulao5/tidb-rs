@@ -21,6 +21,8 @@
 # Like TiDB's run-tests.sh, everything runs with TZ=Asia/Shanghai. Needs tiup, mysql, git, curl.
 # The tidb-rs-tracker imports the output with `scripts/tracker.py import-integration <out-dir>`.
 set -euo pipefail
+# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+unset TIDB_RS_NEW_STACK
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tag=${PLAYGROUND_TAG:-maya-it}
