@@ -535,7 +535,7 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             let exec_details_v2 = state.next_exec_details_v2.lock().pop_front();
             kvrpcpb::GetResponse {
                 value: val,
-                exec_details_v2,
+                exec_details_v2: exec_details_v2.map(Box::new),
                 ..Default::default()
             }
             .encode_to_vec()
@@ -564,7 +564,7 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             let exec_details_v2 = state.next_exec_details_v2.lock().pop_front();
             kvrpcpb::BatchGetResponse {
                 pairs,
-                exec_details_v2,
+                exec_details_v2: exec_details_v2.map(Box::new),
                 ..Default::default()
             }
             .encode_to_vec()
@@ -588,7 +588,7 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             }
             if let Some(err) = state.scan_errors.lock().pop_front() {
                 return kvrpcpb::ScanResponse {
-                    error: Some(err),
+                    error: Some(Box::new(err)),
                     ..Default::default()
                 }
                 .encode_to_vec();
@@ -599,7 +599,7 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             let to_pair = |(key, value): (&Vec<u8>, &Vec<u8>)| {
                 if let Some(err) = locks.get(key) {
                     kvrpcpb::KvPair {
-                        error: Some(err.clone()),
+                        error: Some(Box::new(err.clone())),
                         key: key.clone(),
                         value: Vec::new(),
                         ..Default::default()
@@ -673,14 +673,14 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             };
             let resp = if busy {
                 tikv_client::proto::coprocessor::Response {
-                    region_error: Some(tikv_client::proto::errorpb::Error {
+                    region_error: Some(Box::new(tikv_client::proto::errorpb::Error {
                         server_is_busy: Some(tikv_client::proto::errorpb::ServerIsBusy {
                             reason: "mock busy".to_owned(),
                             backoff_ms: 1,
                             ..Default::default()
                         }),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 }
             } else {

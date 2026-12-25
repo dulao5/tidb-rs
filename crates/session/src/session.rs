@@ -2287,8 +2287,10 @@ impl SessCtx {
 
     /// `GetExplainRowsForPlan(plan)` for the process info, rendered when `EXPLAIN FOR CONNECTION`
     /// first reads it. The reader is another session and may come while or after later statements
-    /// run here, so everything the rows depend on is taken now: the expression context with the
-    /// values of the plan cache parameters, and the variables that rendering reads.
+    /// run here, so the state of this session that the rows depend on is taken now: the
+    /// expression context with the values of the plan cache parameters, and the session variables
+    /// that rendering reads. Global variables read through `global_vars_accessor` are not: the
+    /// rows show their values at the time of rendering.
     // glue: not a Go port (rs-native-opt: Go renders the rows of every statement, session.go:1441)
     fn explain_rows_for_process_info(&mut self, plan: &CurrentPlan) -> PlanExplainRows {
         use tidb_planner::core::common_plans as cp;

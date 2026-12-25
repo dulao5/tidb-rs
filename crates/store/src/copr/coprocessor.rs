@@ -2445,7 +2445,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             ));
         }
         if let Some(lock_err) = pb.locked.take() {
-            self.handle_lock_err(bo, Some(lock_err), &task).await?;
+            self.handle_lock_err(bo, Some(*lock_err), &task).await?;
             task.meet_lock_fallback = true;
             let pb_resp = resp.pb_resp.take().unwrap_or_default();
             let batched = task.batch_task_list.take();

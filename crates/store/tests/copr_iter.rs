@@ -265,10 +265,10 @@ impl ClientHelper for Helper {
             // SendReqCtx's genRegionErrorResp for a stale epoch.
             return Ok((
                 coprocessor::Response {
-                    region_error: Some(errorpb::Error {
+                    region_error: Some(Box::new(errorpb::Error {
                         epoch_not_match: Some(Default::default()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 },
                 None,
@@ -530,10 +530,10 @@ async fn region_error_rebuilds_the_remaining_ranges() {
         if region.id == 2 && s.fetch_add(1, Ordering::SeqCst) == 0 {
             m.split(b"k");
             return coprocessor::Response {
-                region_error: Some(errorpb::Error {
+                region_error: Some(Box::new(errorpb::Error {
                     epoch_not_match: Some(Default::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -553,11 +553,11 @@ async fn lock_is_resolved_then_retried_with_the_fallback_flag() {
     let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
             return coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     key: b"b".to_vec(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -579,11 +579,11 @@ async fn stale_read_is_sent_stale_then_falls_back_after_a_lock() {
     let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
             return coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     key: b"b".to_vec(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -614,11 +614,11 @@ async fn a_task_that_met_a_lock_retries_as_a_leader_read() {
     let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
             return coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     key: b"b".to_vec(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -720,10 +720,10 @@ async fn dropping_the_iterator_stops_the_workers() {
         if region.id == 2 {
             // Always locked: resolve, retry, forever (the mock backoffer never runs out).
             return coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -773,10 +773,10 @@ async fn kill_signal_stops_the_workers() {
     let mock = Arc::new(MockStore::new(&[b"g"], |m, req, region| {
         if region.id == 2 {
             return coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             };
         }
@@ -1181,7 +1181,7 @@ fn caching_tikv(
         if req.is_cache_enabled && req.cache_if_match_version == v {
             return coprocessor::Response {
                 is_cache_hit: true,
-                exec_details_v2,
+                exec_details_v2: exec_details_v2.map(Box::new),
                 ..Default::default()
             };
         }
@@ -1190,7 +1190,7 @@ fn caching_tikv(
             data: describe(req, region),
             can_be_cached: true,
             cache_last_version: v,
-            exec_details_v2,
+            exec_details_v2: exec_details_v2.map(Box::new),
             ..Default::default()
         }
     }
@@ -1451,13 +1451,13 @@ async fn copr_cache_response_admission() {
         coprocessor::Response {
             can_be_cached: true,
             cache_last_version: 7,
-            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
                     process_wall_time_ns: 10_000_000,
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         }
     }));
@@ -1515,7 +1515,7 @@ async fn copr_cache_paging_hit_continues_after_the_cached_range() {
             // TiKV's hit response carries no range: the cached one is used.
             return coprocessor::Response {
                 is_cache_hit: true,
-                exec_details_v2,
+                exec_details_v2: exec_details_v2.map(Box::new),
                 ..Default::default()
             };
         }
@@ -1528,7 +1528,7 @@ async fn copr_cache_paging_hit_continues_after_the_cached_range() {
             }),
             can_be_cached: true,
             cache_last_version: version,
-            exec_details_v2,
+            exec_details_v2: exec_details_v2.map(Box::new),
             ..Default::default()
         }
     }));
@@ -1587,18 +1587,18 @@ async fn copr_backoff_stats_populate_cop_exec_details_and_slow_log() {
     let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
         match c.fetch_add(1, Ordering::SeqCst) {
             0 => coprocessor::Response {
-                region_error: Some(errorpb::Error {
+                region_error: Some(Box::new(errorpb::Error {
                     epoch_not_match: Some(Default::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             },
             1 => coprocessor::Response {
-                locked: Some(kvrpcpb::LockInfo {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
                     lock_version: 90,
                     key: b"b".to_vec(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             },
             _ => echo(m, req, region),
@@ -1725,10 +1725,10 @@ async fn copr_unconsumed_backoff_stats_collected_on_send_error() {
     // First attempt returns a region error (recording 1 regionMiss backoff); second attempt
     // fails in SendReqCtx -> collect_unconsumed_cop_runtime_stats must retain the backoff stats.
     let mut mock = MockStore::new(&[], move |_, _, _| coprocessor::Response {
-        region_error: Some(errorpb::Error {
+        region_error: Some(Box::new(errorpb::Error {
             epoch_not_match: Some(Default::default()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     mock.fail_send_after = Some(2);
@@ -1897,10 +1897,10 @@ async fn csd8a_tidb_cop_fanout_ddl_owner_and_send_err_warnings() {
     let mut mock_err = MockStore::new(&[], |_, _, _| coprocessor::Response::default());
     mock_err.tidb_hook = Some(Box::new(|_, _| {
         Ok(coprocessor::Response {
-            region_error: Some(errorpb::Error {
+            region_error: Some(Box::new(errorpb::Error {
                 message: "tidb region err".into(),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         })
     }));
