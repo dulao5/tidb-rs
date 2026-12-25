@@ -4560,6 +4560,11 @@ fn session_expr_ctx_reuses_cached_context_and_invalidates_on_mutations() {
     assert!(Arc::ptr_eq(&c8, &c9));
     assert_eq!(current_ts(&c8), ("42".to_owned(), true));
 
+    // The preprocessor of nearly every statement finds no read-only variable: still the same.
+    s.core
+        .set_readonly_user_var_map(std::collections::HashSet::new());
+    assert!(Arc::ptr_eq(&c9, &s.core.sctx.expr_ctx()));
+
     // Setting readonly_user_vars bypasses the cache without polluting it.
     let mut ro = std::collections::HashSet::new();
     ro.insert("x".to_owned());

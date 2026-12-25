@@ -4305,7 +4305,10 @@ impl SessionContext for SessionCore {
     }
     // go: pkg/planner/plannersession/context.go PlanCtxExtended.SetReadonlyUserVarMap L1
     fn set_readonly_user_var_map(&mut self, readonly_user_vars: std::collections::HashSet<String>) {
-        self.sctx.readonly_user_vars = Some(readonly_user_vars);
+        // An empty set means the same as no set, and only the latter lets `SessCtx::expr_ctx`
+        // reuse the expression context of the statement.
+        self.sctx.readonly_user_vars =
+            (!readonly_user_vars.is_empty()).then_some(readonly_user_vars);
     }
     // go: pkg/planner/plannersession/context.go PlanCtxExtended.Reset L1
     fn reset_plan_ctx(&mut self) {
