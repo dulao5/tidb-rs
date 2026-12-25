@@ -487,6 +487,8 @@ struct CountingOracle {
     low_res: AtomicUsize,
     /// The ts `GetStaleTimestamp` answers (0: none).
     stale_ts: AtomicU64,
+    /// Requests of `GetTimestampAsync` that were sent, that is, whose future was polled.
+    sent: Arc<AtomicUsize>,
 }
 
 impl CountingOracle {
@@ -496,6 +498,7 @@ impl CountingOracle {
             requests: AtomicUsize::new(0),
             low_res: AtomicUsize::new(0),
             stale_ts: AtomicU64::new(0),
+            sent: Arc::default(),
         }
     }
     fn reset_counts(&self) {
@@ -508,7 +511,13 @@ impl Oracle for CountingOracle {
     fn get_timestamp_async(&self, _: &str) -> TsFuture {
         self.requests.fetch_add(1, Ordering::SeqCst);
         let ts = self.next_ts.fetch_add(10, Ordering::SeqCst);
-        Box::pin(async move { Ok(ts) })
+        let sent = Arc::clone(&self.sent);
+        Box::pin(async move {
+            sent.fetch_add(1, Ordering::SeqCst);
+            // PD's answer is never there at once.
+            tokio::task::yield_now().await;
+            Ok(ts)
+        })
     }
     fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
         self.low_res.fetch_add(1, Ordering::SeqCst);
@@ -1743,6 +1752,79 @@ async fn stale_query(
     }
     rs.close(session).await?;
     Ok((rows, fields))
+}
+
+/// Go requests the start ts before it optimizes the statement (`AdviseTxnWarmup`,
+/// optimize.go:256), so that PD answers during planning.
+#[tokio::test]
+async fn start_ts_is_requested_while_planning() {
+    let _rc_guard = RC_GLOBAL.lock().await;
+    let (store, oracle, domain) = stale_read_store().await;
+    let mut session = stale_session(&store, &oracle, &domain);
+    // The requests sent, and the read ts of the coprocessor requests, since the last call.
+    let mut seen = 0;
+    let mut since_last = || {
+        let sent = oracle.sent.load(Ordering::SeqCst);
+        let new = sent - std::mem::replace(&mut seen, sent);
+        (new, std::mem::take(&mut *store.copr_start_ts.lock()))
+    };
+    let next_ts = || oracle.next_ts.load(Ordering::SeqCst);
+    since_last();
+
+    // Planning fails after the request went out, so nothing ever waits for this ts.
+    let unused_ts = next_ts();
+    let err = stale_query(&mut session, "SELECT no_such FROM t1 WHERE v > 0")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), 1054, "{err}");
+    assert_eq!(since_last(), (1, vec![]));
+    assert!(!session.sctx().lazy_txn().valid_or_pending());
+
+    // The next statement requests its own ts and does not read at the older, unused one.
+    let ts = next_ts();
+    assert!(ts > unused_ts);
+    let scan = "SELECT v FROM t1 WHERE v > 0";
+    stale_query(&mut session, scan).await.unwrap();
+    assert_eq!(since_last(), (1, vec![ts]));
+
+    // A subquery evaluated while planning reads at the statement's ts: one request for both.
+    let ts = next_ts();
+    let sql = "SELECT v FROM t1 WHERE v >= (SELECT v FROM t1 WHERE v > 0 LIMIT 1) OR v > 0";
+    stale_query(&mut session, sql).await.unwrap();
+    assert_eq!(since_last(), (1, vec![ts, ts]));
+
+    // No request: nothing is read without a table, an autocommit point get reads at MaxTS, and
+    // a low resolution ts is cached.
+    stale_query(&mut session, "SELECT 1").await.unwrap();
+    stale_query(&mut session, "SELECT v FROM t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(since_last(), (0, vec![]));
+    let low_resolution = |session: &mut Session, on: &str| {
+        session
+            .vars_mut()
+            .set_system_var("tidb_low_resolution_tso", on)
+            .unwrap();
+    };
+    low_resolution(&mut session, "ON");
+    stale_query(&mut session, scan).await.unwrap();
+    low_resolution(&mut session, "OFF");
+    assert_eq!(since_last().0, 0);
+
+    // The statements of a transaction share its ts.
+    let begin = parse("BEGIN", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    session.execute_stmt(begin, "BEGIN").await.unwrap();
+    let ts = next_ts();
+    for _ in 0..2 {
+        stale_query(&mut session, scan).await.unwrap();
+    }
+    let (sent, read_ts) = since_last();
+    assert_eq!(sent, 1);
+    assert_eq!(read_ts[0], read_ts[1]);
+    assert!(read_ts[0] <= ts);
 }
 
 fn v_column() -> Vec<(String, String, u8)> {

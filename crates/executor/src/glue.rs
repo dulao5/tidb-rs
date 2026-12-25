@@ -38,6 +38,13 @@ pub type InfoSchemaRef = Arc<tidb_infoschema::InfoSchemaV2>;
 /// Go's `base.Plan` (see the module comment).
 pub type Plan = tidb_planner::PhysicalPlanRef;
 
+/// The `AdviseTxnWarmup` hook of one planning call and the timestamp request it started
+/// ([`SessionContext::txn_warmup`]).
+pub struct TxnWarmup {
+    pub advise: tidb_planner::planctx::AdviseTxnWarmupFn,
+    pub started: Arc<parking_lot::Mutex<Option<tidb_kv::kv::TsFuture>>>,
+}
+
 /// `*domain.planReplayerHandle` as far as the capture check reads it: the capture tasks its
 /// collector loaded from `mysql.plan_replayer_task`.
 pub trait PlanReplayerHandle: Send + Sync {
@@ -253,6 +260,19 @@ pub trait SessionContext: Send {
     /// TSO prefetch.
     // glue: sessiontxn.AdviseOptimizeWithPlanAndThenWarmUp (D05.4, VS1-14)
     fn advise_optimize_with_plan_and_then_warm_up(&mut self, plan: &Plan) -> Result<(), Error>;
+    /// The `AdviseTxnWarmup` hook of the statement's planning, or `None` when the statement
+    /// needs no new timestamp. The compiler gives what it started to
+    /// [`Self::adopt_txn_warmup`] right after planning, also when planning failed.
+    // glue: planctx.PlanContext.AdviseTxnWarmup (the planner holds the session variables, N2)
+    fn txn_warmup(&self) -> Option<TxnWarmup> {
+        None
+    }
+    /// Hands the timestamp request started by [`Self::txn_warmup`] to the transaction.
+    // glue: planctx.PlanContext.AdviseTxnWarmup (second half)
+    fn adopt_txn_warmup(&mut self, started: tidb_kv::kv::TsFuture) -> Result<(), Error> {
+        drop(started);
+        Ok(())
+    }
     /// `GetExprCtx()`: the session's expression context. An executor keeps it from the
     /// moment it is built (N2: executors do not hold the session).
     // glue: interface method sessionctx.Context.GetExprCtx (VS1-14)

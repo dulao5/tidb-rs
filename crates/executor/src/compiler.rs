@@ -136,11 +136,32 @@ fn planner_optimize(
     if may_eval_subquery {
         parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
     }
+    // Go requests a timestamp for every statement that has no point plan, also when nothing will
+    // read it (`SELECT 1`, `SET`). Without a table there is no reader, so none is requested here.
+    let has_table =
+        |ctx: &tidb_planner::core::resolve::ContextRef| !ctx.lock().get_table_names().is_empty();
+    let has_table = match prepared {
+        Some(prepared) => has_table(&prepared.lock().resolve_ctx),
+        None => has_table(&node_w.get_resolve_context()),
+    };
+    let started_ts = has_table
+        .then(|| sctx.txn_warmup())
+        .flatten()
+        .map(|warmup| {
+            parts.advise_txn_warmup = Some(warmup.advise);
+            warmup.started
+        });
     let trace_span = sctx.trace_span();
     let mut ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
     ctx.trace_span = trace_span;
-    let (p, names) = optimize_stmt(&mut ctx, node_w, is.as_ref(), domain_is.map(|d| d.as_ref()))?;
-    Ok((p, names))
+    let planned = optimize_stmt(&mut ctx, node_w, is.as_ref(), domain_is.map(|d| d.as_ref()));
+    drop(ctx);
+    // Also after an error, like Go, whose hook prepares the transaction itself: planning is
+    // repeated with this timestamp when a subquery needs one. Nothing outlives this call.
+    if let Some(started) = started_ts.and_then(|s| s.lock().take()) {
+        sctx.adopt_txn_warmup(started)?;
+    }
+    planned
 }
 
 /// Returns true if compiling `node_w` could invoke `EvalSubqueryFirstRow`: the AST contains a

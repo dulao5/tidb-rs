@@ -4255,6 +4255,29 @@ impl SessionContext for SessionCore {
         let info = PhysicalPlanInfo::new(plan.as_dyn());
         tidb_sessiontxn::advise_optimize_with_plan_and_then_warm_up(self, Some(&info))
     }
+    // glue: PlanCtxExtended.AdviseTxnWarmup (the hook: starts the request; adopt_txn_warmup prepares the transaction with it)
+    fn txn_warmup(&self) -> Option<tidb_executor::glue::TxnWarmup> {
+        let scope = self.txn_manager.warmup_ts_scope(&self.sctx)?;
+        let oracle = tidb_sessiontxn::sctx::SessionCtx::get_oracle(&self.sctx);
+        let started = Arc::new(parking_lot::Mutex::new(None));
+        let slot = Arc::clone(&started);
+        let trace_span = self.sctx.active_trace_span.clone();
+        Some(tidb_executor::glue::TxnWarmup {
+            advise: Arc::new(move || {
+                let _trace_region = tidb_execdetails::tracing::util::start_region(
+                    trace_span.as_ref(),
+                    "isolation.newOracleFuture",
+                );
+                *slot.lock() = Some(start_ts_future(oracle.get_timestamp_async(&scope)));
+                Ok(())
+            }),
+            started,
+        })
+    }
+    // glue: PlanCtxExtended.AdviseTxnWarmup (second half)
+    fn adopt_txn_warmup(&mut self, started: tidb_kv::kv::TsFuture) -> Result<(), Error> {
+        self.txn_manager.advise_warmup_with(&mut self.sctx, started)
+    }
     /// `GetExprCtx()`: the session's `sessionexpr.ExprContext`, over a view of the session
     /// taken now (spec §8: Go keeps one context that reads the session on every call).
     // go: session.GetExprCtx L2 (a context over a view of the session per call, N2)
@@ -5330,6 +5353,29 @@ struct SubquerySessionShared {
     refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn,
     plan_ctx: tidb_planner::planctx::SessionPlanCtx,
     read_ts: Option<SubqueryReadTsSnapshot>,
+}
+
+/// Starts a timestamp request without waiting for it, so that PD answers while this thread
+/// plans. A Rust future does nothing until it is polled, while Go's `GetTimestampAsync` returns
+/// with the request already on its way.
+///
+/// The poll queues the request and wakes the client's sending task. Tokio puts a task woken by a
+/// worker thread into that worker's LIFO slot, which other workers do not steal from, so it would
+/// only run once planning is over. Spawning any other task moves it to the worker's run queue and
+/// wakes an idle worker, which sends the request now. (If tokio ever changes this, the request
+/// is only sent later: nothing depends on it.)
+// glue: oracle.GetTimestampAsync (the request part)
+fn start_ts_future(mut fut: tidb_kv::kv::TsFuture) -> tidb_kv::kv::TsFuture {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(ts) => Box::pin(std::future::ready(ts)),
+        std::task::Poll::Pending => {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async {});
+            }
+            fut
+        }
+    }
 }
 
 /// Lightweight [`SessionContext`] borrowing the active statement's `&mut SessionVars` alongside

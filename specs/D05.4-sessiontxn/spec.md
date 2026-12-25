@@ -40,6 +40,8 @@ tidb-rs 是只读节点；显式事务里的写语句和加锁读由会话拒绝
 ## 3. 读时间戳与 N11
 
 - **TSO 预取**：照 Go，`AdviseWarmup`（规划前）发出 TSO 请求，`ActivateTxn`（首次需要读 ts）等待；点查在 `AdviseOptimizeWithPlan` 中改用 MaxTS，不取 TSO。
+  - **规划器的调用点**（`pkg/planner/optimize.go:256` 的 `AdviseTxnWarmup`）：规划期间规划器持有会话变量，拿不到 provider，所以 `AdviseWarmup` 拆成两半：`warmup_ts_scope` 判断要不要请求，规划器的回调只发出请求；规划一结束（出错也一样）由 `advise_warmup_with` 把已发出的请求交给 provider。
+  - **请求要真正发出去**：Rust 的 future 不 poll 就什么也不做，而 Go 的 `GetTimestampAsync` 返回时请求已经在路上。所以发起时先 poll 一次，再让另一个工作线程去发送（`start_ts_future`）；少了后一步，请求会等到规划结束才发出。
 - **`ReadTsSource`**（N11 §4.4）：provider 在语句取得读 ts 之后给出它的来源，以及本语句发出的 TSO 请求数（`stmt_tso_requests`，从 `OnStmtStart` 起计）。schema lease 检查（N11 §4.2、ADR 0005、#145）在语句准入时进行，只接受本语句在准入之后得到的"当前"，不接受事务的 start ts。各来源的准入规则（由会话 / domain 实现，VS1-14、VS1-17）：
 
   | 来源 | 用的 schema | lease 检查用的"当前" | TSO 请求 |
@@ -102,6 +104,7 @@ tidb-rs 是只读节点；显式事务里的写语句和加锁读由会话拒绝
 3. `RetryInfo.Retrying`（写重试）恒为 false。
 4. 临时表：`OnLocalTemporaryTableCreated` 与快照 interceptor 是 `blocked-by:D06.4` 的桩（`tidb_base::blocked`）。
 5. RR provider 不保存 for-update 状态（写路径）；它的 `GetStmtForUpdateTS` 返回 1792（N11 D8，事务内的写与加锁读）。
+6. 不读表的语句（`SELECT 1` 等）不预取 TSO：Go 在 `optimize.go:256` 对所有没有点查计划的语句都发出请求，即使没有人会读它。只少一次 PD 请求，结果不变。
 
 ## 5. 测试
 

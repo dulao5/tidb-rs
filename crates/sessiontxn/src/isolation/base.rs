@@ -560,6 +560,23 @@ impl BaseTxnContextProvider {
         self.prepare_txn(sctx)
     }
 
+    /// The conditions of [`Self::advise_warmup_base`] and [`Self::prepare_txn`] under which they
+    /// request a normal timestamp from the oracle.
+    // glue: AdviseWarmup split in two (TxnContextProvider::warmup_ts_scope)
+    fn warmup_ts_scope_base(&self, sctx: &dyn SessionCtx) -> Option<String> {
+        let vars = sctx.get_session_vars();
+        if self.is_txn_prepared
+            || vars.snapshot_ts != 0
+            || vars.use_low_resolution_tso()
+            || self.is_begin_stmt_with_stale_read(sctx)
+            || self.should_skip_warmup_for_zero_non_kv(sctx)
+            || self.pinned_external_ts(sctx).is_some()
+        {
+            return None;
+        }
+        Some(vars.state.txn_ctx.txn_scope.clone())
+    }
+
     /// AdviseOptimizeWithPlan providers optimization according to the plan
     // go: baseTxnContextProvider.AdviseOptimizeWithPlan L1
     pub fn advise_optimize_with_plan_base(&mut self) -> Result<(), Error> {
@@ -772,6 +789,24 @@ pub(crate) fn new_oracle_future(sctx: &dyn SessionCtx, scope: &str) -> TsFuture 
 }
 
 impl TxnContextProvider for BaseTxnContextProvider {
+    // glue: AdviseWarmup split in two
+    fn warmup_ts_scope(&self, sctx: &dyn SessionCtx) -> Option<String> {
+        self.warmup_ts_scope_base(sctx)
+    }
+
+    // glue: AdviseWarmup split in two
+    fn advise_warmup_with(
+        &mut self,
+        sctx: &mut dyn SessionCtx,
+        started: TsFuture,
+    ) -> Result<(), Error> {
+        if self.warmup_ts_scope_base(sctx).is_none() {
+            return Ok(());
+        }
+        self.stmt_tso_requests += 1;
+        self.replace_txn_ts_future(sctx, TxnTsFuture::Oracle(started))
+    }
+
     // glue: dispatch to the concrete provider's AdviseWarmup
     fn advise_warmup(&mut self, sctx: &mut dyn SessionCtx) -> Result<(), Error> {
         match self.kind {
