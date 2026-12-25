@@ -2501,10 +2501,10 @@ mod tests {
         b.push_mvcc_start_ts(Ok((
             mock_region(20, b"m", b"z"),
             kvrpcpb::MvccGetByStartTsResponse {
-                region_error: Some(tikv_client::proto::errorpb::Error {
+                region_error: Some(Box::new(tikv_client::proto::errorpb::Error {
                     message: "epoch not match".to_owned(),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             },
         )));
@@ -2749,10 +2749,10 @@ mod tests {
     async fn region_miss_retries_within_budget_and_exhausts_when_persistent() {
         let backend = MockBackend::new();
         backend.push_mvcc(Ok(kvrpcpb::MvccGetByKeyResponse {
-            region_error: Some(errorpb::Error {
+            region_error: Some(Box::new(errorpb::Error {
                 not_leader: Some(errorpb::NotLeader::default()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         }));
         backend.push_mvcc(Ok(kvrpcpb::MvccGetByKeyResponse {
@@ -2775,10 +2775,10 @@ mod tests {
         // Persistent RegionMiss exhausts the time budget and maps to ErrRegionUnavailable.
         let persistent = Arc::new(MockBackend {
             mvcc_responses: Mutex::new(VecDeque::from([Ok(kvrpcpb::MvccGetByKeyResponse {
-                region_error: Some(errorpb::Error {
+                region_error: Some(Box::new(errorpb::Error {
                     not_leader: Some(errorpb::NotLeader::default()),
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             })])),
             low_res_ts: Mutex::new(VecDeque::new()),
