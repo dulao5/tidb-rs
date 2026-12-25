@@ -2737,6 +2737,21 @@ pub fn produce_str_with_specified_tp(
     (s, err)
 }
 
+/// Whether `ProduceDecWithSpecifiedTp` returns `dec` as it is, decided without looking at its
+/// words: the scale is already the one of `tp`, and even the declared integer digits, which
+/// include leading zeros, fit. This is the usual case of the casts below `SUM` and `AVG`.
+/// `false` only means that the full check is needed.
+// glue: a shortcut in front of ProduceDecWithSpecifiedTp (no Go counterpart)
+#[inline]
+pub fn dec_fits_specified_tp(dec: &MyDecimal, tp: &FieldType) -> bool {
+    let (flen, decimal) = (tp.get_flen(), tp.get_decimal());
+    flen != UnspecifiedLength
+        && decimal != UnspecifiedLength
+        && dec.get_digits_frac() as isize == decimal
+        && dec.get_digits_int() as isize <= flen - decimal
+        && !(dec.is_negative() && mysql::has_unsigned_flag(tp.get_flag()))
+}
+
 /// ProduceDecWithSpecifiedTp produces a new decimal according to `flen` and `decimal`.
 ///
 /// Go returns a nil `*MyDecimal` with `ErrMBiggerThanD`: `None` here.
