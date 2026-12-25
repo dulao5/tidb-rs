@@ -137,10 +137,13 @@ fn exec_rows(s: &mut Session, sql: &str) -> Result<Vec<Vec<Option<String>>>, Err
         .block_on(exec_rows_async(s, sql))
 }
 
+#[derive(Default)]
 struct SpySqlExecutor {
     calls: Mutex<Vec<String>>,
     /// Branch 1 (`statements_summary`): always returned unfiltered, matching Go.
     local_summary: HashMap<String, String>,
+    /// Extra branch-1 rows with explicit SQL `NULL` digest/text (e.g. evicted statements row).
+    local_null_summary_rows: Vec<(Option<String>, Option<String>)>,
     /// Branch 2 (`statements_summary_history`): filtered by `WHERE digest IN (...)`.
     local_history: HashMap<String, String>,
     /// Branch 1 (`cluster_statements_summary`): always returned unfiltered, matching Go.
@@ -156,21 +159,15 @@ struct SpySqlExecutor {
 impl SpySqlExecutor {
     fn new(local: &[(&str, &str)], cluster: &[(&str, &str)]) -> Arc<Self> {
         Arc::new(Self {
-            calls: Mutex::new(Vec::new()),
-            local_summary: HashMap::new(),
             local_history: local
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            cluster_summary: HashMap::new(),
             cluster_history: cluster
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            fail_with: None,
-            delay: None,
-            gate_started: None,
-            gate_release: None,
+            ..Default::default()
         })
     }
 
@@ -219,6 +216,15 @@ impl SQLExecutor for SpySqlExecutor {
                     new_string_datum(text.clone()),
                     new_int_datum(0),
                 ]);
+            }
+            if !is_cluster {
+                for (d, text) in &self.local_null_summary_rows {
+                    rows.push(vec![
+                        d.clone().map_or_else(Datum::default, new_string_datum),
+                        text.clone().map_or_else(Datum::default, new_string_datum),
+                        new_int_datum(0),
+                    ]);
+                }
             }
             // Branch 2 (`history`): filtered by `WHERE digest IN (...)` when args present, src = 1.
             if let Some(RestrictedSqlArg::StrSlice(wanted)) = args.first() {
@@ -710,15 +716,8 @@ fn decode_sql_digests_timeout_vs_internal_error_vs_kill() {
     // 1. Timeout via `max_execution_time = 50` -> `Retrieving cancelled internally with error: context deadline exceeded`, single fetch attempt.
     let (_store, mut s) = custom_rows_session(&[(1, r#"["d1"]"#)], false);
     let slow_spy = Arc::new(SpySqlExecutor {
-        calls: Mutex::new(Vec::new()),
-        local_summary: HashMap::new(),
-        local_history: HashMap::new(),
-        cluster_summary: HashMap::new(),
-        cluster_history: HashMap::new(),
-        fail_with: None,
         delay: Some(Duration::from_secs(5)),
-        gate_started: None,
-        gate_release: None,
+        ..Default::default()
     });
     s.core.sctx.test_restricted_sql_executor_override =
         Some(Arc::clone(&slow_spy) as SQLExecutorRef);
@@ -738,15 +737,8 @@ fn decode_sql_digests_timeout_vs_internal_error_vs_kill() {
 
     // 2. Non-timeout internal SQL error -> warning + SQL NULL (single warning, no duplicate).
     let fail_spy = Arc::new(SpySqlExecutor {
-        calls: Mutex::new(Vec::new()),
-        local_summary: HashMap::new(),
-        local_history: HashMap::new(),
-        cluster_summary: HashMap::new(),
-        cluster_history: HashMap::new(),
         fail_with: Some("injected summary failure".to_owned()),
-        delay: None,
-        gate_started: None,
-        gate_release: None,
+        ..Default::default()
     });
     s.core.sctx.test_restricted_sql_executor_override =
         Some(Arc::clone(&fail_spy) as SQLExecutorRef);
@@ -820,15 +812,10 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
                     let started = Arc::new(tokio::sync::Notify::new());
                     let release = Arc::new(tokio::sync::Notify::new());
                     let spy = Arc::new(SpySqlExecutor {
-                        calls: Mutex::new(Vec::new()),
-                        local_summary: HashMap::new(),
                         local_history: [("d_slow".to_owned(), "select 'slow'".to_owned())].into(),
-                        cluster_summary: HashMap::new(),
-                        cluster_history: HashMap::new(),
-                        fail_with: None,
-                        delay: None,
                         gate_started: Some(Arc::clone(&started)),
                         gate_release: Some(Arc::clone(&release)),
+                        ..Default::default()
                     });
                     s_dec.core.sctx.test_restricted_sql_executor_override =
                         Some(Arc::clone(&spy) as SQLExecutorRef);
@@ -880,15 +867,10 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
                     let started = Arc::new(tokio::sync::Notify::new());
                     let release = Arc::new(tokio::sync::Notify::new());
                     let kill_spy = Arc::new(SpySqlExecutor {
-                        calls: Mutex::new(Vec::new()),
-                        local_summary: HashMap::new(),
                         local_history: [("d_slow".to_owned(), "select 'slow'".to_owned())].into(),
-                        cluster_summary: HashMap::new(),
-                        cluster_history: HashMap::new(),
-                        fail_with: None,
-                        delay: None,
                         gate_started: Some(Arc::clone(&started)),
                         gate_release: Some(Arc::clone(&release)),
+                        ..Default::default()
                     });
                     s_dec.core.sctx.test_restricted_sql_executor_override =
                         Some(Arc::clone(&kill_spy) as SQLExecutorRef);
@@ -993,16 +975,10 @@ fn decode_sql_digests_go_exact_retrieve_local_per_row_cluster_fallback() {
         false,
     );
     let spy = Arc::new(SpySqlExecutor {
-        calls: Mutex::new(Vec::new()),
         // 1 unrelated row in unfiltered `statements_summary` (branch 1).
         local_summary: [("d_unrelated".to_owned(), "select 999".to_owned())].into(),
-        local_history: HashMap::new(),
         cluster_summary: [("d_cluster".to_owned(), "select 'cluster'".to_owned())].into(),
-        cluster_history: HashMap::new(),
-        fail_with: None,
-        delay: None,
-        gate_started: None,
-        gate_release: None,
+        ..Default::default()
     });
     s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
 
@@ -1080,5 +1056,159 @@ fn decode_sql_digests_cache_accounts_memory_to_stmt_tracker() {
         tracker.bytes_consumed(),
         0,
         "Drop must release all accounted bytes"
+    );
+}
+
+/// Regression test for `#1623` R2 Must-fix 1: `run_summary_query` must map SQL `NULL` digest and
+/// `digest_text` to `""` (matching Go `row.GetString(0)` / `row.GetString(1)`, `util.go:1835-1837`)
+/// so the evicted-statements summary row counts toward `len(queryResult)` and its `""` key enters
+/// the cluster fallback `WHERE digest IN ('')` list (`util.go:1903-1908`).
+///
+/// Repro (`max_stmt_count=3`): local summary is `{NULL, A, B, C}` (4 rows), `X` exists only on
+/// another node (`cluster_statements_summary`).
+/// - Decoding `[A, B, C, X]` (4 digests == 4 local rows): Go replaces `SQLDigestsMap` with local
+///   `queryResult`, queries cluster for `['']`, and returns `["select 'a'","select 'b'","select 'c'",null]`
+///   (NOT `X`'s text).
+/// - Decoding `[A, B, C, X, Y]` (5 digests != 4 local rows): Go falls back to cluster and resolves `X`.
+#[test]
+fn decode_sql_digests_evicted_null_summary_row_matches_go() {
+    let (_store, mut s) = custom_rows_session(
+        &[(1, r#"["A","B","C","X"]"#), (2, r#"["A","B","C","X","Y"]"#)],
+        false,
+    );
+    let spy = Arc::new(SpySqlExecutor {
+        local_summary: [
+            ("A".to_owned(), "select 'a'".to_owned()),
+            ("B".to_owned(), "select 'b'".to_owned()),
+            ("C".to_owned(), "select 'c'".to_owned()),
+        ]
+        .into(),
+        // Evicted-statements summary row: DIGEST IS NULL, DIGEST_TEXT IS NULL.
+        local_null_summary_rows: vec![(None, None)],
+        cluster_summary: [("X".to_owned(), "select 'x'".to_owned())].into(),
+        ..Default::default()
+    });
+    s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    // 1. Constant folding: [A, B, C, X] -> X must be null; cluster query includes '' in IN list.
+    let const_rows = exec_rows(
+        &mut s,
+        r#"SELECT TIDB_DECODE_SQL_DIGESTS('["A","B","C","X"]')"#,
+    )
+    .unwrap();
+    assert_eq!(
+        const_rows,
+        vec![vec![Some(
+            r#"["select 'a'","select 'b'","select 'c'",null]"#.to_owned()
+        )]]
+    );
+    let calls = spy.take_calls();
+    assert_eq!(
+        calls.len(),
+        2,
+        "evicted NULL row produces '' empty key which enters Go's cluster fallback list: {calls:?}"
+    );
+    assert!(
+        calls[1].contains("cluster_statements_summary")
+            && calls[1].contains("where digest in ('')"),
+        "expected cluster query filtered by '' (Go util.go:1903-1908), got: {}",
+        calls[1]
+    );
+
+    // 2. Column ProjectionExec (row 1): same 4-digest input -> X must still be null.
+    let col_4 = exec_rows(
+        &mut s,
+        "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(
+        col_4,
+        vec![vec![Some(
+            r#"["select 'a'","select 'b'","select 'c'",null]"#.to_owned()
+        )]]
+    );
+    let calls = spy.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].contains("where digest in ('')"),
+        "expected cluster query filtered by '', got: {}",
+        calls[1]
+    );
+
+    // 3. Column ProjectionExec (row 2): 5 digests != 4 local rows -> falls back and decodes X.
+    let col_5 = exec_rows(
+        &mut s,
+        "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 2",
+    )
+    .unwrap();
+    assert_eq!(
+        col_5,
+        vec![vec![Some(
+            r#"["select 'a'","select 'b'","select 'c'","select 'x'",null]"#.to_owned()
+        )]]
+    );
+    let calls = spy.take_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].contains("'X'"),
+        "5-digest row must query cluster for 'X', got: {}",
+        calls[1]
+    );
+}
+
+/// Regression test for `#1623` R2 Must-fix 2: per-row cost of prefetch (`row_cluster_fallback`)
+/// and evaluation (`resolve_prefetched_digests`) must be `O(|row_digests|)`, independent of
+/// `statements_summary` table size (2 entries vs 3,000 entries across 1,000 rows).
+#[test]
+fn decode_sql_digests_per_row_cost_independent_of_summary_size() {
+    let input_rows: Vec<(i64, &'static str)> = (1..=1000).map(|i| (i, r#"["d_hit"]"#)).collect();
+    let (_store, mut s) = custom_rows_session(&input_rows, false);
+
+    let mut small_summary = HashMap::new();
+    small_summary.insert("d_hit".to_owned(), "select 1".to_owned());
+    small_summary.insert("d_other".to_owned(), "select 2".to_owned());
+
+    let mut large_summary = HashMap::with_capacity(3000);
+    large_summary.insert("d_hit".to_owned(), "select 1".to_owned());
+    for i in 1..3000 {
+        large_summary.insert(format!("d_pad_{i:04}"), format!("select {i}"));
+    }
+
+    let spy_small = Arc::new(SpySqlExecutor {
+        local_summary: small_summary,
+        ..Default::default()
+    });
+    let spy_large = Arc::new(SpySqlExecutor {
+        local_summary: large_summary,
+        ..Default::default()
+    });
+
+    // Warm up once before timing.
+    s.core.sctx.test_restricted_sql_executor_override =
+        Some(Arc::clone(&spy_small) as SQLExecutorRef);
+    let warm = exec_rows(&mut s, "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1").unwrap();
+    assert_eq!(warm.len(), 1000);
+    assert_eq!(warm[0], vec![Some(r#"["select 1"]"#.to_owned())]);
+
+    let t0 = std::time::Instant::now();
+    let r_small = exec_rows(&mut s, "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1").unwrap();
+    let d_small = t0.elapsed();
+    assert_eq!(r_small.len(), 1000);
+
+    s.core.sctx.test_restricted_sql_executor_override =
+        Some(Arc::clone(&spy_large) as SQLExecutorRef);
+    let t1 = std::time::Instant::now();
+    let r_large = exec_rows(&mut s, "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1").unwrap();
+    let d_large = t1.elapsed();
+    assert_eq!(r_large.len(), 1000);
+    assert_eq!(r_large[0], vec![Some(r#"["select 1"]"#.to_owned())]);
+
+    // Previously summary=3000 took ~11s vs ~0.15s (~73x slower) due to O(|summary|) per-row copies.
+    // With O(|row_digests|) lookup, per-row cost is independent of summary size (only one-time
+    // 3,000-row snapshot build remains; generous 1.5s slack avoids CI debug-runner jitter).
+    let budget = d_small.mul_f64(3.0) + Duration::from_millis(1500);
+    assert!(
+        d_large <= budget,
+        "summary=3000 ({d_large:?}) scaled linearly with summary size vs summary=2 ({d_small:?}, budget {budget:?})"
     );
 }

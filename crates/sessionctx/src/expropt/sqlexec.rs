@@ -220,6 +220,19 @@ pub trait SQLExecutor: Send + Sync {
         Err(Error::plain("ExecRestrictedSQL not implemented"))
     }
 
+    /// Optional `O(|digests|)` synchronous digest-resolution fast path for in-memory prefetched
+    /// caches (`#1526`). Returns `Some(res)` when handled directly without materializing the full
+    /// `statements_summary` table per row, or `None` to fall back to [`Self::exec_restricted_sql`].
+    // glue: O(|row_digests|) prefetched fast path for SQLDigestTextRetriever (#1526)
+    fn resolve_prefetched_digests(
+        &self,
+        _digests: &mut HashMap<String, String>,
+        _fetch_all_limit: usize,
+        _include_global: bool,
+    ) -> Option<Result<(), Error>> {
+        None
+    }
+
     /// Formats `sql` with `args` via [`format_restricted_sql`] (`%?` / `%n` / `%%`) and executes
     /// it asynchronously on an isolated internal session (`User == nil`, internal default
     /// `time_zone`/`sql_mode`/`StatementContext`, `in_restricted_sql = true`, matching
@@ -305,6 +318,9 @@ struct PrefetchedSqlDigestsInner {
     local_loaded: bool,
     /// Unfiltered rows of `information_schema.statements_summary` (Go `UNION` branch 1).
     local_summary: HashMap<String, String>,
+    /// Precomputed keys in `local_summary` whose `digest_text` is empty (e.g. the evicted `""`
+    /// row), computed once at `record_snapshot` so per-row checks never scan `local_summary`.
+    local_empty_summary_keys: Vec<String>,
     /// Rows of `information_schema.statements_summary_history` (Go `UNION` branch 2).
     local_history: HashMap<String, String>,
     /// True once `cluster_statements_summary[_history]` has been fetched into this cache.
@@ -444,6 +460,7 @@ impl PrefetchedSqlDigests {
         inner.compile_fold = false;
         inner.local_loaded = false;
         inner.local_summary.clear();
+        inner.local_empty_summary_keys.clear();
         inner.local_history.clear();
         inner.cluster_loaded = false;
         inner.cluster_summary.clear();
@@ -503,6 +520,11 @@ impl PrefetchedSqlDigests {
     ) -> Result<(), Error> {
         let mut inner = self.inner.write();
         let old_bytes = inner.accounted_bytes;
+        inner.local_empty_summary_keys = local_summary
+            .iter()
+            .filter(|(_, v)| v.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
         inner.local_summary = local_summary;
         inner.local_history = local_history;
         inner.local_loaded = true;
@@ -532,6 +554,144 @@ impl PrefetchedSqlDigests {
     // glue: prefetch error recorder for PrefetchedSqlDigests (#1526)
     pub fn record_error(&self, err: Error) {
         self.inner.write().last_error = Some(err);
+    }
+
+    /// Resolves `digests` in-place in `O(|digests|)` time without materializing or copying
+    /// `local_summary` / `cluster_summary` per row, matching Go v8.5.8 `RetrieveLocal` +
+    /// `RetrieveGlobal` (`pkg/expression/util.go:1856-1929`, `#1526`, `#1630`).
+    ///
+    /// - When `digests.len() <= fetch_all_limit` and `local_summary.len() + history_only ==
+    ///   digests.len()`, emulates Go's `r.SQLDigestsMap = queryResult` replacement by removing
+    ///   absent input digests so `RetrieveGlobal` does not backfill them from cluster tables.
+    /// - During `compile_fold`, records cache misses into `pending_rows` / `pending_full_snapshot`
+    ///   and returns [`err_sql_digests_need_fetch`].
+    // glue: O(|row_digests|) Go-exact synchronous digest resolver for TIDB_DECODE_SQL_DIGESTS (#1526)
+    pub fn resolve_digests_sync(
+        &self,
+        digests: &mut HashMap<String, String>,
+        fetch_all_limit: usize,
+        include_global: bool,
+    ) -> Result<(), Error> {
+        {
+            let inner = self.inner.read();
+            if let Some(err) = &inner.last_error {
+                return Err(err.clone());
+            }
+            if digests.is_empty() {
+                return Ok(());
+            }
+            if inner.compile_fold && !inner.local_loaded {
+                // Fall through to write lock to record compile-time pending miss.
+            } else {
+                let m = digests.len();
+                let over_limit = m > fetch_all_limit;
+                let equal_len_replace = !over_limit && {
+                    let history_only = digests
+                        .keys()
+                        .filter(|d| {
+                            !inner.local_summary.contains_key(d.as_str())
+                                && inner.local_history.contains_key(d.as_str())
+                        })
+                        .count();
+                    inner.local_summary.len() + history_only == m
+                };
+
+                // In compile_fold, if a second constant call needs cluster fallback that was not
+                // fetched yet, request a compile retry rather than serving an unloaded cluster map.
+                let need_cluster_compile_retry = include_global
+                    && inner.compile_fold
+                    && !inner.cluster_loaded
+                    && if equal_len_replace {
+                        inner.local_empty_summary_keys.iter().any(|k| {
+                            !(digests.contains_key(k.as_str())
+                                && inner
+                                    .local_history
+                                    .get(k.as_str())
+                                    .is_some_and(|v| !v.is_empty()))
+                        }) || digests.keys().any(|d| {
+                            !inner.local_summary.contains_key(d.as_str())
+                                && inner
+                                    .local_history
+                                    .get(d.as_str())
+                                    .is_some_and(String::is_empty)
+                        })
+                    } else {
+                        digests.keys().any(|d| {
+                            lookup_split_value(&inner.local_summary, &inner.local_history, d)
+                                .is_none_or(str::is_empty)
+                        })
+                    };
+
+                if !need_cluster_compile_retry {
+                    if equal_len_replace {
+                        // Go `util.go:1873-1876`: `r.SQLDigestsMap = queryResult` drops input
+                        // digests absent from local `summary ∪ (history ∩ args)`.
+                        digests.retain(|d, _| {
+                            inner.local_summary.contains_key(d.as_str())
+                                || inner.local_history.contains_key(d.as_str())
+                        });
+                        for (d, val) in digests.iter_mut() {
+                            if let Some(lv) =
+                                lookup_split_value(&inner.local_summary, &inner.local_history, d)
+                                && !lv.is_empty()
+                            {
+                                *val = lv.to_owned();
+                                continue;
+                            }
+                            if include_global
+                                && let Some(cv) = lookup_split_value(
+                                    &inner.cluster_summary,
+                                    &inner.cluster_history,
+                                    d,
+                                )
+                                && !cv.is_empty()
+                            {
+                                *val = cv.to_owned();
+                            }
+                        }
+                    } else {
+                        for (d, val) in digests.iter_mut() {
+                            if !val.is_empty() {
+                                continue;
+                            }
+                            if let Some(lv) =
+                                lookup_split_value(&inner.local_summary, &inner.local_history, d)
+                                && !lv.is_empty()
+                            {
+                                *val = lv.to_owned();
+                                continue;
+                            }
+                            if include_global
+                                && let Some(cv) = lookup_split_value(
+                                    &inner.cluster_summary,
+                                    &inner.cluster_history,
+                                    d,
+                                )
+                                && !cv.is_empty()
+                            {
+                                *val = cv.to_owned();
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Write path: compile_fold cache miss only.
+        let mut inner = self.inner.write();
+        if let Some(err) = &inner.last_error {
+            return Err(err.clone());
+        }
+        if inner.compile_fold {
+            if digests.len() > fetch_all_limit {
+                inner.pending_full_snapshot = true;
+            } else {
+                inner.pending_rows.push(digests.keys().cloned().collect());
+            }
+            return Err(err_sql_digests_need_fetch());
+        }
+        Ok(())
     }
 
     /// Pure synchronous in-memory lookup backing [`PrefetchedOnlySqlExecutor`].
@@ -614,6 +774,21 @@ impl PrefetchedSqlDigests {
     }
 }
 
+fn lookup_split_value<'a>(
+    summary: &'a HashMap<String, String>,
+    history: &'a HashMap<String, String>,
+    digest: &str,
+) -> Option<&'a str> {
+    let s = summary.get(digest).map(String::as_str);
+    let h = history.get(digest).map(String::as_str);
+    match (s, h) {
+        (Some(sv), Some(hv)) => Some(if !sv.is_empty() { sv } else { hv }),
+        (Some(sv), None) => Some(sv),
+        (None, Some(hv)) => Some(hv),
+        (None, None) => None,
+    }
+}
+
 /// Emulates Go `runFetchDigestQuery`: all rows from `summary` (unfiltered branch 1) unioned with
 /// `history` rows matching `args` (or all of `history` when `args` is empty).
 fn collect_union_rows(
@@ -664,6 +839,18 @@ pub struct PrefetchedOnlySqlExecutor(pub Arc<PrefetchedSqlDigests>);
 impl SQLExecutor for PrefetchedOnlySqlExecutor {
     fn exec_restricted_sql(&self, sql: &str, args: &[String]) -> Result<Vec<Vec<String>>, Error> {
         self.0.lookup_sync(sql, args)
+    }
+
+    fn resolve_prefetched_digests(
+        &self,
+        digests: &mut HashMap<String, String>,
+        fetch_all_limit: usize,
+        include_global: bool,
+    ) -> Option<Result<(), Error>> {
+        Some(
+            self.0
+                .resolve_digests_sync(digests, fetch_all_limit, include_global),
+        )
     }
 }
 

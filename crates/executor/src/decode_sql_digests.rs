@@ -8,10 +8,13 @@
 //! - When `arg0` has no side effects and is deterministic, `prefetch_for_chunk` /
 //!   `prefetch_for_scalar_expr` pre-evaluates `arg0` across all rows of the chunk (including rows
 //!   that an enclosing `IF`/`CASE` will skip) under [`SilentWarnEvalContext`] (discarding all
-//!   warnings and errors), then fetches local `statements_summary[_history]` (branch 1 unfiltered,
-//!   branch 2 filtered by `WHERE digest IN (...)`, matching Go `pkg/expression/util.go:1819-1828`)
-//!   and evaluates Go's exact per-row `RetrieveLocal` cluster-fallback condition (`#1630`) before
-//!   issuing a cluster query only when at least one row requires it.
+//!   warnings and errors), fetches local `statements_summary[_history]` (branch 1 unfiltered,
+//!   branch 2 filtered by the chunk union `WHERE digest IN (...)`, matching Go
+//!   `pkg/expression/util.go:1819-1828`), and evaluates Go's exact per-row `RetrieveLocal`
+//!   cluster-fallback condition (`#1630`) in `O(|row_digests|)` time (precomputing empty-text
+//!   summary keys once per fetch; synchronous evaluation via `resolve_prefetched_digests` also
+//!   filters by each row's own digests in `O(|row_digests|)` without copying `statements_summary`)
+//!   before issuing a cluster query only when at least one row requires it.
 //! - When `arg0` has side effects or is volatile (user variables, sequences, `RAND`, `SLEEP`, etc.),
 //!   one full-snapshot async prefetch is performed instead so `arg0` is never evaluated twice; its
 //!   cached bytes are accounted to the statement's memory tracker and released when the chunk's
@@ -111,9 +114,20 @@ async fn run_summary_query(
     let mut summary = HashMap::new();
     let mut history = HashMap::new();
     for row in res.rows {
-        if row.len() >= 2 && !row[0].is_null() && !row[1].is_null() {
-            let digest = String::from_utf8_lossy(row[0].get_string()).into_owned();
-            let text = String::from_utf8_lossy(row[1].get_string()).into_owned();
+        if row.len() >= 2 {
+            // Match Go `row.GetString(0)` / `row.GetString(1)` (`pkg/expression/util.go:1835-1837`):
+            // SQL `NULL` converts to `""` and still counts toward `len(queryResult)` (e.g. the
+            // evicted-statements summary row with `DIGEST IS NULL`).
+            let digest = if row[0].is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(row[0].get_string()).into_owned()
+            };
+            let text = if row[1].is_null() {
+                String::new()
+            } else {
+                String::from_utf8_lossy(row[1].get_string()).into_owned()
+            };
             let is_history = row.len() >= 3 && !row[2].is_null() && row[2].get_int64() != 0;
             let dst = if is_history {
                 &mut history
@@ -133,63 +147,66 @@ async fn run_summary_query(
 }
 
 /// Evaluates Go v8.5.8's exact per-row `RetrieveLocal` + `RetrieveGlobal` cluster-fallback check
-/// (`pkg/expression/util.go:1856-1929`, `#1630`) for a single call's deduplicated digest set.
+/// (`pkg/expression/util.go:1856-1929`, `#1630`) for a single call's deduplicated digest set in
+/// `O(|row_digests|)` time (never copying or scanning `local_summary` per row).
+///
+/// `local_empty_summary_keys` holds keys in `local_summary` whose `digest_text` is empty (e.g.
+/// the evicted `""` row), precomputed once per chunk. It is only scanned when
+/// `local_summary.len() + history_only == row_digests.len() <= FETCH_ALL_LIMIT` (so
+/// `local_empty_summary_keys.len() <= local_summary.len() <= row_digests.len()`).
 ///
 /// Returns `(unknown_digests_for_cluster, need_unfiltered_cluster)`.
-// glue: Go-exact per-row RetrieveLocal cluster fallback predicate (#1526, #1630)
+// glue: O(|row_digests|) Go-exact per-row RetrieveLocal cluster fallback predicate (#1526, #1630)
 fn row_cluster_fallback(
     row_digests: &BTreeSet<String>,
     local_summary: &HashMap<String, String>,
     local_history: &HashMap<String, String>,
+    local_empty_summary_keys: &[String],
 ) -> (Vec<String>, bool) {
     if row_digests.is_empty() {
         return (Vec::new(), false);
     }
-    let over_limit = row_digests.len() > FETCH_ALL_LIMIT;
-    let mut qr: HashMap<&str, &str> =
-        HashMap::with_capacity(local_summary.len() + row_digests.len());
-    for (k, v) in local_summary {
-        qr.insert(k.as_str(), v.as_str());
-    }
-    if over_limit {
-        for (k, v) in local_history {
-            qr.entry(k.as_str())
-                .and_modify(|existing| {
-                    if existing.is_empty() && !v.is_empty() {
-                        *existing = v.as_str();
-                    }
-                })
-                .or_insert(v.as_str());
-        }
-    } else {
-        for d in row_digests {
-            if let Some(v) = local_history.get(d) {
-                qr.entry(d.as_str())
-                    .and_modify(|existing| {
-                        if existing.is_empty() && !v.is_empty() {
-                            *existing = v.as_str();
-                        }
-                    })
-                    .or_insert(v.as_str());
-            }
-        }
-    }
+    let m = row_digests.len();
+    let over_limit = m > FETCH_ALL_LIMIT;
 
-    // Go `pkg/expression/util.go:1873-1876`: when len(row_digests) <= 512 and len(qr) ==
-    // len(row_digests), Go replaces SQLDigestsMap with `qr` and skips `updateDigestInfo`;
-    // RetrieveGlobal then checks empty values in `qr` itself.
-    if !over_limit && qr.len() == row_digests.len() {
-        let unknown: Vec<String> = qr
-            .into_iter()
-            .filter(|(_, v)| v.is_empty())
-            .map(|(k, _)| k.to_owned())
-            .collect();
-        return (unknown, false);
+    if !over_limit {
+        let history_only = row_digests
+            .iter()
+            .filter(|d| {
+                !local_summary.contains_key(d.as_str()) && local_history.contains_key(d.as_str())
+            })
+            .count();
+        // Go `pkg/expression/util.go:1873-1876`: when len(row_digests) <= 512 and len(qr) ==
+        // len(row_digests), Go replaces SQLDigestsMap with `qr` and skips `updateDigestInfo`;
+        // RetrieveGlobal (`util.go:1903-1908`) then collects keys in `qr` whose text is `""`
+        // (including `""` for an evicted NULL-digest row).
+        if local_summary.len() + history_only == m {
+            let mut unknown = Vec::new();
+            for k in local_empty_summary_keys {
+                let filled_by_history = row_digests.contains(k.as_str())
+                    && local_history.get(k.as_str()).is_some_and(|v| !v.is_empty());
+                if !filled_by_history {
+                    unknown.push(k.clone());
+                }
+            }
+            for d in row_digests {
+                if !local_summary.contains_key(d.as_str())
+                    && local_history.get(d.as_str()).is_some_and(String::is_empty)
+                {
+                    unknown.push(d.clone());
+                }
+            }
+            return (unknown, false);
+        }
     }
 
     let unknown: Vec<String> = row_digests
         .iter()
-        .filter(|d| qr.get(d.as_str()).is_none_or(|v| v.is_empty()))
+        .filter(|d| {
+            let s_non_empty = local_summary.get(d.as_str()).is_some_and(|v| !v.is_empty());
+            let h_non_empty = local_history.get(d.as_str()).is_some_and(|v| !v.is_empty());
+            !(s_non_empty || h_non_empty)
+        })
         .cloned()
         .collect();
     let need_full = over_limit && !unknown.is_empty();
@@ -249,10 +266,20 @@ async fn fetch_two_stage(
         return Ok((local_summary, local_history, Some(cluster)));
     }
 
+    let local_empty_summary_keys: Vec<String> = local_summary
+        .iter()
+        .filter(|(_, v)| v.is_empty())
+        .map(|(k, _)| k.clone())
+        .collect();
     let mut cluster_unknown = BTreeSet::new();
     let mut need_full_cluster = false;
     for set in row_digests {
-        let (unknown, row_full) = row_cluster_fallback(set, &local_summary, &local_history);
+        let (unknown, row_full) = row_cluster_fallback(
+            set,
+            &local_summary,
+            &local_history,
+            &local_empty_summary_keys,
+        );
         need_full_cluster |= row_full;
         for d in unknown {
             cluster_unknown.insert(d);
