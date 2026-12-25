@@ -34,6 +34,16 @@ fn make_time(year: isize, month: isize, day: isize, hour: isize, min: isize, sec
     new_time(ct, TypeTimestamp, 3)
 }
 
+/// Sets `@@global.time_zone` to UTC before the first load of the bindings, which reads their
+/// timestamps in that zone (else in the host's): the expected times are UTC.
+fn use_utc(domain: &tidb_domain::Domain) {
+    let mut rows = std::collections::HashMap::new();
+    rows.insert("time_zone".to_owned(), "UTC".to_owned());
+    let sv = Arc::new(tidb_systable::sysvar_cache::SysVarCache::new());
+    sv.rebuild(None, &mut || Ok(rows.clone())).unwrap();
+    domain.set_sys_var_cache(sv);
+}
+
 fn bind_info_table() -> TableInfo {
     let col = |id: i64, name: &str, tp: u8| {
         Arc::new(ColumnInfo {
@@ -1013,12 +1023,7 @@ async fn d132_s1_statusvar_last_plan_binding_update_time_and_unregister() {
     assert_eq!(v0.scope, tidb_sessionctx::variable::variable::ScopeSession);
     assert_eq!(v0.value.to_string(), "0000-00-00 00:00:00");
 
-    // Force UTC timezone latch so assertion is host-TZ independent.
-    let mut rows = std::collections::HashMap::new();
-    rows.insert("time_zone".to_owned(), "UTC".to_owned());
-    let sv = Arc::new(tidb_systable::sysvar_cache::SysVarCache::new());
-    sv.rebuild(None, &mut || Ok(rows.clone())).unwrap();
-    domain.set_sys_var_cache(sv);
+    use_utc(&domain);
 
     domain.reload_bind_info().await.unwrap();
     let after = tidb_sessionctx::variable::statusvar::get_status_vars(None).unwrap();
@@ -1644,6 +1649,7 @@ async fn d1329_invalid_row_advances_last_update_time_keeps_prior_cached_and_skip
     ));
     domain.set_require_binding_validator(true);
     domain.set_binding_validator_override(Some(Some(test_validator)));
+    use_utc(&domain);
     domain.reload_at(10).await.unwrap();
 
     // 1. Initial load: `t_drop` is skipped, `t_keep` is cached, and `last_update_time` still
@@ -1835,6 +1841,7 @@ async fn d1329_transient_error_preserves_cache_and_last_update_time_then_recover
     ));
     domain.set_require_binding_validator(true);
     domain.set_binding_validator_override(Some(Some(accept_all)));
+    use_utc(&domain);
     domain.reload_at(10).await.unwrap();
     domain.reload_bind_info().await.unwrap();
     assert_eq!(domain.list_global_bindings().len(), 1);
@@ -2614,6 +2621,7 @@ async fn d1329_many_views_over_16_repeated_miss_and_transient_circuit_breaker() 
     ));
     domain.set_require_binding_validator(true);
     domain.set_binding_validator_override(Some(Some(s1_s2_validator)));
+    use_utc(&domain);
     domain.reload_at(10).await.unwrap();
 
     // Evict all 20 view base tables + `t_by_id`.
