@@ -413,28 +413,23 @@ impl Drop for Runtime {
         // block_on) blocking here would panic (tokio refuses to block a runtime thread) or,
         // on NoSteal, deadlock if this is one of our own threads: shut down without waiting.
         let in_async = Handle::try_current().is_ok();
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         if !self.pinned.is_empty() {
-            // Connections first, wherever they run, then their runtimes, then the pool.
-            let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
             self.pool.inner.connections.abort_all();
             if !in_async {
                 self.pool.inner.connections.wait_ended(deadline);
             }
-            for rt in self.pinned.drain(..) {
-                if in_async {
-                    rt.shutdown_background();
-                } else {
-                    rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
-                }
-            }
         }
-        if let Some(rt) = self.steal.take() {
+        // The connections' runtimes last: the tasks of the work-stealing one may use timers
+        // created on a connection's thread and the store connections served there, while what is
+        // left on the connections' runtimes uses only its own.
+        for rt in self.steal.take().into_iter().chain(self.pinned.drain(..)) {
             if in_async {
                 rt.shutdown_background();
             } else {
                 // Waits for the worker threads, which drop the remaining tasks (so their
                 // `spawn_with_recover` exit hooks run); blocking tasks get a bounded wait.
-                rt.shutdown_timeout(SHUTDOWN_TIMEOUT);
+                rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
         for (tx, t) in self.no_steal.drain(..) {

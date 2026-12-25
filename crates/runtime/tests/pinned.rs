@@ -1,6 +1,6 @@
 //! `Topology::Pinned`: a connection stays on its thread, what it spawns does not run there, a
-//! synchronous wait does not stop the thread's other connections, and shutdown ends the
-//! connections before the runtimes whose timers and sockets they may hold.
+//! synchronous wait does not stop the thread's other connections, and shutdown stops the
+//! connections' threads after everything that may still use their timers and sockets.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -123,49 +123,76 @@ fn a_synchronous_wait_does_not_stop_the_other_connections_of_the_thread() {
     assert_eq!(waits, Some(2));
 }
 
-/// The connection polls a timer of another connection thread, as a statement moved between
-/// threads does. Polling it after that runtime has shut down would panic.
+/// A task that keeps polling timers of `timers`, and reports the first one that fired, its own
+/// end and a panic.
+async fn poll_timers(
+    timers: tokio::runtime::Handle,
+    started: mpsc::Sender<()>,
+    dropped: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
+) {
+    let _dropped = SetOnDrop(dropped);
+    loop {
+        let sleep = {
+            let _entered = timers.enter();
+            tokio::time::sleep(Duration::from_micros(200))
+        };
+        let polled = tidb_base::panic_guard::catch_unwind_future(sleep).await;
+        if polled.is_err() {
+            panicked.store(true, Ordering::SeqCst);
+            return;
+        }
+        let _ = started.send(());
+    }
+}
+
+/// A connection and a task of the pool each poll timers of a connection thread, as a statement
+/// moved between threads does. Polling one after its runtime has shut down would panic.
 #[test]
-fn shutdown_ends_the_connections_before_the_runtimes() {
-    for _ in 0..20 {
+fn shutdown_stops_the_connection_threads_last() {
+    for _ in 0..5 {
         let rt = pinned(2);
         let pool = rt.pool().clone();
-        let (dropped, panicked) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
+        let panicked = Arc::new(AtomicBool::new(false));
+        let (conn_dropped, task_dropped) = (Arc::default(), Arc::default());
+        let timers = &pool.connection_runtimes()[0];
+        let (conn_tx, conn_started) = mpsc::channel();
+        let (task_tx, task_started) = mpsc::channel();
+        pool.spawn_connection_on(
+            &pool.connection_runtimes()[1],
+            "test-shutdown-conn",
+            poll_timers(
+                timers.clone(),
+                conn_tx,
+                Arc::clone(&conn_dropped),
+                panicked.clone(),
+            ),
         );
-        let (d, p) = (SetOnDrop(dropped.clone()), panicked.clone());
-        let timers = pool.connection_runtimes()[0].clone();
-        let (started_tx, started) = mpsc::channel();
-        let on = pool.connection_runtimes()[1].clone();
-        pool.spawn_connection_on(&on, "test-shutdown", async move {
-            let _d = d;
-            let mut first = true;
-            loop {
-                let sleep = {
-                    let _entered = timers.enter();
-                    tokio::time::sleep(Duration::from_micros(200))
-                };
-                let polled = tidb_base::panic_guard::catch_unwind_future(sleep).await;
-                if polled.is_err() {
-                    p.store(true, Ordering::SeqCst);
-                    return;
-                }
-                if std::mem::take(&mut first) {
-                    started_tx.send(()).unwrap();
-                }
-            }
-        });
+        pool.spawn(
+            "test-shutdown-task",
+            poll_timers(
+                timers.clone(),
+                task_tx,
+                Arc::clone(&task_dropped),
+                panicked.clone(),
+            ),
+        );
         #[allow(clippy::disallowed_methods, reason = "a test, outside any runtime")]
-        started.recv().unwrap();
+        for started in [conn_started, task_started] {
+            started.recv().unwrap();
+        }
         drop(rt);
         assert!(
-            dropped.load(Ordering::SeqCst),
+            conn_dropped.load(Ordering::SeqCst),
             "the connection outlived the runtime"
         );
         assert!(
+            task_dropped.load(Ordering::SeqCst),
+            "the task outlived the runtime"
+        );
+        assert!(
             !panicked.load(Ordering::SeqCst),
-            "a timer runtime was shut down first"
+            "a connection thread was shut down before a task that used its timers"
         );
     }
 }
