@@ -262,7 +262,11 @@ fn stall_file_deregisters_and_recovers() {
         &go,
         &format!("ALTER TABLE {DB}.t ADD COLUMN c1 INT DEFAULT 3"),
     );
-    let err = mysql(&node.port.to_string(), &format!("SELECT * FROM {DB}.t WHERE id = 1")).unwrap_err();
+    let err = mysql(
+        &node.port.to_string(),
+        &format!("SELECT * FROM {DB}.t WHERE id = 1"),
+    )
+    .unwrap_err();
     assert!(err.contains("ERROR 8027 (HY000)"), "{err}");
     assert_eq!(node.query("SELECT 1"), "1\n");
     std::fs::remove_file(&stall).unwrap();
