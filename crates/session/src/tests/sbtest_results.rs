@@ -8050,6 +8050,95 @@ fn show6a_session_status_diagnostic_end_to_end() {
 }
 
 #[test]
+fn show_profile_and_pessimistic_txn_show_behavior() {
+    fn col_names(cols: &[Col]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+    fn run_in_txn(s: &mut Session, sql: &str) -> Ran {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"))
+            .expect("a result set");
+        let cols = rs.fields(s).unwrap().iter().map(col_of).collect();
+        let rows = rows_of(s, &mut rs);
+        block_on(rs.close(s)).unwrap();
+        (cols, rows)
+    }
+
+    let rt = super::join_results::runtime();
+    let _enter = rt.enter();
+    let _ext_ts_guard = ExternalTsHookGuard::lock_and_install(Some(Arc::new(|| Ok(0))));
+    let (_store, mut s) = sysbench_session();
+
+    // Go TiDB v8.5.8 parses SHOW PROFILE and returns OK (no result set: 0 columns, 0 rows).
+    for sql in [
+        "SHOW PROFILE",
+        "SHOW PROFILE FOR QUERY 1",
+        "SHOW PROFILE CPU FOR QUERY 2",
+        "SHOW PROFILE CPU FOR QUERY 2 LIMIT 1, 1",
+        "SHOW PROFILE CPU, MEMORY, BLOCK IO, CONTEXT SWITCHES, PAGE FAULTS, IPC, SWAPS, SOURCE, ALL FOR QUERY 1 LIMIT 100",
+    ] {
+        let rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("`{sql}` failed: {e}"));
+        assert!(
+            rs.is_none(),
+            "`{sql}` expected OK (None record set), got Some"
+        );
+        assert!(s.is_idle(), "`{sql}` left session non-idle");
+    }
+
+    // Inside a pessimistic transaction, SHOW PROFILE (0-column ShowExec) must execute as non-DML
+    // returning OK (no result set), and other SHOW statements must retain unchanged behavior.
+    assert!(
+        block_on(s.execute_stmt(parse("BEGIN PESSIMISTIC"), "BEGIN PESSIMISTIC"))
+            .unwrap()
+            .is_none()
+    );
+    let rs = block_on(s.execute_stmt(
+        parse("SHOW PROFILE CPU FOR QUERY 1 LIMIT 5"),
+        "SHOW PROFILE CPU FOR QUERY 1 LIMIT 5",
+    ))
+    .expect("pessimistic SHOW PROFILE must succeed");
+    assert!(rs.is_none(), "pessimistic SHOW PROFILE expected OK (None)");
+
+    let (profiles_cols, profiles_rows) = run_in_txn(&mut s, "SHOW PROFILES");
+    assert_eq!(
+        col_names(&profiles_cols),
+        &["Query_ID", "Duration", "Query"]
+    );
+    assert!(profiles_rows.is_empty());
+
+    let (db_cols, db_rows) = run_in_txn(&mut s, "SHOW DATABASES");
+    assert_eq!(col_names(&db_cols), &["Database"]);
+    assert!(
+        db_rows
+            .iter()
+            .any(|r| r.first().map(String::as_str) == Some("test")),
+        "pessimistic SHOW DATABASES missing test: {db_rows:?}"
+    );
+
+    let (tbl_cols, tbl_rows) = run_in_txn(&mut s, "SHOW TABLES");
+    assert_eq!(col_names(&tbl_cols), &["Tables_in_test"]);
+    assert!(
+        tbl_rows
+            .iter()
+            .any(|r| r.first().map(String::as_str) == Some("sbtest1")),
+        "pessimistic SHOW TABLES missing sbtest1: {tbl_rows:?}"
+    );
+
+    let (var_cols, var_rows) = run_in_txn(&mut s, "SHOW VARIABLES LIKE 'autocommit'");
+    assert_eq!(col_names(&var_cols), &["Variable_name", "Value"]);
+    assert_eq!(var_rows.len(), 1);
+    assert_eq!(var_rows[0][0], "autocommit");
+
+    assert!(
+        block_on(s.execute_stmt(parse("ROLLBACK"), "ROLLBACK"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.is_idle(), "session must be idle after ROLLBACK");
+}
+
+#[test]
 fn show6b_catalog_priv_binding_stats_end_to_end() {
     use tidb_base::mysql::{AllPrivMask, ConfigPriv, SelectPriv, TypeLonglong, TypeVarchar};
     use tidb_infoschema::infoschema_v2::TableItem;

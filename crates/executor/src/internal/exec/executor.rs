@@ -231,6 +231,13 @@ pub trait Executor: Send {
     fn is_sql_bind(&self) -> bool {
         false
     }
+    /// Returns `true` for [`crate::show::ShowExec`] so `ExecStmt::handle_no_delay`
+    /// classifies 0-column `SHOW` executors (such as `SHOW PROFILE`) as non-DML statements
+    /// allowed inside pessimistic transactions.
+    // glue: M-IFACE (type assertion to *ShowExec)
+    fn is_show(&self) -> bool {
+        false
+    }
     /// Go's type assertion `e.(*SQLBindExec)` (`M-IFACE`): `SQLBindExec` returns itself so
     /// `ExecStmt::handle_no_delay_executor` passes `&mut dyn SessionContext`.
     // glue: M-IFACE (type assertion to *SQLBindExec)
