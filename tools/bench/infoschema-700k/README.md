@@ -67,9 +67,10 @@ TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh \
 tmux new -s bench700k
 sudo swapoff -a
 # Installs apt/rustup/exact Go from go.mod/tiup, builds BOTH Go TiDB v8.5.8 and Rust tidb-rs
-# from source, strictly verifies -V SHAs and physical-core-disjoint CPU pinning, seeds 700k
-# tables once into $HOME/infoschema-700k-run-<UTC>/cluster-data, runs main + cache256 +
-# readers16 tiers, and writes a consolidated REPORT.md:
+# from source, strictly verifies clean git tree (pass --allow-dirty to override), -V SHAs,
+# and physical-core-disjoint CPU pinning, seeds 700k tables once into
+# $HOME/infoschema-700k-run-<UTC>/cluster-data, runs main + cache256 + readers16 tiers,
+# and writes a consolidated REPORT.md with a top-level Validity summary:
 tools/bench/infoschema-700k/ubuntu_one_shot.sh
 
 # Dry-run preflight + planned commands (or fast 16k smoke validation):
