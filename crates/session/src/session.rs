@@ -6409,7 +6409,6 @@ impl Session {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
-        self.follow_domain_info_schema();
         let is = self.core.sctx.get_info_schema();
         let db_name = tidb_parser::model::CIStr::new(&self.vars().current_db);
         let t_name = tidb_parser::model::CIStr::new(table_name);
@@ -6685,10 +6684,11 @@ impl Session {
         }
     }
 
-    /// Go's `GetDomainInfoSchema` reads the domain's newest InfoSchema; the session takes it
-    /// over at the start of each statement.
+    /// Go's `GetDomainInfoSchema` reads the domain's newest InfoSchema. The driver calls this at
+    /// the start of each command; the transaction and the planner of the command then keep that
+    /// version even when a schema change arrives while it runs.
     // glue: session.GetDomainInfoSchema (domain.GetDomain(s).InfoSchema())
-    fn follow_domain_info_schema(&mut self) {
+    pub fn follow_domain_info_schema(&mut self) {
         if let Some(domain) = self.core.sctx.domain.clone() {
             self.refresh_domain_info_schema(&domain);
         }
@@ -6957,7 +6957,6 @@ impl Session {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
         self.finish_unfinished_stmt().await;
-        self.follow_domain_info_schema();
         self.core.sctx.reset_kv_exec_details();
 
         self.core.resolve_external_schema_before_stmt()?;
@@ -7830,7 +7829,6 @@ impl Session {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
-        self.follow_domain_info_schema();
         let core = &mut self.core;
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get

@@ -231,8 +231,9 @@ fn graceful_stop_releases_ddl_at_once() {
     go_sql(&go, &format!("DROP DATABASE {DB}"));
 }
 
-/// The stall-file hook: while the file exists the node deregisters (DDL proceeds) and keeps
-/// answering; when it is removed the node registers again.
+/// The stall-file hook: while the file exists the node deregisters, so DDL proceeds without it.
+/// Its schema may then be wrong, and it refuses statements on tables with 8027; other statements
+/// run. When the file is removed the node registers again and answers with the current schema.
 #[test]
 fn stall_file_deregisters_and_recovers() {
     let Some((pd, go)) = cluster() else {
@@ -261,13 +262,16 @@ fn stall_file_deregisters_and_recovers() {
         &go,
         &format!("ALTER TABLE {DB}.t ADD COLUMN c1 INT DEFAULT 3"),
     );
+    let err = mysql(&node.port.to_string(), &format!("SELECT * FROM {DB}.t WHERE id = 1")).unwrap_err();
+    assert!(err.contains("ERROR 8027 (HY000)"), "{err}");
+    assert_eq!(node.query("SELECT 1"), "1\n");
+    std::fs::remove_file(&stall).unwrap();
+    let back = node.wait_listed(&go, true, Duration::from_secs(20));
+    println!("re-registered {back:?} after the stall ended");
     assert_eq!(
         node.query(&format!("SELECT * FROM {DB}.t WHERE id = 1")),
         "1\t1\t3\n"
     );
-    std::fs::remove_file(&stall).unwrap();
-    let back = node.wait_listed(&go, true, Duration::from_secs(20));
-    println!("re-registered {back:?} after the stall ended");
     let took = timed_ddl(&go, &format!("ALTER TABLE {DB}.t DROP COLUMN c1"));
     assert!(took < Duration::from_secs(10));
     assert_eq!(

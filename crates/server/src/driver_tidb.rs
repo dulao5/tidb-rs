@@ -464,6 +464,7 @@ impl TiDBStatement {
                 "TiDBStatement requires a QueryCtx backed by tidb_session::Session",
             )
         })?;
+        se.follow_domain_info_schema();
         let res = se.execute_prepared_stmt_binary(self.core.id(), args).await;
         note_route(se.vars().connection_id, res.as_ref().err());
         let tidb_record_set = match res {
@@ -1142,6 +1143,7 @@ impl TiDBContext {
         let span_bytes = source_bytes
             .or(self.last_parsed_sql_bytes.as_deref())
             .unwrap_or(stmt_orig);
+        self.session.follow_domain_info_schema();
         let exec_res = self
             .session
             .execute_stmt_with_raw_span(*node, &raw_sql, span_bytes, client_enc)
@@ -1234,6 +1236,7 @@ impl TiDBContext {
     /// Returns protocol column metadata (including default values) for `COM_FIELD_LIST`.
     // go: TiDBContext.FieldList L1
     pub async fn field_list(&mut self, table: &str) -> Result<Vec<Info>, Error> {
+        self.session.follow_domain_info_schema();
         let fields = self.session.field_list(table).await?;
         Ok(fields
             .iter()
@@ -1281,6 +1284,7 @@ impl TiDBContext {
         &mut self,
         sql: &[u8],
     ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        self.session.follow_domain_info_schema();
         let info = self.session.prepare_stmt_bytes(sql).await?;
         let stmt_id = info.stmt_id;
         let param_count = info.param_count;
