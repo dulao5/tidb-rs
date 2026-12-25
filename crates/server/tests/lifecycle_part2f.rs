@@ -354,6 +354,10 @@ impl QueryCtx for LifecycleCtx {
     fn sql_killer(&self) -> Arc<SqlKiller> {
         Arc::clone(&self.killer)
     }
+    // As the production driver does: a running statement notices that its client is gone.
+    fn check_connection_alive_during_execute(&self) -> bool {
+        true
+    }
     fn user(&self) -> Option<UserIdentity> {
         self.user.clone()
     }
@@ -1669,12 +1673,14 @@ fn pinned_connections_do_not_depend_on_the_accepting_runtime() {
     };
     let (acceptor, client) = (new_rt(), new_rt());
     let socket = unique_temp_path("pinned");
-    let cfg = Config {
+    let mut cfg = Config {
         host: "127.0.0.1".to_owned(),
         port: 0,
         socket: socket.to_string_lossy().into_owned(),
         ..Config::default()
     };
+    cfg.proxy_protocol.networks = "127.0.0.1".to_owned();
+    cfg.proxy_protocol.fallbackable = true;
     let driver = LifecycleDriver::new(default_privs());
     let threads = Arc::clone(&driver.stmt_threads);
     let srv =
@@ -1693,7 +1699,19 @@ fn pinned_connections_do_not_depend_on_the_accepting_runtime() {
         let mut conns: Vec<Box<dyn Stream>> = Vec::new();
         for i in 0..4 {
             let mut c: Box<dyn Stream> = if i < 3 {
-                Box::new(TcpStream::connect(addr).await.unwrap())
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                if i == 0 {
+                    // One connection comes through a proxy.
+                    let header = encode_v2_header_tcp4(
+                        Ipv4Addr::new(198, 51, 100, 42),
+                        45678,
+                        Ipv4Addr::LOCALHOST,
+                        4000,
+                        &[],
+                    );
+                    c.write_all(&header).await.unwrap();
+                }
+                Box::new(c)
             } else {
                 Box::new(UnixStream::connect(&socket).await.unwrap())
             };
@@ -1844,6 +1862,12 @@ fn a_statement_that_left_its_connection_thread_can_be_stopped() {
         mgr.kill(id, false, false, false);
         while read_mysql_packet(&mut c).await.is_ok() {}
         ended("KILL CONNECTION").await;
+
+        // The client goes away: nobody signals the statement, it notices by itself.
+        let mut c = connect().await;
+        compute(&mut c).await;
+        drop(c);
+        ended("the client disconnected").await;
 
         // Shutdown: the statement gets its grace period, then it is stopped.
         let mut c = connect().await;
