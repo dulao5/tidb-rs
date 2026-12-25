@@ -188,12 +188,18 @@ mod tests {
     #[test]
     fn sample_measures_thread_cpu() {
         let a = sample().expect("thread CPU clock");
-        let until = std::time::Instant::now() + Duration::from_millis(20);
-        while std::time::Instant::now() < until {
+        // Spin until the thread clock advanced, not for a fixed wall time: a loaded CI runner may
+        // give this thread little CPU in any given 20 ms.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut b = sample().unwrap();
+        while b.cpu.saturating_sub(a.cpu) < Duration::from_millis(10) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a spinning thread must accumulate CPU time"
+            );
             std::hint::spin_loop();
+            b = sample().unwrap();
         }
-        let b = sample().unwrap();
-        assert!(b.cpu.saturating_sub(a.cpu) >= Duration::from_millis(10));
         let c = sample().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let d = sample().unwrap();
