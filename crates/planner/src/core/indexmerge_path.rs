@@ -84,7 +84,7 @@ pub(crate) fn generate_index_merge_path(
             ds.index_merge_hints.clear();
             ctx.vars
                 .stmt_ctx()
-                .append_warning(Error::plain(msg.to_owned()));
+                .append_warning(tidb_base::errors::new_no_stack_error(msg.to_owned()));
             tidb_base::log_debug!(msg);
         }
     };

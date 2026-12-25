@@ -97,7 +97,7 @@ fn can_scalar_func_push_down(
         if store_type == UnSpecified {
             storage_name = "storage layer";
         }
-        let warn_err = Error::plain(format!(
+        let warn_err = tidb_base::errors::new_no_stack_error(format!(
             "Scalar function '{}'(signature: {}, return type: {}) is not supported to push down to {} now.",
             scalar_func.func_name.l,
             scalar_func_sig_string(pb_code),
@@ -157,7 +157,7 @@ fn can_expr_push_down(
                         )
                         .bytes(),
                     );
-                    ctx.append_warning(Error::plain(msg));
+                    ctx.append_warning(tidb_base::errors::new_no_stack_error(msg));
                     return false;
                 }
             }
@@ -172,7 +172,7 @@ fn can_expr_push_down(
                     )
                     .bytes(),
                 );
-                ctx.append_warning(Error::plain(msg));
+                ctx.append_warning(tidb_base::errors::new_no_stack_error(msg));
                 return false;
             }
             _ => {}

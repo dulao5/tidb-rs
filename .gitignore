@@ -1,2 +1,4 @@
 /target
 __pycache__/
+# Written by a server started from the checkout
+/tidb-slow.log

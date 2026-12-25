@@ -536,7 +536,7 @@ fn selectivity_inner(
                     return Err(e);
                 }
                 vars.stmt_ctx()
-                    .append_warning(tidb_base::errors::new(format!(
+                    .append_warning(tidb_base::errors::new_no_stack_error(format!(
                         "Error when using TopN-assisted estimation: {}",
                         String::from_utf8_lossy(&e.error())
                     )));
@@ -566,7 +566,7 @@ fn selectivity_inner(
                     return Err(e);
                 }
                 vars.stmt_ctx()
-                    .append_warning(tidb_base::errors::new(format!(
+                    .append_warning(tidb_base::errors::new_no_stack_error(format!(
                         "Error when using TopN-assisted estimation: {}",
                         String::from_utf8_lossy(&e.error())
                     )));

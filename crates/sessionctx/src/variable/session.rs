@@ -1729,6 +1729,7 @@ pub(super) mod readonly_global_sync_tests {
 
     #[test]
     fn sync_readonly_memory_globals_syncs_tidb_store_limit() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::variable::hook_state;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, AtomicUsize};

@@ -1738,7 +1738,7 @@ pub fn check_agg_can_push_cop(
         } else {
             store_type.name()
         };
-        let warn_err = Error::plain(format!(
+        let warn_err = tidb_base::errors::new_no_stack_error(format!(
             "Aggregation can not be pushed to {storage_name} because {reason}"
         ));
         let sc = ctx.vars.stmt_ctx();

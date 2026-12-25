@@ -998,10 +998,10 @@ impl SessionVars {
         }
         if self.stmt_ctx().in_explain_stmt {
             self.stmt_ctx()
-                .append_warning(tidb_base::errors::new(warning.to_owned()));
+                .append_warning(tidb_base::errors::new_no_stack_error(warning.to_owned()));
         } else {
             self.stmt_ctx()
-                .append_extra_warning(tidb_base::errors::new(warning.to_owned()));
+                .append_extra_warning(tidb_base::errors::new_no_stack_error(warning.to_owned()));
         }
     }
 

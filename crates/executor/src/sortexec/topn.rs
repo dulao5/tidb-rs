@@ -396,7 +396,11 @@ impl TopNExec {
 
                 match rank_info.truncate_key_exprs[i].as_ref() {
                     Expr::Column(col) => rank_info.truncate_key_col_idxs.push(col.index as usize),
-                    _ => return Err(Error::plain("Get unexpected expression")),
+                    _ => {
+                        return Err(tidb_base::errors::new_no_stack_error(
+                            "Get unexpected expression",
+                        ));
+                    }
                 }
             }
         }

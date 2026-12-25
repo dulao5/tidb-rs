@@ -1380,7 +1380,7 @@ impl ExplainRendered {
                             .get_plan_cost_ver2(&cost_ctx, RootTaskType, &default_opt)
                         && let Some(trace) = cost.get_trace()
                     {
-                        sc.append_warning(errors::new(format!(
+                        sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                             "cost formula: {}",
                             trace.get_formula()
                         )));
@@ -1392,13 +1392,15 @@ impl ExplainRendered {
                         let data = match marshal_float_map(&sorted_costs) {
                             Ok(s) => s,
                             Err(err) => {
-                                sc.append_warning(errors::new(format!(
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                                     "marshal factor costs error {err}"
                                 )));
                                 String::new()
                             }
                         };
-                        sc.append_warning(errors::new(format!("factor costs: {data}")));
+                        sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
+                            "factor costs: {data}"
+                        )));
 
                         // output cost factor weights for cost calibration
                         let factors = defaultVer2Factors.tolist();
@@ -1413,12 +1415,14 @@ impl ExplainRendered {
                         }
                         match marshal_float_map(&weights) {
                             Err(err) => {
-                                sc.append_warning(errors::new(format!(
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                                     "marshal weights error {err}"
                                 )));
                             }
                             Ok(wstr) => {
-                                sc.append_warning(errors::new(format!("factor weights: {wstr}")));
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
+                                    "factor weights: {wstr}"
+                                )));
                             }
                         }
                     }
@@ -1441,7 +1445,7 @@ impl ExplainRendered {
                     }
                 }
             } else {
-                sc.append_warning(errors::new(
+                sc.append_warning(tidb_base::errors::new_no_stack_error(
                     "'explain format=true_card_cost' cannot support this plan",
                 ));
             }

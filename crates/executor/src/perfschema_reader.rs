@@ -70,7 +70,7 @@ pub(crate) async fn data_for_remote_profile(
     let mut active_addrs = Vec::with_capacity(servers.len());
     for server in servers {
         if server.status_addr.is_empty() {
-            let warn = errors::new(format!(
+            let warn = tidb_base::errors::new_no_stack_error(format!(
                 "TiKV node {} does not contain status address",
                 server.address
             ));

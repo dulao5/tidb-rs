@@ -363,10 +363,10 @@ pub(super) fn ss_tidb_partition_prune_mode(s: &mut SessionVars, val: &str) -> Re
             ));
     }
     if s.state.partition_prune_mode == "static" && new_mode == "dynamic" {
-        s.stmt_ctx().append_warning(tidb_base::errors::new(
+        s.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "Please analyze all partition tables again for consistency between partition and global stats",
         ));
-        s.stmt_ctx().append_warning(tidb_base::errors::new(
+        s.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "Please avoid setting partition prune mode to dynamic at session level and set partition prune mode to dynamic at global level",
         ));
     }
@@ -537,7 +537,8 @@ pub(super) fn ss_tidb_load_based_replica_read_threshold(
 pub(super) fn ss_tidb_opt_fix_control(s: &mut SessionVars, val: &str) -> Result<(), Error> {
     let (new_map, warnings) = parse_to_map(val)?;
     for warning in warnings {
-        s.stmt_ctx().append_warning(tidb_base::errors::new(warning));
+        s.stmt_ctx()
+            .append_warning(tidb_base::errors::new_no_stack_error(warning));
     }
     s.state.optimizer_fix_control = new_map;
     Ok(())

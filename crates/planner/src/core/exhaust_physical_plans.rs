@@ -3722,7 +3722,7 @@ fn check_can_push_down_to_mpp(la: &LogicalAggregation, ctx: &PlanCtx<'_>) -> Res
         }
     }
     if has_unsupported_distinct {
-        let warn_err = Error::plain(
+        let warn_err = tidb_base::errors::new_no_stack_error(
             "Aggregation can not be pushed to storage layer in mpp mode because it contains agg function with distinct",
         );
         let sc = ctx.vars.stmt_ctx();
@@ -4066,9 +4066,11 @@ pub fn exhaust_physical_plans4_logical_apply(
         return Ok((Vec::new(), true));
     }
     if !prop.is_sort_item_empty() && ctx.vars.enable_parallel_apply {
-        ctx.vars.stmt_ctx().append_warning(tidb_base::errors::new(
-            "Parallel Apply rejects the possible order properties of its outer child currently",
-        ));
+        ctx.vars
+            .stmt_ctx()
+            .append_warning(tidb_base::errors::new_no_stack_error(
+                "Parallel Apply rejects the possible order properties of its outer child currently",
+            ));
         return Ok((Vec::new(), true));
     }
     disable_agg_push_down_to_cop(&mut ctx.arena, child0);
