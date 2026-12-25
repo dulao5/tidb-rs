@@ -9,6 +9,10 @@ and writes one page of report.
 | weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, metrics, tpch, tpcc, integrationtest, tiflash | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
 | nightly | 18:00 UTC (03:00 JST), or by hand | ab, locks | artifact, job summary |
 
+The weekly build tests the binary to ship: `tidb-server` is built with a profile of a training load
+(`tools/pgo/README.md`) and kept as the artifact `tidb-server-pgo`. The nightly build uses the
+ordinary release build.
+
 The parts run in parallel jobs, each against its own cluster (`run.sh <part> <out-dir>`). Every part
 runs tidb-rs in one mode, `--new-stack=strict` (port 27001): a statement the new stack does not support
 is answered with 1235, never by the prototype. The parts that measure speed (`sysbench`) or lock and

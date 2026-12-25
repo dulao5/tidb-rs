@@ -60,6 +60,14 @@ var workloads = []workload{
 	{"range10-text", true, false, []query{{"SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?", rg(10)}}},
 	{"join-ps", false, false, []query{{"SELECT a.id, b.c FROM sbtest1 a JOIN sbtest1 b ON a.id=b.id WHERE a.id BETWEEN ? AND ? ORDER BY b.c LIMIT 20", rg(50)},
 		{"SELECT k, COUNT(*) FROM sbtest1 WHERE id BETWEEN ? AND ? GROUP BY k", rg(100)}}},
+	// Large statements: the whole table in one statement. Without arguments they are executed
+	// and their rows are read and dropped by the driver.
+	{"scan-ps", false, false, []query{{"SELECT id, k, c FROM sbtest1 WHERE k > 5000", nil}}},
+	{"sort-ps", false, false, []query{{"SELECT id, c FROM sbtest1 ORDER BY c", nil}}},
+	{"agg-ps", false, false, []query{{"SELECT k, COUNT(*), SUM(id), MAX(c) FROM sbtest1 GROUP BY k", nil},
+		{"SELECT COUNT(DISTINCT c) FROM sbtest1", nil}}},
+	{"hashjoin-ps", false, false, []query{{"SELECT /*+ HASH_JOIN(a, b) */ COUNT(*), MAX(b.c) FROM sbtest1 a JOIN sbtest1 b ON a.k = b.id", nil}}},
+	{"window-ps", false, false, []query{{"SELECT MAX(r) FROM (SELECT ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) r FROM sbtest1) t", nil}}},
 }
 
 func must(e error) {
@@ -218,6 +226,10 @@ func bench(w workload, port, pid string, sec, conns, rate int) (us float64, qps 
 	}
 	sort.Float64s(l)
 	n := len(l)
+	if n == 0 {
+		fmt.Fprintf(os.Stderr, "\n%s on port %s: no statement finished within %d s\n", w.name, port, sec)
+		os.Exit(1)
+	}
 	return (b - a) / float64(n) * 1e6, n / sec, l[n/2], l[n*99/100]
 }
 

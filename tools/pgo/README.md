@@ -7,8 +7,14 @@ here (not a Go port, #1649).
 
 ## Use
 
-You need a running cluster (PD, TiKV and a Go TiDB v8.5.8 for the first run), Go, and
-`rustup component add llvm-tools`.
+You need Go and `rustup component add llvm-tools`. The simplest form starts a cluster of its own for
+the training (`scripts/playground.sh`, needs `tiup` and a MySQL client) and removes it afterwards:
+
+```sh
+tools/pgo/build.sh --playground yes
+```
+
+With a cluster that is already running (PD, TiKV and, for the first run, a Go TiDB v8.5.8):
 
 ```sh
 # first run: creates test.sbtest1 and test.cachet through the Go TiDB on port 4000
@@ -25,7 +31,8 @@ Keep the profile outside `target/` if you want to use it again.
 - A profile of older sources still works: functions that changed are compiled without it.
 - Build on the platform you ship for. The training needs Linux (the load generator reads `/proc`);
   only arm64 Linux has been measured.
-- The training load must look like production. Statements it does not contain gain little or nothing.
+- The training load must look like production: short reads over both protocols, and large scans,
+  sorts, aggregations, joins and window functions. Statements it does not contain gain little or nothing.
 
 ## The load generator
 
@@ -40,3 +47,13 @@ also compares servers:
 
 The arguments are the statement set, seconds per point, connections, statements per second
 (0 = as fast as possible), and one `name=port=pid` per server.
+
+In the `oltp-ro` sets `BEGIN` and `COMMIT` count as statements too, in the CPU time per statement and
+in the latencies. That is fair between servers, but do not compare it with sysbench's figures.
+
+## Releases
+
+The weekly build (`.github/workflows/weekly.yml`) makes `tidb-server` this way, and all its parts
+(result comparison, integration tests, faults, TPC-H, ...) run on that binary. It is kept with its
+profile as the artifact `tidb-server-pgo`: this is the binary to ship. The nightly build and CI use
+the ordinary build.

@@ -92,12 +92,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: weekly-release
-      - name: Build tidb-rs and tidb-ab (release)
-        run: cargo build --release --locked -p poc-server -p tidb-ab
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-          cache-dependency-path: tools/ab/locks/go.sum
+          cache-dependency-path: |
+            tools/ab/locks/go.sum
+            tools/pgo/load/go.sum
+      - name: Build tidb-ab (release)
+        run: cargo build --release --locked -p tidb-ab
+      - name: Build tidb-rs (release)
+        if: needs.plan.outputs.mode == 'nightly'
+        run: cargo build --release --locked -p poc-server
+      # The weekly build tests the binary to ship: the profile-guided one (tools/pgo/README.md).
+      - name: Tools for the training (tiup, MySQL client, llvm-profdata)
+        if: needs.plan.outputs.mode == 'weekly'
+        run: |
+          rustup component add llvm-tools
+          tools/weekly/install-tools.sh
+      - name: Build tidb-rs (profile-guided release)
+        if: needs.plan.outputs.mode == 'weekly'
+        run: |
+          df -h /
+          tools/pgo/build.sh --playground yes
+          df -h /
+          cp target/pgo/*/release/tidb-server target/release/tidb-server
+      - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.mode == 'weekly'
+        with:
+          name: tidb-server-pgo
+          path: |
+            target/release/tidb-server
+            target/pgo/server.profdata
+          retention-days: 90
       - name: Build lockgen
         run: cd tools/ab/locks && go build -o ../../../target/release/lockgen ./lockgen
       - uses: actions/upload-artifact@v4
@@ -126,40 +152,7 @@ jobs:
       - name: Tools (tiup, sysbench, PyMySQL)
         run: |
           chmod +x target/release/*
-          curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh
-          echo "$HOME/.tiup/bin" >> "$GITHUB_PATH"
-          export PATH=$HOME/.tiup/bin:$PATH
-          # Fetch the mirror's root of trust and the components up front, with retries: the
-          # first run failed with "no trusted root in the local manifests" when playground
-          # downloaded them itself.
-          for i in 1 2 3 4 5; do
-            tiup mirror set https://tiup-mirrors.pingcap.com \
-              && tiup install playground bench tikv:${TIUP_VERSION_PLAYGROUND} tidb:${TIUP_VERSION_PLAYGROUND} \
-                 $([ "${{ matrix.part }}" = tiflash ] && echo "tiflash:${TIUP_VERSION_PLAYGROUND}") \
-              && break
-            echo "::warning::tiup install failed (attempt $i)"; sleep 10
-          done
-          # PD separately: on 2026-12-11 the mirror served a snapshot naming pd.json version 8003
-          # while 8003.pd.json returned 404, so `tiup install pd` failed for every version. The
-          # release tarball itself was still served; fall back to it and hand the binary to
-          # scripts/playground.sh (PLAYGROUND_PD_BIN -> --pd.binpath). Unverified by the tiup
-          # manifest signature, hence the warning.
-          if ! { tiup install pd:${TIUP_VERSION_PLAYGROUND} || { sleep 10; tiup install pd:${TIUP_VERSION_PLAYGROUND}; }; }; then
-            arch=$(uname -m); case "$arch" in x86_64) arch=amd64;; aarch64) arch=arm64;; esac
-            mkdir -p "$HOME/pd-fallback"
-            curl --proto '=https' --tlsv1.2 -fsSL --retry 5 \
-              "https://tiup-mirrors.pingcap.com/pd-${TIUP_VERSION_PLAYGROUND}-linux-${arch}.tar.gz" \
-              | tar -xz -C "$HOME/pd-fallback"
-            test -x "$HOME/pd-fallback/pd-server"
-            echo "PLAYGROUND_PD_BIN=$HOME/pd-fallback/pd-server" >> "$GITHUB_ENV"
-            echo "::warning::tiup install pd failed; using the mirror tarball pd-${TIUP_VERSION_PLAYGROUND}-linux-${arch} via --pd.binpath"
-          fi
-          tiup list --installed
-          sudo apt-get -o Acquire::Retries=5 update || true
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends sysbench mysql-client \
-            || echo "::warning::apt-get install failed"
-          python3 -m pip install --user pymysql
-          sudo -n true && echo "passwordless sudo: yes"
+          tools/weekly/install-tools.sh ${{ matrix.part == 'tiflash' && 'tiflash:$TIUP_VERSION_PLAYGROUND' || '' }}
       - name: Run ${{ matrix.part }}
         env:
           LOCKGEN: ${{ github.workspace }}/target/release/lockgen
