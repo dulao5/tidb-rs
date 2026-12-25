@@ -3678,12 +3678,14 @@ mod tests {
         // under cost_model_version=1) hits Blocked (EXC.B) and falls back to PoC — proving PoC
         // re-parses ONLY stmt 1's own Go-exact `stmt.Text()` instead of the entire batch, and
         // every statement in the batch sees the same COM_QUERY `DurationParse`.
-        let (stmts, warns) = ctx.parse("SELECT 1; SELECT 2; SHOW WARNINGS").unwrap();
+        let (stmts, warns) = ctx
+            .parse("SELECT 1; SELECT 2; SET @@global.tidb_opt_agg_push_down = 1")
+            .unwrap();
         assert!(warns.is_empty());
         assert_eq!(stmts.len(), 3);
         assert_eq!(stmts[0].raw_sql, "SELECT 1;");
         assert_eq!(stmts[1].raw_sql, " SELECT 2;");
-        assert_eq!(stmts[2].raw_sql, " SHOW WARNINGS");
+        assert_eq!(stmts[2].raw_sql, " SET @@global.tidb_opt_agg_push_down = 1");
 
         let mut iter = stmts.into_iter();
         let mut rs0 = ctx
@@ -3715,12 +3717,8 @@ mod tests {
         assert_eq!(ctx.poc.begin_command_calls, 2);
 
         // Stmt 2 routes directly to PoC and still receives the same COM_QUERY parse duration.
-        let mut rs2 = ctx
-            .execute_stmt(iter.next().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        rs2.close(&mut ctx).await.unwrap();
+        let rs2 = ctx.execute_stmt(iter.next().unwrap()).await.unwrap();
+        assert!(rs2.is_none());
         assert_eq!(ctx.poc.last_poc_is_select, Some(false));
         assert_eq!(ctx.poc.last_parse_dur, Some(first_parse_dur));
         assert_eq!(ctx.poc.begin_command_calls, 3);
@@ -5685,6 +5683,9 @@ mod tests {
         fn warning_count(&self) -> i64 {
             self.warnings.len() as i64
         }
+        fn warnings(&self) -> Vec<SQLWarn> {
+            self.warnings.clone()
+        }
         fn set_prev_stmt(&mut self, last: &crate::router::LastStmtInfo) {
             self.prev_stmt = last.clone();
         }
@@ -6962,13 +6963,27 @@ mod tests {
                     "mode={mode:?} PoC-owned statement"
                 );
                 let before = parity_show_warnings(&mut cc, &mut client).await;
+                // Re-run the PoC-owned statement so `last_was_new_stack` is `false` before checking
+                // that a failing `COM_STMT_PREPARE` preserves the PoC's `last_ok` and warnings
+                // (SHOW WARNINGS itself now runs on the new stack in Fallback/Strict per #1627 R1-S2).
+                assert_eq!(
+                    parity_query(
+                        &mut cc,
+                        &mut client,
+                        "SET @@global.tidb_opt_agg_push_down = 1",
+                    )
+                    .await
+                    .map_err(|e| e.0),
+                    Err(1054),
+                    "mode={mode:?} PoC-owned statement (re-arm)"
+                );
                 let pctx = cc
                     .get_ctx_mut()
                     .unwrap()
                     .as_any_mut()
                     .downcast_mut::<ParityCtx>()
                     .unwrap();
-                assert!(!pctx.last_was_new_stack, "mode={mode:?} SHOW WARNINGS");
+                assert!(!pctx.last_was_new_stack, "mode={mode:?} PoC SET");
                 pctx.last_ok = seeded.clone();
                 assert_eq!(
                     parity_prepare(&mut cc, &mut client, text.as_bytes())

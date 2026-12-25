@@ -235,28 +235,22 @@ fn ast_precheck_inner(
     Ok(())
 }
 
-/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5):
-/// - Prepared `SHOW` (`allow_params == true`) stays on PoC (`Reason::Kind`).
-/// - Non-`COUNT(*)` `SHOW WARNINGS` / `SHOW ERRORS` stay on the router/PoC warnings path so
-///   previous-statement diagnostics remain intact (`SHOW [GLOBAL|SESSION] VARIABLES` routes to
-///   the new stack's `ShowExec::fetch_show_variables`).
-/// - All other parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, and
-///   `Limit` expressions before entering the new stack (unported `ShowStmtType` variants
-///   stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback`
-///   mode).
+/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5, `#1627` R1-S2):
+/// - Direct `SHOW` statements — including non-`COUNT(*)` `SHOW WARNINGS` and `SHOW ERRORS` —
+///   route to the new stack; prepared `SHOW` (`allow_params == true`) is handled in `#1627` R1-S1.
+/// - All parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, `Limit`, and
+///   `ShowProfileLimit` expressions before entering the new stack (unported `ShowStmtType`
+///   variants stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in
+///   `fallback` mode).
 pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    use tidb_parser::ast::ShowStmtType as T;
     if allow_params {
         return Err(Reject::reason(super::Reason::Kind));
     }
     if show.unported.is_some() {
         return Err(Reject::reason(super::Reason::Ast("unported syntax")));
-    }
-    if matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors {
-        return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(false);
     if let Some(pat) = &show.pattern {

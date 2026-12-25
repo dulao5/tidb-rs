@@ -439,6 +439,12 @@ pub trait PocEngine: Send {
     fn warning_count(&self) -> i64 {
         0
     }
+    /// Snapshot of the PoC's current statement warning list so a subsequent new-stack
+    /// `SHOW WARNINGS` / `SHOW ERRORS` sees the exact warnings and errors produced by a
+    /// PoC-handled or router-failed statement (`#1627` R1-S2).
+    fn warnings(&self) -> Vec<tidb_base::contextutil::SQLWarn> {
+        Vec::new()
+    }
     /// The plan-cache decision of a statement the PoC prepared (#512): keep its reason for
     /// every EXECUTE and add the PREPARE's warnings.
     fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
@@ -2355,8 +2361,9 @@ impl Router {
             .is_none()
             .then(|| self.new.session().vars().state.user_vars.deep_copy());
         if self.poc_dirty {
+            let poc_warnings = poc.warnings();
             self.last
-                .apply_reset_inputs(self.new.session_mut().vars_mut());
+                .apply_reset_inputs(self.new.session_mut().vars_mut(), poc_warnings);
         }
         if let Some(parse_ns) = op.parse_ns() {
             self.new.session_mut().vars_mut().duration_parse = parse_ns;
