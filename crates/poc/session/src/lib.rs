@@ -3618,6 +3618,100 @@ impl PocState {
             ..Default::default()
         })
     }
+
+    /// Standby prepare when the new stack already prepared and validated the statement (#1612).
+    /// In synced mode outside a PoC transaction, never calls `self.name_schema()` (which would
+    /// trigger a full-catalog `SchemaCache::info_schema_at()` load on large catalogs).
+    async fn prepare_standby_lowered(
+        &mut self,
+        stmt_id: u32,
+        lowered: Lowered,
+    ) -> Result<PreparedInfo, SqlError> {
+        if !self.synced_mode() || self.txn.is_some() {
+            return self.prepare_lowered(stmt_id, lowered).await;
+        }
+        self.reset_warnings(&lowered.stmt);
+        let param_count = u16::try_from(lowered.param_count).map_err(|_| {
+            SqlError::new(1390, "Prepared statement contains too many placeholders")
+        })?;
+        // Check resident `Domain` metadata only (zero TiKV / SchemaCache full load) so
+        // PoC-incompatible table kinds (views, sequences, partitioned/temporary tables,
+        // non-int-handle tables) keep `Owner::New`.
+        if let Statement::Select(sel) = &lowered.stmt
+            && let Some(domain) = self.shared.domain.as_deref()
+        {
+            check_standby_prepare_incompat_from_domain(domain, self.current_db.as_deref(), sel)?;
+        }
+        self.stmts.insert(
+            stmt_id,
+            PocStmt {
+                lowered: Arc::new(lowered),
+                plan_cache_reason: String::new(),
+            },
+        );
+        Ok(PreparedInfo {
+            param_count,
+            columns: Vec::new(),
+            ..Default::default()
+        })
+    }
+}
+
+/// Resolves a database's `(db_name, collation_database)` directly from `Domain::info_schema_uncounted()`
+/// without triggering a legacy `SchemaCache::info_schema_at()` full-catalog load (#1612).
+/// Returns `Ok(None)` when `Domain` has no loaded `InfoSchema` yet.
+fn resolve_use_db_from_domain(
+    domain: &Domain,
+    db: &str,
+) -> Result<Option<(String, String)>, SqlError> {
+    let Some(dom_is) = domain.info_schema_uncounted() else {
+        return Ok(None);
+    };
+    let Some(dbinfo) = dom_is.schema_by_name(&tidb_parser::model::CIStr::new(db)) else {
+        return Err(SqlError::bad_db(db));
+    };
+    let db_collate = tidb_executor::simple::use_db_collate(&dbinfo.charset, &dbinfo.collate);
+    Ok(Some((db.to_owned(), db_collate)))
+}
+
+/// Checks resident `Domain` metadata for PoC-incompatible table kinds during standby
+/// `COM_STMT_PREPARE`, without ever triggering a TiKV read or legacy `SchemaCache` load (#1612).
+fn check_standby_prepare_incompat_from_domain(
+    domain: &Domain,
+    current_db: Option<&str>,
+    sel: &Select,
+) -> Result<(), SqlError> {
+    let Some(from) = &sel.from else {
+        return Ok(());
+    };
+    let Some(dom_is) = domain.info_schema_uncounted() else {
+        return Ok(());
+    };
+    let db = if from.schema.is_empty() {
+        current_db
+    } else {
+        Some(from.schema.as_str())
+    };
+    if let Some(db) = db
+        && let Ok(Some(tbl_ref)) = dom_is.table_by_name_resident(
+            &tidb_parser::model::CIStr::new(db),
+            &tidb_parser::model::CIStr::new(&from.name),
+        )
+    {
+        let tbl = tbl_ref.meta();
+        if tbl.is_view()
+            || tbl.is_sequence()
+            || tbl.partition.is_some()
+            || tbl.temp_table_type.0 != 0
+            || tbl.is_common_handle
+        {
+            return Err(SqlError::new(
+                1235,
+                "This version of TiDB doesn't yet support this table type in PoC",
+            ));
+        }
+    }
+    Ok(())
 }
 
 enum PocExecArgs<'a> {
@@ -3874,6 +3968,17 @@ impl PocState {
                 db,
             ));
         }
+        // In synced mode, resolve the database directly from `Domain::info_schema_uncounted()`
+        // instead of `self.name_schema()`, which would trigger a full-catalog legacy
+        // `SchemaCache::info_schema_at()` load (#1612).
+        if self.synced_mode()
+            && let Some(domain) = self.shared.domain.as_deref()
+            && let Some((resolved_db, db_collate)) = resolve_use_db_from_domain(domain, db)?
+        {
+            self.current_db = Some(resolved_db);
+            self.collation_database = Some(db_collate);
+            return Ok(());
+        }
         let is = self.name_schema().await?;
         let Some(dbinfo) = is.schema_by_name(db) else {
             return Err(SqlError::bad_db(db));
@@ -4011,6 +4116,14 @@ impl router::PocEngine for PocState {
         Box::pin(self.prepare_lowered(stmt_id, lowered))
     }
 
+    fn prepare_standby(
+        &mut self,
+        stmt_id: u32,
+        lowered: Lowered,
+    ) -> router::BoxFut<'_, Result<PreparedInfo, SqlError>> {
+        Box::pin(self.prepare_standby_lowered(stmt_id, lowered))
+    }
+
     fn execute(
         &mut self,
         stmt_id: u32,
@@ -4102,10 +4215,11 @@ pub struct TidbTable {
 }
 
 impl TidbTable {
-    /// Reads `mysql.tidb` at a fresh TSO.
-    pub async fn read(kv: &KvClient, schema: &SchemaCache) -> Result<TidbTable, SqlError> {
+    /// Reads `mysql.tidb` at a fresh TSO, loading only the `mysql` database's metadata and
+    /// dropping the temporary `InfoSchema` immediately (#1611).
+    pub async fn read(kv: &KvClient) -> Result<TidbTable, SqlError> {
         Ok(TidbTable {
-            rows: tidb_table_rows(kv, schema).await?,
+            rows: tidb_table_rows(kv).await?,
         })
     }
 
@@ -4187,8 +4301,8 @@ impl TidbTable {
 }
 
 /// Reads `new_collation_enabled` from `mysql.tidb` ([`TidbTable::new_collation_enabled`]).
-pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result<bool, SqlError> {
-    TidbTable::read(kv, schema).await?.new_collation_enabled()
+pub async fn detect_new_collation(kv: &KvClient) -> Result<bool, SqlError> {
+    TidbTable::read(kv).await?.new_collation_enabled()
 }
 
 /// Whether a startup `mysql.tidb` read failure is transient (e.g. busy TiKV / per-try read
@@ -4222,12 +4336,22 @@ where
 }
 
 /// The rows `(VARIABLE_NAME, VARIABLE_VALUE)` of `mysql.tidb` at a fresh TSO.
-async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<Value>>, SqlError> {
+///
+/// Loads only the `mysql` database's metadata via [`tidb_meta::InfoSchema::load_single_db`]
+/// and drops it immediately after reading `mysql.tidb` — never populating a persistent
+/// [`SchemaCache`] or scanning user databases (#1611).
+async fn tidb_table_rows(kv: &KvClient) -> Result<Vec<Vec<Value>>, SqlError> {
     let policy = tidb_domain::MetaReadPolicy::default();
     let per_try_timeout = policy.timeout_for(tidb_domain::MetaReadTier::FullLoad);
     read_tidb_table_rows_with_policy(&policy, tidb_domain::DEFAULT_SCHEMA_LEASE, || async {
         let ts = kv.current_ts().await.map_err(kv_error)?;
-        let is = schema.info_schema_at(ts).await.map_err(kv_error)?;
+        let mut meta_snapshot = kv.snapshot_with_options(
+            ts,
+            poc_kv::ReadOptions::internal_meta(Some(per_try_timeout)),
+        );
+        let is = InfoSchema::load_single_db(&mut meta_snapshot, "mysql")
+            .await
+            .map_err(kv_error)?;
         let lowered =
             tidb_sql::parse_and_lower("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM mysql.tidb")?;
         let Statement::Select(sel) = &lowered.stmt else {
@@ -10458,5 +10582,127 @@ mod kill_and_guard_tests {
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn issue_1612_domain_use_db_and_standby_prepare_never_touch_legacy_schema_cache() {
+        use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+        use tidb_kv::version::Version;
+        use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo, ViewInfo};
+        use tidb_parser::model::CIStr;
+        use tidb_parser::types::FieldType;
+
+        struct EmptyStorage;
+        impl Storage for EmptyStorage {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                unimplemented!("unused")
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!("unused")
+            }
+            fn close(&self) -> Result<(), tidb_base::Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "empty".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+            }
+            fn name(&self) -> String {
+                "empty".to_owned()
+            }
+            fn describe(&self) -> String {
+                "empty".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".to_owned(),
+            collate: "utf8mb4_bin".to_owned(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let regular = Arc::new(TableInfo {
+            id: 110,
+            dbid: 2,
+            name: CIStr::new("sbtest1"),
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("id"),
+                offset: 0,
+                field_type: FieldType::new(tidb_base::mysql::TypeLonglong),
+                state: StatePublic,
+                ..Default::default()
+            })]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        });
+        let view = Arc::new(TableInfo {
+            id: 111,
+            dbid: 2,
+            name: CIStr::new("v1"),
+            view: Some(Box::new(ViewInfo::default())),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        });
+        db.deprecated.tables = Some(vec![regular, view]);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        rt.block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1))
+            .unwrap();
+        let is = Arc::new(rt.block_on(b.build(1)));
+
+        let domain = tidb_domain::new_domain(Arc::new(EmptyStorage));
+        domain.info_cache().insert(is, 100);
+
+        let before = tidb_metrics::poc_schema_full_load_total();
+        // 1. COM_INIT_DB / handshake DB resolves from Domain directly (case-insensitive).
+        let (resolved, collate) = resolve_use_db_from_domain(&domain, "TEST")
+            .unwrap()
+            .expect("domain has loaded schema");
+        assert_eq!(resolved, "TEST");
+        assert_eq!(collate, "utf8mb4_bin");
+        // Unknown DB returns MySQL 1049 without touching SchemaCache.
+        let err = resolve_use_db_from_domain(&domain, "no_such_db").unwrap_err();
+        assert_eq!(err.code, 1049);
+
+        // 2. Standby PREPARE accepts regular tables and rejects resident views with 1235
+        //    (preserving Owner::New), both without touching legacy SchemaCache.
+        let lower_select = |sql: &str| {
+            let lowered = tidb_sql::parse_and_lower(sql).unwrap();
+            match lowered.stmt {
+                tidb_sql::ir::Statement::Select(sel) => sel,
+                other => panic!("expected Select, got {other:?}"),
+            }
+        };
+        let sel_regular = lower_select("SELECT id FROM sbtest1 WHERE id = ?");
+        check_standby_prepare_incompat_from_domain(&domain, Some("test"), &sel_regular)
+            .expect("regular table accepted by standby prepare");
+
+        let sel_view = lower_select("SELECT * FROM v1");
+        let view_err = check_standby_prepare_incompat_from_domain(&domain, Some("test"), &sel_view)
+            .unwrap_err();
+        assert_eq!(view_err.code, 1235);
+
+        assert_eq!(
+            tidb_metrics::poc_schema_full_load_total(),
+            before,
+            "use_db and standby prepare must never increment tidbrs_poc_schema_full_load_total"
+        );
     }
 }

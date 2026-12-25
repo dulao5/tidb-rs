@@ -117,7 +117,10 @@ planning. Statements without a table, `SET` and `USE` do not request one early.
   stale read. That cannot happen with a fresh TSO.
 - **Cost of full reloads.** Every new version reloads every table's JSON. That is fine for
   sysbench-sized catalogs, but large catalogs need `SchemaDiff`-based incremental loading, as
-  in Go's `infoschema.Builder`.
+  in Go's `infoschema.Builder`. On ported statements, `tidb-rs` uses `Domain`'s `InfoSchemaV2`
+  exclusively and never triggers this path (including across concurrent DDLs, `#1612`); any
+  remaining legacy full load on unported prototype fallback is logged at `WARN` and counted by
+  `tidbrs_poc_schema_full_load_total`.
 - **Visibility rules.** Only `Public` databases, tables and columns are exposed. Tables in
   intermediate states are treated as not existing, which matches TiDB's reads. Partitioned
   tables, views, sequences, temporary tables and common-handle tables are loaded but rejected

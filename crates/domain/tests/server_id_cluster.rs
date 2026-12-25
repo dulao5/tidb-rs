@@ -137,6 +137,8 @@ async fn domain_publishes_server_id_resolves_rpc_url_and_cleans_up_on_close() {
     let mut cfg = ClusterDomainConfig::new(vec![pd], info);
     cfg.acquire_server_id = true;
     cfg.enable_32bits_conn_id = true;
+    // `tidb-domain` integration tests cannot link `tidb-planner` (rank 12 < rank 13).
+    cfg.allow_unregistered_binding_validator = true;
 
     let domain = Domain::start_cluster(storage, cfg)
         .await

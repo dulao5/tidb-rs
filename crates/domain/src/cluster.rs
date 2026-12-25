@@ -16,6 +16,7 @@ use tidb_kv::kv::Storage;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_systable::sysvar_cache::SysVarCache;
 
+use crate::bind_info::is_binding_hint_preparer_registered;
 use crate::bind_info_write::BindInfoStore;
 use crate::domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_STATS_LEASE, Domain, DomainInitConfig,
@@ -67,6 +68,10 @@ pub struct ClusterDomainConfig {
     pub meta_read_policy: MetaReadPolicy,
     /// Statistics refresh lease (`None` disables stats loading).
     pub stats_lease: Option<Duration>,
+    /// Test-only escape hatch allowing `Domain::start_cluster_on` to proceed without a registered
+    /// planner binding validator hook (for integration tests inside `tidb-domain` where
+    /// `tidb-planner` is not linked). Production callers MUST leave this `false` (`#1329`).
+    pub allow_unregistered_binding_validator: bool,
 }
 
 impl ClusterDomainConfig {
@@ -92,6 +97,7 @@ impl ClusterDomainConfig {
             upgrade_guard: None,
             meta_read_policy: MetaReadPolicy::default(),
             stats_lease: Some(DEFAULT_STATS_LEASE),
+            allow_unregistered_binding_validator: false,
         }
     }
 }
@@ -146,6 +152,11 @@ impl Domain {
     ) -> Result<Arc<Domain>, Error> {
         validate_schema_lease_limits(cfg.schema_lease, cfg.max_staleness)
             .map_err(tidb_base::errors::new)?;
+        if !cfg.allow_unregistered_binding_validator && !is_binding_hint_preparer_registered() {
+            return Err(tidb_base::errors::new(
+                "binding validator hook is not registered before Domain::start_cluster_on",
+            ));
+        }
         let handle = ctrl_handle.clone();
         ctrl_handle
             .spawn(async move {
@@ -169,6 +180,7 @@ impl Domain {
                     Arc::clone(&upgrade_guard),
                 ));
                 domain.set_max_staleness(cfg.max_staleness);
+                domain.set_require_binding_validator(!cfg.allow_unregistered_binding_validator);
                 domain.set_stall_file(cfg.stall_file.clone());
                 domain.set_min_start_ts_interval(cfg.min_start_ts_interval);
                 domain.set_etcd_client(Some(Arc::clone(&etcd_backend)));

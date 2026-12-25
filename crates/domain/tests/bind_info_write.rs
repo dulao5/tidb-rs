@@ -1289,3 +1289,58 @@ async fn d132_s6_capture_table_filter_blacklist_and_generate_binding_sql() {
             .any(|b| b.original_sql.contains("t_mixed_user"))
     );
 }
+
+#[tokio::test]
+async fn d1329_create_drop_set_binding_propagate_post_write_reload_error() {
+    let t0 = SystemTime::now() - Duration::from_secs(60);
+    let (_raw_store, _bind_store, domain) = setup_domain(700, 68, true, t0).await;
+
+    // Force `reload_bind_info()` to fail while storage writes succeed (matching Go
+    // `global_handle.go:283-287`, which returns the follow-up `LoadFromStorageToCache` error).
+    domain.set_require_binding_validator(true);
+    domain.set_binding_validator_override(Some(None));
+    assert!(
+        domain.reload_bind_info().await.is_err(),
+        "precondition: reload_bind_info must fail under forced error"
+    );
+
+    let orig_sql = "select * from `t` where `k` = ?".to_owned();
+    let digest = digest_normalized(&orig_sql).string().to_owned();
+    let spec = GlobalBindingSpec {
+        original_sql: orig_sql,
+        bind_sql: "SELECT /*+ USE_INDEX(t, idx_k) */ * FROM t WHERE k = 1".to_owned(),
+        default_db: "test".to_owned(),
+        status: BINDING_STATUS_ENABLED.to_owned(),
+        sql_digest: digest.clone(),
+        ..Default::default()
+    };
+
+    // CREATE / SET / DROP propagate the follow-up `reload_bind_info()` error to the client
+    // (matching Go `global_handle.go:283-287`), while the committed storage mutation remains
+    // durable and becomes visible once reload recovers.
+    assert!(
+        domain.create_global_binding(&[spec]).await.is_err(),
+        "CREATE BINDING must propagate post-write reload error (Go global_handle.go:283-287)"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        domain
+            .set_global_binding_status("disabled", &digest)
+            .await
+            .is_err(),
+        "SET BINDING STATUS must propagate post-write reload error"
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(
+        domain
+            .drop_global_binding(std::slice::from_ref(&digest))
+            .await
+            .is_err(),
+        "DROP BINDING must propagate post-write reload error"
+    );
+
+    // Once reload recovers, cache reflects the committed state (deleted).
+    domain.set_require_binding_validator(false);
+    domain.reload_bind_info_full().await.unwrap();
+    assert!(domain.list_global_bindings().is_empty());
+}

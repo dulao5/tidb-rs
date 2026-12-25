@@ -2621,6 +2621,7 @@ pub(crate) mod tests {
 
     #[test]
     fn build_cluster_tls_config_validation() {
+        let _guard = STATUS_SERVER_LOCK.blocking_lock();
         let mut sec = tidb_base::config::new_config().security;
         assert!(build_cluster_tls_config(&sec).unwrap().is_none());
 
@@ -2665,9 +2666,12 @@ pub(crate) mod tests {
         sec.cluster_ssl_cert.clear();
         sec.cluster_ssl_key.clear();
         sec.cluster_verify_cn = None;
-        let tls_cfg = build_cluster_tls_config(&sec)
-            .expect("CA-only cluster TLS must build TLS ServerConfig")
-            .expect("CA-only status listener must stay on TLS, never plaintext");
+        let tls_cfg = {
+            let _guard = STATUS_SERVER_LOCK.lock().await;
+            build_cluster_tls_config(&sec)
+        }
+        .expect("CA-only cluster TLS must build TLS ServerConfig")
+        .expect("CA-only status listener must stay on TLS, never plaintext");
 
         let srv = start_tls_server(Some(tls_cfg), false, None, None).await;
         let addr = srv.addr;
@@ -3175,6 +3179,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn serves_shadow_mismatches_with_limit() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
         let buf = Arc::new(tidb_server::shadow_compare::ShadowMismatchBuffer::new(10));
         for conn_id in [11u64, 22u64] {
             buf.push(tidb_server::shadow_compare::ShadowCompareRecord {
@@ -3244,6 +3249,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn optimize_trace_dump_local_hit_validation_miss_and_peer_forward() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
         use tidb_domain::infosync::{
             EtcdBackend, EtcdKv, EtcdSession, InfoSyncer, ServerInfo, TopologyInfo,
         };
