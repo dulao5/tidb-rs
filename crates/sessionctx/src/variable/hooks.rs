@@ -1007,7 +1007,7 @@ fn v_tidb_mpp_store_fail_ttl(
     _o: &str,
     _scope: ScopeFlag,
 ) -> ValResult {
-    vars.stmt_ctx().append_warning(errors::new(
+    vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
         "tidb_mpp_store_fail_ttl is always 0s. This variable has been deprecated and will be removed in the future releases",
     ));
     ok(DefTiDBMPPStoreFailTTL)
@@ -1051,7 +1051,7 @@ macro_rules! always_on_when_off {
         $(#[$m])*
         fn $f(vars: &mut SessionVars, s: &str, _o: &str, _flag: ScopeFlag) -> ValResult {
             if s == Off {
-                vars.stmt_ctx().append_warning(errors::new($msg));
+                vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error($msg));
             }
             ok(On)
         }
@@ -1111,7 +1111,7 @@ fn v_tidb_enable_fast_analyze(
     _scope: ScopeFlag,
 ) -> ValResult {
     if tidb_opt_on(normalized_value) {
-        vars.stmt_ctx().append_warning(errors::new(
+        vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "the fast analyze feature has already been removed in TiDB v7.5.0, so this will have no effect",
         ));
     }
@@ -1239,7 +1239,7 @@ fn v_tidb_enable_global_index(
     _scope: ScopeFlag,
 ) -> ValResult {
     if !tidb_opt_on(normalized_value) {
-        vars.stmt_ctx().append_warning(errors::new(
+        vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "tidb_enable_global_index is always turned on. This variable has been deprecated and will be removed in the future releases",
         ));
     }

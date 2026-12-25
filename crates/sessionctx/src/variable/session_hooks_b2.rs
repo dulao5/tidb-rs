@@ -641,7 +641,7 @@ pub(super) fn sg_tidb_partition_prune_mode(s: &mut SessionVars, val: &str) -> Re
             ));
     }
     if new_mode == "dynamic" {
-        s.stmt_ctx().append_warning(errors::new(
+        s.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "Please analyze all partition tables again for consistency between partition and global stats",
         ));
     }
@@ -806,7 +806,8 @@ pub(super) fn sg_tidb_opt_fix_control(vars: &mut SessionVars, val: &str) -> Resu
     // we don't put this in Validation to avoid repeating the checking logic for setting session.
     let (_, warnings) = super::session_state::parse_to_map(val)?;
     for warning in warnings {
-        vars.stmt_ctx().append_warning(errors::new(warning));
+        vars.stmt_ctx()
+            .append_warning(tidb_base::errors::new_no_stack_error(warning));
     }
     Ok(())
 }

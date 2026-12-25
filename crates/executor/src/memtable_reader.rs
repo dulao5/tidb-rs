@@ -1455,7 +1455,7 @@ pub(crate) async fn fetch_cluster_config(
     for (idx, srv) in servers_info.into_iter().enumerate() {
         if srv.status_addr.is_empty() {
             if let Some(sc) = stmt_ctx {
-                sc.append_warning(tidb_base::errors::new(format!(
+                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                     "{} node {} does not contain status address",
                     srv.server_type, srv.address
                 )));
@@ -2540,7 +2540,7 @@ impl ClusterLogRetriever {
         for srv in servers_info {
             if srv.status_addr.is_empty() {
                 if let Some(sc) = stmt_ctx {
-                    sc.append_warning(tidb_base::errors::new(format!(
+                    sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                         "{} node {} does not contain status address",
                         srv.server_type, srv.address
                     )));

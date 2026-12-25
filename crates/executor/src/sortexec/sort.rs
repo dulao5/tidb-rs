@@ -927,7 +927,11 @@ impl SortExec {
                 Expr::Constant(_) => {
                     // Ignore constant as constant can not affect the sorted result
                 }
-                _ => return Err(Error::plain("Get unexpected expression")),
+                _ => {
+                    return Err(tidb_base::errors::new_no_stack_error(
+                        "Get unexpected expression",
+                    ));
+                }
             }
         }
         self.key_columns = Arc::from(key_columns);

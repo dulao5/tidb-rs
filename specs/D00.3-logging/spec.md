@@ -657,6 +657,7 @@ Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 
 5. **分批回改排期与内部参数**：Batch 0–4 回改顺序、内存缓冲默认刷新/批大小及写锁检查间隔等不改变对外格式契约的内部参数；
 6. **`pingcap/log` 其余非关键内部缺陷（如 `Complex` 负虚部 `1+-2i`）**：按需开英文 `upstream-pitfall` issue 登记跟踪。
 7. **堆栈帧路径形式（2026-11-28，#490）**：堆栈帧位置属于负责人规则中的 `[file:line]` 例外，形式由维护者决定：选项 A，与 Go 相同的绝对构建路径（§2.1）；`[profile.release] debug = "limited"`（完整限定函数名）同时确认。
+8. **`errors.NewNoStackError` / `NewNoStackErrorf` 不采集堆栈（2026-12-25）**：Go 给这两个构造函数一个空堆栈（`HasStack` 为 `false`，之后的 `Trace` 仍会采集），多用于每条语句都可能产生的警告和提示。对应的 Rust 函数是 `tidb_base::errors::new_no_stack_error` / `new_no_stack_errorf`；移植 Go 的这些调用时必须用它们，不能用 `Error::plain` 或 `errors::new`。原因除了与 Go 一致，还有性能：`Backtrace::force_capture()` 要拿一把全进程共用的锁，并发会话会互相等待。D4 = B 不变，它只约束 Go 本来就带堆栈的错误。
 
 ---
 

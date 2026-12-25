@@ -156,11 +156,11 @@ impl SQLBindExec {
             .await?;
         if !ok {
             // Go v8.5.8 `SetGlobalBindingStatus` never sets `ok = true` (go-bug-kept, spec §1.4.4).
-            sctx.get_session_vars()
-                .stmt_ctx()
-                .append_warning(Error::plain(
+            sctx.get_session_vars().stmt_ctx().append_warning(
+                tidb_base::errors::new_no_stack_error(
                     "There are no bindings can be set the status. Please check the SQL text",
-                ));
+                ),
+            );
         }
         Ok(())
     }
@@ -181,11 +181,11 @@ impl SQLBindExec {
             .await?;
         if !ok {
             // Go v8.5.8 `SetGlobalBindingStatus` never sets `ok = true` (go-bug-kept, spec §1.4.4).
-            sctx.get_session_vars()
-                .stmt_ctx()
-                .append_warning(Error::plain(
+            sctx.get_session_vars().stmt_ctx().append_warning(
+                tidb_base::errors::new_no_stack_error(
                     "There are no bindings can be set the status. Please check the SQL text",
-                ));
+                ),
+            );
         }
         Ok(())
     }

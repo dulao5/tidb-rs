@@ -3373,7 +3373,7 @@ fn explain_analyze_end_to_end() {
     }
 
     // 2. Verbose: estCost, a reader over a cop selection.
-    let sql = "EXPLAIN ANALYZE FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50";
+    let sql = "EXPLAIN ANALYZE FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE id BETWEEN 1 AND 5";
     let (cols, rows) = run_text(&mut s, sql).unwrap();
     assert_eq!(
         cols,
@@ -3392,7 +3392,7 @@ fn explain_analyze_end_to_end() {
     );
     let (_, plain) = run_text(
         &mut s,
-        "EXPLAIN FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50",
+        "EXPLAIN FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE id BETWEEN 1 AND 5",
     )
     .unwrap();
     assert_eq!(rows.len(), plain.len());
@@ -9815,4 +9815,46 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
     );
 
     block_on(dom.close());
+}
+
+/// The warnings and notes that ordinary statements leave behind carry no stack: Go creates them
+/// with `errors.NewNoStackError`. Capturing one takes a process-wide lock on every statement, so
+/// concurrent sessions wait for each other.
+#[test]
+fn warnings_of_ordinary_statements_capture_no_stack() {
+    let (_store, mut s) = sysbench_cached_session();
+    let notes = |s: &Session| -> Vec<(String, bool)> {
+        let sc = s.vars().stmt_ctx();
+        let (warnings, extra) = (sc.get_warnings(), sc.get_extra_warnings());
+        warnings
+            .iter()
+            .chain(extra.iter())
+            .map(|w| (w.err.to_string(), w.err.has_stack()))
+            .collect()
+    };
+
+    // The note of a plan search that dropped an access path (here the index `k_1`).
+    run_text(&mut s, "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5").unwrap();
+    let got = notes(&s);
+    assert!(
+        got.iter().any(|(m, _)| m.contains("remain after pruning")),
+        "{got:?}"
+    );
+    assert!(got.iter().all(|(_, stack)| !stack), "{got:?}");
+
+    // The reason why a prepared statement does not use the plan cache.
+    let info = block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE id = ? LIMIT ?")).unwrap();
+    run_prepared(
+        &mut s,
+        info.stmt_id,
+        vec![new_int_datum(6), new_int_datum(0)],
+    )
+    .unwrap();
+    assert_eq!(
+        notes(&s),
+        vec![(
+            "skip prepared plan-cache: get a TableDual plan".to_owned(),
+            false
+        )]
+    );
 }

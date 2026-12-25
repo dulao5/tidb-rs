@@ -1388,7 +1388,7 @@ pub async fn eval_subquery_first_row(
         tidb_planner::util::fixcontrol::Fix43817,
         false,
     ) {
-        return Err(tidb_base::errors::new(
+        return Err(tidb_base::errors::new_no_stack_error(
             "evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817",
         ));
     }

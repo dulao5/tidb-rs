@@ -993,9 +993,9 @@ fn derive_path_stats_and_try_heuristics(
         }
         let sc = ctx.vars.stmt_ctx();
         if sc.in_verbose_explain {
-            sc.append_note(Error::plain(sb.clone()));
+            sc.append_note(tidb_base::errors::new_no_stack_error(sb.clone()));
         } else {
-            sc.append_extra_note(Error::plain(sb.clone()));
+            sc.append_extra_note(tidb_base::errors::new_no_stack_error(sb.clone()));
         }
     }
     Ok(())

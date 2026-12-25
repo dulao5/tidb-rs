@@ -355,7 +355,7 @@ pub fn parse_stmt_hints(
             "hypo_index" => {
                 // Use Tables[0] as table, Tables[1] as index name, and Tables[2..] as column names.
                 if hint.tables.len() < 3 {
-                    warns.push(errors::new(
+                    warns.push(tidb_base::errors::new_no_stack_error(
                         "Invalid HYPO_INDEX hint, valid usage: HYPO_INDEX(tableName, indexName, cols...)",
                     ));
                     continue;
@@ -373,7 +373,10 @@ pub fn parse_stmt_hints(
                     match hypo_index_checker(&CIStr::new(&db), tbl, &col_tbl.table_name) {
                         Err(err) => {
                             invalid = true;
-                            warns.push(errors::new(format!("invalid HYPO_INDEX hint: {}", err)));
+                            warns.push(tidb_base::errors::new_no_stack_error(format!(
+                                "invalid HYPO_INDEX hint: {}",
+                                err
+                            )));
                             break;
                         }
                         Ok(offset) => {
@@ -437,20 +440,20 @@ pub fn parse_stmt_hints(
             _ => 0,
         };
         if memory_quota_hint_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "MEMORY_QUOTA() is defined more than once, only the last definition takes effect: MEMORY_QUOTA({memory_quota})"
             )));
         }
         if memory_quota < 0 {
             hint_offs.remove("memory_quota");
-            warns.push(errors::new(
+            warns.push(tidb_base::errors::new_no_stack_error(
                 "The use of MEMORY_QUOTA hint is invalid, valid usage: MEMORY_QUOTA(10 MB) or MEMORY_QUOTA(10 GB)",
             ));
         } else {
             stmt_hints.has_mem_quota_hint = true;
             stmt_hints.mem_quota_query = memory_quota;
             if memory_quota == 0 {
-                warns.push(errors::new(
+                warns.push(tidb_base::errors::new_no_stack_error(
                     "Setting the MEMORY_QUOTA to 0 means no memory limit",
                 ));
             }
@@ -461,7 +464,7 @@ pub fn parse_stmt_hints(
         let use_toja_hint = hints[hint_offs["use_toja"]];
         let val = matches!(use_toja_hint.hint_data, Some(HintData::Bool(true)));
         if use_toja_hint_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "USE_TOJA() is defined more than once, only the last definition takes effect: USE_TOJA({val})"
             )));
         }
@@ -473,7 +476,7 @@ pub fn parse_stmt_hints(
         let use_cascades_hint = hints[hint_offs["use_cascades"]];
         let val = matches!(use_cascades_hint.hint_data, Some(HintData::Bool(true)));
         if use_cascades_hint_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "USE_CASCADES() is defined more than once, only the last definition takes effect: USE_CASCADES({val})"
             )));
         }
@@ -483,7 +486,7 @@ pub fn parse_stmt_hints(
     // Handle NO_INDEX_MERGE
     if no_index_merge_hint_cnt != 0 {
         if no_index_merge_hint_cnt > 1 {
-            warns.push(errors::new(
+            warns.push(tidb_base::errors::new_no_stack_error(
                 "NO_INDEX_MERGE() is defined more than once, only the last definition takes effect",
             ));
         }
@@ -492,7 +495,7 @@ pub fn parse_stmt_hints(
     // Handle straight_join
     if straight_join_hint_cnt != 0 {
         if straight_join_hint_cnt > 1 {
-            warns.push(errors::new(
+            warns.push(tidb_base::errors::new_no_stack_error(
                 "STRAIGHT_JOIN() is defined more than once, only the last definition takes effect",
             ));
         }
@@ -501,7 +504,7 @@ pub fn parse_stmt_hints(
     // Handle READ_CONSISTENT_REPLICA
     if read_replica_hint_cnt != 0 {
         if read_replica_hint_cnt > 1 {
-            warns.push(errors::new(
+            warns.push(tidb_base::errors::new_no_stack_error(
                 "READ_CONSISTENT_REPLICA() is defined more than once, only the last definition takes effect",
             ));
         }
@@ -516,7 +519,7 @@ pub fn parse_stmt_hints(
             _ => 0,
         };
         if max_execution_time_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "MAX_EXECUTION_TIME() is defined more than once, only the last definition takes effect: MAX_EXECUTION_TIME({val})"
             )));
         }
@@ -531,7 +534,7 @@ pub fn parse_stmt_hints(
             _ => String::new(),
         };
         if resource_group_hint_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "RESOURCE_GROUP() is defined more than once, only the last definition takes effect: RESOURCE_GROUP({val})"
             )));
         }
@@ -545,14 +548,14 @@ pub fn parse_stmt_hints(
             _ => 0,
         };
         if force_nth_plan_cnt > 1 {
-            warns.push(errors::new(format!(
+            warns.push(tidb_base::errors::new_no_stack_error(format!(
                 "NTH_PLAN() is defined more than once, only the last definition takes effect: NTH_PLAN({val})"
             )));
         }
         stmt_hints.force_nth_plan = val;
         if stmt_hints.force_nth_plan < 1 {
             stmt_hints.force_nth_plan = -1;
-            warns.push(errors::new(
+            warns.push(tidb_base::errors::new_no_stack_error(
                 "the hintdata for NTH_PLAN() is too small, hint ignored",
             ));
         }

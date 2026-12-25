@@ -824,7 +824,7 @@ fn try_enable_late_materialization(
         let _ = predicate_push_down_to_table_scan(ctx, plan)?;
     }
     if ctx.vars.enable_late_materialization && tiflash_fast_scan {
-        ctx.vars.stmt_ctx().append_warning(Error::plain(
+        ctx.vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(
             "FastScan is not compatible with late materialization, late materialization is disabled",
         ));
     }
@@ -1320,13 +1320,17 @@ fn enable_parallel_apply(ctx: &PlanCtx<'_>, mut plan: PhysicalPlanRef) -> Physic
                 .expect("PhysicalApply");
             apply.concurrency = ctx.vars.executor_concurrency.max(0) as usize;
         } else if let Some(err) = clone_err {
-            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
-                "Some apply operators can not be executed in parallel: {err}"
-            )));
+            ctx.vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new_no_stack_error(format!(
+                    "Some apply operators can not be executed in parallel: {err}"
+                )));
         } else {
-            ctx.vars.stmt_ctx().append_warning(Error::plain(
-                "Some apply operators can not be executed in parallel",
-            ));
+            ctx.vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new_no_stack_error(
+                    "Some apply operators can not be executed in parallel",
+                ));
         }
         // because of the limitation 3, we cannot parallelize Apply operators in this Apply's inner size,
         // so we only invoke recursively for its outer child.
@@ -1534,7 +1538,9 @@ pub fn physical_optimize(
             .ctx
             .vars
             .stmt_ctx()
-            .append_warning(Error::plain("The parameter of nth_plan() is out of range"));
+            .append_warning(tidb_base::errors::new_no_stack_error(
+                "The parameter of nth_plan() is out of range",
+            ));
     }
     if t.invalid() {
         let mut err_msg = "Can't find a proper physical plan for this query".to_owned();
