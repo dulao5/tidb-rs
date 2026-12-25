@@ -4160,6 +4160,10 @@ impl router::PocEngine for PocState {
         self.warnings.len() as i64
     }
 
+    fn warnings(&self) -> Vec<SQLWarn> {
+        self.warnings.clone()
+    }
+
     fn set_cacheability(&mut self, stmt_id: u32, c: plan_cache::PrepareCacheability) {
         if let Some(s) = self.stmts.get_mut(&stmt_id) {
             s.plan_cache_reason = c.reason;
@@ -8512,11 +8516,17 @@ mod kill_and_guard_tests {
             router.reset_after_set_session_states(&mut poc);
         }
         let resp_warn = router.query(&mut poc, "SHOW WARNINGS").await.unwrap();
-        let Response::ResultSet(rs_warn) = resp_warn else {
-            panic!("expected ResultSet for SHOW WARNINGS");
+        let Response::Encoded(enc_warn) = resp_warn else {
+            panic!("expected Encoded for SHOW WARNINGS, got {resp_warn:?}");
         };
-        assert_eq!(rs_warn.rows.len(), 1);
-        assert_eq!(rs_warn.rows[0][2], Value::from("restored-warn"));
+        assert_eq!(enc_warn.rows.len(), 1);
+        assert!(
+            enc_warn.rows[0]
+                .windows(b"restored-warn".len())
+                .any(|w| w == b"restored-warn"),
+            "expected restored-warn in encoded SHOW WARNINGS row: {:?}",
+            enc_warn.rows[0]
+        );
 
         // Sub-case C (M1): `SET SESSION_STATES` with `autocommit=0` + `tidb_read_staleness=-5` +
         // `time_zone='-03:30'` + `sql_mode` + `transaction_isolation` + user vars propagates to

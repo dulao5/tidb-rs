@@ -295,6 +295,9 @@ impl PocEngine for FakePoc {
         self.warnings_cleared += 1;
         self.warnings.clear();
     }
+    fn warnings(&self) -> Vec<tidb_base::contextutil::SQLWarn> {
+        self.warnings.clone()
+    }
     fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
         self.cacheability.insert(stmt_id, c);
     }
@@ -2328,39 +2331,162 @@ fn last_stmt_new_then_poc() {
     assert!(!last.plan_from_cache && !last.plan_from_binding && !last.use_chunk_alloc);
 }
 
-/// §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous statement. After
-/// a new-stack statement they are answered from the new session's statement context, with
-/// the rows of Go's `fetchShowWarnings` (a plain error is `ErrUnknown` with its text), and
-/// they stay the new stack's (Go's SHOW WARNINGS keeps the warnings); after a PoC statement
-/// the PoC answers.
+/// `#1627` R1-S2: `SHOW WARNINGS` and `SHOW ERRORS` execute on the new stack (`Engine::New`),
+/// preserving warnings across consecutive `SHOW WARNINGS` / `SHOW ERRORS` calls and carrying
+/// warnings/errors produced by a preceding PoC statement into `ResetContextOfStmt` via
+/// `PocEngine::warnings()`.
 #[test]
 fn show_warnings_go_to_the_engine_that_ran_the_previous_statement() {
     let mut p = poc();
-    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
-    script.lock().unwrap().answer = Some(Answer::Rows);
-    block_on(r.query(&mut p, POINT)).unwrap();
-    let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
-    let warning = vec![text("Warning"), Value::Int(1105), text("new-stack warning")];
-    let error = vec![text("Error"), Value::Int(1105), text("new-stack error")];
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    // 1. After a new-stack statement with warnings: two consecutive SHOW WARNINGS are identical,
+    //    wire warning count is 0, and SHOW ERRORS returns empty — all on Engine::New.
+    let _ = block_on(r.query(&mut p, "SELECT 1/0, 2/0")).unwrap();
+    let expected_warns = vec![
+        vec![
+            Some("Warning".to_owned()),
+            Some("1365".to_owned()),
+            Some("Division by 0".to_owned()),
+        ],
+        vec![
+            Some("Warning".to_owned()),
+            Some("1365".to_owned()),
+            Some("Division by 0".to_owned()),
+        ],
+    ];
     for _ in 0..2 {
-        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("SHOW WARNINGS");
+        let resp = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap();
+        let Response::Encoded(ref enc) = resp else {
+            panic!("expected Encoded for SHOW WARNINGS, got {resp:?}");
         };
-        assert_eq!(rs.rows, vec![warning.clone(), error.clone()]);
-        assert_eq!(rs.columns.len(), 3);
+        assert_eq!(enc.warnings, 0);
+        let (cols, rows) = decode_encoded_rows(resp);
+        let col_names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(col_names, ["Level", "Code", "Message"]);
+        assert_eq!(rows, expected_warns);
+        assert_eq!(r.last_stmt().engine, Engine::New);
     }
-    let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW ERRORS")) else {
-        panic!("SHOW ERRORS");
-    };
-    assert_eq!(rs.rows, vec![error]);
-    assert_eq!(
-        script.lock().unwrap().log,
-        ["execute"],
-        "the new stack ran only the SELECT"
+    let (_, err_rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW ERRORS")).unwrap());
+    assert!(err_rows.is_empty());
+    assert_eq!(r.last_stmt().engine, Engine::New);
+    assert!(
+        !p.log.iter().any(|l| l.starts_with("run ")),
+        "SHOW WARNINGS/ERRORS must not touch PoC: {:?}",
+        p.log
     );
-    // A PoC statement next: SHOW WARNINGS is the PoC's again.
-    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
-    assert!(block_on(r.query(&mut p, "SHOW WARNINGS")).is_err());
+
+    // 2. After a new-stack error statement: SHOW WARNINGS, consecutive SHOW WARNINGS, and
+    //    SHOW ERRORS all return identical error rows on Engine::New.
+    let err = block_on(r.query(&mut p, "SELECT * FROM test.no_such_tbl_r1s2")).unwrap_err();
+    assert_eq!(err.code, 1146);
+    let expected_err = vec![vec![
+        Some("Error".to_owned()),
+        Some("1146".to_owned()),
+        Some("Table 'test.no_such_tbl_r1s2' doesn't exist".to_owned()),
+    ]];
+    for stmt in ["SHOW WARNINGS", "SHOW WARNINGS", "SHOW ERRORS"] {
+        let resp = block_on(r.query(&mut p, stmt)).unwrap();
+        let Response::Encoded(ref enc) = resp else {
+            panic!("expected Encoded for `{stmt}`, got {resp:?}");
+        };
+        assert_eq!(enc.warnings, 0);
+        let (_, rows) = decode_encoded_rows(resp);
+        assert_eq!(rows, expected_err, "{stmt}");
+        assert_eq!(r.last_stmt().engine, Engine::New);
+    }
+
+    // 3. After a PoC-handled statement carrying warnings/errors: SHOW WARNINGS still runs on
+    //    Engine::New and returns the PoC's exact warnings/errors via `PocEngine::warnings()`.
+    p.warnings = vec![tidb_base::contextutil::SQLWarn {
+        level: tidb_base::contextutil::WarnLevelWarning.into(),
+        err: tidb_base::errors::new("poc-side warning"),
+    }];
+    r.record_poc_stmt(LastStmtInfo {
+        engine: Engine::Poc,
+        warning_count: 1,
+        error_count: 0,
+        ..LastStmtInfo::default()
+    });
+    let (_, poc_rows1) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+    let (_, poc_rows2) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+    let expected_poc = vec![vec![
+        Some("Warning".to_owned()),
+        Some("1105".to_owned()),
+        Some("poc-side warning".to_owned()),
+    ]];
+    assert_eq!(poc_rows1, expected_poc);
+    assert_eq!(poc_rows2, expected_poc);
+    assert_eq!(r.last_stmt().engine, Engine::New);
+}
+
+/// A prepared `SHOW WARNINGS` / `SHOW ERRORS` shows the previous statement's list over both
+/// protocols. As in Go, every EXECUTE first appends its own "skip prepared plan-cache" warning
+/// (rows compared with Go v8.5.8).
+#[test]
+fn prepared_show_warnings_keep_the_previous_statement_warnings() {
+    let row = |level: &str, code: &str, msg: &str| {
+        vec![
+            Some(level.to_owned()),
+            Some(code.to_owned()),
+            Some(msg.to_owned()),
+        ]
+    };
+    let error = row("Error", "1146", "Table 'test.no_such_tbl' doesn't exist");
+    let skip = row(
+        "Warning",
+        "1105",
+        "skip prepared plan-cache: not a SELECT/UPDATE/INSERT/DELETE/SET statement",
+    );
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        for (id, name, sql) in [(1, "w", "SHOW WARNINGS"), (2, "e", "SHOW ERRORS")] {
+            block_on(r.prepare(&mut p, id, sql)).unwrap();
+            block_on(r.query(&mut p, &format!("PREPARE {name} FROM '{sql}'"))).unwrap();
+        }
+        let with_skips = |n: usize| {
+            let mut rows = vec![error.clone()];
+            rows.extend(std::iter::repeat_n(skip.clone(), n));
+            rows
+        };
+        for binary in [false, true] {
+            for (id, name) in [(1, "w"), (2, "e")] {
+                block_on(r.query(&mut p, "SELECT * FROM test.no_such_tbl")).unwrap_err();
+                for n in 1..=2 {
+                    let resp = if binary {
+                        block_on(r.execute(&mut p, id, vec![]))
+                    } else {
+                        block_on(r.query(&mut p, &format!("EXECUTE {name}")))
+                    };
+                    let Response::Encoded(enc) = resp.unwrap() else {
+                        panic!("{mode:?} {name}: expected Encoded");
+                    };
+                    let want = if name == "w" {
+                        with_skips(n)
+                    } else {
+                        with_skips(0)
+                    };
+                    assert_eq!(
+                        enc.rows.len(),
+                        want.len(),
+                        "{mode:?} {name} binary={binary}"
+                    );
+                    if !binary {
+                        let (_, rows) = decode_encoded_rows(Response::Encoded(enc));
+                        assert_eq!(rows, want, "{mode:?} {name}");
+                    }
+                    assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?} {name}");
+                }
+                let (_, rows) =
+                    decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+                assert_eq!(rows, with_skips(2), "{mode:?} {name} binary={binary}");
+            }
+        }
+        assert!(!p.log.iter().any(|l| l.starts_with("run ")), "{:?}", p.log);
+    }
 }
 
 /// `sql_select_limit` (Go's `TryAddExtraLimit`, `planner/core/preprocess.go:84-123`): a SET to
@@ -2434,19 +2560,9 @@ fn sql_select_limit_reaches_the_new_session_and_limits_its_results() {
     let (_, _, cells) = encoded(rt.block_on(r.query(&mut p, "SELECT 1/0, 2/0")));
     assert_eq!(cells, [["NULL", "NULL"]]);
     assert_eq!(r.new.session().vars().stmt_ctx().get_warnings().len(), 2);
-    let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-        panic!("SHOW WARNINGS");
-    };
-    let names: Vec<_> = rs.columns.iter().map(|c| c.name.as_str()).collect();
+    let (names, _, rows) = encoded(rt.block_on(r.query(&mut p, "SHOW WARNINGS")));
     assert_eq!(names, ["Level", "Code", "Message"]);
-    assert_eq!(
-        rs.rows,
-        vec![vec![
-            Value::Bytes(b"Warning".to_vec()),
-            Value::Int(1365),
-            Value::Bytes(b"Division by 0".to_vec()),
-        ]]
-    );
+    assert_eq!(rows, [["Warning", "1365", "Division by 0"]]);
 
     // A limit of 0: no row, as in Go.
     rt.block_on(r.query(&mut p, "SET @@sql_select_limit = 0"))
@@ -2479,10 +2595,8 @@ fn sql_select_limit_reaches_the_new_session_and_limits_its_results() {
     assert_eq!(get(&mut r, "sql_select_limit"), "18446744073709551615");
     let (_, _, cells) = encoded(rt.block_on(r.query(&mut p, "SELECT 1/0, 2/0")));
     assert_eq!(cells, [["NULL", "NULL"]]);
-    let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-        panic!("SHOW WARNINGS");
-    };
-    assert_eq!(rs.rows.len(), 2);
+    let (_, _, rows) = encoded(rt.block_on(r.query(&mut p, "SHOW WARNINGS")));
+    assert_eq!(rows.len(), 2);
 }
 
 /// `SHOW ERRORS` after a new-stack statement keeps all its rows with `sql_select_limit` set,
@@ -2491,29 +2605,31 @@ fn sql_select_limit_reaches_the_new_session_and_limits_its_results() {
 #[test]
 fn show_errors_after_a_new_stack_statement_ignores_sql_select_limit() {
     let mut p = poc();
-    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
     block_on(r.query(&mut p, "SET sql_select_limit = 0")).unwrap();
     assert_eq!(r.new.session().vars().select_limit, 0);
-    script.lock().unwrap().answer = Some(Answer::Rows);
-    block_on(r.query(&mut p, POINT)).unwrap();
-    let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
-    let error = vec![text("Error"), Value::Int(1105), text("new-stack error")];
+    let err = block_on(r.query(&mut p, "SELECT * FROM test.no_such_tbl_sel_lim")).unwrap_err();
+    assert_eq!(err.code, 1146);
+    let expected_err = vec![vec![
+        Some("Error".to_owned()),
+        Some("1146".to_owned()),
+        Some("Table 'test.no_such_tbl_sel_lim' doesn't exist".to_owned()),
+    ]];
     for _ in 0..2 {
-        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW ERRORS")) else {
-            panic!("SHOW ERRORS");
-        };
-        let names: Vec<_> = rs.columns.iter().map(|c| c.name.as_str()).collect();
+        let (cols, rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW ERRORS")).unwrap());
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Level", "Code", "Message"]);
-        assert_eq!(rs.rows, vec![error.clone()]);
-        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("SHOW WARNINGS");
-        };
-        assert!(rs.rows.is_empty(), "{:?}", rs.rows);
+        assert_eq!(rows, expected_err);
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        let (_, w_rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+        assert!(w_rows.is_empty(), "{w_rows:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New);
     }
-    assert_eq!(
-        script.lock().unwrap().log,
-        ["execute set", "execute"],
-        "the new stack ran only the SET and the SELECT"
+    assert!(
+        !p.log.iter().any(|l| l.starts_with("run ")),
+        "SHOW ERRORS/WARNINGS must run on the new stack: {:?}",
+        p.log
     );
 }
 
@@ -3638,7 +3754,7 @@ impl tidb_sessionctx::context::InstancePlanCache for CountingCache {
 fn admin_flush_plan_cache_clears_the_instance_cache() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         let mut p = poc();
-        let (mut r, script) = scripted(mode, &p);
+        let mut r = real(mode, &p);
         let cache = Arc::new(CountingCache::default());
         r.new
             .session_mut()
@@ -3669,15 +3785,14 @@ fn admin_flush_plan_cache_clears_the_instance_cache() {
             })
         );
         assert_eq!(flushes(), 1);
-        let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("SHOW WARNINGS")
-        };
+        let (_, rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
         assert_eq!(
-            rs.rows[0][2],
-            Value::from("The plan cache is disable. So there no need to flush the plan cache")
+            rows[0][2].as_deref(),
+            Some("The plan cache is disable. So there no need to flush the plan cache")
         );
-        // Nothing reached the scripted new stack's statement path or the PoC.
-        assert!(script.lock().unwrap().log.is_empty());
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        // Nothing reached the PoC.
+        assert!(!p.log.iter().any(|l| l.starts_with("run ")));
     }
 }
 
@@ -4600,13 +4715,15 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     // SHOW WARNINGS after parse error keeps counts and resets ROW_COUNT() to 0.
     let _ = block_on(r.query(&mut p, "SELECT 1")).unwrap();
     let _ = block_on(r.query(&mut p, "SELEKT 1b")).unwrap_err();
-    let Response::ResultSet(warns) = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap() else {
-        panic!("expected ResultSet for SHOW WARNINGS");
+    let resp = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap();
+    let Response::Encoded(ref enc) = resp else {
+        panic!("expected Encoded for SHOW WARNINGS, got {resp:?}");
     };
-    assert_eq!(warns.warnings, 0);
-    assert_eq!(warns.rows.len(), 1);
-    assert_eq!(warns.rows[0][0], Value::from("Error"));
-    assert_eq!(warns.rows[0][1], Value::Int(1064));
+    assert_eq!(enc.warnings, 0);
+    let (_, w_rows) = decode_encoded_rows(resp);
+    assert_eq!(w_rows.len(), 1);
+    assert_eq!(w_rows[0][0].as_deref(), Some("Error"));
+    assert_eq!(w_rows[0][1].as_deref(), Some("1064"));
     assert_eq!(r.last.engine, Engine::New);
     assert_eq!(r.last.affected_rows, 0);
     let (_, rows) = decode_encoded_rows(
@@ -4618,17 +4735,16 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     // 2. Existing warning + parse error appends instead of replacing.
     let _ = block_on(r.query(&mut p, "SELECT 1/0")).unwrap();
     let _ = block_on(r.query(&mut p, "SELEKT 2")).unwrap_err();
-    let Response::ResultSet(warns) = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap() else {
-        panic!("expected ResultSet for SHOW WARNINGS");
-    };
-    assert_eq!(warns.rows.len(), 2, "{:?}", warns.rows);
-    assert_eq!(warns.rows[0][0], Value::from("Warning"));
-    assert_eq!(warns.rows[0][1], Value::Int(1365));
-    assert_eq!(warns.rows[1][0], Value::from("Error"));
-    assert_eq!(warns.rows[1][1], Value::Int(1064));
+    let (_, w_rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+    assert_eq!(w_rows.len(), 2, "{w_rows:?}");
+    assert_eq!(w_rows[0][0].as_deref(), Some("Warning"));
+    assert_eq!(w_rows[0][1].as_deref(), Some("1365"));
+    assert_eq!(w_rows[1][0].as_deref(), Some("Error"));
+    assert_eq!(w_rows[1][1].as_deref(), Some("1064"));
 
     // 3. After a PoC non-SELECT statement (affected_rows == 0), parse error stays on Engine::Poc,
-    // keeps affected_rows == 0, appends Error 1064 to PoC warnings, and propagates across to New.
+    // keeps affected_rows == 0, appends Error 1064 to PoC warnings, and propagates across to New
+    // when SHOW WARNINGS runs on Engine::New (#1627 R1-S2).
     // (D12.12: a session SET runs on the PoC only inside its transaction.)
     p.in_txn = true;
     block_on(r.query(&mut p, "SET NAMES utf8mb4")).unwrap();
@@ -4639,13 +4755,15 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     assert_eq!(r.last.engine, Engine::Poc);
     assert_eq!(r.last.affected_rows, 0);
     assert_eq!((r.last.warning_count, r.last.error_count), (1, 1));
-    let Response::ResultSet(warns) = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap() else {
-        panic!("expected ResultSet for SHOW WARNINGS on PoC");
+    let resp = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap();
+    let Response::Encoded(ref enc) = resp else {
+        panic!("expected Encoded for SHOW WARNINGS after PoC parse error, got {resp:?}");
     };
-    assert_eq!(warns.warnings, 0);
-    assert_eq!(warns.rows.len(), 1);
-    assert_eq!(warns.rows[0][0], Value::from("Error"));
-    assert_eq!(warns.rows[0][1], Value::Int(1064));
+    assert_eq!(enc.warnings, 0);
+    let (_, w_rows) = decode_encoded_rows(resp);
+    assert_eq!(w_rows.len(), 1);
+    assert_eq!(w_rows[0][0].as_deref(), Some("Error"));
+    assert_eq!(w_rows[0][1].as_deref(), Some("1064"));
     assert_eq!((r.last.warning_count, r.last.error_count), (1, 1));
 
     let (_, rows) = decode_encoded_rows(
@@ -6126,8 +6244,7 @@ fn new_stack_use_syncs_db_and_collation_to_poc() {
 /// SHOW1A + SHOW1B (`specs/D12.12-show/spec.md`):
 /// - `SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE}` execute on the new stack in `Strict` and `Fallback`,
 ///   returning widened wire `ColumnDef.column_length` (> 20) without invoking PoC.
-/// - `SHOW WARNINGS`, `SHOW ERRORS`, and `SHOW VARIABLES` stay on the PoC path (`Reason::Kind`)
-///   even in `Strict` mode (zero regressions on the 72 existing PoC SHOW statements).
+/// - `SHOW WARNINGS` runs on the new stack in `Strict` mode.
 /// - Unported `SHOW ENGINES` returns `1235` (`blocked-by:D12.12`) in `Strict` mode, restores
 ///   `StmtCheckpoint` (`state_snapshot()` unchanged) and falls back to PoC in `Fallback` mode,
 ///   and never touches the new stack in `Off` mode.
@@ -6467,7 +6584,7 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
     };
 
     // 1. Strict mode: SHOW CREATE {TABLE, VIEW, SEQUENCE, DATABASE} run on new stack with widened wire
-    //    column_length; SHOW WARNINGS stays on PoC; unported SHOW TRIGGERS returns blocked-by:D12.12.
+    //    column_length, and so does SHOW WARNINGS; unported SHOW TRIGGERS returns blocked-by:D12.12.
     {
         let mut p = poc();
         p.values.current_db = Some("test".into());
@@ -6586,10 +6703,12 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
         }
 
         p.log.clear();
-        let Ok(Response::ResultSet(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("SHOW WARNINGS must stay on the router/PoC warnings path in Strict mode");
+        let Ok(Response::Encoded(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
+            panic!("SHOW WARNINGS must execute on the new stack in Strict mode (#1627 R1-S2)");
         };
         assert_eq!(w_rs.columns[0].name, "Level");
+        assert_eq!(r.last_stmt().engine, Engine::New);
+        assert_eq!(p.log, vec!["start_new Show"]);
 
         // SHOW [GLOBAL|SESSION] VARIABLES routes to the new stack (`ShowExec::fetch_show_variables`).
         for sql in [
@@ -8346,20 +8465,19 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
 /// `ResetContextOfStmt`) while keeping the previous statement's warnings intact.
 #[test]
 fn show_warnings_resets_last_plan_from_cache_and_binding() {
-    // 1. Scripted router check: all per-statement flags reset while warnings stay readable.
+    // 1. Direct router check: all per-statement flags reset while warnings stay readable on Engine::New.
     let mut p = poc();
-    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
-    script.lock().unwrap().answer = Some(Answer::Rows);
-    block_on(r.query(&mut p, POINT)).unwrap();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+    write_statement_state(r.new.session_mut());
+    r.finish_new(&mut p);
     assert!(r.last_stmt().plan_from_cache);
     assert!(r.last_stmt().plan_from_binding);
     assert!(r.last_stmt().use_chunk_alloc);
     assert_eq!(r.last_stmt().query_info.start_ts, 99);
 
-    let Ok(Response::ResultSet(rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-        panic!("expected ResultSet from SHOW WARNINGS");
-    };
-    assert_eq!(rs.rows.len(), 2);
+    let (_, rows) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+    assert_eq!(rows.len(), 2);
     assert_eq!(r.last_stmt().engine, Engine::New);
     assert_eq!(r.last_stmt().warning_count, 2);
     assert_eq!(r.last_stmt().error_count, 1);
@@ -8375,16 +8493,12 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
     let vars = r.new.session().vars();
     assert!(!vars.found_in_plan_cache);
     assert!(!vars.found_in_binding);
-    assert!(!vars.prev_found_in_plan_cache);
-    assert!(!vars.prev_found_in_binding);
     assert!(!vars.stmt_ctx().get_use_chunk_alloc_status());
     assert!(!vars.stmt_ctx().in_select_stmt);
 
     // A second SHOW WARNINGS still sees the same warnings.
-    let Ok(Response::ResultSet(rs2)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-        panic!("expected ResultSet from second SHOW WARNINGS");
-    };
-    assert_eq!(rs2.rows, rs.rows);
+    let (_, rows2) = decode_encoded_rows(block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap());
+    assert_eq!(rows2, rows);
 
     // 2. Real NewStack end-to-end repro from #965 (both Strict and Fallback modes):
     //    `PREPARE z; EXECUTE z; EXECUTE z; SHOW WARNINGS; SELECT @@last_plan_from_cache` -> 0.
@@ -8457,7 +8571,7 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
             assert!(r.last_stmt().plan_from_cache, "{mode:?} ({diag_stmt})");
             assert!(matches!(
                 rt.block_on(r.query(&mut p, diag_stmt)).unwrap(),
-                Response::ResultSet(_)
+                Response::Encoded(_)
             ));
             let Response::Encoded(enc_after) = rt
                 .block_on(r.query(
@@ -8491,7 +8605,7 @@ fn show_warnings_resets_last_plan_from_cache_and_binding() {
         ));
         assert!(matches!(
             rt.block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap(),
-            Response::ResultSet(_)
+            Response::Encoded(_)
         ));
         let Response::Encoded(enc_txn) = rt
             .block_on(r.query(
@@ -8821,14 +8935,14 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
 
         // 2. `SHOW WARNINGS` must restore `tidb_partition_prune_mode` -> `dynamic` first
         //    (emitting 2 more warnings) and return all 4 warnings, updating `@@warning_count`.
-        let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("{mode:?}: expected ResultSet from SHOW WARNINGS");
-        };
+        let (_, w_rows) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, "SHOW WARNINGS"))
+                .unwrap_or_else(|e| panic!("{mode:?}: SHOW WARNINGS failed: {e:?}")),
+        );
         assert_eq!(
-            rs.rows.len(),
+            w_rows.len(),
             4,
-            "{mode:?}: SHOW WARNINGS should include restore warnings: {:?}",
-            rs.rows
+            "{mode:?}: SHOW WARNINGS should include restore warnings: {w_rows:?}"
         );
         assert_eq!(r.last_stmt().warning_count, 4, "{mode:?}");
         assert_eq!(
@@ -8851,10 +8965,11 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
         );
 
         // 3. A second `SHOW WARNINGS` must return the exact same 4 warnings (no duplicate restore).
-        let Ok(Response::ResultSet(rs2)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-            panic!("{mode:?}: expected ResultSet from second SHOW WARNINGS");
-        };
-        assert_eq!(rs2.rows, rs.rows, "{mode:?}");
+        let (_, w_rows2) = decode_encoded_rows(
+            rt.block_on(r.query(&mut p, "SHOW WARNINGS"))
+                .unwrap_or_else(|e| panic!("{mode:?}: second SHOW WARNINGS failed: {e:?}")),
+        );
+        assert_eq!(w_rows2, w_rows, "{mode:?}");
 
         // 4. `set_var(...)` followed immediately by PoC `SET` must flush the restore BEFORE
         //    applying `SET`, so a subsequent new-stack statement does not clobber the `SET`.
@@ -9024,15 +9139,16 @@ fn set_var_hint_warning_counts_of_imported_corpus() {
             assert_eq!(enc.warnings, *stmt_warnings, "{mode:?}: {sql}");
             assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}: {sql}");
 
-            let Ok(Response::ResultSet(rs)) = rt.block_on(r.query(&mut p, "SHOW WARNINGS")) else {
-                panic!("{mode:?}: expected a result set from SHOW WARNINGS after {sql}");
-            };
-            let msgs: Vec<String> = rs
-                .rows
+            let (_, w_rows) = decode_encoded_rows(
+                rt.block_on(r.query(&mut p, "SHOW WARNINGS"))
+                    .unwrap_or_else(|e| panic!("{mode:?}: SHOW WARNINGS after {sql}: {e:?}")),
+            );
+            let msgs: Vec<String> = w_rows
                 .iter()
-                .map(|row| match &row[2] {
-                    Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                    v => panic!("{mode:?}: message column {v:?}"),
+                .map(|row| {
+                    row[2]
+                        .clone()
+                        .unwrap_or_else(|| panic!("{mode:?}: NULL message column"))
                 })
                 .collect();
             assert_eq!(msgs, *shown, "{mode:?}: SHOW WARNINGS after {sql}");
@@ -9619,8 +9735,8 @@ fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
     p.values.current_db = Some("test".into());
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
-    // Prepare a PoC-only statement (`SHOW WARNINGS` stays on PoC until #1627 R1-S2 -> Owner::Poc).
-    block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
+    // Prepare a PoC-only statement (`SET GLOBAL` -> Owner::Poc).
+    block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1")).unwrap();
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(get(&mut r, "character_set_client"), "gbk");
     // 1. New-stack Blocked (POINT on stand-in store): fail closed with try_new's real Blocked
@@ -9889,12 +10005,13 @@ fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
 
-    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SHOW WARNINGS`).
+    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SET GLOBAL`).
     rt.block_on(r.prepare(&mut p, 77, POINT)).unwrap();
     if let Some(Owner::Both { columns, .. }) = r.owner(77).cloned() {
         p.columns = columns;
     }
-    rt.block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
+    rt.block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1"))
+        .unwrap();
 
     // Unsynced session variables execute on the new stack (not PoC).
     rt.block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64"))
@@ -9984,7 +10101,8 @@ fn set2_non_default_global_value_guards_poc_fallback() {
         .set_domain_info_schema(sbtest_info_schema());
     let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
     assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
-    rt.block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
+    rt.block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1"))
+        .unwrap();
 
     // SHOW [GLOBAL|SESSION] VARIABLES runs on the new stack and reflects global `1` even under
     // `tidb_cost_model_version = 1` (pure metadata SHOW plan does not depend on cost model v1).
@@ -10072,7 +10190,7 @@ fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 
     // Explicit `SET collation_database` diverging from PoC DOES trip the guard.
-    block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
+    block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1")).unwrap();
     block_on(r.query(&mut p, "SET collation_database = 'utf8_bin'")).unwrap();
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
@@ -12027,7 +12145,7 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
     let _enter = rt.enter();
 
     // Precheck checks: allow_params=true admits SHOW/DESC/ADMIN SHOW with `?` while
-    // allow_params=false still rejects raw `?` and non-COUNT(*) SHOW WARNINGS/ERRORS stays on PoC until S2.
+    // allow_params=false still rejects raw `?`.
     for (sql, want_direct, want_prepared) in [
         ("SHOW VARIABLES", true, true),
         ("SHOW VARIABLES LIKE ?", false, true),
@@ -12037,8 +12155,8 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
         ("EXPLAIN sbtest1", true, true),
         ("ADMIN SHOW DDL", true, true),
         ("ADMIN SHOW DDL JOBS WHERE DB_NAME = ?", false, true),
-        ("SHOW WARNINGS", false, false),
-        ("SHOW ERRORS", false, false),
+        ("SHOW WARNINGS", true, true),
+        ("SHOW ERRORS", true, true),
         ("SHOW COUNT(*) WARNINGS", true, true),
     ] {
         let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();

@@ -235,25 +235,18 @@ fn ast_precheck_inner(
     Ok(())
 }
 
-/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5, `#1627` R1-S1):
-/// - Both direct (`allow_params == false`) and prepared (`allow_params == true`, text `EXECUTE`
-///   and binary `COM_STMT_PREPARE`/`COM_STMT_EXECUTE`) `SHOW` statements route to the new stack.
-/// - Non-`COUNT(*)` `SHOW WARNINGS` / `SHOW ERRORS` stay on the router/PoC warnings path until
-///   `#1627` R1-S2 so previous-statement diagnostics remain intact.
-/// - All other parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, and
-///   `Limit` expressions before entering the new stack (unported `ShowStmtType` variants
-///   stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback`
-///   mode).
+/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5, `#1627`): direct
+/// (`allow_params == false`) and prepared (`allow_params == true`, text `EXECUTE` and binary
+/// `COM_STMT_PREPARE`/`COM_STMT_EXECUTE`) `SHOW` statements, including `SHOW WARNINGS` and
+/// `SHOW ERRORS`, route to the new stack once their `Table`, `Pattern`, `Where`, `Limit` and
+/// `ShowProfileLimit` expressions are valid there (unported `ShowStmtType` variants stop at
+/// `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback` mode).
 pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    use tidb_parser::ast::ShowStmtType as T;
     if show.unported.is_some() {
         return Err(Reject::reason(super::Reason::Ast("unported syntax")));
-    }
-    if matches!(show.tp, T::Warnings | T::Errors) && !show.count_warnings_or_errors {
-        return Err(Reject::reason(super::Reason::Kind));
     }
     let mut v = Walker::new(allow_params);
     if let Some(pat) = &show.pattern {

@@ -200,10 +200,15 @@ impl LastStmtInfo {
 
     /// Seeds the `ResetContextOfStmt` inputs on `vars` before executing on the new stack after a
     /// PoC statement ran, so `ResetContextOfStmt` carries over `@@warning_count`,
-    /// `@@error_count`, `ROW_COUNT()`, `FOUND_ROWS()`, `LAST_INSERT_ID()`,
+    /// `@@error_count`, the actual PoC warning/error list (`SHOW WARNINGS` / `SHOW ERRORS`,
+    /// `#1627` R1-S2), `ROW_COUNT()`, `FOUND_ROWS()`, `LAST_INSERT_ID()`,
     /// `@@last_plan_from_cache`, `@@last_plan_from_binding`, and `@@last_sql_use_alloc` while
     /// installing a fresh statement context.
-    pub(super) fn apply_reset_inputs(&self, vars: &mut SessionVars) {
+    pub(super) fn apply_reset_inputs(
+        &self,
+        vars: &mut SessionVars,
+        poc_warnings: Vec<tidb_base::contextutil::SQLWarn>,
+    ) {
         use std::sync::Arc;
         use tidb_base::contextutil::{SQLWarn, WarnLevelError, WarnLevelWarning};
 
@@ -232,18 +237,25 @@ impl LastStmtInfo {
         let err_n = usize::from(self.error_count);
         let warn_n = usize::try_from(self.warning_count).unwrap_or(0);
         let total = err_n.max(warn_n);
-        let mut warns = Vec::with_capacity(total);
-        for i in 0..total {
-            let level = if i < err_n {
-                WarnLevelError
-            } else {
-                WarnLevelWarning
-            };
-            warns.push(SQLWarn {
-                level: level.into(),
-                err: tidb_base::errors::new(""),
-            });
-        }
+        let warns = if total == 0 {
+            Vec::new()
+        } else if !poc_warnings.is_empty() {
+            poc_warnings
+        } else {
+            let mut synthesized = Vec::with_capacity(total);
+            for i in 0..total {
+                let level = if i < err_n {
+                    WarnLevelError
+                } else {
+                    WarnLevelWarning
+                };
+                synthesized.push(SQLWarn {
+                    level: level.into(),
+                    err: tidb_base::errors::new(""),
+                });
+            }
+            synthesized
+        };
         sc.set_warnings(warns);
         vars.set_stmt_ctx(Arc::new(sc));
     }
