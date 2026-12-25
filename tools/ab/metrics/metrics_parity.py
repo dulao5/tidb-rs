@@ -9,17 +9,15 @@ family. See README.md next to this file.
 
     tools/ab/metrics/metrics_parity.py --a 127.0.0.1:27000 --a-status 127.0.0.1:33080 \
         --b 127.0.0.1:27001 --b-status 127.0.0.1:10081 \
-        [--b-strict 127.0.0.1:27002 --b-strict-status 127.0.0.1:10082] \
         [--expected expected.json] [--json out.json] [--dump-dir DIR] [--idle 35]
 
-Rounds: `self-check` (A against A), `tidb-rs` (A against B) and, with --b-strict, `strict` (A
-against a tidb-rs started with --new-stack=strict).
+Rounds: `self-check` (A against A) and `tidb-rs` (A against B).
 
 The self-check calibrates; it is not a gate for series. Go runs periodic jobs on timers of a
 minute and more (the GC worker's leader check, TTL timers, stats health, DistTask), and whether
 one lands in a window is timing. A series that Go's two self-check windows did not both move by
-the same amount is *unstable* in this run: the later rounds compare it only by whether its family
-exists, and list it. So is a series Go moves in a later round that the self-check did not see
+the same amount is *unstable* in this run: the later round compares it only by whether its family
+exists, and lists it. So is a series Go moves in the later round that the self-check did not see
 both windows move: it cannot be the workload's. The self-check still reports a family-level
 difference (a family missing or only on one side, its type, help or label names) and a statement
 outcome, and more than --max-unstable unstable series (the harness or the cluster is not steady).
@@ -28,7 +26,7 @@ timing noise: if Go's two windows disagree on one, the self-check reports it
 (`unstable_deterministic`), because the harness is the likely cause. Neither that nor the cap can
 be allow-listed.
 
-The tidb-rs rounds run only the workload steps that tidb-rs does not answer with 1235 (not
+The tidb-rs round runs only the workload steps that tidb-rs does not answer with 1235 (not
 supported) in the warm-up; the others are listed as dropped.
 
 Compared per family that a round's workload moved on A (or moved on B, when A has the family):
@@ -662,8 +660,7 @@ def run_workload(ep, steps):
 
 
 def supported(outcomes):
-    """The steps none of whose statements answered 1235 (not supported, e.g. by the prototype or
-    under --new-stack=strict)."""
+    """The steps none of whose statements answered 1235 (not supported)."""
     bad = f"error {ER_NOT_SUPPORTED_YET}"
     return [name for name, rec in outcomes.items() if all(o != bad for _, o in rec)]
 
@@ -758,8 +755,6 @@ def main():
     ap.add_argument("--a-status", required=True, help="Go TiDB's status host:port")
     ap.add_argument("--b", required=True, help="tidb-rs's MySQL host:port")
     ap.add_argument("--b-status", required=True, help="tidb-rs's status host:port")
-    ap.add_argument("--b-strict", help="a tidb-rs with --new-stack=strict: MySQL host:port")
-    ap.add_argument("--b-strict-status", help="its status host:port")
     ap.add_argument("--expected", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "expected.json"))
     ap.add_argument("--json", help="write the results here")
     ap.add_argument("--dump-dir", help="keep every scraped page here (gzipped)")
@@ -773,29 +768,23 @@ def main():
     args = ap.parse_args()
     if pymysql is None:
         sys.exit("metrics_parity.py needs PyMySQL (python3 -m pip install pymysql)")
-    if bool(args.b_strict) != bool(args.b_strict_status):
-        sys.exit("--b-strict and --b-strict-status go together")
     if args.dump_dir:
         os.makedirs(args.dump_dir, exist_ok=True)
     entries = load_expected(args.expected)
     a, b = (args.a, args.a_status), (args.b, args.b_status)
 
     # Warm-up: the whole workload once on every server, so that caches (regions, schema,
-    # statistics) are warm before any window. On each tidb-rs it also finds the steps it
-    # supports: a step any of whose statements it answers with 1235 is left out of its round on
+    # statistics) are warm before any window. On tidb-rs it also finds the steps it
+    # supports: a step any of whose statements it answers with 1235 is left out of the round on
     # both sides (a feature not ported yet, not a metrics difference), and listed.
     run_workload(args.a, WORKLOAD)
     plan = []
     if not args.no_self_check:
         plan.append(("self-check", a, a, WORKLOAD, {}))
-    tidb_rs = [("tidb-rs", b)]
-    if args.b_strict:
-        tidb_rs.append(("strict", (args.b_strict, args.b_strict_status)))
-    for name, side in tidb_rs:
-        probe = run_workload(side[0], WORKLOAD)
-        keep = supported(probe)
-        plan.append((name, a, side, [w for w in WORKLOAD if w[0] in keep],
-                     {s: probe[s] for s in probe if s not in keep}))
+    probe = run_workload(args.b, WORKLOAD)
+    keep = supported(probe)
+    plan.append(("tidb-rs", a, b, [w for w in WORKLOAD if w[0] in keep],
+                 {s: probe[s] for s in probe if s not in keep}))
 
     used, rounds, incomplete, calib = set(), [], [], None
     for name, sa, sb, steps, dropped in plan:

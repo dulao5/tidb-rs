@@ -9,14 +9,13 @@
         the storage engine it reads from: `mpp` (an mpp[tiflash] task), `tiflash` (a cop or
         batchCop task on TiFlash), `tikv` (TiKV only), `none` (no storage read).
     tiflash_tpch.py report --queries queries.sql --engines go-engines.json \
-            --fallback ab-tiflash-fallback --strict ab-tiflash-strict --json tiflash-queries.json
-            [--expected tiflash-expected.json] [--write-expected FILE] [--without-tiflash ab-tpch-fallback]
-        Per query: Go's engine, and for the --new-stack=fallback and --new-stack=strict tidb-rs
-        what ran it (tidb-ab's coverage census, census.tsv): `new stack`, or the blocker: a block
-        name (DEF.MPP: the deferred TiFlash / MPP block; D10.1, D10.7, ...), `prototype-rejected`,
-        `pre-routing failure`; and whether the rows equal Go's (tidb-ab's verdict). The progress
-        number is how many statements of the fallback round do not run on the new stack
-        (`not_new_stack`, with the breakdown `by_blocker`; `mpp_fallbacks` is its DEF.MPP line);
+            --strict ab-tiflash-strict --json tiflash-queries.json
+            [--expected tiflash-expected.json] [--write-expected FILE] [--without-tiflash ab-tpch]
+        Per query: Go's engine, and for tidb-rs (--new-stack=strict) what ran it (tidb-ab's
+        coverage census, census.tsv): `new stack`, or the blocker: a block name (DEF.MPP: the
+        deferred TiFlash / MPP block; D10.1, D10.7, ...), `prototype-rejected`, `pre-routing failure`; and whether the rows equal Go's (tidb-ab's verdict). The progress
+        number is how many statements do not run on the new stack (`not_new_stack`, with the
+        breakdown `by_blocker`; `mpp_fallbacks` is its DEF.MPP line);
         it goes to 0 when the slice is done. With --expected, exit 1 when a statement got worse
         than the expected file or the total rose (a ratchet that only shrinks).
         --explain tiflash-explain.json --explain-self tiflash-explain-self.json: also the EXPLAIN
@@ -381,7 +380,7 @@ def gate(table, not_new, expected):
     worse, improved = [], []
     exp_st = expected.get("statements", {})
     cur_st = {f"{name} {proto}": cur for name, row in table.items()
-              for proto, cur in row["fallback"].get("protocols", {}).items()}
+              for proto, cur in row["strict"].get("protocols", {}).items()}
     for key in sorted(set(exp_st) | set(cur_st)):
         exp, cur = exp_st.get(key), cur_st.get(key, {"outcome": "missing", "equal": None})
         if exp is None:
@@ -452,14 +451,13 @@ def explain_gate(explain, expected, self_check=None):
 def expected_of(table, not_new):
     """The expected file for the current run (--write-expected)."""
     out = {"_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, "
-                       "--new-stack=fallback round; `explain`: EXPLAIN against the --new-stack=strict "
-                       "tidb-rs). A ratchet: the part is RED when a statement gets worse, not_new_stack "
-                       "rises, a query's EXPLAIN state ranks lower or explain_equal falls; rewrite it "
+                       "--new-stack=strict; `explain`: EXPLAIN of every query). A ratchet: the part is RED "
+                       "when a statement gets worse, not_new_stack rises, a query's EXPLAIN state ranks lower or explain_equal falls; rewrite it "
                        "(--write-expected) when they improve.",
            "not_new_stack": not_new,
            "statements": {f"{name} {p}": {"outcome": v["outcome"], "equal": v["equal"]}
                           for name, row in table.items()
-                          for p, v in row["fallback"].get("protocols", {}).items()}}
+                          for p, v in row["strict"].get("protocols", {}).items()}}
     if any("explain" in row for row in table.values()):
         out["explain_equal"] = sum(1 for row in table.values() if row.get("explain") == "equal")
         out["explain"] = {name: row["explain"] for name, row in table.items() if "explain" in row}
@@ -467,8 +465,8 @@ def expected_of(table, not_new):
 
 
 def lost_with_tiflash(table, tpch_rows):
-    """Queries the new stack runs without TiFlash (every protocol, the tpch part's fallback round,
-    same queries.sql) but not with TiFlash replicas."""
+    """Queries the new stack runs without TiFlash (every protocol, the tpch part, same
+    queries.sql) but not with TiFlash replicas."""
     without = {}
     for r in tpch_rows or []:
         if r["line"].isdigit():
@@ -476,8 +474,8 @@ def lost_with_tiflash(table, tpch_rows):
     out = []
     for name, row in table.items():
         ok = without.get(row.get("line"))
-        if ok and all(ok) and row["fallback"].get("outcome") != "new stack":
-            out.append(f"{name} ({row['fallback']['outcome']})")
+        if ok and all(ok) and row["strict"].get("outcome") != "new stack":
+            out.append(f"{name} ({row['strict']['outcome']})")
     return out
 
 
@@ -493,44 +491,30 @@ def load_explain(path):
 def cmd_report(args):
     qs = queries(args.queries)
     engines = json.load(open(args.engines)) if args.engines else {"queries": {}}
-    rounds = {}
-    for mode, d in (("fallback", args.fallback), ("strict", args.strict)):
-        rows = census_rows(d) if d else None
-        rounds[mode] = per_query(rows, qs) if rows is not None else None
+    rows = census_rows(args.strict) if args.strict else None
+    run = per_query(rows, qs) if rows is not None else None
     explain = load_explain(args.explain) if args.explain else None
     table = {}
     for name, line, _ in qs:
         row = {"line": line, "go_engine": engines["queries"].get(name, {}).get("engine", "missing")}
-        for mode, pq in rounds.items():
-            row[mode] = summarize(pq.get(name)) if pq is not None else {"outcome": "not run", "equal": None}
+        row["strict"] = summarize(run.get(name)) if run is not None else {"outcome": "not run", "equal": None}
         if args.explain:
             row["explain"] = (explain or {}).get(name, "not run")
         table[name] = row
     totals = {}
-    for mode, pq in rounds.items():
-        if pq is None:
-            totals[mode] = None
-            continue
-        c = Counter()
-        for rs in pq.values():
-            for r in rs.values():
-                c["statements"] += 1
-                b = blocker(r)
-                if b:
-                    c["not_new_stack"] += 1
-                    c["by_blocker", b] += 1
-                c["mismatch"] += r["verdict"] == "mismatch"
-        totals[mode] = {"statements": c["statements"], "not_new_stack": c["not_new_stack"],
-                        "mismatch": c["mismatch"], "mpp_fallbacks": c["by_blocker", MPP_BLOCK],
-                        "by_blocker": dict(sorted((k[1], v) for k, v in c.items() if isinstance(k, tuple)))}
-    fb = totals.get("fallback") or {}
+    if run is not None:
+        ran = [r for rs in run.values() for r in rs.values()]
+        blockers = Counter(b for b in map(blocker, ran) if b)
+        totals = {"statements": len(ran), "not_new_stack": sum(blockers.values()),
+                  "mismatch": sum(1 for r in ran if r["verdict"] == "mismatch"),
+                  "mpp_fallbacks": blockers[MPP_BLOCK], "by_blocker": dict(sorted(blockers.items()))}
     res = {"block": MPP_BLOCK, "settings": engines.get("settings"),
            "go_engines": dict(Counter(r["go_engine"] for r in table.values())),
            "totals": totals, "queries": table,
-           # The progress number of the TiFlash / MPP slice: statements of the fallback round
-           # that do not run on the new stack (with the breakdown by blocker); 0 when it is done.
-           "not_new_stack": fb.get("not_new_stack"), "by_blocker": fb.get("by_blocker"),
-           "mpp_fallbacks": fb.get("mpp_fallbacks")}
+           # The progress number of the TiFlash / MPP slice: statements that do not
+           # run on the new stack (with the breakdown by blocker); 0 when it is done.
+           "not_new_stack": totals.get("not_new_stack"), "by_blocker": totals.get("by_blocker"),
+           "mpp_fallbacks": totals.get("mpp_fallbacks")}
     self_check = None
     if args.explain:
         res["explain_equal"] = sum(1 for r in table.values() if r["explain"] == "equal")
@@ -543,12 +527,12 @@ def cmd_report(args):
     if args.without_tiflash:
         res["lost_with_tiflash"] = lost_with_tiflash(table, census_rows(args.without_tiflash))
     code = 0
-    if args.expected and rounds["fallback"] is not None:
+    if args.expected and run is not None:
         try:
             expected = json.load(open(args.expected))
         except OSError:
             expected = {}
-        res["gate"] = gate(table, fb.get("not_new_stack", 0), expected)
+        res["gate"] = gate(table, totals.get("not_new_stack", 0), expected)
         if args.explain or args.explain_self:
             w, i = explain_gate({n: r["explain"] for n, r in table.items() if "explain" in r},
                                 expected if args.explain else {}, self_check)
@@ -556,20 +540,20 @@ def cmd_report(args):
             res["gate"]["improved"] += i
             res["gate"]["expected_explain_equal"] = expected.get("explain_equal")
         code = 1 if res["gate"]["worse"] else 0
-    if args.write_expected and rounds["fallback"] is not None:
+    if args.write_expected and run is not None:
         with open(args.write_expected, "w") as f:
-            json.dump(expected_of(table, fb.get("not_new_stack", 0)), f, indent=1)
+            json.dump(expected_of(table, totals.get("not_new_stack", 0)), f, indent=1)
             f.write("\n")
     json.dump(res, open(args.json, "w"), indent=1)
-    print("| query | Go engine | rs fallback | rows equal | rs strict | rows equal | EXPLAIN |")
-    print("|---|---|---|---|---|---|---|")
+    print("| query | Go engine | tidb-rs | rows equal | EXPLAIN |")
+    print("|---|---|---|---|---|")
     for name, r in table.items():
-        print(f"| {name} | {r['go_engine']} | {r['fallback']['outcome']} | {equal_cell(r['fallback'])} "
-              f"| {r['strict']['outcome']} | {equal_cell(r['strict'])} | {r.get('explain', '—')} |")
-    print(f"\nnot on the new stack (fallback round): {res['not_new_stack']}; by blocker: "
+        print(f"| {name} | {r['go_engine']} | {r['strict']['outcome']} | {equal_cell(r['strict'])} "
+              f"| {r.get('explain', '—')} |")
+    print(f"\nnot on the new stack: {res['not_new_stack']}; by blocker: "
           f"{json.dumps(res['by_blocker'])}")
     if args.explain:
-        print(f"EXPLAIN equal to Go's (strict): {res['explain_equal']}; by state: "
+        print(f"EXPLAIN equal to Go's: {res['explain_equal']}; by state: "
               f"{json.dumps(res['explain_by_state'])}")
     if "explain_self" in res:
         print(f"Go-vs-Go EXPLAIN self-check: {res['explain_self']['equal']} of "
@@ -597,11 +581,10 @@ def main():
     p = sub.add_parser("report")
     p.add_argument("--queries", required=True)
     p.add_argument("--engines")
-    p.add_argument("--fallback")
-    p.add_argument("--strict")
+    p.add_argument("--strict", help="tidb-ab's out-dir against tidb-rs (census.tsv)")
     p.add_argument("--expected", help="expected outcomes (tiflash-expected.json); exit 1 when worse")
     p.add_argument("--write-expected", help="write the current outcomes as the expected file")
-    p.add_argument("--without-tiflash", help="the tpch part's ab-tpch-fallback (census.tsv), for "
+    p.add_argument("--without-tiflash", help="the tpch part's ab-tpch (census.tsv), for "
                    "the queries lost with TiFlash")
     p.add_argument("--explain", help="tiflash_tpch.py explain's JSON against the strict tidb-rs")
     p.add_argument("--explain-self", help="tiflash_tpch.py explain's JSON of the Go-vs-Go self-check")

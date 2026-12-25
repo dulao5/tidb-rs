@@ -37,87 +37,6 @@
       "reason": "client-rust's own PD request metrics (its stats.rs), kept next to the pd/client families by design (docs/adr/0006-metrics.md, decision 4)."
     },
     {
-      "family": "tidb_server_plan_cache_*",
-      "kinds": [
-        "delta",
-        "series_only_a",
-        "series_only_b"
-      ],
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "The prototype (--new-stack=off) has no plan cache: no hits, a miss per COM_STMT_EXECUTE (docs/adr/0006-metrics.md, metric table)."
-    },
-    {
-      "family": "tidb_tikvclient_txn_cmd_duration_seconds",
-      "kinds": [
-        "series_only_a",
-        "series_only_b",
-        "count"
-      ],
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) reads TiKV with its own client, not through tidb-store's KVSnapshot / KVTxn, which observe the commands on the new stack (docs/adr/0006-metrics.md, client-go table)."
-    },
-    {
-      "family": "tidb_tikvclient_source_request_seconds",
-      "kinds": [
-        "series_only_a",
-        "series_only_b"
-      ],
-      "match": "source=\"(leader_external_\\w+)?\",.*type=\"Get\"",
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "Prototype point-get client sends no request source (#1106): its Get series carry source=\"\" where Go's carry leader_external_<stmt>."
-    },
-    {
-      "family": "tidb_tikvclient_source_request_seconds",
-      "kinds": [
-        "series_only_a",
-        "series_only_b"
-      ],
-      "match": "source=\"leader_(unknown|external_\\w+)\",.*type=\"Cop\"",
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "Prototype cop path labels its source unknown (#1106): user reads get an empty RequestSource (crates/poc/session/src/lib.rs:2651), which get_request_source turns into unknown (crates/store/src/copr/tikv.rs:341-345), so its Cop series carry leader_unknown where Go's carry leader_external_<stmt>."
-    },
-    {
-      "family": "tidb_session_transaction_statement_num",
-      "kinds": [
-        "missing_on_b",
-        "series_only_a"
-      ],
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, at commit (docs/adr/0006-metrics.md, metric table)."
-    },
-    {
-      "family": "tidb_server_query_statement_processed_keys",
-      "kinds": [
-        "missing_on_b"
-      ],
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "The prototype (--new-stack=off, frozen by CLAUDE.md rule 13) does not observe it; the new stack does, per command (docs/adr/0006-metrics.md, metric table)."
-    },
-    {
-      "family": "tidb_domain_infoschema_v2_cache*",
-      "kinds": [
-        "missing_on_b",
-        "series_only_a",
-        "series_only_b"
-      ],
-      "rounds": [
-        "tidb-rs"
-      ],
-      "reason": "Kept for the prototype round (--new-stack=off, frozen by CLAUDE.md rule 13), as decided on #1011; the new stack reports the three families through the table cache's hook (sieveStatusHookImpl, docs/adr/0006-metrics.md, metric table)."
-    },
-    {
       "family": "tidb_log_backup_advancer_tick_duration_sec",
       "kinds": [
         "missing_on_b"
@@ -132,7 +51,7 @@
         "series_only_b"
       ],
       "rounds": [
-        "strict"
+        "tidb-rs"
       ],
       "reason": "The plan cache is shared by sessions (instance-level, on by default) where Go v8.5.8 defaults to a per-session cache, so a new session's first EXECUTE of a statement the warm-up already ran is a hit, not a miss (specs/exceptions/A3-plan-cache/spec.md, section 4 item 9, decision 1; ruling R14)."
     }

@@ -242,7 +242,7 @@ class ExpectedTest(unittest.TestCase):
         self.assertIsNone(mp.allowed_by(entries, "tidb-rs", "help", "go_gc_cycles_total", ""))
         hit = ("delta", "tidb_server_plan_cache_total", '{type="prepared"} A: 6 / B: 0')
         self.assertEqual(mp.allowed_by(entries, "tidb-rs", *hit), 1)
-        self.assertIsNone(mp.allowed_by(entries, "strict", *hit))
+        self.assertIsNone(mp.allowed_by(entries, "self-check", *hit))
         self.assertIsNone(mp.allowed_by(entries, "tidb-rs", "delta", "tidb_server_plan_cache_total",
                                         '{type="non-prepared"} A: 1 / B: 0'))
 

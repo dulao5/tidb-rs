@@ -3,9 +3,8 @@
 
     report.py --in DIR [--previous DIR] [--baseline DIR] [--title T] [--commit SHA] --out report.md
 
-DIR holds what tools/weekly/run.sh wrote for each part (ab.json, ab-classified.json, the
-strict new-stack round's ab-strict-classified.json / ab-strict-routes.txt / ab-strict-*/,
-sysbench.json, faults.json, faults-raw.json, locks.json, locks-raw.json, metrics.json,
+DIR holds what tools/weekly/run.sh wrote for each part (ab.json, ab-strict-classified.json,
+<part>-strict-routes.txt, ab-strict-*/, sysbench.json, faults.json, faults-raw.json, locks.json, locks-raw.json, metrics.json,
 metrics-raw.json, integrationtest.json and ab-integrationtest/results.jsonl), possibly in
 sub-directories (one per CI job). --previous is the same for the previous run of the same mode,
 whatever its verdict: the report then shows what changed since it (newly executable operators,
@@ -24,21 +23,23 @@ Verdict (the report's first line, and the exit status):
 - INCOMPLETE (2): a part did not run fully (skipped, failed to set up, missing);
 - REGRESSED (2): against the previous run or the baseline, an operator or a TPC-H query tidb-rs executed is no
   longer executable, `unsupported` statements increased (tidb-ab workloads, or the integration
-  tests both runs ran), the new stack (VS1, strict round) executed fewer statements of a
-  workload both runs ran, or a
+  tests both runs ran), the new stack executed fewer statements of a workload both runs ran, or a
   sysbench B/A ratio dropped by more than 15%;
 - GREEN (0): none of these.
 
-New-stack modes (#612, #706): sysbench, faults, locks, tpch and tpcc run once with
---new-stack=off and once with --new-stack=fallback. Each mode has its own status (the part's
-"modes" in its JSON, with that mode's own wrong results and census problems on top), shown in its
-own column and verdict line, so that a red fallback round does not hide a green off round, or the
-reverse; the part's status, and the run's verdict, are the worse of the two. A side-by-side
-section puts the modes next to each other per suite: results, p50 / p99 latency, CPU seconds
-(<part>-cpu.tsv) and the share of statements that fell back to the PoC
-(<part>-fallback-routes.txt). tpcc latency comes from tidb-ab's latency.json (ab-tpcc/,
-ab-tpcc-fallback/): each statement's round trip per TPC-C transaction type, in sysbench's
-histogram (#722).
+One mode: every part runs tidb-rs once, with --new-stack=strict, and its JSON says so ("new_stack":
+"strict"). Runs from before that had --new-stack=off and --new-stack=fallback rounds next to it or
+instead of it (#612, #706). As the previous run or the baseline they stay readable: what they measured
+in strict mode is compared (ab, tpcc, tiflash), sysbench is compared with their fallback round, and
+the rest is n/a (snapshot(), census()), so the change of layout is never a regression.
+
+Per suite (sysbench, faults, locks, tpch, tpcc) one table has the results, p50 / p99 latency and CPU
+seconds (<part>-cpu.tsv). tpcc latency comes from tidb-ab's latency.json (ab-tpcc-strict/): each
+statement's round trip per TPC-C transaction type, in sysbench's histogram (#722).
+
+Answered by the new stack (new-stack-expected.json): statements the prototype got (engine="poc" in
+tidbrs_route_total, <part>-strict-routes.txt) or that were refused in its place (the census's
+`fallback` path), per part; more than the expected number is RED.
 
 Coverage census (#260, docs/testing/coverage-census.md): every tidb-ab run writes
 census-summary.tsv. A census that does not add up (INCOMPLETE CENSUS), a negative control that
@@ -48,13 +49,13 @@ stack and equal to Go) in a layer is REGRESSED. The merged census goes to census
 --out, for the tracker.
 
 Imported corpus (#1006, tools/ab/workloads/imported): the ab part runs it Go against Go
-(ab-imported-selfcheck-<workload>/) and against tidb-rs with --new-stack=fallback
-(ab-imported-<workload>/, census layer imported-fallback). Any self-check mismatch, and any
+(ab-imported-selfcheck-<workload>/) and against tidb-rs (ab-imported-<workload>/, census layer
+imported-fallback, a name from the time of the fallback round). Any self-check mismatch, and any
 mismatch against tidb-rs that imported-expected.json does not list, is RED; listed ones that
 matched or did not run are reported for removal.
 
 Plan digests (#854, specs/D14.2-stmtsummary/spec.md §2, tools/weekly/plan_match.py): the
-tpch, tpcc and ab parts write plan-match-<workload>.json, Go TiDB's and the strict tidb-rs's
+tpch, tpcc and ab parts write plan-match-<workload>.json, Go TiDB's and tidb-rs's
 statements summaries joined on the SQL digest. The match rate per workload is shown (and written
 to plan-match.json next to --out); a SQL digest worse than plan-digest-expected.json is RED, a
 part that ran without its plan comparison is INCOMPLETE.
@@ -67,8 +68,7 @@ worse than slowlog-expected.json is RED, a part that ran without its slowlog com
 INCOMPLETE.
 
 Metrics parity (#1007, tools/ab/metrics): the metrics part compares Go TiDB's and tidb-rs's
-/metrics after one workload, per family, in three rounds (Go against itself, tidb-rs, tidb-rs with
---new-stack=strict). A difference tools/ab/metrics/expected.json does not list (metrics-raw.json's
+/metrics after one workload, per family, in two rounds (Go against itself, tidb-rs). A difference tools/ab/metrics/expected.json does not list (metrics-raw.json's
 new_differences) is RED.
 
 Divergence ledger (#262, docs/testing/rulings.md): a mismatch an approved ruling covers has the
@@ -101,33 +101,31 @@ import slowlog_match  # noqa: E402
 PARTS = ("ab", "sysbench", "faults", "locks", "metrics", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
 CENSUS_LAYERS = {
-    "workload": "ab",
     "workload-strict": "ab",
+    "imported-fallback": "ab",
     "tpch": "tpch",
+    "tpcc-strict": "tpcc",
+    "integrationtest": "integrationtest",
+    "tiflash-strict": "tiflash",
+}
+# Layers of the off / fallback rounds in runs from before the one mode: left out, not unknown.
+RETIRED_LAYERS = {
+    "workload": "ab",
     "tpch-fallback": "tpch",
     "tpcc": "tpcc",
     "tpcc-fallback": "tpcc",
-    "tpcc-strict": "tpcc",
-    "integrationtest": "integrationtest",
     "tiflash-fallback": "tiflash",
-    "tiflash-strict": "tiflash",
-    "imported-fallback": "ab",
 }
 CENSUS_COLUMNS = ["layer", "expected", "total", "new_stack", "fallback", "error", "skipped",
                   "new_stack_equal", "negative_control", "status"]
 CENSUS_PATHS = ("new_stack", "fallback", "error", "skipped")
 CONTROL_OK = "failed as required"
-# tidb-ab output directories (results.jsonl) of parts other than `ab`.
-RESULT_DIRS = {
-    "ab-tpch": "tpch",
-    "ab-tpch-fallback": "tpch",
-    "ab-tpcc": "tpcc",
-    "ab-tpcc-fallback": "tpcc",
-    "ab-tpcc-strict": "tpcc",
-    "ab-integrationtest": "integrationtest",
-    "ab-tiflash-fallback": "tiflash",
-    "ab-tiflash-strict": "tiflash",
-}
+# tidb-ab output directories (results.jsonl) of parts other than `ab`, by prefix.
+RESULT_DIRS = (("ab-tpch", "tpch"), ("ab-tpcc", "tpcc"), ("ab-tiflash", "tiflash"),
+               ("ab-integrationtest", "integrationtest"))
+# How many statements of a round may stay off the new stack: per census layer (its `fallback` path)
+# and, for the parts without a census, per part (tidbrs_route_total engine="poc").
+NEW_STACK_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "new-stack-expected.json")
 # Accepted integration-test mismatches (tidb-rs bugs with an issue, nondeterministic results),
 # keyed by "test:line": not RED, reported as known. --it-expected overrides the path.
 IT_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "integrationtest-expected.json")
@@ -136,38 +134,26 @@ IT_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "integrat
 PLAN_STABILITY_BASELINE = plan_match.DEFAULT_BASELINE
 # The imported differential corpus (tools/ab/workloads/imported, #1006) in the ab part: tidb-ab
 # out-dirs ab-imported-selfcheck-<workload> (Go against Go) and ab-imported-<workload> (against
-# tidb-rs with --new-stack=fallback). Accepted mismatches of the second, per workload and keyed by
+# tidb-rs). Accepted mismatches of the second, per workload and keyed by
 # "<template>: <query>": not RED, reported as known. --imported-expected overrides the path.
 IMPORTED_EXPECTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imported-expected.json")
 IMPORTED_DIR = "ab-imported-"
 IMPORTED_SELFCHECK_DIR = "ab-imported-selfcheck-"
-# The parts that run --new-stack=off and --new-stack=fallback side by side (#612), and where each
-# mode's own results are: each mode gets its own status, so that a red fallback round does not
-# hide a green off round, or the reverse (#706).
-MODE_PARTS = ("sysbench", "faults", "locks", "tpch", "tpcc")
-MODES = ("off", "fallback")
-MODE_RESULT_DIRS = {
-    "ab-tpch": ("tpch", "off"),
-    "ab-tpch-fallback": ("tpch", "fallback"),
-    "ab-tpcc": ("tpcc", "off"),
-    "ab-tpcc-fallback": ("tpcc", "fallback"),
-}
-MODE_CLASSIFIED = {
-    ("tpch", "off"): "tpch-classified.json",
-    ("tpch", "fallback"): "tpch-fallback-classified.json",
-    ("tpcc", "off"): "tpcc-classified.json",
-    ("tpcc", "fallback"): "tpcc-fallback-classified.json",
-}
-MODE_RAW = {
-    ("faults", "off"): "faults-raw.json",
-    ("faults", "fallback"): "faults-fallback-raw.json",
-    ("locks", "off"): "locks-raw.json",
-    ("locks", "fallback"): "locks-fallback-raw.json",
-}
-CENSUS_MODES = {"tpch": "off", "tpch-fallback": "fallback", "tpcc": "off", "tpcc-fallback": "fallback"}
-# tidb-ab's tpcc latency (latency.json) per mode, and the order of the TPC-C transaction types (#722).
-TPCC_LATENCY_DIRS = {"off": "ab-tpcc", "fallback": "ab-tpcc-fallback"}
+# The parts of the per-suite table (results, latency, CPU).
+SUITES = ("sysbench", "faults", "locks", "tpch", "tpcc")
+# The order of the TPC-C transaction types in tidb-ab's latency.json (#722).
 TPCC_TXNS = ("new_order", "payment", "order_status", "delivery", "stock_level")
+
+
+def strict_run(base, part):
+    """Whether `part` of that run ran tidb-rs in the one mode of today (run.sh writes it)."""
+    return (load(base, f"{part}.json") or {}).get("new_stack") == "strict"
+
+
+def part_of(path):
+    """The part a tidb-ab output file belongs to, by its directory."""
+    d = os.path.basename(os.path.dirname(path))
+    return next((part for prefix, part in RESULT_DIRS if d.startswith(prefix)), "ab")
 
 
 def it_expected(path=None):
@@ -197,18 +183,18 @@ def imported_key(r):
 
 
 def imported_run(path):
-    """("selfcheck" | "fallback", workload) of a file in a tidb-ab out-dir of the imported corpus,
+    """("selfcheck" | "tidb-rs", workload) of a file in a tidb-ab out-dir of the imported corpus,
     or None for any other file."""
     d = os.path.basename(os.path.dirname(path))
     if d.startswith(IMPORTED_SELFCHECK_DIR):
         return "selfcheck", d[len(IMPORTED_SELFCHECK_DIR):]
     if d.startswith(IMPORTED_DIR):
-        return "fallback", d[len(IMPORTED_DIR):]
+        return "tidb-rs", d[len(IMPORTED_DIR):]
     return None
 
 
 def imported(base, expected=None):
-    """Summary of the imported corpus's runs, or None without any: {"fallback": {workload: {"counts":
+    """Summary of the imported corpus's runs, or None without any: {"tidb-rs": {workload: {"counts":
     Counter of verdicts, "known": [record], "new": [record] (mismatches not in `expected`), "fixed":
     [key] (in `expected`, ran, no longer a mismatch), "not_run": [key] (in `expected`, not run)}},
     "selfcheck": {workload: {"counts", "mismatches": [record]}}}. Mismatch records are
@@ -216,7 +202,7 @@ def imported(base, expected=None):
     expected = expected or {}
     if not base:
         return None
-    out = {"fallback": {}, "selfcheck": {}}
+    out = {"tidb-rs": {}, "selfcheck": {}}
     for path in sorted(glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True)):
         run = imported_run(path)
         if not run:
@@ -233,14 +219,14 @@ def imported(base, expected=None):
         ran = defaultdict(set)
         for r in rows:
             ran[imported_key(r)].add(r.get("verdict"))
-        out["fallback"][w] = {
+        out["tidb-rs"][w] = {
             "counts": counts,
             "known": [r for r in mism if imported_key(r) in exp],
             "new": [r for r in mism if imported_key(r) not in exp],
             "fixed": sorted(k for k in exp if k in ran and "mismatch" not in ran[k]),
             "not_run": sorted(k for k in exp if k not in ran),
         }
-    return out if out["fallback"] or out["selfcheck"] else None
+    return out if out["tidb-rs"] or out["selfcheck"] else None
 
 
 def imported_wrong(cur):
@@ -249,7 +235,7 @@ def imported_wrong(cur):
     if not cur:
         return []
     out = []
-    new = sum(len(v["new"]) for v in cur["fallback"].values())
+    new = sum(len(v["new"]) for v in cur["tidb-rs"].values())
     if new:
         out.append(f"{new} new mismatches in the imported corpus")
     selfcheck = sum(len(v["mismatches"]) for v in cur["selfcheck"].values())
@@ -287,6 +273,7 @@ def executable(classified):
 
 
 PERF_DROP = 0.15
+ICON = {"ok": "ok", "fail": "**FAIL**", "incomplete": "**INCOMPLETE**", "missing": "**MISSING**"}
 
 # Problems found in tidb-ab's .jsonl files, by path: ("truncated", line) for a final line cut off
 # without its newline (tidb-ab stopped mid-write, e.g. killed by the integration tests' time
@@ -318,13 +305,6 @@ def read_jsonl(path):
     return out
 
 
-def jsonl_owner(path):
-    """(part, mode or None) of a tidb-ab output file, by its directory."""
-    d = os.path.basename(os.path.dirname(path))
-    part, mode = MODE_RESULT_DIRS.get(d, (RESULT_DIRS.get(d, "ab"), None))
-    return part, mode
-
-
 def scan_jsonl(base):
     """Reads every .jsonl under `base` once, so JSONL_PROBLEMS is complete before the verdict."""
     for path in sorted(glob.glob(os.path.join(base, "**", "*.jsonl"), recursive=True)):
@@ -341,8 +321,8 @@ def section_jsonl_problems(base, problems, lines, parts=None):
         return
     lines.append("Results cut off or unreadable (the lines are left out of every count):")
     for path, prob in sorted(problems.items()):
-        part, mode = jsonl_owner(path)
-        who = f"`{part}`" + (f" (`--new-stack={mode}`)" if mode else "")
+        part = part_of(path)
+        who = f"`{part}`"
         if parts is not None and part not in parts:
             who = f"`{part}` is not a part of this run, so the run"
         rel = os.path.relpath(path, base)
@@ -366,7 +346,7 @@ def wrong_results(base, expected=None):
     for path in glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True):
         if imported_run(path):
             continue
-        part = RESULT_DIRS.get(os.path.basename(os.path.dirname(path)), "ab")
+        part = part_of(path)
         rows = read_jsonl(path)
         n = sum(1 for r in rows if r.get("verdict") == "mismatch"
                 and not (part == "integrationtest" and it_key(r) in expected))
@@ -374,30 +354,17 @@ def wrong_results(base, expected=None):
             prev = int(out.get(part, "0 ").split()[0])
             out[part] = f"{prev + n} mismatches"
     # The classified summary too, in case only it survived.
-    for part, name in (("ab", "ab-classified.json"),
-                       ("ab", "ab-strict-classified.json"),
+    for part, name in (("ab", "ab-strict-classified.json"),
                        ("tpch", "tpch-classified.json"),
-                       ("tpch", "tpch-fallback-classified.json"),
-                       ("tpcc", "tpcc-classified.json"),
-                       ("tpcc", "tpcc-fallback-classified.json"),
                        ("tpcc", "tpcc-strict-classified.json")):
         c = load(base, name)
         if part not in out and c and c["totals"].get("mismatch", 0) > 0:
             out[part] = f"{c['totals']['mismatch']} mismatches"
-    fault_wrong, fault_new = 0, 0
-    for name in ("faults-raw.json", "faults-fallback-raw.json"):
-        f = load(base, name)
-        if f:
-            fault_wrong += sum(v["wrong"] for r in f.get("results", []) for side in r.get("summary", {}).values()
-                               for v in side.values())
-            fault_new += len(f.get("new_inconsistencies", []))
-    if fault_wrong or fault_new:
-        out["faults"] = f"{fault_wrong} wrong results, {fault_new} new inconsistencies"
-    for name in ("locks-raw.json", "locks-fallback-raw.json"):
-        locks = load(base, name)
-        if locks and any(not r.get("same", True) for r in locks):
-            out["locks"] = "lock cases that differ"
-            break
+    faults = load(base, "faults-raw.json")
+    if faults and any(faults_wrong(faults)):
+        out["faults"] = "{} wrong results, {} new inconsistencies".format(*faults_wrong(faults))
+    if any(not r.get("same", True) for r in load(base, "locks-raw.json") or []):
+        out["locks"] = "lock cases that differ"
     metrics = load(base, "metrics-raw.json")
     if metrics and metrics.get("new_differences"):
         out["metrics"] = f"{len(metrics['new_differences'])} new metric differences"
@@ -411,66 +378,23 @@ def faults_wrong(raw):
     return wrong, len(raw.get("new_inconsistencies", []))
 
 
-def mode_wrong(base):
-    """{(part, mode): why} for the side-by-side parts: the wrong results of each mode's round on
-    its own (#706), from the same raw results wrong_results() reads."""
-    out = {}
-    if not base:
-        return out
-    for path in glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True):
-        key = MODE_RESULT_DIRS.get(os.path.basename(os.path.dirname(path)))
-        if not key:
-            continue
-        n = sum(1 for r in read_jsonl(path) if r.get("verdict") == "mismatch")
-        if n:
-            out[key] = f"{n} mismatches"
-    for key, name in MODE_CLASSIFIED.items():
-        c = load(base, name)
-        if key not in out and c and c["totals"].get("mismatch", 0) > 0:
-            out[key] = f"{c['totals']['mismatch']} mismatches"
-    for key, name in MODE_RAW.items():
-        raw = load(base, name)
-        if not raw:
-            continue
-        if key[0] == "faults":
-            wrong, new = faults_wrong(raw)
-            if wrong or new:
-                out[key] = f"{wrong} wrong results, {new} new inconsistencies"
-        elif any(not r.get("same", True) for r in raw):
-            out[key] = "lock cases that differ"
-    return out
-
-
-def mode_status(base, expected, wrong, census_problems):
-    """{part: {mode: status}} of the side-by-side parts whose JSON says how each mode went
-    ("modes", written by tools/weekly/run.sh; earlier runs have none), with each mode's own wrong
-    results (mode_wrong()) and census problems on top."""
-    out = {}
-    for p in MODE_PARTS:
-        if p not in expected:
-            continue
-        modes = (load(base, f"{p}.json") or {}).get("modes")
-        if isinstance(modes, dict):
-            out[p] = {m: modes.get(m, "missing") for m in MODES}
-    for (p, m) in wrong:
-        if p in out:
-            out[p][m] = "fail"
-    for layer, _ in census_problems:
-        p, m = CENSUS_LAYERS.get(layer), CENSUS_MODES.get(layer)
-        if m and p in out:
-            out[p][m] = "fail"
-    return out
-
-
-def mode_verdicts(modes):
-    """{mode: (verdict, [parts])}: RED when a part failed in that mode, INCOMPLETE when one did
-    not run fully, else ok; one per mode, so neither hides the other."""
-    out = {}
-    for m in MODES:
-        fails = [p for p, ms in modes.items() if ms[m] == "fail"]
-        short = [p for p, ms in modes.items() if ms[m] in ("incomplete", "missing")]
-        out[m] = ("RED", fails) if fails else (("INCOMPLETE", short) if short else ("ok", []))
-    return out
+def snapshot(base, it_accepted):
+    """What regressions() compares of one run: {"ab", "tpcc": classified, "new": statements the new
+    stack ran per workload, "tpch": times, "sysbench": sysbench.json, "it": integration()}; None for
+    what the run does not have. Of a run from before the one mode: what it measured in strict mode,
+    sysbench's fallback round (the same code path: no statement of it fell back), and None (n/a) for
+    tpch and the integration tests, where the prototype answered what strict mode refuses."""
+    sysbench = load(base, "sysbench.json")
+    if sysbench and not strict_run(base, "sysbench"):
+        sysbench = {"results": sysbench["fallback_results"]} if sysbench.get("fallback_results") else None
+    return {
+        "ab": load(base, "ab-strict-classified.json"),
+        "new": strict_new_per_workload(base),
+        "tpcc": load(base, "tpcc-strict-classified.json"),
+        "sysbench": sysbench,
+        "tpch": load(base, "tpch-time.json") if strict_run(base, "tpch") else None,
+        "it": integration(base, it_accepted) if strict_run(base, "integrationtest") else None,
+    }
 
 
 def integration(base, expected=None):
@@ -597,9 +521,6 @@ def it_diverged_growth(cur, prev):
     return it_growth(cur, prev, "skipped")
 
 
-# The VS1 shapes (specs/VS1-vertical-slice/plan.md §1.1), by the Go plan's operators.
-VS1_OPERATORS = ("Point_Get", "TableReader", "TableFullScan", "TableRangeScan", "Selection",
-                 "Projection", "Limit", "Sort", "TopN", "TableDual")
 ROUTE_RE = re.compile(r'^tidbrs_route_total\{(.*)\}\s+([0-9.e+]+)\s*$')
 BLOCK_RE = re.compile(r"blocked-by:([A-Za-z0-9.]+)")
 
@@ -622,14 +543,9 @@ def routes_from(base, filename):
     return out
 
 
-def strict_routes(base):
-    """tidbrs_route_total of the ab strict tidb-rs (ab-strict-routes.txt)."""
-    return routes_from(base, "ab-strict-routes.txt")
-
-
-def tpcc_strict_routes(base):
-    """tidbrs_route_total of the tpcc strict tidb-rs (tpcc-strict-routes.txt)."""
-    return routes_from(base, "tpcc-strict-routes.txt")
+def strict_routes(base, part):
+    """tidbrs_route_total of the part's tidb-rs (<part>-strict-routes.txt)."""
+    return routes_from(base, f"{part}-strict-routes.txt")
 
 
 def strict_new_per_workload(base):
@@ -667,73 +583,93 @@ def blocks_from(base, dir_glob):
     return out
 
 
-def strict_blocks(base):
-    """Counter of the boundary-stub blocks named by the ab strict round's 1235 answers."""
-    return blocks_from(base, "ab-strict-*")
-
-
-def tpcc_strict_blocks(base):
-    """Counter of the boundary-stub blocks named by the tpcc strict round's 1235 answers."""
-    return blocks_from(base, "ab-tpcc-strict")
-
-
-def regressions(cur_ab, prev_ab, cur_sb, prev_sb, cur_tpch=None, prev_tpch=None, cur_it=None, prev_it=None,
-                cur_new=None, prev_new=None, cur_tpch_fb=None, prev_tpch_fb=None,
-                cur_tpcc=None, prev_tpcc=None, cur_tpcc_fb=None, prev_tpcc_fb=None,
-                cur_tpcc_strict=None, prev_tpcc_strict=None):
-    """What got worse against the previous run (each a short line). `cur_new` / `prev_new`:
-    statements the new stack ran per workload of the strict round (compared only over the
-    workloads both runs ran)."""
+def regressions(cur, prev):
+    """What got worse between two snapshot()s (each a short line). The new stack's statements per
+    workload are compared only over the workloads both runs ran."""
     out = []
-    for w in sorted(set(cur_new or {}) & set(prev_new or {})):
+    cur_new, prev_new = cur["new"] or {}, prev["new"] or {}
+    for w in sorted(set(cur_new) & set(prev_new)):
         if cur_new[w] < prev_new[w]:
-            out.append(f"new stack (VS1, strict round), workload `{w}`: statements executed down by "
+            out.append(f"new stack, workload `{w}`: statements executed down by "
                        f"{prev_new[w] - cur_new[w]} ({prev_new[w]} → {cur_new[w]})")
-    g = it_unsupported_growth(cur_it, prev_it)
+    g = it_unsupported_growth(cur["it"], prev["it"])
     if g and g[1] > g[0]:
         out.append(f"integration tests: `unsupported` statements up by {g[1] - g[0]} ({g[0]} → {g[1]})")
-    g = it_diverged_growth(cur_it, prev_it)
+    g = it_diverged_growth(cur["it"], prev["it"])
     if g and g[1] > g[0]:
         out.append(f"integration tests: reads skipped as `session diverged` up by {g[1] - g[0]} "
                    f"({g[0]} → {g[1]})")
-    for label, cur_t, prev_t in (("TPC-H", cur_tpch, prev_tpch),
-                                 ("TPC-H (fallback)", cur_tpch_fb, prev_tpch_fb)):
-        if cur_t and prev_t:
-            lost = sorted((q for q, r in prev_t.items() if r.get("b_ms") is not None
-                           and cur_t.get(q, {}).get("b_ms") is None), key=lambda q: int(q[1:]))
-            if lost:
-                out.append(f"{label} queries no longer executable on tidb-rs: " + ", ".join(lost))
-    if cur_ab and prev_ab:
-        lost = executable(prev_ab) - executable(cur_ab)
+    if cur["tpch"] and prev["tpch"]:
+        lost = sorted((q for q, r in prev["tpch"].items() if r.get("b_ms") is not None
+                       and cur["tpch"].get(q, {}).get("b_ms") is None), key=lambda q: int(q[1:]))
         if lost:
-            out.append("operators no longer executable on tidb-rs: " + ", ".join(f"`{o}`" for o in sorted(lost)))
-        du = cur_ab["totals"]["unsupported"] - prev_ab["totals"]["unsupported"]
-        if du > 0:
-            out.append(f"`unsupported` statements up by {du} ({prev_ab['totals']['unsupported']} → "
-                       f"{cur_ab['totals']['unsupported']})")
-    for label, cur_c, prev_c, check_ops in (
-        ("TPC-C (off)", cur_tpcc, prev_tpcc, True),
-        ("TPC-C (fallback)", cur_tpcc_fb, prev_tpcc_fb, True),
-        ("TPC-C (strict)", cur_tpcc_strict, prev_tpcc_strict, False),
-    ):
-        if cur_c and prev_c:
-            if check_ops:
-                lost = executable(prev_c) - executable(cur_c)
-                if lost:
-                    out.append(f"{label} operators no longer executable on tidb-rs: "
-                               + ", ".join(f"`{o}`" for o in sorted(lost)))
-            du = cur_c["totals"]["unsupported"] - prev_c["totals"]["unsupported"]
-            if du > 0:
-                out.append(f"{label}: `unsupported` statements up by {du} "
-                           f"({prev_c['totals']['unsupported']} → {cur_c['totals']['unsupported']})")
-    for key, label in (("results", ""), ("fallback_results", " (fallback)")):
-        if cur_sb and prev_sb and key in cur_sb and key in prev_sb:
-            for w, rows in cur_sb[key].items():
-                for t in rows:
-                    r, p = ratio(rows, t), ratio(prev_sb[key].get(w, {}), t)
-                    if r and p and r < p * (1 - PERF_DROP):
-                        out.append(f"{w}{label} {t} threads: B/A {p:.2f} → {r:.2f} (more than {PERF_DROP:.0%} lower)")
+            out.append("TPC-H queries no longer executable on tidb-rs: " + ", ".join(lost))
+    for label, key in (("", "ab"), ("TPC-C: ", "tpcc")):
+        c, p = cur[key], prev[key]
+        if c and p:
+            lost = executable(p) - executable(c)
+            if lost:
+                out.append(f"{label}operators no longer executable on tidb-rs: "
+                           + ", ".join(f"`{o}`" for o in sorted(lost)))
+            was, now = p["totals"]["unsupported"], c["totals"]["unsupported"]
+            if now > was:
+                out.append(f"{label}`unsupported` statements up by {now - was} ({was} → {now})")
+    if cur["sysbench"] and prev["sysbench"]:
+        for w, rows in cur["sysbench"].get("results", {}).items():
+            for t in rows:
+                r, p = ratio(rows, t), ratio(prev["sysbench"]["results"].get(w, {}), t)
+                if r and p and r < p * (1 - PERF_DROP):
+                    out.append(f"{w} {t} threads: B/A {p:.2f} → {r:.2f} (more than {PERF_DROP:.0%} lower)")
     return out
+
+
+def new_stack_expected():
+    with open(NEW_STACK_EXPECTED) as f:
+        return json.load(f)
+
+
+def off_new_stack(base, parts, cen_totals, expected):
+    """[(part, what was counted, statements off the new stack or None, of, expected or None)] of the
+    parts that ran in the one mode. A census layer counts its `fallback` path: the prototype ran the
+    statement, or it was refused with 1235 because only the prototype could. The routes count every
+    statement tidb-rs got with engine="poc", also the harness's own; they are held to an expected
+    number only for the parts without a census."""
+    rows = []
+    for p in parts:
+        if not strict_run(base, p):
+            continue
+        for layer, part in CENSUS_LAYERS.items():
+            if part == p and layer in cen_totals:
+                t = cen_totals[layer]
+                rows.append((p, f"census `{layer}`", t["fallback"], t["total"] - t["skipped"],
+                             expected["census"].get(layer)))
+        routes = strict_routes(base, p)
+        rows.append((p, "routes, `engine=\"poc\"`", engine_total(routes, "poc") if routes else None,
+                     sum(routes.values()) if routes else None, expected["routes"].get(p)))
+    return rows
+
+
+def section_off_new_stack(rows, parts, lines):
+    lines.append("## Statements off the new stack\n")
+    lines.append("Every statement should be answered by the new stack. Census: statements of the comparison "
+                 "the prototype ran, or refused with 1235 in its place. Routes: every statement tidb-rs got, the "
+                 "harness's own included, that reached the prototype (`tidbrs_route_total`). More than "
+                 "expected (`tools/weekly/new-stack-expected.json`) is RED.\n")
+    lines.append("| part | counted | off the new stack | of | expected at most |")
+    lines.append("|---|---|--:|--:|--:|")
+    for p, what, n, total, exp in rows:
+        lines.append(f"| {p} | {what} | {'not recorded' if n is None else n} | {'—' if total is None else total} | "
+                     f"{'—' if exp is None else exp} |")
+    for p in parts:
+        if p not in {r[0] for r in rows}:
+            lines.append(f"| {p} | n/a (not run, or results from before the one mode) | | | |")
+    lines.append("")
+    for p, what, n, _, exp in rows:
+        if n is not None and exp is not None and n != exp:
+            lines.append(f"- **{p}, {what}: {n}, more than the {exp} expected**" if n > exp else
+                         f"- {p}, {what}: improved (lower `tools/weekly/new-stack-expected.json`): {exp} → {n}")
+    if lines[-1]:
+        lines.append("")
 
 
 def run_name(base, run_id=None):
@@ -773,22 +709,15 @@ def run_verdict(base):
     return m.group(1) if m else None
 
 
-def turned_red_notice(title, status, wrong, prev_name, modes=None, other=None):
-    """The short #54 notice for a run that turned RED (the workflow adds the run's link). A
-    side-by-side part names the modes that failed (#706). `other`: what failed outside the
-    run's parts (an unreadable results file no part of the run owns)."""
-    modes = modes or {}
-
-    def name(p):
-        failed = [m for m, s in modes.get(p, {}).items() if s == "fail"]
-        return f"`{p}`" + (" (" + ", ".join(f"`--new-stack={m}`" for m in failed) + ")" if failed else "")
-
+def turned_red_notice(title, status, wrong, prev_name, other=None):
+    """The short #54 notice for a run that turned RED (the workflow adds the run's link). `other`:
+    what failed outside the run's parts (an unreadable results file no part of the run owns)."""
     failing = [p for p, s in status.items() if s == "fail"]
     wrong = {p: why for p, why in wrong.items() if p in status}
     lines = [f"**RED**: {title} turned red"
              + (f" (the last run, {prev_name}, was not)." if prev_name else " (no earlier run to compare with)."),
              "",
-             "Failing parts: " + (", ".join(name(p) for p in failing) or "none") + "."]
+             "Failing parts: " + (", ".join(f"`{p}`" for p in failing) or "none") + "."]
     lines += [f"- `{p}`: {why}" for p, why in sorted(wrong.items())]
     lines += [f"- {why}" for why in other or []]
     lines += ["", "The full report is in the run's summary and its results artifact."]
@@ -841,22 +770,22 @@ def section_imported(cur, lines):
         lines.append("_Not run._\n")
         return
     lines.append("Go TiDB against itself first (the harness self-check: every statement must agree), then "
-                 "against tidb-rs with `--new-stack=fallback`; mismatches listed in "
+                 "against tidb-rs; mismatches listed in "
                  "tools/weekly/imported-expected.json are known, any other is RED.\n")
     lines.append("| workload | self-check agree / compared | compared | match | both error | mismatch known | "
                  "mismatch **new** | ruled | unsupported |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
-    for w in sorted(set(cur["fallback"]) | set(cur["selfcheck"])):
+    for w in sorted(set(cur["tidb-rs"]) | set(cur["selfcheck"])):
         sc = cur["selfcheck"].get(w)
         sc_cell = "not run"
         if sc:
             c = sc["counts"]
             sc_cell = f"{c['match'] + c['both_error']} / {sum(c.values())}"
-        fb = cur["fallback"].get(w)
-        if fb:
-            c = fb["counts"]
+        rs = cur["tidb-rs"].get(w)
+        if rs:
+            c = rs["counts"]
             lines.append(f"| {w} | {sc_cell} | {sum(c.values())} | {c['match']} | {c['both_error']} | "
-                         f"{len(fb['known'])} | {len(fb['new'])} | {c['ruled']} | {c['unsupported']} |")
+                         f"{len(rs['known'])} | {len(rs['new'])} | {c['ruled']} | {c['unsupported']} |")
         else:
             lines.append(f"| {w} | {sc_cell} | not run | | | | | | |")
     lines.append("")
@@ -875,43 +804,26 @@ def section_imported(cur, lines):
 
     show("**Self-check mismatches** (Go against Go; drop the statement in the importer's excluded.tsv)",
          [r for w in sorted(cur["selfcheck"]) for r in cur["selfcheck"][w]["mismatches"]])
-    show("**New mismatches**", [r for w in sorted(cur["fallback"]) for r in cur["fallback"][w]["new"]])
-    fixed = [f"`{w}` `{k}`" for w in sorted(cur["fallback"]) for k in cur["fallback"][w]["fixed"]]
+    show("**New mismatches**", [r for w in sorted(cur["tidb-rs"]) for r in cur["tidb-rs"][w]["new"]])
+    fixed = [f"`{w}` `{k}`" for w in sorted(cur["tidb-rs"]) for k in cur["tidb-rs"][w]["fixed"]]
     if fixed:
         lines.append("Fixed, remove from imported-expected.json: " + ", ".join(fixed[:20])
                      + (f", … {len(fixed) - 20} more" if len(fixed) > 20 else "") + ".\n")
-    not_run = [f"`{w}` `{k}`" for w in sorted(cur["fallback"]) for k in cur["fallback"][w]["not_run"]]
+    not_run = [f"`{w}` `{k}`" for w in sorted(cur["tidb-rs"]) for k in cur["tidb-rs"][w]["not_run"]]
     if not_run:
         lines.append("Not run any more, remove from imported-expected.json: " + ", ".join(not_run[:20])
                      + (f", … {len(not_run) - 20} more" if len(not_run) > 20 else "") + ".\n")
 
 
-def section_new_stack(cur, routes, prev_routes, blocks, ab_status, lines, cur_new=None, prev_new=None):
-    """The VS1 strict round (run.sh ab): what the new stack runs and why the rest falls back."""
+def section_new_stack(routes, prev_routes, blocks, lines, cur_new=None, prev_new=None):
+    """What the new stack ran of the tidb-ab workloads (run.sh ab), and why the rest did not."""
     lines.append("## New stack (`--new-stack=strict`)\n")
-    lines.append(
-        "The tidb-ab workloads again, against a second tidb-rs started with `--new-stack=strict` "
-        "(specs/VS1-vertical-slice/plan.md §4.3, §7.2): VS1-shaped SELECTs run on the new stack, a "
-        "boundary stub answers 1235 (`unsupported` here, expected, never a failure), everything else "
-        "runs on the PoC. A mismatch is a wrong result like any other.\n")
-    if (ab_status or {}).get("strict") == "incomplete":
-        lines.append("**The strict round did not run fully.**\n")
-    if routes is None and not cur:
+    lines.append("The routes of the workloads above: the new stack answers a statement, or a boundary stub "
+                 "refuses it with 1235 (`unsupported`, not a failure).\n")
+    if routes is None:
         lines.append("_Not run._\n")
         return
-    if routes is not None:
-        now, before = new_stack_executed(routes), new_stack_executed(prev_routes)
-        total = sum(routes.values())
-        lines.append(
-            f"Statements routed: {total}; on the new stack: **{now}**"
-            + (f" (last run: {before})" if before is not None else "")
-            + f"; on the PoC: {engine_total(routes, 'poc')}; answered 1235 without running "
-            f"anywhere (`none`): {engine_total(routes, 'none')}.\n")
-        lines.append("| engine | reason | statements |")
-        lines.append("|---|---|---|")
-        for (engine, reason), n in sorted(routes.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][1])):
-            lines.append(f"| {engine} | {reason} | {n} |")
-        lines.append("")
+    section_routes(routes, prev_routes, blocks, lines)
     if cur_new:
         lines.append("| workload | on the new stack | last run |")
         lines.append("|---|---|---|")
@@ -919,22 +831,26 @@ def section_new_stack(cur, routes, prev_routes, blocks, ab_status, lines, cur_ne
             p = (prev_new or {}).get(w)
             lines.append(f"| {w} | {n} | {'—' if p is None else p} |")
         lines.append("")
+
+
+def section_routes(routes, prev_routes, blocks, lines):
+    """tidbrs_route_total of one part's tidb-rs, and the boundary stubs its 1235 answers name."""
+    now, before = new_stack_executed(routes), new_stack_executed(prev_routes)
+    lines.append(
+        f"Statements routed: {sum(routes.values())}; on the new stack: **{now}**"
+        + (f" (last run: {before})" if before is not None else "")
+        + f"; on the PoC: {engine_total(routes, 'poc')}; answered 1235 without running "
+        f"anywhere (`none`): {engine_total(routes, 'none')}.\n")
+    lines.append("| engine | reason | statements |")
+    lines.append("|---|---|---|")
+    for (engine, why), n in sorted(routes.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][1])):
+        lines.append(f"| {engine} | {why} | {n} |")
+    lines.append("")
     if blocks:
         lines.append("| boundary stub hit (1235 answers) | statements |")
         lines.append("|---|---|")
         for block, n in blocks.most_common(15):
             lines.append(f"| `{block}` | {n} |")
-        lines.append("")
-    if cur:
-        lines.append("| VS1 operator (Go plan) | statements | agreement on what ran | mismatch | unsupported |")
-        lines.append("|---|---|---|---|---|")
-        for op in VS1_OPERATORS:
-            c = cur["operators"].get(op)
-            if not c:
-                continue
-            ran, agree = agreement(c)
-            lines.append(f"| `{op}` | {ran + c['unsupported']} | {pct(agree, ran)} | {c['mismatch']} | "
-                         f"{c['unsupported']} |")
         lines.append("")
 
 
@@ -950,32 +866,12 @@ def section_sysbench(cur, prev, lines):
     if not cur or "results" not in cur:
         lines.append("_Not run._\n")
         return
-    fb = cur.get("fallback_results")
-    prev_fb = prev.get("fallback_results") if prev else None
-    if fb:
-        lines.append("| workload | threads | Go TiDB QPS | off QPS | off B/A | fallback QPS | fallback B/A | last run (off / fallback) |")
-        lines.append("|---|---|---|---|---|---|---|---|")
-        for w, rows in cur["results"].items():
-            fb_rows = fb.get(w, {})
-            for t in sorted(rows, key=int):
-                r = ratio(rows, t)
-                rf = ratio(fb_rows, t)
-                p = ratio(prev["results"].get(w, {}), t) if prev and "results" in prev else None
-                pf = ratio(prev_fb.get(w, {}), t) if prev_fb else None
-                last = f"{f'{p:.2f}' if p else '—'} / {f'{pf:.2f}' if pf else '—'}"
-                lines.append(
-                    f"| {w} | {t} | {rows[t].get('A', {}).get('qps', '—')} | "
-                    f"{rows[t].get('B', {}).get('qps', '—')} | {f'{r:.2f}' if r else '—'} | "
-                    f"{fb_rows.get(t, {}).get('B', {}).get('qps', '—')} | {f'{rf:.2f}' if rf else '—'} | {last} |"
-                )
-        lines.append("")
-        return
     lines.append("| workload | threads | Go TiDB QPS | tidb-rs QPS | B/A | last run |")
     lines.append("|---|---|---|---|---|---|")
     for w, rows in cur["results"].items():
         for t in sorted(rows, key=int):
             r = ratio(rows, t)
-            p = ratio(prev["results"].get(w, {}), t) if prev and "results" in prev else None
+            p = ratio(prev["results"].get(w, {}), t) if prev else None
             lines.append(
                 f"| {w} | {t} | {rows[t].get('A', {}).get('qps', '—')} | {rows[t].get('B', {}).get('qps', '—')} | "
                 f"{f'{r:.2f}' if r else '—'} | {f'{p:.2f}' if p else '—'} |"
@@ -997,11 +893,9 @@ def p50_p99(values):
     return f"{fmt_ms(percentile(values, 0.50))} / {fmt_ms(percentile(values, 0.99))}"
 
 
-def cpu_by_mode(base, part):
-    """{mode: {"go": s, "tidb-rs": s}}: each server's CPU seconds over each mode's round, from the
-    start and end marks in <part>-cpu.tsv (tools/weekly/run.sh)."""
-    if not base:
-        return {}
+def cpu_seconds(base, part):
+    """{"go": s, "tidb-rs": s}: each server's CPU seconds over the round, from the start and end
+    marks in <part>-cpu.tsv (tools/weekly/run.sh)."""
     hits = sorted(glob.glob(os.path.join(base, "**", f"{part}-cpu.tsv"), recursive=True))
     if not hits:
         return {}
@@ -1009,24 +903,20 @@ def cpu_by_mode(base, part):
     with open(hits[0]) as f:
         for line in f:
             cols = line.rstrip("\n").split("\t")
-            if len(cols) != 4:
+            # The first column is the mode: runs from before the one mode have `off` and `fallback`.
+            if len(cols) != 4 or cols[0] != "strict":
                 continue
             try:
-                marks[(cols[0], cols[1], cols[2])] = float(cols[3])
+                marks[(cols[1], cols[2])] = float(cols[3])
             except ValueError:
                 continue
-    out = defaultdict(dict)
-    for (mode, server, when), v in marks.items():
-        if when == "end" and (mode, server, "start") in marks:
-            out[mode][server] = max(0.0, v - marks[(mode, server, "start")])
-    return out
+    return {server: max(0.0, v - marks[(server, "start")]) for (server, when), v in marks.items()
+            if when == "end" and (server, "start") in marks}
 
 
-def tpcc_latency(base, mode):
-    """tidb-ab's latency.json of the tpcc round in `mode` (#722), or None when there is none."""
-    if not base:
-        return None
-    hits = sorted(glob.glob(os.path.join(base, "**", TPCC_LATENCY_DIRS[mode], "latency.json"), recursive=True))
+def tpcc_latency(base):
+    """tidb-ab's latency.json of the tpcc round (#722), or None when there is none."""
+    hits = sorted(glob.glob(os.path.join(base, "**", "ab-tpcc-strict", "latency.json"), recursive=True))
     if not hits:
         return None
     try:
@@ -1049,13 +939,13 @@ def pp(side):
     return f"{side.get('p50_ms', '—')} / {side.get('p99_ms', '—')}"
 
 
-def mode_cells(base, part, mode):
-    """(results, latency, fell back) cells of one part's round in one mode."""
-    sfx = "" if mode == "off" else "-fallback"
+def suite_cells(base, part):
+    """(results, latency) cells of one part's round."""
     results, latency = "—", "not timed"
     if part == "sysbench":
         sb = load(base, "sysbench.json") or {}
-        res = sb.get("results" if mode == "off" else "fallback_results") or {}
+        res = sb.get("results") or {}
+
         def errors(side):
             v = str(side.get("errors") or "0")
             return int(v) if v.isdigit() else 0
@@ -1072,14 +962,14 @@ def mode_cells(base, part, mode):
         if cells:
             latency = "<br>".join(cells)
     elif part in ("tpch", "tpcc"):
-        c = load(base, MODE_CLASSIFIED[(part, mode)])
+        c = load(base, "tpch-classified.json" if part == "tpch" else "tpcc-strict-classified.json")
         if c:
             t = c["totals"]
             # Every verdict, so that the numbers add up to the statements compared.
             results = (f"{t['match']} match, {t['mismatch']} mismatch, {t.get('ruled', 0)} ruled, "
                        f"{t.get('both_error', 0)} both error, {t['unsupported']} unsupported")
         if part == "tpcc":
-            lat = tpcc_latency(base, mode)
+            lat = tpcc_latency(base)
             if lat is None:
                 latency = "not recorded"
             else:
@@ -1087,62 +977,49 @@ def mode_cells(base, part, mode):
                          for txn, sides in tpcc_txns(lat)]
                 latency = "<br>".join(cells) or "none timed"
         if part == "tpch":
-            times = load(base, f"tpch{sfx}-time.json") or {}
+            times = load(base, "tpch-time.json") or {}
             if times:
                 a = [r["a_ms"] for r in times.values() if r.get("a_ms") is not None]
                 b = [r["b_ms"] for r in times.values() if r.get("b_ms") is not None]
                 latency = f"{p50_p99(a)} → {p50_p99(b)}"
     elif part == "faults":
-        raw = load(base, MODE_RAW[(part, mode)])
+        raw = load(base, f"{part}-raw.json")
         if raw:
             wrong, new = faults_wrong(raw)
             results = f"{wrong} wrong results, {new} new inconsistencies"
     elif part == "locks":
-        raw = load(base, MODE_RAW[(part, mode)])
+        raw = load(base, f"{part}-raw.json")
         if raw is not None:
             results = f"{sum(1 for r in raw if r.get('same', True))} / {len(raw)} lock cases the same"
-    if mode == "off":
-        fell = "— (all on the PoC)"
-    else:
-        routes = routes_from(base, f"{part}-fallback-routes.txt")
-        if routes:
-            poc, total = engine_total(routes, "poc"), sum(routes.values())
-            fell = f"{pct(poc, total)} ({poc} / {total})"
-        else:
-            fell = "not recorded"
-    return results, latency, fell
+    return results, latency
 
 
-def section_modes(base, expected, modes, lines):
-    """`--new-stack=off` and `--new-stack=fallback` side by side, per suite (#612, #706)."""
-    parts = [p for p in MODE_PARTS if p in expected]
+def section_suites(base, expected, status, lines):
+    """Results, latency and CPU per suite (#612)."""
+    parts = [p for p in SUITES if p in expected]
     if not parts:
         return
-    lines.append("## `--new-stack=off` and `--new-stack=fallback` side by side\n")
-    lines.append("Each suite runs once per mode against the same Go TiDB, and each mode has its own status: "
-                 "a red round does not make the other mode red. Latency: p50 / p99 in ms, Go TiDB → tidb-rs "
+    lines.append("## Results, latency and CPU per suite\n")
+    lines.append("Latency: p50 / p99 in ms, Go TiDB → tidb-rs "
                  "(sysbench: per event, from sysbench's histogram, per workload and thread count; TPC-H: over "
                  "the per-query times; TPC-C: per statement, text and prepared, per transaction type, in "
                  "sysbench's histogram, over the statements both sides answered). CPU: each server's "
-                 "`process_cpu_seconds_total` over the mode's round. Fell back: statements the fallback "
-                 "tidb-rs ran on the PoC, of all it routed (`tidbrs_route_total`).\n")
-    lines.append("| suite | mode | status | results | latency p50 / p99 (ms) | CPU s, Go / tidb-rs | fell back to the PoC |")
-    lines.append("|---|---|---|---|---|---|---|")
-    icon = {"ok": "ok", "fail": "**FAIL**", "incomplete": "**INCOMPLETE**", "missing": "**MISSING**"}
+                 "`process_cpu_seconds_total` over the round.\n")
+    lines.append("| suite | status | results | latency p50 / p99 (ms) | CPU s, Go / tidb-rs |")
+    lines.append("|---|---|---|---|---|")
     for p in parts:
-        cpu = cpu_by_mode(base, p)
-        for m in MODES:
-            st = modes.get(p, {}).get(m)
-            results, latency, fell = mode_cells(base, p, m)
-            c = cpu.get(m, {})
-            cpu_cell = (f"{c['go']:.1f} / {c['tidb-rs']:.1f}" if "go" in c and "tidb-rs" in c
-                        else "not recorded")
-            lines.append(f"| {p} | `{m}` | {icon.get(st, st) if st else '—'} | {results} | {latency} | "
-                         f"{cpu_cell} | {fell} |")
+        results, latency = suite_cells(base, p)
+        c = cpu_seconds(base, p)
+        cpu = f"{c['go']:.1f} / {c['tidb-rs']:.1f}" if "go" in c and "tidb-rs" in c else "not recorded"
+        lines.append(f"| {p} | {ICON.get(status[p], status[p])} | {results} | {latency} | {cpu} |")
     lines.append("")
 
 
-def _faults_table(raw, lines):
+def section_faults(raw, lines):
+    lines.append("## Fault scenarios (tools/ab/faults, 3 TiKV)\n")
+    if not raw:
+        lines.append("_Not run._\n")
+        return
     lines.append("| scenario | wrong results | errors Go / tidb-rs | longest stall Go / tidb-rs |")
     lines.append("|---|---|---|---|")
     for r in raw["results"]:
@@ -1161,66 +1038,21 @@ def _faults_table(raw, lines):
     lines.append("")
 
 
-def section_faults(raw, lines, fallback_raw=None):
-    lines.append("## Fault scenarios (tools/ab/faults, 3 TiKV)\n")
-    if not raw and not fallback_raw:
-        lines.append("_Not run._\n")
-        return
-    if raw:
-        if fallback_raw:
-            lines.append("### `--new-stack=off`\n")
-        _faults_table(raw, lines)
-    if fallback_raw:
-        lines.append("### `--new-stack=fallback`\n")
-        _faults_table(fallback_raw, lines)
-
-
-def section_tpch(classified, times, prev_times, lines, fb_classified=None, fb_times=None, prev_fb_times=None):
+def section_tpch(classified, times, prev_times, lines):
     lines.append("## TPC-H (SF 1, queries 1-22)\n")
-    if not times and not fb_times:
+    if not times:
         lines.append("_Not run._\n")
         return
     if classified:
         t = classified["totals"]
         ran, agree = agreement(t)
         lines.append(
-            f"tidb-ab (`--new-stack=off`): {t['match']} match, {t['mismatch']} **mismatch**, "
+            f"tidb-ab: {t['match']} match, {t['mismatch']} **mismatch**, "
             f"{t['both_error']} both error, {t['unsupported']} unsupported (both protocols). "
             f"Agreement on what tidb-rs executed: {pct(agree, ran)}.\n"
         )
-    if fb_classified:
-        t = fb_classified["totals"]
-        ran, agree = agreement(t)
-        lines.append(
-            f"tidb-ab (`--new-stack=fallback`): {t['match']} match, {t['mismatch']} **mismatch**, "
-            f"{t['both_error']} both error, {t['unsupported']} unsupported (both protocols). "
-            f"Agreement on what tidb-rs executed: {pct(agree, ran)}.\n"
-        )
-    base_times = times or fb_times
-    runs_off = sum(1 for r in (times or {}).values() if r.get("b_ms") is not None)
-    if fb_times:
-        runs_fb = sum(1 for r in fb_times.values() if r.get("b_ms") is not None)
-        lines.append(
-            f"tidb-rs executes {runs_off} / {len(base_times)} queries (`off`), "
-            f"{runs_fb} / {len(fb_times)} queries (`fallback`).\n"
-        )
-        lines.append("| query | Go TiDB | off | off B/A | fallback | fallback B/A | last run (off / fallback) | tidb-rs error |")
-        lines.append("|---|---|---|---|---|---|---|---|")
-        for q, r in base_times.items():
-            rf = fb_times.get(q, {})
-            p = (prev_times or {}).get(q, {}).get("ratio_b_over_a")
-            pf = (prev_fb_times or {}).get(q, {}).get("ratio_b_over_a")
-            a = f"{r['a_ms']:.0f} ms" if r.get("a_ms") is not None else "—"
-            b = f"{r['b_ms']:.0f} ms" if (times and r.get("b_ms") is not None) else "—"
-            bf = f"{rf['b_ms']:.0f} ms" if rf.get("b_ms") is not None else "—"
-            ratio_s = f"{r['ratio_b_over_a']:.2f}" if (times and r.get("ratio_b_over_a")) else "—"
-            ratio_fb = f"{rf['ratio_b_over_a']:.2f}" if rf.get("ratio_b_over_a") else "—"
-            last = f"{f'{p:.2f}' if p else '—'} / {f'{pf:.2f}' if pf else '—'}"
-            err = (rf.get("b_error") or (r.get("b_error") if times else "") or "").replace("|", "/")
-            lines.append(f"| {q} | {a} | {b} | {ratio_s} | {bf} | {ratio_fb} | {last} | {err} |")
-        lines.append("")
-        return
-    lines.append(f"tidb-rs executes {runs_off} / {len(times)} queries.\n")
+    runs = sum(1 for r in times.values() if r.get("b_ms") is not None)
+    lines.append(f"tidb-rs executes {runs} / {len(times)} queries.\n")
     lines.append("| query | Go TiDB | tidb-rs | B/A | last run | tidb-rs error |")
     lines.append("|---|---|---|---|---|---|")
     for q, r in times.items():
@@ -1234,9 +1066,9 @@ def section_tpch(classified, times, prev_times, lines, fb_classified=None, fb_ti
 
 
 def tiflash_lost(base, cur):
-    """Queries the new stack runs without TiFlash (the tpch part's fallback round in this run,
-    ab-tpch-fallback/census.tsv) but not with TiFlash replicas; None without the tpch part."""
-    hits = sorted(glob.glob(os.path.join(base, "**", "ab-tpch-fallback", "census.tsv"), recursive=True)) \
+    """Queries the new stack runs without TiFlash (the tpch part in this run,
+    ab-tpch/census.tsv) but not with TiFlash replicas; None without the tpch part."""
+    hits = sorted(glob.glob(os.path.join(base, "**", "ab-tpch", "census.tsv"), recursive=True)) \
         if base else []
     if not hits or not cur:
         return None
@@ -1257,7 +1089,7 @@ def section_tiflash(status, cur, prev, lines, lost=None):
     n, pn = cur.get("not_new_stack"), (prev or {}).get("not_new_stack")
     delta = f" ({n - pn:+d} against the last run)" if isinstance(n, int) and isinstance(pn, int) else ""
     exp = (cur.get("gate") or {}).get("expected_not_new_stack")
-    lines.append(f"**Statements not on the new stack** (`--new-stack=fallback`, both protocols): **{n}**{delta}"
+    lines.append(f"**Statements not on the new stack** (both protocols): **{n}**{delta}"
                  + (f", expected at most {exp} (`tiflash-expected.json`)" if exp is not None else "") + ". By blocker: "
                  + ", ".join(f"{k} {v}" for k, v in (cur.get("by_blocker") or {}).items())
                  + f" (`DEF.MPP`, the deferred TiFlash / MPP block: {cur.get('mpp_fallbacks')}).\n")
@@ -1265,7 +1097,7 @@ def section_tiflash(status, cur, prev, lines, lost=None):
         ee, pe = cur.get("explain_equal"), (prev or {}).get("explain_equal")
         d = f" ({ee - pe:+d} against the last run)" if isinstance(ee, int) and isinstance(pe, int) else ""
         exp_e = (cur.get("gate") or {}).get("expected_explain_equal")
-        lines.append(f"**EXPLAIN equal to Go's** (`--new-stack=strict`, whole rows, `estRows` within a relative 1e-4): "
+        lines.append(f"**EXPLAIN equal to Go's** (whole rows, `estRows` within a relative 1e-4): "
                      f"**{ee}** of {len(cur.get('queries') or {})}{d}"
                      + (f", expected at least {exp_e}" if exp_e is not None else "") + ". By state: "
                      + ", ".join(f"{k} {v}" for k, v in (cur.get("explain_by_state") or {}).items()) + ".\n")
@@ -1289,12 +1121,11 @@ def section_tiflash(status, cur, prev, lines, lost=None):
         lines.append("Go TiDB's session (defaults): " + ", ".join(f"`{k}` = `{v}`" for k, v in settings.items())
                      + ". Go's engine per query: " + ", ".join(f"{k} {v}" for k, v in sorted(
                          (cur.get("go_engines") or {}).items())) + ".\n")
-    lines.append("| query | Go engine | `fallback` | rows equal | `strict` | rows equal | EXPLAIN (`strict`) |")
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("| query | Go engine | tidb-rs | rows equal | EXPLAIN |")
+    lines.append("|---|---|---|---|---|")
     for q, r in (cur.get("queries") or {}).items():
-        fb, st = r.get("fallback") or {}, r.get("strict") or {}
-        lines.append(f"| {q} | {r.get('go_engine', '—')} | {fb.get('outcome', '—')} | "
-                     f"{tiflash_tpch.equal_cell(fb)} | {st.get('outcome', '—')} | {tiflash_tpch.equal_cell(st)} "
+        st = r.get("strict") or {}
+        lines.append(f"| {q} | {r.get('go_engine', '—')} | {st.get('outcome', '—')} | {tiflash_tpch.equal_cell(st)} "
                      f"| {r.get('explain', '—')} |")
     lines.append("")
 
@@ -1335,7 +1166,7 @@ def plan_match_summary(cur):
 
 def section_plan_match(cur, prev, lines, top=10):
     """The plan-digest match rate per workload (ROADMAP §7.2, layer 1)."""
-    lines.append("## Plan digests: new stack (`--new-stack=strict`) against Go TiDB\n")
+    lines.append("## Plan digests: tidb-rs against Go TiDB\n")
     if not cur:
         lines.append("_No plan-digest comparison in this run._\n")
         return
@@ -1425,7 +1256,7 @@ def section_plan_stability(cur_ps, lines, top=20):
     if not cur_ps:
         lines.append("_No plan-stability comparison in this run._\n")
         return
-    lines.append("Compares `tidb-rs` (`--new-stack=strict`) plan digest sets on TPC-H, TPC-C and "
+    lines.append("Compares `tidb-rs` plan digest sets on TPC-H, TPC-C and "
                  "sysbench against `tools/weekly/plan-stability-baseline.json` (#856). "
                  "Each entry stores the known plan set for a SQL digest: a non-empty subset is "
                  "informational (`subset`), while a plan outside the baseline set, an empty "
@@ -1516,7 +1347,7 @@ def slowlog_match_summary(cur):
 
 def section_slowlog_match(cur, prev, lines, top=10):
     """The slow-log and statements-summary field match rate per workload (D14.2 §5.6)."""
-    lines.append("## Slow log & statements summary: new stack (`--new-stack=strict`) against Go TiDB\n")
+    lines.append("## Slow log & statements summary: tidb-rs against Go TiDB\n")
     if not cur:
         lines.append("_No slow-log comparison in this run._\n")
         return
@@ -1596,29 +1427,16 @@ def section_slowlog_match(cur, prev, lines, top=10):
     lines.append("")
 
 
-def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
-                 latency=None):
+def section_tpcc(cls, routes, prev_routes, blocks, lines, latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
-    if not off_cls and not fb_cls and not strict_cls:
+    if not cls:
         lines.append("_Not run._\n")
         return
-    if (status or {}).get("fallback") == "incomplete":
-        lines.append("**The `--new-stack=fallback` round did not run fully.**\n")
-    if (status or {}).get("strict") == "incomplete":
-        lines.append("**The `--new-stack=strict` round did not run fully.**\n")
-    lines.append("| mode | statements | match | mismatch | ruled | unsupported | both_error | agreement |")
-    lines.append("|---|---|---|---|---|---|---|---|")
-    for label, cls in (("off", off_cls), ("fallback", fb_cls), ("strict", strict_cls)):
-        if not cls:
-            continue
-        t = cls["totals"]
-        ran, agree = agreement(t)
-        lines.append(
-            f"| `{label}` | {cls['statements']} | {t['match']} | {t['mismatch']} | "
-            f"{t.get('ruled', 0)} | {t['unsupported']} | {t['both_error']} | {pct(agree, ran)} |"
-        )
-    lines.append("")
-    latency = {m: lat for m, lat in (latency or {}).items() if lat}
+    t = cls["totals"]
+    ran, agree = agreement(t)
+    lines.append(f"{cls['statements']} statements: {t['match']} match, {t['mismatch']} **mismatch**, "
+                 f"{t.get('ruled', 0)} ruled, {t['both_error']} both error, {t['unsupported']} unsupported on "
+                 f"tidb-rs. Agreement on what tidb-rs executed: **{pct(agree, ran)}**.\n")
     if latency:
         def p3(side):
             return " / ".join(str(side.get(k, "—")) for k in ("p50_ms", "p95_ms", "p99_ms"))
@@ -1629,66 +1447,26 @@ def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_st
                      "on either side (the text's first use on the connection, after a reconnect, or a fresh "
                      "re-prepare) is not timed either (#736). Limit: a statement that mysql_async evicts from "
                      "its own statement cache and prepares again is not seen by `ab`, so that execution is "
-                     "still timed with its PREPARE.\n")
-        lines.append("| transaction | mode | statements timed | Go TiDB p50 / p95 / p99 | tidb-rs p50 / p95 / p99 |")
-        lines.append("|---|---|---|---|---|")
-        for m in MODES:
-            for txn, sides in tpcc_txns(latency.get(m, {})):
-                a, b = sides.get("A", {}), sides.get("B", {})
-                lines.append(f"| {txn} | `{m}` | {a.get('count', b.get('count', 0))} | {p3(a)} | {p3(b)} |")
-        lines.append("")
-        not_timed = [f"{lat.get('not_timed', 0)} (`{m}`)" for m, lat in latency.items()]
-        lines.append("Not timed (an error on either side): " + ", ".join(not_timed) + ".\n")
-        if any("not_timed_prepare" in lat for lat in latency.values()):
-            # A latency.json from before #736 has no such count: "—", not 0.
-            with_prepare = [f"{lat.get('not_timed_prepare', '—')} (`{m}`)" for m, lat in latency.items()]
-            lines.append("Not timed (a PREPARE in the round trip): " + ", ".join(with_prepare) + ".\n")
-    templates = sorted(
-        set((off_cls or {}).get("templates", {}))
-        | set((fb_cls or {}).get("templates", {}))
-        | set((strict_cls or {}).get("templates", {}))
-    )
-    if templates:
-        def cell(cls, tpl):
-            if not cls or tpl not in cls.get("templates", {}):
-                return "—"
-            c = cls["templates"][tpl]
-            parts = [f"{c['match']} ok"]
-            if c.get("mismatch", 0):
-                parts.append(f"**{c['mismatch']} mismatch**")
-            if c.get("unsupported", 0):
-                parts.append(f"{c['unsupported']} unsup")
-            if c.get("ruled", 0):
-                parts.append(f"{c['ruled']} ruled")
-            if c.get("both_error", 0):
-                parts.append(f"{c['both_error']} both_err")
-            return ", ".join(parts)
-
-        lines.append("| template | off | fallback | strict |")
+                     "still timed with its PREPARE. Both servers write every statement to the slow log in this "
+                     "round (the slow-log comparison).\n")
+        lines.append("| transaction | statements timed | Go TiDB p50 / p95 / p99 | tidb-rs p50 / p95 / p99 |")
         lines.append("|---|---|---|---|")
-        for tpl in templates:
-            lines.append(f"| `{tpl}` | {cell(off_cls, tpl)} | {cell(fb_cls, tpl)} | {cell(strict_cls, tpl)} |")
+        for txn, sides in tpcc_txns(latency):
+            a, b = sides.get("A", {}), sides.get("B", {})
+            lines.append(f"| {txn} | {a.get('count', b.get('count', 0))} | {p3(a)} | {p3(b)} |")
         lines.append("")
-    if strict_routes_map is not None:
-        now, before = new_stack_executed(strict_routes_map), new_stack_executed(prev_strict_routes_map)
-        total = sum(strict_routes_map.values())
-        lines.append(
-            f"Strict routes: {total} statements; on the new stack: **{now}**"
-            + (f" (last run: {before})" if before is not None else "")
-            + f"; on the PoC: {engine_total(strict_routes_map, 'poc')}; "
-            f"answered 1235 (`none`): {engine_total(strict_routes_map, 'none')}.\n"
-        )
-        lines.append("| engine | reason | statements |")
-        lines.append("|---|---|---|")
-        for (engine, rsn), n in sorted(strict_routes_map.items(), key=lambda kv: (kv[0][0], -kv[1], kv[0][1])):
-            lines.append(f"| {engine} | {rsn} | {n} |")
+        lines.append(f"Not timed: {latency.get('not_timed', 0)} (an error on either side), "
+                     f"{latency.get('not_timed_prepare', '—')} (a PREPARE in the round trip).\n")
+    templates = cls.get("templates", {})
+    if templates:
+        lines.append("| template | match | mismatch | ruled | both error | unsupported |")
+        lines.append("|---|---|---|---|---|---|")
+        for tpl, c in sorted(templates.items()):
+            lines.append(f"| `{tpl}` | {c['match']} | {c.get('mismatch', 0)} | {c.get('ruled', 0)} | "
+                         f"{c.get('both_error', 0)} | {c.get('unsupported', 0)} |")
         lines.append("")
-    if blocks:
-        lines.append("| boundary stub hit (TPC-C strict 1235 answers) | statements |")
-        lines.append("|---|---|")
-        for block, n in blocks.most_common(15):
-            lines.append(f"| `{block}` | {n} |")
-        lines.append("")
+    if routes is not None:
+        section_routes(routes, prev_routes, blocks, lines)
 
 
 def section_integration(status, cur, prev, lines, expected=None):
@@ -1878,6 +1656,8 @@ def census(base):
                 continue
             r = dict(zip(CENSUS_COLUMNS, cells))
             layer = r["layer"]
+            if layer in RETIRED_LAYERS and not strict_run(base, RETIRED_LAYERS[layer]):
+                continue
             if layer not in CENSUS_LAYERS:
                 problems.append((None, f"{where}: unknown census layer {layer!r}"))
                 continue
@@ -1904,6 +1684,12 @@ def census_totals(rows):
             for layer, rs in rows.items()}
 
 
+def earlier_census(base):
+    """census_totals of an earlier run, without the layers it did not run in strict mode."""
+    return {layer: t for layer, t in census_totals(census(base)[0]).items()
+            if layer.endswith("-strict") or strict_run(base, CENSUS_LAYERS[layer])}
+
+
 def census_regressions(cur, prev):
     out = []
     for layer, c in sorted(cur.items()):
@@ -1928,7 +1714,7 @@ def write_census_tsv(path, rows, commit):
 def section_census(rows, prev_totals, problems, lines):
     lines.append("## Coverage census\n")
     lines.append("Every statement of every tidb-ab run: on the new stack, fallen back to the prototype "
-                 "(or 1235 in strict mode), error, or skipped (not sent to tidb-rs). Coverage counts only "
+                 "(or refused with 1235), error, or skipped (not sent to tidb-rs). Coverage counts only "
                  "new stack + equal to Go (docs/testing/coverage-census.md).\n")
     lines.append("| layer | runs | statements | new stack | equal to Go | fallback | error | skipped |")
     lines.append("|---|---|---|---|---|---|---|---|")
@@ -1944,24 +1730,16 @@ def section_census(rows, prev_totals, problems, lines):
         lines.append("")
 
 
-def section_locks(raw, lines, fallback_raw=None):
+def section_locks(raw, lines):
     lines.append("## Lock resolution (tools/ab/locks)\n")
-    if raw is None and fallback_raw is None:
+    if raw is None:
         lines.append("_Not run._\n")
         return
-    if raw is not None:
-        same = sum(1 for r in raw if r.get("same", True))
-        prefix = "`--new-stack=off`: " if fallback_raw is not None else ""
-        lines.append(f"{prefix}{same} / {len(raw)} lock cases read the same on both sides.")
-        for r in raw:
-            if not r.get("same", True):
-                lines.append(f"- **mismatch** (`off`): {r['case']} / {r['shape']}")
-    if fallback_raw is not None:
-        same = sum(1 for r in fallback_raw if r.get("same", True))
-        lines.append(f"`--new-stack=fallback`: {same} / {len(fallback_raw)} lock cases read the same on both sides.")
-        for r in fallback_raw:
-            if not r.get("same", True):
-                lines.append(f"- **mismatch** (`fallback`): {r['case']} / {r['shape']}")
+    same = sum(1 for r in raw if r.get("same", True))
+    lines.append(f"{same} / {len(raw)} lock cases read the same on both sides.")
+    for r in raw:
+        if not r.get("same", True):
+            lines.append(f"- **mismatch**: {r['case']} / {r['shape']}")
     lines.append("")
 
 
@@ -2138,13 +1916,17 @@ def main():
         for p in targets or list(status):
             status[p] = "fail"
         print(f"census: {why}")
-    # Each side-by-side part's modes on their own (#706); the part's status is the worse of them.
-    modes = mode_status(args.inp, expected, mode_wrong(args.inp), cen_problems)
-    for p, ms in modes.items():
-        if "fail" in ms.values():
+    # Statements that reached the prototype, or were refused in its place: no more than expected.
+    off_rows = off_new_stack(args.inp, expected, census_totals(cen_rows), new_stack_expected())
+    for p, what, n, _, exp in off_rows:
+        if n is not None and exp is not None and n > exp:
+            why = f"{n} statements off the new stack ({what}), {exp} expected"
+            wrong[p] = f"{wrong[p]}; {why}" if p in wrong else why
             status[p] = "fail"
-        elif status.get(p) == "ok" and any(v in ("incomplete", "missing") for v in ms.values()):
+            print(f"{p}: {why}")
+        elif n is None and status[p] == "ok":
             status[p] = "incomplete"
+            print(f"{p}: no route metrics")
     # tidb-ab files cut off mid-write (INCOMPLETE) or with a line that is not JSON (RED): never a
     # clean part (#706).
     jsonl_problems = scan_jsonl(args.inp)
@@ -2152,7 +1934,7 @@ def main():
     # itself INCOMPLETE (cut off) or RED (malformed), and section_jsonl_problems names them.
     unowned = {}
     for path, prob in jsonl_problems.items():
-        part, mode = jsonl_owner(path)
+        part = part_of(path)
         bad = "fail" if prob[0] == "malformed" else "incomplete"
         print(f"{os.path.relpath(path, args.inp)} line {prob[1]}: "
               + (f"not JSON: {prob[2]}" if bad == "fail" else "the last line is cut off"), file=sys.stderr)
@@ -2161,16 +1943,13 @@ def main():
             continue
         if bad == "fail" or status[part] == "ok":
             status[part] = bad
-        if mode and part in modes and (bad == "fail" or modes[part][mode] == "ok"):
-            modes[part][mode] = bad
-    prev_cen = census_totals(census(args.previous)[0])
+    prev_cen = earlier_census(args.previous)
     # The baseline only counts when it is another run than the previous one.
     baseline = args.baseline
     if baseline and args.previous and (
             os.path.realpath(baseline) == os.path.realpath(args.previous)
             or (args.baseline_run and args.baseline_run == args.previous_run)):
         baseline = None
-    base_cen = census_totals(census(baseline)[0])
     # The divergence ledger's hit audit, over full runs (those with the integrationtest part
     # run to the end: an incomplete one would count missing statements as missing hits).
     ledger, ledger_problems = check_rulings.load(args.rulings)
@@ -2194,38 +1973,15 @@ def main():
             for rid, n in sorted(rl_cur.items()):
                 f.write(f"{rid}\t{n}\n")
 
-    cur_ab, prev_ab = load(args.inp, "ab-classified.json"), load(args.previous, "ab-classified.json")
-    cur_sb, prev_sb = load(args.inp, "sysbench.json"), load(args.previous, "sysbench.json")
-    cur_it, prev_it = integration(args.inp, accepted), integration(args.previous, accepted)
-    cur_routes, prev_routes = strict_routes(args.inp), strict_routes(args.previous)
-    cur_new, prev_new = strict_new_per_workload(args.inp), strict_new_per_workload(args.previous)
-    cur_tpch_t, prev_tpch_t = load(args.inp, "tpch-time.json"), load(args.previous, "tpch-time.json")
-    cur_tpch_fb_t, prev_tpch_fb_t = load(args.inp, "tpch-fallback-time.json"), load(args.previous, "tpch-fallback-time.json")
-    cur_tpcc = load(args.inp, "tpcc-classified.json")
-    cur_tpcc_fb = load(args.inp, "tpcc-fallback-classified.json")
-    cur_tpcc_strict = load(args.inp, "tpcc-strict-classified.json")
-    regressed = regressions(cur_ab, prev_ab, cur_sb, prev_sb,
-                            cur_tpch_t, prev_tpch_t,
-                            cur_it, prev_it, cur_new, prev_new,
-                            cur_tpch_fb_t, prev_tpch_fb_t,
-                            cur_tpcc, load(args.previous, "tpcc-classified.json"),
-                            cur_tpcc_fb, load(args.previous, "tpcc-fallback-classified.json"),
-                            cur_tpcc_strict, load(args.previous, "tpcc-strict-classified.json"))
+    cur, prev = snapshot(args.inp, accepted), snapshot(args.previous, accepted)
+    regressed = regressions(cur, prev)
     regressed += census_regressions(census_totals(cen_rows), prev_cen)
     # Still worse than the last GREEN (or accepted) run: a regression stays reported until it
     # is fixed or accepted, also when the previous run was already as bad.
     base_regressed = []
     if baseline:
-        base_regressed = regressions(cur_ab, load(baseline, "ab-classified.json"),
-                                     cur_sb, load(baseline, "sysbench.json"),
-                                     cur_tpch_t, load(baseline, "tpch-time.json"),
-                                     cur_it, integration(baseline, accepted),
-                                     cur_new, strict_new_per_workload(baseline),
-                                     cur_tpch_fb_t, load(baseline, "tpch-fallback-time.json"),
-                                     cur_tpcc, load(baseline, "tpcc-classified.json"),
-                                     cur_tpcc_fb, load(baseline, "tpcc-fallback-classified.json"),
-                                     cur_tpcc_strict, load(baseline, "tpcc-strict-classified.json"))
-        base_regressed += census_regressions(census_totals(cen_rows), base_cen)
+        base_regressed = regressions(cur, snapshot(baseline, accepted))
+        base_regressed += census_regressions(census_totals(cen_rows), earlier_census(baseline))
     # An expired cosmetic ruling (still firing or not) is a warning: yellow, not a pass.
     regressed += [f"divergence ledger: {w}" for w in rl_warnings]
     # Plan stability against the repository baseline (#856, ROADMAP §7.2 layer 3): yellow warning
@@ -2253,27 +2009,11 @@ def main():
     tikv_line = tikv_header_line(args.inp, expected, args.tikv)
     if tikv_line:
         lines.append(tikv_line)
-    icon = {"ok": "ok", "fail": "**FAIL**", "incomplete": "**INCOMPLETE**", "missing": "**MISSING**"}
-    if modes:
-        # Each mode of a side-by-side part on its own: a red fallback round next to a green off
-        # round, or the reverse (#706).
-        lines.append("| part | status | `--new-stack=off` | `--new-stack=fallback` |")
-        lines.append("|---|---|---|---|")
-        for p in expected:
-            ms = modes.get(p, {})
-            cells = [icon.get(ms[m], ms[m]) if m in ms else "" for m in MODES]
-            lines.append(f"| {p} | {icon.get(status[p], status[p])} | {cells[0]} | {cells[1]} |")
-        lines.append("")
-        by_mode = mode_verdicts(modes)
-        lines.append("By mode (parts: " + ", ".join(modes) + "): " + "; ".join(
-            f"`--new-stack={m}` " + (f"**{v}** ({', '.join(ps)})" if ps else v)
-            for m, (v, ps) in by_mode.items()) + ".\n")
-    else:
-        lines.append("| part | status |")
-        lines.append("|---|---|")
-        for p in expected:
-            lines.append(f"| {p} | {icon.get(status[p], status[p])} |")
-        lines.append("")
+    lines.append("| part | status |")
+    lines.append("|---|---|")
+    for p in expected:
+        lines.append(f"| {p} | {ICON.get(status[p], status[p])} |")
+    lines.append("")
     section_jsonl_problems(args.inp, jsonl_problems, lines, status)
     prev_name = run_name(args.previous, args.previous_run)
     base_name = run_name(baseline, args.baseline_run)
@@ -2290,27 +2030,26 @@ def main():
         lines += [f"- {r}" for r in base_regressed]
         lines.append("")
 
-    section_modes(args.inp, expected, modes, lines)
+    section_off_new_stack(off_rows, expected, lines)
+    section_suites(args.inp, expected, status, lines)
     if "ab" in expected:
-        section_ab(cur_ab, prev_ab, lines)
-        section_new_stack(load(args.inp, "ab-strict-classified.json"), cur_routes, prev_routes,
-                          strict_blocks(args.inp), load(args.inp, "ab.json"), lines, cur_new, prev_new)
+        section_ab(cur["ab"], prev["ab"], lines)
+        section_new_stack(strict_routes(args.inp, "ab"), strict_routes(args.previous, "ab"),
+                          blocks_from(args.inp, "ab-strict-*"), lines, cur["new"], prev["new"])
         section_imported(cur_imp, lines)
     if "sysbench" in expected:
-        section_sysbench(cur_sb, prev_sb, lines)
+        section_sysbench(cur["sysbench"], prev["sysbench"], lines)
     if "faults" in expected:
-        section_faults(load(args.inp, "faults-raw.json"), lines, load(args.inp, "faults-fallback-raw.json"))
+        section_faults(load(args.inp, "faults-raw.json"), lines)
     if "locks" in expected:
-        section_locks(load(args.inp, "locks-raw.json"), lines, load(args.inp, "locks-fallback-raw.json"))
+        section_locks(load(args.inp, "locks-raw.json"), lines)
     if "metrics" in expected:
         section_metrics(load(args.inp, "metrics-raw.json"), lines)
     if "tpch" in expected:
-        section_tpch(load(args.inp, "tpch-classified.json"), cur_tpch_t, prev_tpch_t, lines,
-                     load(args.inp, "tpch-fallback-classified.json"), cur_tpch_fb_t, prev_tpch_fb_t)
+        section_tpch(load(args.inp, "tpch-classified.json"), load(args.inp, "tpch-time.json"), prev["tpch"], lines)
     if "tpcc" in expected:
-        section_tpcc(load(args.inp, "tpcc.json"), cur_tpcc, cur_tpcc_fb, cur_tpcc_strict,
-                     tpcc_strict_routes(args.inp), tpcc_strict_routes(args.previous),
-                     tpcc_strict_blocks(args.inp), lines, {m: tpcc_latency(args.inp, m) for m in MODES})
+        section_tpcc(cur["tpcc"], strict_routes(args.inp, "tpcc"), strict_routes(args.previous, "tpcc"),
+                     blocks_from(args.inp, "ab-tpcc-strict"), lines, tpcc_latency(args.inp))
     if "tiflash" in expected:
         cur_tf = load(args.inp, "tiflash-queries.json")
         section_tiflash(load(args.inp, "tiflash.json"), cur_tf, load(args.previous, "tiflash-queries.json"),
@@ -2328,7 +2067,7 @@ def main():
         with open(os.path.join(os.path.dirname(os.path.abspath(args.out)), "slowlog-match.json"), "w") as f:
             json.dump(slowlog_match_summary(cur_sl), f, indent=1)
     if "integrationtest" in expected:
-        section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
+        section_integration(load(args.inp, "integrationtest.json"), integration(args.inp, accepted), prev["it"], lines, accepted)
     if cen_rows or cen_problems:
         section_census(cen_rows, prev_cen, cen_problems, lines)
     if ledger:
@@ -2348,7 +2087,7 @@ def main():
         with open(notice, "w") as f:
             other = [f"`{os.path.relpath(p, args.inp)}`: not JSON, and not a file of this run's parts"
                      for p, bad in sorted(unowned.items()) if bad == "fail"]
-            f.write(turned_red_notice(args.title, status, wrong, prev_name, modes, other))
+            f.write(turned_red_notice(args.title, status, wrong, prev_name, other))
 
     with open(args.out, "w") as f:
         f.write("\n".join(lines))

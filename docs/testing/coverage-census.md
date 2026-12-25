@@ -6,7 +6,7 @@
 
 ## 1. 问题
 
-`--new-stack=fallback` 下新栈走不通会回退到原型，结果照样正确；只看"结果一致"分不出是新栈真的
+新栈走不通的语句可能由原型接手，结果照样正确；只看"结果一致"分不出是新栈真的
 执行了，还是原型接手了。分母变小（语句被跳过、被 runner 弄丢）也能让比例好看。
 
 ## 2. 四类普查
@@ -41,15 +41,17 @@
 |---|---|---|
 | 比较器 fixture（`cargo test -p tidb-ab`） | 每个类别至少一个 `neg-*` fixture | 测试失败（缺 `neg-*` 也失败） |
 | `ab integrationtest`（含 weekly integrationtest 部分） | 上述篡改语句 | `ab` 退出码 3 → 部分 fail |
-| `ab sysbench` / `ab file`（weekly ab 部分、strict 轮、tpch） | 同上 | 同上 |
+| `ab sysbench` / `ab file`（weekly ab、tpch、tiflash 部分） | 同上 | 同上 |
 | weekly 报告（`tools/weekly/report.py`） | 每个应有普查的部分必须有 `census-summary.tsv`，且其负对照为 `failed as required` | RED |
 
 ## 4. 名称校验
 
 - 普查层名只能是 `integrationtest`、`workload`、`workload-strict`、`tpch`、`tpch-fallback`、`tpcc`、
   `tpcc-fallback`、`tpcc-strict`、`tiflash-fallback`、`tiflash-strict`、`imported-fallback`（导入的
-  差分语料 `tools/ab/workloads/imported` 对 `--new-stack=fallback` 的 tidb-rs，#1006）（`tools/ab/src/census.rs`
-  的 `LAYERS`，`tools/weekly/report.py` 的 `CENSUS_LAYERS`）。`ab --census-layer` 遇到未知层名直接
+  差分语料 `tools/ab/workloads/imported` ，#1006；层名沿用旧名）（`tools/ab/src/census.rs`
+  的 `LAYERS`）。weekly 只以 `--new-stack=strict` 运行 tidb-rs，每个部分一轮，只用其中的 `workload-strict`、
+  `imported-fallback`、`tpch`、`tpcc-strict`、`integrationtest`、`tiflash-strict`（`tools/weekly/report.py`
+  的 `CENSUS_LAYERS`）；其余是旧运行的层名（`RETIRED_LAYERS`），只在读旧结果时允许。`ab --census-layer` 遇到未知层名直接
   报错退出；报告遇到未知层名、未知列名或格式错误的行判 RED。
 - 普查类别只有上表四个；报告按固定列读取，不认识的列即失败。
 
@@ -83,11 +85,11 @@ tracker 的 `import-integration` 同时导入 integrationtest 的普查（见 tr
 - 关闭时开销只是一次 relaxed 原子读；打开时每条语句要拿一次进程级的锁（`parking_lot::Mutex`）。
   连接关闭时删除其记录。不改变任何语句的执行与结果。
 - **测性能的实例不开**：weekly 的 sysbench 部分（tidb-rs 与 Go 的 QPS 比值）以及以后的性能门禁（#263）
-  都不加 `--route-trace`；只有要做普查的部分（ab、tpch、integrationtest）打开。
+  都不加 `--route-trace`；只有要做普查的部分（ab、tpch、tpcc、integrationtest、tiflash）打开。
 
 `scripts/integrationtest.sh` 与 `tools/weekly/run.sh` 中做普查的部分启动的 tidb-rs 带 `--route-trace`，并把
-状态地址交给 `ab --b-status`。integrationtest 默认以 `--new-stack=fallback` 运行（`-n` 可改），
-weekly integrationtest 部分同样使用 fallback，测试文件取自参照树（`scripts/tidb-reference.sh`）。
+状态地址交给 `ab --b-status`。两处都以 `--new-stack=strict` 运行，
+integrationtest 的测试文件取自参照树（`scripts/tidb-reference.sh`）。
 
 ## 7. 证明门禁会变红
 

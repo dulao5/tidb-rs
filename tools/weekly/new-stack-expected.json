@@ -1,0 +1,15 @@
+{
+ "_comment": "How many statements per round of the weekly / nightly build may stay off the new stack (report.py, section 'Statements off the new stack'; docs/testing/coverage-census.md). More is RED; fewer is listed, then lower the number. `census`: per census layer, its `fallback` path (the prototype ran the statement, or it was refused with 1235 because only the prototype could run it). `routes`: for the parts without a census, tidbrs_route_total{engine=\"poc\"}. null: not measured in strict mode yet, reported only; set it from the first run. The tiflash part has its own ratchet (tiflash-expected.json). integrationtest: 392 at 033cdb3a, to become 0 when the remaining statement kinds (SHOW WARNINGS, EXPLAIN of DML, nextval / setval, TABLE and a few more) are answered by the new stack.",
+ "census": {
+  "workload-strict": 0,
+  "imported-fallback": 0,
+  "integrationtest": 392,
+  "tpch": null,
+  "tpcc-strict": null
+ },
+ "routes": {
+  "sysbench": 0,
+  "locks": 0,
+  "faults": null
+ }
+}
