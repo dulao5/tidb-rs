@@ -577,9 +577,7 @@ fn global_kill_bidirectional_cluster_e2e() {
     let pd = std::env::var("TIDB_RS_PD").unwrap();
     rt.block_on(async {
         setup_test_tables(go_port).await;
-        for mode in ["fallback", "off"] {
-            run_bidirectional_kill_suite(&pd, go_port, mode).await;
-        }
+        run_bidirectional_kill_suite(&pd, go_port, "strict").await;
         exec_ok(go_port, &format!("DROP DATABASE IF EXISTS {DB}")).await;
     });
 }

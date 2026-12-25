@@ -167,7 +167,7 @@ tidb-rs 是只读节点；显式事务里的写语句和加锁读由会话拒绝
 2. **minstartts**：已按负责人决定（#550，2026-11-28，N11 §4.5）在本分支实现（跟踪 issue #549 中的该项关闭）：
    - 同步模式（`--schema-sync` 默认开启）通过已有的注册 etcd lease 上报 `/tidb/server/minstartts/<ddl_id>`（注册成功后立即写入，随后每 30 s 更新，遵循 `tidb_gc_max_wait_time` 下界；覆盖开启中的只读事务与原型 / 新栈非 MaxTS 的自动提交读语句），GC worker 计算安全点时会将其计入并留出缓冲（`minstartts - 1`）。
    - 同时保留 Go 的 `CheckVisibility` 检查（`crates/store/src/driver/safepoint.rs` + `poc-kv` 每 10 s 从 `/tidb/store/gcworker/saved_safe_point` 刷新）：缓存超期（> 99 s）报 `9001`（`ErrPDServerTimeout`），`start_ts < safe_point` 时对点查、批量点查、扫描与 coprocessor 均报 `9006`（`ErrGCTooEarly`）。
-   - 边界：单机模式（`--schema-sync=false`）不建立 etcd 租约，不上报 `/tidb/server/minstartts/<id>`，仅保留 `9006` / `9001` 的 `CheckVisibility` 检查。
+   - 边界：单机模式（`--schema-sync=false`，#1627 起启动时被拒绝）不建立 etcd 租约，不上报 `/tidb/server/minstartts/<id>`，仅保留 `9006` / `9001` 的 `CheckVisibility` 检查。
 3. **同步模式**：事务内读 schema 版本键（RC 的每条语句、RR 的第一条），meta region 不可用时这些语句会等待；autocommit 语句在同步模式下不读（#136）。
 4. 延迟事务中激活事务的语句在取得 start ts 之后失败（例如读 TiKV 出错）时，Go 保留事务（`base.go:303-305`），原型不保留，下一条语句重新开始事务。
 5. 每个事务的语句数直方图（`tidb_session_transaction_statement_num`）不记录（autocommit 语句也不记录）。

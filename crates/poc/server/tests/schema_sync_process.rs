@@ -194,8 +194,7 @@ fn create_table(go: &str) {
     );
 }
 
-/// Graceful stop: the node deletes its keys, so the next DDL does not wait for it. Also: with
-/// `--schema-sync=false` the node never registers.
+/// Graceful stop: the node deletes its keys, so the next DDL does not wait for it.
 #[test]
 fn graceful_stop_releases_ddl_at_once() {
     let Some((pd, go)) = cluster() else {
@@ -229,12 +228,6 @@ fn graceful_stop_releases_ddl_at_once() {
     );
     assert!(total < Duration::from_secs(3), "{total:?}");
 
-    let off = Node::start(&pd, &["--schema-sync=false"]);
-    assert_eq!(
-        off.query(&format!("SELECT * FROM {DB}.t WHERE id = 1")),
-        "1\t1\tNULL\tNULL\tNULL\n"
-    );
-    assert!(!off.listed(&go), "--schema-sync=false must not register");
     go_sql(&go, &format!("DROP DATABASE {DB}"));
 }
 

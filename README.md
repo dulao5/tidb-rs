@@ -21,12 +21,11 @@ One `tidb-server` binary carries two stacks:
   instance plan cache, coprocessor cache, statistics and InfoSchema v2 caches. Anything not
   ported yet is an explicit boundary that returns error 1235 naming the block it waits for.
 - **PoC stack** (`crates/poc/*`, frozen since 2026-12-01): the original prototype; only crash and
-  correctness fixes. It still hosts the server entry point and the router.
+  correctness fixes. It still hosts the server entry point.
 
-The router picks a stack per statement: `--new-stack=off` (default, PoC only), `fallback` (new
-stack, falling back to the PoC before execution when a boundary is hit) or `strict` (new stack
-only; benchmarks and comparisons use this mode). Progress counts only statements the new stack
-runs in strict mode with results equal to Go.
+Every statement runs on the new stack, or is refused with error 1235; the PoC engine answers nothing
+any more and is being deleted (#1627). `--new-stack=strict` is still accepted, without effect.
+Progress counts only statements the new stack runs with results equal to Go.
 
 Not ported (done by Go TiDB in the same cluster): writes and transactions beyond reads, DDL,
 ANALYZE. Not yet ported: TiFlash/MPP execution, hash join v2, the IndexMergeJoin executor, spilling to disk, window executors, JSON

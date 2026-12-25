@@ -7,7 +7,7 @@
 #
 # `build` copies tools/perf/allocprof.rs into the server crate for one build (into its own
 # target dir, target/allocprof) and restores the crate afterwards: the profiler is never part of
-# a normal build. `run` starts that binary (`--new-stack=fallback`), warms up with 2000
+# a normal build. `run` starts that binary (`--new-stack=strict`), warms up with 2000
 # statements, records exactly -n statements (default 20000) of sysbench oltp_point_select on one
 # connection and writes <out>/stacks.txt and <out>/report.txt.
 set -euo pipefail
@@ -67,7 +67,7 @@ run() {
     local flag=$out/flag
     rm -f "$flag" "$out/stacks.txt"
     ALLOC_PROF_FLAG=$flag ALLOC_PROF_OUT=$out/stacks.txt "$root/target/allocprof/tidb-server" \
-        --pd "$pd" --host 127.0.0.1 -P "$port" --status-port 0 --new-stack=fallback \
+        --pd "$pd" --host 127.0.0.1 -P "$port" --status-port 0 --new-stack=strict \
         >"$out/server.log" 2>&1 &
     server_pid=$!
     trap 'kill $server_pid 2>/dev/null || true' EXIT

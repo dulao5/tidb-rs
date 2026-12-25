@@ -18,8 +18,9 @@ freshness:
 
 The node uses this **synced mode** only while it can prove it is in sync. Otherwise it
 leaves the cluster's wait set and serves statements through the ADR 0003 path, which is
-correct without any cooperation from the owner. `--schema-sync=false` turns all of this off:
-the node then behaves exactly as in phase A and writes nothing to etcd.
+correct without any cooperation from the owner. `--schema-sync=false`, which turned all of this
+off, is refused since the prototype was retired (#1627): only the prototype could read the schema
+without the sync.
 
 ## Protocol
 
@@ -332,7 +333,7 @@ max 473 ms).
 
 ## Not done
 
-- **Standalone mode (`--schema-sync=false`) `minstartts`.** Synced mode now reports
+- **Standalone mode (`--schema-sync=false`, refused since #1627) `minstartts`.** Synced mode now reports
   `/tidb/server/minstartts/<ddl_id>` via the registration etcd lease (with Go's `9006` /
   `9001` `CheckVisibility` check enforced in both synced and standalone modes); standalone mode
   still writes nothing to etcd, so long-lived transactions there rely on `CheckVisibility`

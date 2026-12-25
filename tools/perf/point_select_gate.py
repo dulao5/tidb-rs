@@ -13,7 +13,7 @@ Data: `scripts/sysbench-prepare.sh -P <go port> -t 1 -s 10000 -r 4` (1 table x 1
 4 regions) beforehand; writes go through Go TiDB.
 
 Method
-  * The gate starts tidb-rs itself from --rs-bin (fresh process, `--new-stack=fallback` unless
+  * The gate starts tidb-rs itself from --rs-bin (fresh process, `--new-stack=strict` unless
     --rs-args says otherwise), or uses a running one given by --rs (then no allocation numbers).
   * Go TiDB's instance-level plan cache is switched with SET GLOBAL before the run
     (--go-instance-cache, default ON: the reference the owner chose).
@@ -238,7 +238,7 @@ def main():
     p.add_argument("--rs", help="running tidb-rs host:port (B); or give --rs-bin")
     p.add_argument("--rs-bin", help="tidb-server binary to start (enables allocations)")
     p.add_argument("--rs-port", type=int, default=29101)
-    p.add_argument("--rs-args", default="--new-stack=fallback")
+    p.add_argument("--rs-args", default="--new-stack=strict")
     p.add_argument("--pd", help="PD address for --rs-bin")
     p.add_argument("--go-instance-cache", choices=["on", "off", "keep"], default="on")
     p.add_argument("--threads", default="1,8")

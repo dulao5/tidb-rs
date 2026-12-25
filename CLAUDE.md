@@ -89,9 +89,8 @@ file and over any task description.
     - Every new runtime entry point (a log line, a check, a background loop, a hook, a config
       item) needs a **production caller**, reachable from the server binary's `main`
       (`crates/poc/server/src/main.rs`) outside `#[cfg(test)]`, or it is a registered stub
-      (rule 3) with a plain-language reason. The PR body names the production call path; code
-      reachable only with the new stack on (`--new-stack fallback|strict`) counts, and the PR
-      body says which mode. Code only tests call is not "done".
+      (rule 3) with a plain-language reason. The PR body names the production call path. Code
+      only tests call is not "done".
     - A test must call the code it claims to test. Reviewers read the test body, not only its
       name.
     - Byte-parity outputs (logs, wire metadata such as result-column `org_table` / `org_name`,
