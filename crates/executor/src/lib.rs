@@ -81,6 +81,7 @@ pub mod point_get;
 pub mod prepared;
 pub mod profile;
 pub mod projection;
+pub mod retry_guard;
 pub mod sample;
 pub mod select;
 pub mod set;

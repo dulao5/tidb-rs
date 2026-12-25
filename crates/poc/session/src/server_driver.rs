@@ -3688,7 +3688,7 @@ mod tests {
         // re-parses ONLY stmt 1's own Go-exact `stmt.Text()` instead of the entire batch, and
         // every statement in the batch sees the same COM_QUERY `DurationParse`.
         let (stmts, warns) = ctx
-            .parse("SELECT 1; SELECT 2; SET tidb_opt_agg_push_down = nextval(seq)")
+            .parse("SELECT 1; SELECT 2; SET tidb_opt_agg_push_down = `nextval`()")
             .unwrap();
         assert!(warns.is_empty());
         assert_eq!(stmts.len(), 3);
@@ -3696,7 +3696,7 @@ mod tests {
         assert_eq!(stmts[1].raw_sql, " SELECT 2;");
         assert_eq!(
             stmts[2].raw_sql,
-            " SET tidb_opt_agg_push_down = nextval(seq)"
+            " SET tidb_opt_agg_push_down = `nextval`()"
         );
 
         let mut iter = stmts.into_iter();
@@ -3916,11 +3916,11 @@ mod tests {
             0
         );
 
-        // 2. Prepare a PoC-owned statement (`SET tidb_opt_agg_push_down = nextval(seq)`, an
+        // 2. Prepare a PoC-owned statement (`SET tidb_opt_agg_push_down = `nextval`()`, an
         //    unported function) -> Owner::Poc -> streams via MaterializedResultSet +
         //    multi-batch cursor!
         let mut prep_poc = vec![mysql::ComStmtPrepare];
-        prep_poc.extend_from_slice(b"SET tidb_opt_agg_push_down = nextval(seq)");
+        prep_poc.extend_from_slice(b"SET tidb_opt_agg_push_down = `nextval`()");
         send(&mut client_io, &prep_poc).await;
         let (_, hdr2) = read_packet(&mut client_io).await;
         assert_eq!(hdr2[0], 0);
@@ -6962,67 +6962,69 @@ mod tests {
                     "mode={mode:?} SHOW WARNINGS after COM_STMT_PREPARE {text}"
                 );
 
-                // The OK info after a PoC-owned statement stays too. The PoC answers this
-                // `SET` (with 1054) in both modes (D12.12 SET2: GLOBAL / instance-scope SET
-                // stays on the PoC).
-                assert_eq!(
-                    parity_query(
-                        &mut cc,
-                        &mut client,
-                        "SET tidb_opt_agg_push_down = nextval(seq)",
-                    )
-                    .await
-                    .map_err(|e| e.0),
-                    Err(1054),
-                    "mode={mode:?} PoC-owned statement"
-                );
-                let before = parity_show_warnings(&mut cc, &mut client).await;
-                // Re-run the PoC-owned statement so `last_was_new_stack` is `false` before checking
-                // that a failing `COM_STMT_PREPARE` preserves the PoC's `last_ok` and warnings
-                // (SHOW WARNINGS itself now runs on the new stack in Fallback/Strict per #1627 R1-S2).
-                assert_eq!(
-                    parity_query(
-                        &mut cc,
-                        &mut client,
-                        "SET tidb_opt_agg_push_down = nextval(seq)",
-                    )
-                    .await
-                    .map_err(|e| e.0),
-                    Err(1054),
-                    "mode={mode:?} PoC-owned statement (re-arm)"
-                );
-                let pctx = cc
-                    .get_ctx_mut()
-                    .unwrap()
-                    .as_any_mut()
-                    .downcast_mut::<ParityCtx>()
-                    .unwrap();
-                assert!(!pctx.last_was_new_stack, "mode={mode:?} PoC SET");
-                pctx.last_ok = seeded.clone();
-                assert_eq!(
-                    parity_prepare(&mut cc, &mut client, text.as_bytes())
+                // The OK info after a PoC-owned statement stays too. Only fallback mode still
+                // has one since #1627 R1-S4 (the PoC answers the refused `SET` with 1054); strict
+                // mode answers it on the new stack.
+                if mode == NewStackMode::Fallback {
+                    assert_eq!(
+                        parity_query(
+                            &mut cc,
+                            &mut client,
+                            "SET tidb_opt_agg_push_down = `nextval`()",
+                        )
                         .await
-                        .as_ref()
-                        .err(),
-                    Some(want),
-                    "mode={mode:?} COM_STMT_PREPARE {text} after a PoC-owned statement"
-                );
-                let pctx = cc
-                    .get_ctx()
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<ParityCtx>()
-                    .unwrap();
-                assert!(!pctx.last_was_new_stack, "mode={mode:?} {text}");
-                assert_eq!(
-                    pctx.last_ok, seeded,
-                    "mode={mode:?} OK info after COM_STMT_PREPARE {text}"
-                );
-                assert_eq!(
-                    parity_show_warnings(&mut cc, &mut client).await,
-                    before,
-                    "mode={mode:?} SHOW WARNINGS after the second COM_STMT_PREPARE {text}"
-                );
+                        .map_err(|e| e.0),
+                        Err(1054),
+                        "mode={mode:?} PoC-owned statement"
+                    );
+                    let before = parity_show_warnings(&mut cc, &mut client).await;
+                    // Re-run the PoC-owned statement so `last_was_new_stack` is `false` before checking
+                    // that a failing `COM_STMT_PREPARE` preserves the PoC's `last_ok` and warnings
+                    // (SHOW WARNINGS itself now runs on the new stack in Fallback/Strict per #1627 R1-S2).
+                    assert_eq!(
+                        parity_query(
+                            &mut cc,
+                            &mut client,
+                            "SET tidb_opt_agg_push_down = `nextval`()",
+                        )
+                        .await
+                        .map_err(|e| e.0),
+                        Err(1054),
+                        "mode={mode:?} PoC-owned statement (re-arm)"
+                    );
+                    let pctx = cc
+                        .get_ctx_mut()
+                        .unwrap()
+                        .as_any_mut()
+                        .downcast_mut::<ParityCtx>()
+                        .unwrap();
+                    assert!(!pctx.last_was_new_stack, "mode={mode:?} PoC SET");
+                    pctx.last_ok = seeded.clone();
+                    assert_eq!(
+                        parity_prepare(&mut cc, &mut client, text.as_bytes())
+                            .await
+                            .as_ref()
+                            .err(),
+                        Some(want),
+                        "mode={mode:?} COM_STMT_PREPARE {text} after a PoC-owned statement"
+                    );
+                    let pctx = cc
+                        .get_ctx()
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<ParityCtx>()
+                        .unwrap();
+                    assert!(!pctx.last_was_new_stack, "mode={mode:?} {text}");
+                    assert_eq!(
+                        pctx.last_ok, seeded,
+                        "mode={mode:?} OK info after COM_STMT_PREPARE {text}"
+                    );
+                    assert_eq!(
+                        parity_show_warnings(&mut cc, &mut client).await,
+                        before,
+                        "mode={mode:?} SHOW WARNINGS after the second COM_STMT_PREPARE {text}"
+                    );
+                }
             }
         }
     }
@@ -7195,11 +7197,13 @@ mod tests {
             );
 
             // 5. Warning-before-error on PoC path keeps @@warning_count == SHOW WARNINGS rows (2, 1).
-            {
+            // Strict mode never reaches the PoC since #1627 R1-S4: the new stack refuses the
+            // unported function itself.
+            if mode != NewStackMode::Strict {
                 let err = parity_query(
                     &mut cc,
                     &mut client,
-                    "SET tidb_opt_agg_push_down = nextval(seq)",
+                    "SET tidb_opt_agg_push_down = `nextval`()",
                 )
                 .await
                 .unwrap_err();
@@ -7370,9 +7374,9 @@ mod tests {
                     vec![vec![Some("1".to_owned())]]
                 );
                 for (sql, expect_blocked_by) in [
-                    ("SELECT NEXTVAL(seq)", false),
-                    // `VALUES(col)` passes the router's precheck and hits the new-stack
-                    // `blocked-by:D09.15` stub in `expression_rewriter`.
+                    ("SELECT `NEXTVAL`()", true),
+                    // `VALUES(col)` hits the new-stack `blocked-by:D09.15` stub in
+                    // `expression_rewriter`.
                     ("SELECT VALUES(a)", true),
                 ] {
                     let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
@@ -8302,37 +8306,17 @@ mod tests {
                 assert_eq!(rows.len(), 1, "{mode:?}: {sql} should return 1 row");
             }
 
+            // #1627 R1-S4: the new stack's boundary stub names the unported function, nested or
+            // not, whatever ported function comes first. In fallback mode the PoC answers after
+            // it, with its own text.
+            let nextval = "This version of TiDB doesn't yet support 'the built-in function nextval (nextValFunctionClass) (blocked-by:X)'";
             for (sql, expected_msg) in [
-                (
-                    "SELECT coercibility(nextval(seq))",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                (
-                    "SELECT collation(nextval(seq))",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                (
-                    "SELECT nextval(seq)",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                // When a ported 0-arg function (`user()`, `database()`) appears earlier in
-                // the statement, the 1235 error must name the actual unported function that failed.
-                (
-                    "SELECT user(), nextval(seq)",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                (
-                    "SELECT user() FROM t ORDER BY nextval(seq)",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                (
-                    "SELECT coercibility(user()), nextval(seq)",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
-                (
-                    "SELECT database(), coercibility(nextval(seq))",
-                    "This version of TiDB doesn't yet support 'function nextval'",
-                ),
+                ("SELECT coercibility(`nextval`())", nextval),
+                ("SELECT collation(`nextval`())", nextval),
+                ("SELECT `nextval`()", nextval),
+                ("SELECT user(), `nextval`()", nextval),
+                ("SELECT coercibility(user()), `nextval`()", nextval),
+                ("SELECT database(), coercibility(`nextval`())", nextval),
                 (
                     "SELECT user() FROM t FOR UPDATE",
                     if mode == NewStackMode::Strict {
@@ -8344,6 +8328,9 @@ mod tests {
             ] {
                 let err = parity_query(&mut cc, &mut client, sql).await.unwrap_err();
                 assert_eq!(err.0, 1235, "{mode:?}: {sql}");
+                if mode == NewStackMode::Fallback && expected_msg == nextval {
+                    continue;
+                }
                 assert_eq!(err.2, expected_msg, "{mode:?}: {sql}");
                 assert_eq!(
                     parity_show_warnings(&mut cc, &mut client).await,
@@ -8354,6 +8341,13 @@ mod tests {
                     )],
                     "{mode:?}: SHOW WARNINGS after {sql}"
                 );
+            }
+            // A sequence that does not exist: Go's 1146, before the function is looked at.
+            if mode == NewStackMode::Strict {
+                let err = parity_query(&mut cc, &mut client, "SELECT nextval(seq)")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0, 1146, "{err:?}");
             }
         }
 

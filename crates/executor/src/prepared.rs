@@ -121,6 +121,8 @@ impl PrepareExec {
             return Err(ErrPrepareMulti.clone());
         }
         let stmt0 = stmts.remove(0);
+        // `GeneratePlanCacheStmtWithAST` plans the statement, which evaluates its subqueries.
+        crate::retry_guard::check_retry_safe_subqueries(&stmt0)?;
         if self.need_reset {
             reset_context_of_stmt(sctx, &stmt0, &decoded_text)?;
         }

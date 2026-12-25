@@ -16,7 +16,9 @@
 //!    Under a stale-read state ([`Router::stale_read_state`]: those variables or
 //!    `tidb_enable_external_ts_read`) a statement that reaches the PoC and reads tables is
 //!    refused with 1235 in every mode: the PoC reads at the latest timestamp;
-//! 1. the statement kind (`SELECT` only) and 2. the AST pre-check ([`precheck`]);
+//! 1. (2. retired in `#1627` R1-S4) the new stack answers or refuses every statement itself:
+//!    unported functions and syntax, parameter markers in `COM_QUERY`, retry-unsafe subqueries
+//!    (`tidb_executor::retry_guard`);
 //! 3. the new stack plans; `Blocked(block)` (before any executor opened) restores the new
 //!    session ([`tidb_session::StmtCheckpoint`], §4.6) and falls back to the PoC (`fallback`) or
 //!    returns the 1235 error (`strict`). Any other error of the new stack is a Go-ported error
@@ -41,7 +43,6 @@
 
 pub mod last_stmt;
 pub mod newstack;
-mod precheck;
 pub mod sync;
 #[cfg(test)]
 mod tests;
@@ -118,10 +119,6 @@ pub enum Reason {
     /// Step 0 (PREPARE): the new stack's InfoSchema has not loaded any metadata version yet
     /// (`schema_meta_version() == 0`).
     SchemaUninitialized,
-    /// Step 1: not a `SELECT`.
-    Kind,
-    /// Step 2: the AST pre-check (the detail is for tests and logs).
-    Ast(&'static str),
     /// Step 3: the new stack hit a boundary stub of this block.
     Blocked(String),
     /// The new session was not idle when a statement was to start there (a transaction, a
@@ -137,8 +134,6 @@ impl Reason {
             Reason::SchemaVersion => "schema_version",
             Reason::SchemaLease => "schema_lease",
             Reason::SchemaUninitialized => "schema_uninitialized",
-            Reason::Kind => "kind",
-            Reason::Ast(_) => "ast",
             Reason::Blocked(block) => block,
             Reason::NotIdle => "not_idle",
         }
@@ -703,10 +698,6 @@ pub struct Router {
     /// Metric statement type recorded at `PREPARE` so `COM_STMT_EXECUTE` reports the actual
     /// statement kind (`Select`, `Begin`, `Commit`, `Rollback`, etc.) instead of `Select`.
     prepared_stmt_types: HashMap<u32, StmtType>,
-    /// Unported function names that kept a PoC-owned prepared statement off the new stack at
-    /// `PREPARE` (#983), so PoC 1235 refusals at `EXECUTE` attribute the refusal to the right
-    /// function.
-    unported_fn_stmts: HashMap<u32, precheck::UnportedFnInfo>,
     /// True after a PoC statement ran so the next new-stack statement seeds `ResetContextOfStmt`
     /// inputs from `last` before compiling/executing.
     poc_dirty: bool,
@@ -929,7 +920,6 @@ impl Router {
             select_stmts: HashSet::new(),
             poc_ts_reads: HashSet::new(),
             prepared_stmt_types: HashMap::new(),
-            unported_fn_stmts: HashMap::new(),
             poc_dirty: false,
             last: LastStmtInfo::default(),
             diverged: BTreeSet::new(),
@@ -1160,43 +1150,6 @@ impl Router {
         }
     }
 
-    /// Steps 1–2 (test helper returning just [`Reason`]).
-    #[cfg(test)]
-    fn candidate(stmt: &ast::Stmt, allow_params: bool, current_db: &str) -> Result<(), Reason> {
-        Self::candidate_with_detail(stmt, allow_params, current_db).map_err(|r| r.reason)
-    }
-
-    /// Steps 1–2, preserving the unported function name when `Reason::Ast("function not ported")`
-    /// rejected the statement (#983).
-    fn candidate_with_detail(
-        stmt: &ast::Stmt,
-        allow_params: bool,
-        _current_db: &str,
-    ) -> Result<(), precheck::Reject> {
-        if let Some(q) = precheck::query_of(stmt, allow_params) {
-            return precheck::ast_precheck(q, allow_params);
-        }
-        match stmt {
-            ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
-            ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
-            ast::Stmt::Execute(exec) => precheck::execute_precheck(exec),
-            ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
-            ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
-            ast::Stmt::Do(do_stmt) => precheck::do_precheck(do_stmt, allow_params),
-            ast::Stmt::Explain(explain) => match &explain.stmt {
-                ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
-                _ => Ok(()),
-            },
-            ast::Stmt::Trace(trace) if !allow_params => match &trace.stmt {
-                ast::Stmt::Set(set) => precheck::set_precheck(set, false),
-                _ => Ok(()),
-            },
-            // Everything else runs or is refused there: writes, DDL and the statements that are
-            // not ported (savepoints, ...) end with the new stack's own error.
-            _ => Ok(()),
-        }
-    }
-
     /// Metric statement type for an AST statement routed to the new stack.
     fn ast_stmt_type(stmt: &ast::Stmt) -> StmtType {
         match stmt {
@@ -1255,66 +1208,8 @@ impl Router {
             || matches!(stmt, ast::Stmt::Rollback(r) if r.savepoint_name.is_empty())
     }
 
-    /// Whether a PoC 1235 error already names an unported Go v8.5.8 built-in function
-    /// (`function X` where `X` is in Go's `funcs` map but absent from `PORTED_FUNCTION_CLASSES`),
-    /// in which case the PoC message is already accurate and must not be overwritten.
-    fn poc_err_already_names_unported_fn(msg: &str) -> bool {
-        let Some(name) = msg
-            .strip_prefix("This version of TiDB doesn't yet support 'function ")
-            .and_then(|s| s.strip_suffix('\''))
-        else {
-            return false;
-        };
-        let lower = name.to_ascii_lowercase();
-        !lower.is_empty()
-            && tidb_expression::builtin_registry::lookup(&lower).is_some()
-            && tidb_expression::builtin_registry::function_class(&lower).is_none()
-    }
-
-    /// When the AST precheck kept a statement off the new stack because of an unported function
-    /// and the PoC refused it with a PoC-originated 1235 (`source_err.is_none()`) that does not
-    /// already name an unported function, attribute the refusal to the unported function chosen
-    /// for PoC reporting instead of an outer ported function or a PoC lowering gap (#983).
-    fn attribute_unported_fn_err(
-        e: SqlError,
-        unported_fn: Option<&precheck::UnportedFnInfo>,
-    ) -> SqlError {
-        if e.code == tidb_base::mysql::ErrNotSupportedYet
-            && e.source_err.is_none()
-            && !Self::poc_err_already_names_unported_fn(&e.message)
-            && let Some(name) = unported_fn.and_then(|info| info.for_poc.as_deref())
-        {
-            SqlError::not_supported(format!("function {name}"))
-        } else {
-            e
-        }
-    }
-
-    /// Detail string passed to [`Self::unsupported_in_new_txn_err`]: names the first unported
-    /// function when one triggered the precheck rejection, otherwise falls back to `reason.label()`.
-    fn in_new_txn_detail<'a>(
-        reason: &'a Reason,
-        unported_fn: Option<&precheck::UnportedFnInfo>,
-    ) -> std::borrow::Cow<'a, str> {
-        match unported_fn {
-            Some(info) => std::borrow::Cow::Owned(format!("function {}", info.first)),
-            None => std::borrow::Cow::Borrowed(reason.label()),
-        }
-    }
-
-    /// Steps 0–2 for a statement.
-    pub fn route(&self, stmt: &ast::Stmt, poc: &dyn PocEngine, allow_params: bool) -> Route {
-        self.route_with_detail(stmt, poc, allow_params).0
-    }
-
-    /// Steps 0–2 for a statement, also returning the unported function info when the AST precheck
-    /// rejected the statement on an unported function (#983).
-    fn route_with_detail(
-        &self,
-        stmt: &ast::Stmt,
-        poc: &dyn PocEngine,
-        allow_params: bool,
-    ) -> (Route, Option<precheck::UnportedFnInfo>) {
+    /// Step 0 for a statement.
+    pub fn route(&self, stmt: &ast::Stmt, poc: &dyn PocEngine) -> Route {
         // Always allow COMMIT and plain ROLLBACK to terminate an active new-stack transaction
         // even if the schema lease was lost or a session condition (e.g. `self.diverged` or
         // `tidb_snapshot`) appeared mid-txn, so MDL and `StartTsGuard` can always be released.
@@ -1322,31 +1217,15 @@ impl Router {
             && self.new.session().external_read_config().is_none()
             && Self::is_new_txn_end_stmt(stmt)
         {
-            return (Route::New, None);
+            return Route::New;
         }
         if let Some(c) = self.session_condition(poc) {
-            return (Route::Poc(Reason::Session(c)), None);
+            return Route::Poc(Reason::Session(c));
         }
         if let Err(reason) = self.schema_check(poc) {
-            return (Route::Poc(reason), None);
+            return Route::Poc(reason);
         }
-        let current_db = self.new.session().vars().current_db.as_str();
-        match Self::candidate_with_detail(stmt, allow_params, current_db) {
-            Ok(()) => {
-                if let ast::Stmt::Execute(exec) = stmt
-                    && let Ok(prep_stmt) = tidb_planner::core::plan_cache_utils::get_prepared_stmt(
-                        exec,
-                        self.new.session().vars(),
-                    )
-                    && let Err(reject) =
-                        precheck::check_prepared_inner_stmt(&prep_stmt.lock().prepared_ast.stmt)
-                {
-                    return (Route::Poc(reject.reason), reject.unported_fn);
-                }
-                (Route::New, None)
-            }
-            Err(reject) => (Route::Poc(reject.reason), reject.unported_fn),
-        }
+        Route::New
     }
 
     /// Mirrors `current_db` and `collation_database` from the new stack back into the PoC after
@@ -1780,25 +1659,9 @@ impl Router {
         let external_shadow = self.new.session().external_read_config().is_some();
         let mut started = false;
         let in_new_txn = self.new.session().vars().in_txn();
-        let (route, unported_fn) = self.route_with_detail(&stmt, poc, false);
-        let (poc_stmt, poc_span_bytes, poc_unported_fn) = match route {
-            Route::Poc(reason @ Reason::Ast("tidb_current_ts with subquery"))
-                if external_shadow =>
-            {
-                // Fail closed under COM_SHADOW_EXEC too: lazy read-TS retry on the new stack
-                // would expose a non-zero `@@tidb_current_ts` to expressions planned before the
-                // first KV subquery.
-                self.note(NOWHERE, reason.label());
-                let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
-                let sqle = sql_error(&err);
-                let _ = self.fail(poc, sqle.clone());
-                return if streaming {
-                    QueryCoreOutcome::StreamingError(err)
-                } else {
-                    QueryCoreOutcome::Buffered(Err(sqle))
-                };
-            }
-            Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
+        let route = self.route(&stmt, poc);
+        let (poc_stmt, poc_span_bytes) = match route {
+            Route::New if external_shadow => {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.
                 let stmt_type = Self::ast_stmt_type(&stmt);
@@ -1988,7 +1851,7 @@ impl Router {
                 // §9.2): the PoC lowers a new parse of the same raw bytes. Only statements
                 // that fall back are parsed twice, and the new AST's spans index into `orig_bytes`.
                 match tidb_sql::ir::parse_one_with_bytes(orig_bytes, &opts) {
-                    Ok(reparsed) => (reparsed, orig_bytes, None),
+                    Ok(reparsed) => (reparsed, orig_bytes),
                     Err(pe) => return QueryCoreOutcome::Poc(Err(pe)),
                 }
             }
@@ -2017,8 +1880,7 @@ impl Router {
                     && !Self::is_show_warnings_stmt(&stmt)
                 {
                     self.note(NOWHERE, reason.label());
-                    let detail = Self::in_new_txn_detail(&reason, unported_fn.as_ref());
-                    let err = Self::unsupported_in_new_txn_err(&detail);
+                    let err = Self::unsupported_in_new_txn_err(reason.label());
                     let sqle = sql_error(&err);
                     let _ = self.fail(poc, sqle.clone());
                     return if streaming {
@@ -2028,27 +1890,18 @@ impl Router {
                     };
                 }
                 self.note(Engine::Poc.label(), reason.label());
-                (stmt, span_bytes, unported_fn)
+                (stmt, span_bytes)
             }
         };
 
         let res = self
-            .run_poc_stmt(
-                poc,
-                &poc_stmt,
-                poc_span_bytes,
-                client_enc,
-                parse,
-                started,
-                poc_unported_fn.as_ref(),
-            )
+            .run_poc_stmt(poc, &poc_stmt, poc_span_bytes, client_enc, parse, started)
             .await;
         QueryCoreOutcome::Poc(res)
     }
 
     /// Runs a routed/fallback statement on the PoC engine and synchronizes `SET`/`USE`/warnings
     /// back into the single embedded new-stack session.
-    #[allow(clippy::too_many_arguments)]
     async fn run_poc_stmt(
         &mut self,
         poc: &mut dyn PocEngine,
@@ -2057,7 +1910,6 @@ impl Router {
         client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
         started: bool,
-        unported_fn: Option<&precheck::UnportedFnInfo>,
     ) -> Result<Response, SqlError> {
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): the statements of a
         // transaction stay on the PoC (step 0), so this is the only place it is checked.
@@ -2066,7 +1918,7 @@ impl Router {
         }
         let lowered = match tidb_sql::ir::lower_statement_bytes(stmt, span_bytes, client_enc) {
             Ok(l) => l,
-            Err(e) => return self.fail(poc, Self::attribute_unported_fn_err(e, unported_fn)),
+            Err(e) => return self.fail(poc, e),
         };
         if !started {
             poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
@@ -2162,10 +2014,7 @@ impl Router {
         let was_in_new_txn = self.new.session().vars().in_txn();
         poc.set_prev_stmt(&self.last);
         poc.set_new_in_txn(was_in_new_txn);
-        let result = poc
-            .run(&lowered)
-            .await
-            .map_err(|e| Self::attribute_unported_fn_err(e, unported_fn));
+        let result = poc.run(&lowered).await;
         poc.set_new_in_txn(false);
         let globals_loaded = self.globals_loaded;
         let vars = self.new.session_mut().vars_mut();
@@ -2238,7 +2087,6 @@ impl Router {
             self.select_stmts.remove(&stmt_id);
             self.poc_ts_reads.remove(&stmt_id);
             self.prepared_stmt_types.remove(&stmt_id);
-            self.unported_fn_stmts.remove(&stmt_id);
             match self.owners.remove(&stmt_id) {
                 Some(Owner::Both { .. }) | Some(Owner::Poc(_)) => poc.close(stmt_id),
                 Some(Owner::New { .. }) | None => {}
@@ -2822,18 +2670,16 @@ impl Router {
         // InfoSchema has loaded a metadata version (`schema_meta_version() == 0`). Nor before
         // the session's global variables are loaded (step 0): its variables, `sql_mode`
         // included, are not the cluster's.
-        let candidate =
-            Self::candidate_with_detail(&stmt, true, &self.new.session().vars().current_db)
-                .and_then(|()| self.globals_check().map_err(precheck::Reject::reason))
-                .and_then(|()| self.schema_check(poc).map_err(precheck::Reject::reason))
-                .and_then(|()| {
-                    if self.new.can_prepare() {
-                        Ok(())
-                    } else {
-                        Err(precheck::Reject::reason(Reason::SchemaUninitialized))
-                    }
-                });
-        let mut unported_fn = None;
+        let candidate = self
+            .globals_check()
+            .and_then(|()| self.schema_check(poc))
+            .and_then(|()| {
+                if self.new.can_prepare() {
+                    Ok(())
+                } else {
+                    Err(Reason::SchemaUninitialized)
+                }
+            });
         let mut blocked_err = None;
         let new = match candidate {
             Ok(()) => match self.try_prepare_new_bytes(sql).await {
@@ -2845,10 +2691,7 @@ impl Router {
                 }
                 Err(NotRun::Unrestorable(e)) => return Err(sql_error(&e)),
             },
-            Err(reject) => {
-                unported_fn = reject.unported_fn;
-                Err(reject.reason)
-            }
+            Err(reason) => Err(reason),
         };
         // Inside an active new-stack explicit/autocommit=0 transaction, NEVER silently fall back
         // to preparing on the PoC when the new stack cannot prepare the statement: return 1235
@@ -2858,12 +2701,8 @@ impl Router {
             if let Some(e) = self.new_stack_txn_write_error(poc, &stmt) {
                 return Err(e);
             }
-            let err = blocked_err.unwrap_or_else(|| {
-                Self::unsupported_in_new_txn_err(&Self::in_new_txn_detail(
-                    reason,
-                    unported_fn.as_ref(),
-                ))
-            });
+            let err =
+                blocked_err.unwrap_or_else(|| Self::unsupported_in_new_txn_err(reason.label()));
             return Err(sql_error(&err));
         }
         // The new stack's own refusal goes to the client in `strict` mode, and in every mode
@@ -2990,19 +2829,9 @@ impl Router {
                 (None, Err(sql_error(&e)))
             }
             (Err(reason), Ok(info)) => (Some(Owner::Poc(reason)), Ok((info, None))),
-            (Err(_), Err(pe)) => (
-                None,
-                Err(Self::attribute_unported_fn_err(pe, unported_fn.as_ref())),
-            ),
+            (Err(_), Err(pe)) => (None, Err(pe)),
         };
         if let Some(owner) = owner {
-            if matches!(owner, Owner::Poc(_))
-                && let Some(name) = unported_fn
-            {
-                self.unported_fn_stmts.insert(stmt_id, name);
-            } else {
-                self.unported_fn_stmts.remove(&stmt_id);
-            }
             self.owners.insert(stmt_id, owner);
             self.prepared_stmt_types.insert(stmt_id, stmt_type);
         }
@@ -3292,9 +3121,7 @@ impl Router {
                     }
                     reason if in_new_txn => {
                         self.note(NOWHERE, reason.label());
-                        let unported_fn = self.unported_fn_stmts.get(&stmt_id);
-                        let detail = Self::in_new_txn_detail(&reason, unported_fn);
-                        let err = Self::unsupported_in_new_txn_err(&detail);
+                        let err = Self::unsupported_in_new_txn_err(reason.label());
                         let sqle = sql_error(&err);
                         let _ = self.fail(poc, sqle.clone());
                         return if streaming {
@@ -3306,10 +3133,7 @@ impl Router {
                     reason => {
                         self.note(Engine::Poc.label(), reason.label());
                         poc.set_prev_stmt(&self.last);
-                        let unported_fn = self.unported_fn_stmts.get(&stmt_id).cloned();
-                        self.run_poc_execute(poc, exec_params, stmt_id)
-                            .await
-                            .map_err(|e| Self::attribute_unported_fn_err(e, unported_fn.as_ref()))
+                        self.run_poc_execute(poc, exec_params, stmt_id).await
                     }
                 }
             }
@@ -3671,7 +3495,6 @@ impl Router {
         self.select_stmts.clear();
         self.poc_ts_reads.clear();
         self.prepared_stmt_types.clear();
-        self.unported_fn_stmts.clear();
         self.closed.clear();
         self.diverged.clear();
         self.pending_defaults.clear();
