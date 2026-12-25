@@ -761,6 +761,25 @@ impl KvClient {
         })
     }
 
+    /// Builds a lightweight [`KvClient`] view over a control-plane [`tidb_store::driver::TikvStore`]
+    /// with zero extra PD/TiKV connections and no `ExecPool` binding (used solely for the legacy
+    /// startup `mysql.tidb` read until the prototype session is retired).
+    pub fn from_control_store(store: &tidb_store::driver::TikvStore) -> Result<KvClient> {
+        let inner = store.client().as_ref().clone();
+        let safe_point = Arc::clone(store.safe_point_cache());
+        let driver = driver_point_gets().then(|| Arc::clone(store.kv_store()));
+        let copr = Arc::new(copr_store(&inner, None, &safe_point)?);
+        Ok(KvClient {
+            inner,
+            retry: tidb_retry_options(),
+            driver,
+            copr,
+            pool: None,
+            safe_point,
+            _safe_point_checker: None,
+        })
+    }
+
     /// The ExecPool of [`with_exec_pool`](KvClient::with_exec_pool), if any: the new stack's
     /// sessions start their executors' tasks on it (N3 ExecPool).
     pub fn exec_pool(&self) -> Option<tidb_runtime::pool::ExecPool> {
@@ -884,7 +903,7 @@ impl TsFuture {
 /// Register tikv-client's client-go / PD client metrics (`tidb_tikvclient_*`,
 /// `pd_client_*`) so they are exported from the start.
 pub fn register_client_metrics() {
-    tikv_client::metrics::register();
+    tidb_store::driver::register_client_metrics();
 }
 
 /// Reads at one snapshot timestamp. Locks met on the read path are resolved (or waited for)
