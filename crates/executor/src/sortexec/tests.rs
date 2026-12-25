@@ -1297,14 +1297,54 @@ async fn parallel_sort() {
     }
 }
 
+/// The sorted rows arrive in chunks of the maximum size, but a reader that wants fewer rows
+/// (`SetRequiredRows`), a different number each time, gets
+/// at most those, and no row is lost or repeated; also after a round that was closed early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_respects_required_rows() {
+    let data = gen_data(5000, true);
+    let mut vars = vars(32);
+    vars.executor_concurrency = 3;
+    let child = data_source(&vars, data.clone());
+    let items = by_items(&[(col(0), false), (col(1), true)]);
+    let mut exe = build_sort_exec(&vars, child.exec, items);
+    let (ctx, stmt_tracker) = exec_ctx();
+    for limit in [100, usize::MAX] {
+        exe.open(&ctx).await.unwrap();
+        let mut result = Vec::new();
+        let mut rows = 0;
+        for want in [7, 32, 1, 31, 20].into_iter().cycle() {
+            let mut req = chunk::new(&field_types(), 32, 32);
+            req.set_required_rows(want, 32);
+            exe.next(&ctx, &mut req).await.unwrap();
+            assert!(req.num_rows() <= want as usize);
+            if req.num_rows() == 0 {
+                break;
+            }
+            rows += req.num_rows();
+            result.push(req);
+            if rows >= limit {
+                break;
+            }
+        }
+        assert!(!exe.is_unparallel);
+        exe.close().await.unwrap();
+        if limit == usize::MAX {
+            assert_eq!(rows, data.num_rows());
+            assert!(check_parallel(&data, &exe, &result));
+        }
+        assert_eq!(stmt_tracker.bytes_consumed(), 0);
+    }
+}
+
 /// `TestFailpoint` without its failpoints (random errors, slow workers, kill checks): 20
-/// workers (twice the result channel's capacity) over 65536 rows, a new executor and a
+/// workers (more than the result channel holds) over 65536 rows, a new executor and a
 /// reused one per round; also with a single key column, so that many rows tie.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_sort_many_workers() {
     let data = gen_data(65536, false);
     let mut vars = vars(32);
-    vars.executor_concurrency = (super::sort::ResultChannelCapacity * 2) as i64;
+    vars.executor_concurrency = 20;
     for items in [
         by_items(&[(col(0), false), (col(1), false)]),
         by_items(&[(col(0), true)]),

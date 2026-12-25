@@ -55,7 +55,10 @@ pub const MERGE_CHECKPOINT_STRIDE: u32 = 100;
 pub type ChunkReceiver = Arc<tokio::sync::Mutex<mpsc::Receiver<ChunkWithMemoryUsage>>>;
 
 /// The sending side of the result channel (`chan rowWithError`).
-pub type ResultSender = mpsc::Sender<RowWithError<RowHandle>>;
+///
+/// Go sends the sorted rows one by one. Here they travel in chunks: handing over a row to
+/// another task costs more than producing it.
+pub type ResultSender = mpsc::Sender<RowWithError<Chunk>>;
 
 /// Worker-local sort buffers shared with [`ParallelSortSpillHelper`] so `spill()` can drain,
 /// sort, merge, and release memory across all workers once `fetcher_and_worker_syncer` reaches 0

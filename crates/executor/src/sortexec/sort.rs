@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::{CompareFunc, get_compare_func};
-use tidb_chunk::row::{Row, RowHandle, RowSize};
+use tidb_chunk::row::{Row, RowSize};
 use tidb_expression::{EvalContext, Expr, Schema};
 use tidb_memory::action::ActionOnExceed;
 use tidb_memory::tracker::{LabelForRowChunks, Tracker, new_tracker};
@@ -75,8 +75,9 @@ use crate::internal::exec::executor::{
     self as exec, BaseExecutor, BaseExecutorV2, Executor, ret_types, try_new_cache_chunk,
 };
 
-/// `ResultChannelCapacity`: the capacity of the result channel of the parallel sort.
-pub const ResultChannelCapacity: usize = 10;
+/// The capacity, in chunks, of the result channel of the parallel sort (Go's
+/// `ResultChannelCapacity` counts rows). One chunk waits while the reader uses another.
+pub const ResultChannelCapacity: usize = 2;
 
 /// The sort keys a comparison reads: Go's `e.keyColumns`, `e.keyCmpFuncs` and
 /// `e.ByItems[i].Desc`, read through the executor in Go (`lessRow`, `compareRow`,
@@ -159,7 +160,9 @@ pub struct Parallel {
     merger: Option<MultiWayMerger<MemorySource>>,
 
     result_channel_tx: Option<ResultSender>,
-    result_channel: Option<mpsc::Receiver<RowWithError<RowHandle>>>,
+    result_channel: Option<mpsc::Receiver<RowWithError<Chunk>>>,
+    /// The received chunk whose rows from the given one on are not returned yet.
+    received: Option<(Chunk, usize)>,
 
     spill_helper: Option<Arc<ParallelSortSpillHelper>>,
     spill_action: Option<Arc<ParallelSortSpillAction>>,
@@ -354,7 +357,7 @@ impl SortExec {
         self.unparallel.multi_way_merge = None;
     }
 
-    // go: SortExec.appendResultToChunkInParallelMode L1 [M-CH, M-ROW]
+    // go: SortExec.appendResultToChunkInParallelMode L2 (the rows arrive in chunks, see ResultSender [M-CH, M-ROW])
     async fn append_result_to_chunk_in_parallel_mode(
         &mut self,
         req: &mut Chunk,
@@ -365,14 +368,28 @@ impl SortExec {
             .as_mut()
             .expect("Open made the result channel");
         while !req.is_full() {
-            let Some(row) = result_channel.recv().await else {
-                return Ok(());
+            let (mut chk, begin) = match self.parallel.received.take() {
+                Some(received) => received,
+                None => {
+                    let Some(rows) = result_channel.recv().await else {
+                        return Ok(());
+                    };
+                    if let Some(err) = rows.err {
+                        return Err(err);
+                    }
+                    (rows.row.expect("a result without an error has rows"), 0)
+                }
             };
-            if let Some(err) = row.err {
-                return Err(err);
+            let wanted = req.required_rows() - req.num_rows();
+            let end = chk.num_rows().min(begin + wanted);
+            if begin == 0 && end == chk.num_rows() && req.num_rows() == 0 {
+                req.swap_columns(&mut chk);
+                continue;
             }
-            let row = row.row.expect("a result row without an error has a row");
-            req.append_row(row.row());
+            req.append(&chk, begin, end);
+            if end < chk.num_rows() {
+                self.parallel.received = Some((chk, end));
+            }
         }
         Ok(())
     }
@@ -887,6 +904,7 @@ impl SortExec {
             finish_ch,
             spill_helper,
             max_chunk_size,
+            fields: ret_types(self).to_vec(),
             final_detach: share.as_ref().map(Arc::downgrade),
         };
         self.parallel.tasks.generator = Some(spawner.spawn(
@@ -1332,6 +1350,7 @@ impl Drop for SortExec {
         self.parallel.chunk_channel = None;
         self.parallel.chunk_channel_tx = None;
         self.parallel.result_channel = None;
+        self.parallel.received = None;
         self.parallel.result_channel_tx = None;
         // After `Close`, or without `Open` (the trackers of a top-n, which does not run the
         // sort's `Open`), the trackers are zeroed and detached once more, by a guard of its
@@ -1511,15 +1530,22 @@ impl Spawner {
 /// first, or when the receiver is gone (the executor was dropped, which aborts this task
 /// too).
 // glue: select on finishCh and a send to the result channel (M-CH)
-async fn send_or_finish(
-    finish_ch: &mut FinishCh,
-    ch: &ResultSender,
-    row: RowWithError<RowHandle>,
-) -> bool {
+async fn send_or_finish(finish_ch: &mut FinishCh, ch: &ResultSender, rows: Chunk) -> bool {
+    let rows = RowWithError {
+        row: Some(rows),
+        err: None,
+    };
     tokio::select! {
         _ = finish_ch.closed() => false,
-        sent = ch.send(row) => sent.is_ok(),
+        sent = ch.send(rows) => sent.is_ok(),
     }
+}
+
+/// An empty chunk for the sorted rows of one send.
+// glue: the unit of the result channel (see ResultSender)
+fn new_result_chunk(fields: &[Arc<FieldType>], rows: usize) -> Chunk {
+    let fields: Vec<&FieldType> = fields.iter().map(|f| f.as_ref()).collect();
+    tidb_chunk::chunk::new(&fields, rows, rows)
 }
 
 /// The state of the chunk fetcher's task (Go's goroutine reads `e.Children(0)` and
@@ -1714,6 +1740,8 @@ struct ResultGenerator {
     finish_ch: FinishCh,
     spill_helper: Arc<ParallelSortSpillHelper>,
     max_chunk_size: usize,
+    /// The types of the sorted rows' columns.
+    fields: Vec<Arc<FieldType>>,
     /// `e.lessRow` (the merge of spilled rows reads it).
     less_row: SortKeys,
     final_detach: Option<Weak<FinalDetach>>,
@@ -1805,7 +1833,6 @@ impl ResultGenerator {
         merger.init()?;
 
         let max_chunk_size = self.max_chunk_size;
-        let mut res_buf: Vec<RowWithError<RowHandle>> = Vec::with_capacity(3);
         let idx: i64 = 0;
         let result_channel = self
             .result_channel
@@ -1813,7 +1840,7 @@ impl ResultGenerator {
             .expect("the result channel is open while the generator runs");
         let mut stride = CheckpointStride::new(MERGE_CHECKPOINT_STRIDE);
         loop {
-            res_buf.clear();
+            let mut rows = new_result_chunk(&self.fields, max_chunk_size);
             for _ in 0..max_chunk_size {
                 // glue: N3-A1 §3.1 item 5 (a time slice + kill check via ExecCtx CheckpointHook)
                 stride.checkpoint(&self.ctx).await?;
@@ -1822,20 +1849,13 @@ impl ResultGenerator {
                 let Some(row) = row else {
                     break;
                 };
-                res_buf.push(RowWithError {
-                    row: Some(row),
-                    err: None,
-                });
+                rows.append_row(row.row());
             }
 
-            if res_buf.is_empty() {
+            if rows.num_rows() == 0
+                || !send_or_finish(&mut self.finish_ch, result_channel, rows).await
+            {
                 return Ok(false);
-            }
-
-            for row in res_buf.drain(..) {
-                if !send_or_finish(&mut self.finish_ch, result_channel, row).await {
-                    return Ok(false);
-                }
             }
 
             inject_parallel_sort_random_fail(3);
@@ -1862,26 +1882,16 @@ impl ResultGenerator {
             for i in 0..chunk_num {
                 self.ctx.checkpoint().await?;
                 let disk_ref = Arc::clone(&in_disk);
-                let chk = Arc::new(
-                    spawn_spill_blocking(&self.ctx, move || disk_ref.get_chunk(i)).await??,
-                );
+                let chk = spawn_spill_blocking(&self.ctx, move || disk_ref.get_chunk(i)).await??;
 
                 inject_parallel_sort_random_fail(1);
 
-                let row_num = chk.num_rows();
-                for j in 0..row_num {
-                    let row = RowHandle::new(Arc::clone(&chk), chk.get_row(j).idx());
-                    let row = RowWithError {
-                        row: Some(row),
-                        err: None,
-                    };
-                    let result_channel = self
-                        .result_channel
-                        .as_ref()
-                        .expect("the result channel is open while the generator runs");
-                    if !send_or_finish(&mut self.finish_ch, result_channel, row).await {
-                        return Ok(());
-                    }
+                let result_channel = self
+                    .result_channel
+                    .as_ref()
+                    .expect("the result channel is open while the generator runs");
+                if !send_or_finish(&mut self.finish_ch, result_channel, chk).await {
+                    return Ok(());
                 }
             }
             return Ok(());
@@ -1913,11 +1923,11 @@ impl ResultGenerator {
         let batch_size = self.max_chunk_size.max(1);
         loop {
             self.ctx.checkpoint().await?;
+            let mut rows = new_result_chunk(&self.fields, batch_size);
             let (m, batch_res) = spawn_spill_blocking(&self.ctx, move || {
-                let mut rows = Vec::with_capacity(batch_size);
                 for _ in 0..batch_size {
                     match multi_way_merge.next() {
-                        Ok(Some(row)) => rows.push(row),
+                        Ok(Some(row)) => rows.append_row(row.row()),
                         Ok(None) => break,
                         Err(err) => return (multi_way_merge, Err(err)),
                     }
@@ -1928,7 +1938,7 @@ impl ResultGenerator {
             multi_way_merge = m;
 
             let rows = batch_res?;
-            if rows.is_empty() {
+            if rows.num_rows() == 0 {
                 return Ok(());
             }
 
@@ -1936,16 +1946,10 @@ impl ResultGenerator {
                 .result_channel
                 .as_ref()
                 .expect("the result channel is open while the generator runs");
-            for row in rows {
-                let row = RowWithError {
-                    row: Some(row),
-                    err: None,
-                };
-                if !send_or_finish(&mut self.finish_ch, result_channel, row).await {
-                    return Ok(());
-                }
-                inject_parallel_sort_random_fail(1);
+            if !send_or_finish(&mut self.finish_ch, result_channel, rows).await {
+                return Ok(());
             }
+            inject_parallel_sort_random_fail(1);
         }
     }
 
@@ -1986,7 +1990,7 @@ mod generator_tests {
         let rt = runtime();
         let pool = rt.pool().clone();
         let runs = sorted_runs(8, 40_000);
-        let (result_tx, mut result_rx) = mpsc::channel(320_001);
+        let (result_tx, mut result_rx) = mpsc::channel(10_001);
         let (_finish_tx, finish_ch) = new_finish_ch();
         let mut generator = ResultGenerator {
             ctx: ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
@@ -2009,6 +2013,9 @@ mod generator_tests {
                 String::new(),
             )),
             max_chunk_size: 32,
+            fields: vec![Arc::new(tidb_types::field_type::new_field_type(
+                tidb_base::mysql::TypeLonglong,
+            ))],
             less_row: int_keys(),
             final_detach: None,
         };
@@ -2030,8 +2037,11 @@ mod generator_tests {
         assert!(!spill);
         let mut n = 0i64;
         while let Ok(r) = result_rx.try_recv() {
-            assert_eq!(r.row.unwrap().row().get_int64(0), n);
-            n += 1;
+            let rows = r.row.unwrap();
+            for i in 0..rows.num_rows() {
+                assert_eq!(rows.get_row(i).get_int64(0), n);
+                n += 1;
+            }
         }
         assert_eq!(n, 320_000);
         assert!(polls.load(Ordering::SeqCst) > 1, "the merge never yielded");
