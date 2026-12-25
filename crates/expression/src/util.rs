@@ -2973,6 +2973,16 @@ impl SQLDigestTextRetriever {
         if self.sql_digests_map.is_empty() {
             return Ok(());
         }
+        if self.mock_local_data.is_none()
+            && let Some(exec) = exec
+            && let Some(res) = exec.resolve_prefetched_digests(
+                &mut self.sql_digests_map,
+                self.fetch_all_limit,
+                false,
+            )
+        {
+            return res;
+        }
 
         let query_result = if self.sql_digests_map.len() <= self.fetch_all_limit {
             let mut in_values: Vec<String> = self.sql_digests_map.keys().cloned().collect();
@@ -2997,6 +3007,20 @@ impl SQLDigestTextRetriever {
         &mut self,
         exec: Option<&dyn tidb_sessionctx::expropt::SQLExecutor>,
     ) -> Result<(), Error> {
+        if self.sql_digests_map.is_empty() {
+            return Ok(());
+        }
+        if self.mock_local_data.is_none()
+            && self.mock_global_data.is_none()
+            && let Some(exec) = exec
+            && let Some(res) = exec.resolve_prefetched_digests(
+                &mut self.sql_digests_map,
+                self.fetch_all_limit,
+                true,
+            )
+        {
+            return res;
+        }
         self.retrieve_local(exec)?;
 
         let mut unknown_digests: Vec<String> = self

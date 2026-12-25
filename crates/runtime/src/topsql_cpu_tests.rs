@@ -476,7 +476,7 @@ fn on_thread_park_flushes_sub_10ms_work_and_releases_tags() {
     wait_rt.block_on(jh).expect("short-park task ok");
 
     // Poll briefly until on_thread_park has flushed and released the Arc<TopSqlTagInner>.
-    let deadline = Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_secs(2);
     while weak_tag.strong_count() > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -513,12 +513,17 @@ fn thread_exit_drop_flushes_into_static_buckets_safely() {
         let tag = TopSqlTaskTag::new(20, 303, Some(sink_dyn), true, 1.0, true);
         tag.set_digests(sql, plan);
         busy_spin(Duration::from_millis(4));
-        // Record < 10ms slice without flushing; exit thread directly so Drop runs.
-        if let Some(p) =
-            record_poll_slice_pending(Some(&tag.inner), Duration::from_millis(4), Instant::now())
-        {
-            p.commit();
-        }
+        // Record a deterministic < 10ms slice (fixed timestamp offset from `now`, immune to
+        // wall-clock scheduling stalls) so it stays buffered and flushes only in ThreadCpuWindow::drop.
+        let pending = record_poll_slice_pending(
+            Some(&tag.inner),
+            Duration::from_millis(4),
+            now + Duration::from_millis(4),
+        );
+        assert!(
+            pending.is_none(),
+            "sub-10ms slice must stay buffered until thread-exit Drop"
+        );
     });
     handle.join().expect("thread exited without TLS drop panic");
 
@@ -563,9 +568,23 @@ fn multi_stmt_isolation_and_reenable_epoch_reset() {
         credit_current_stmt_tail_and_seal();
     });
 
-    // Wait briefly for park flush.
-    std::thread::sleep(Duration::from_millis(20));
-    let buckets = drain_cpu_buckets();
+    // Poll until on_thread_park flushes both statements' buckets (immune to >20ms CI stalls).
+    let mut buckets = std::collections::HashMap::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        for (k, v) in drain_cpu_buckets() {
+            *buckets.entry(k).or_insert(0u64) += v;
+        }
+        if *buckets.get(&(sql1, plan1)).unwrap_or(&0) >= 1_000_000
+            && *buckets.get(&(sql2, plan2)).unwrap_or(&0) >= 1_000_000
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         *buckets.get(&(sql1, plan1)).unwrap_or(&0) >= 1_000_000,
         "stmt 1 CPU must remain attributed to (sql1, plan1): {buckets:?}"

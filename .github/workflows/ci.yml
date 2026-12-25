@@ -300,6 +300,10 @@ jobs:
       - name: divergence ledger examples
         timeout-minutes: 5
         run: python3 scripts/check_rulings.py --tests "$(scripts/tidb-reference.sh)/tests/integrationtest/t"
+      # Regenerates into a temporary directory and diffs: a hand edit of a generated parser file is red.
+      - name: parser generated files match regen.sh
+        timeout-minutes: 5
+        run: tools/parser-port/regen.sh "$(scripts/tidb-reference.sh)" --check
       - name: lock matches CONSTITUTION.md
         timeout-minutes: 5
         run: |

@@ -545,8 +545,9 @@ fn sbtest_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
     use tidb_parser::model::CIStr;
     use tidb_parser::types::FieldType;
 
-    let col = |id: i64, name: &str, tp: u8| {
+    let col = |id: i64, name: &str, tp: u8, flags: usize| {
         let mut field_type = FieldType::new(tp);
+        field_type.add_flag(flags);
         if tp == tidb_base::mysql::TypeString {
             field_type.set_charset("utf8mb4");
             field_type.set_collate("utf8mb4_bin");
@@ -568,13 +569,19 @@ fn sbtest_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
         dbid: 2,
         name: CIStr::new("sbtest1"),
         columns: Some(vec![
-            col(1, "id", tidb_base::mysql::TypeLonglong),
-            col(2, "c", tidb_base::mysql::TypeString),
+            col(
+                1,
+                "id",
+                tidb_base::mysql::TypeLonglong,
+                tidb_base::mysql::PriKeyFlag | tidb_base::mysql::NotNullFlag,
+            ),
+            col(2, "k", tidb_base::mysql::TypeLonglong, 0),
+            col(3, "c", tidb_base::mysql::TypeString, 0),
         ]),
         pk_is_handle: true,
         state: StatePublic,
         version: 5,
-        max_column_id: 2,
+        max_column_id: 3,
         ..Default::default()
     };
     let mut db = DBInfo {
@@ -765,23 +772,17 @@ fn bench_i1_allocations() {
     }
 }
 
-/// CI regression guardrail for prepared `point_select` heap allocations per statement
-/// (`Router::execute` in `--new-stack=fallback` with live privilege verification enabled).
-///
-/// The budget is set to ~12% above the post-fix measured steady-state allocation count.
-/// If this test fails, investigate the new hot-path allocation first; if an intentional
-/// increase is unavoidable, explain why in the PR description and explicitly raise the cap.
-#[test]
-fn prepared_point_select_allocs_per_stmt_guardrail() {
+fn run_prepared_select_allocs_guardrail(
+    label: &str,
+    sql: &str,
+    expected_kind: tidb_planner::PhysicalKind,
+    max_allocs: f64,
+) {
     use tidb_base::mysql::SelectPriv;
     use tidb_privilege::cache::{Handle, MySQLPrivilege, UserRecord};
     use tidb_privilege::privileges::UserPrivileges;
 
-    // Combined post-#1161 + #1162 baseline measures 482.0 allocs/stmt (down from ~702 before
-    // #1161/#1162 and 663.0 on #1162 standalone); 540.0 gives ~12.0% headroom.
-    const MAX_FALLBACK_POINT_SELECT_ALLOCS: f64 = 540.0;
-
-    let poc = BenchPoc::new();
+    let mut poc = BenchPoc::new();
     let mut r = make_router(NewStackMode::Fallback, &poc);
     // Wire a live PrivilegeManager (matching production server sessions) so privilege
     // re-verification on plan cache hits is covered by the allocation budget too.
@@ -796,16 +797,14 @@ fn prepared_point_select_allocs_per_stmt_guardrail() {
         ..Default::default()
     });
     sess.set_privilege_manager(Some(pm));
-    let mut poc = poc;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(r.prepare(&mut poc, 1, "SELECT c FROM sbtest1 WHERE id = ?"))
-        .unwrap();
+    rt.block_on(r.prepare(&mut poc, 1, sql)).unwrap();
 
-    // Warm up plan cache and confirm cache hits before counting.
+    // Warm up plan cache and confirm both cache hit and expected physical plan (#1416).
     for id in 1..=5_i64 {
         r.set_execute_raw_params(raw_i64(id));
         let resp = rt
@@ -815,7 +814,17 @@ fn prepared_point_select_allocs_per_stmt_guardrail() {
     }
     assert!(
         r.new_stack().session().vars().found_in_plan_cache,
-        "guardrail must measure steady-state prepared plan cache hits"
+        "{label}: guardrail must measure steady-state prepared plan cache hits"
+    );
+    let actual_kind = r
+        .new_stack()
+        .session()
+        .last_executed_plan()
+        .map(|p| p.kind());
+    assert_eq!(
+        actual_kind,
+        Some(expected_kind),
+        "{label}: expected `{sql}` to plan as {expected_kind:?}, got {actual_kind:?}"
     );
 
     let mut id = 1_i64;
@@ -828,13 +837,48 @@ fn prepared_point_select_allocs_per_stmt_guardrail() {
         black_box(resp);
     });
     eprintln!(
-        "prepared_point_select_allocs_per_stmt_guardrail: allocs/stmt={allocs_per_stmt:.1} \
-         bytes/stmt={bytes_per_stmt:.1} (cap={MAX_FALLBACK_POINT_SELECT_ALLOCS:.1})"
+        "{label}: plan={expected_kind:?} allocs/stmt={allocs_per_stmt:.1} \
+         bytes/stmt={bytes_per_stmt:.1} (cap={max_allocs:.1})"
     );
     assert!(
-        allocs_per_stmt <= MAX_FALLBACK_POINT_SELECT_ALLOCS,
-        "prepared point_select allocations regressed: {allocs_per_stmt:.1} allocs/stmt \
-         exceeds guardrail {MAX_FALLBACK_POINT_SELECT_ALLOCS:.1} ({bytes_per_stmt:.1} bytes/stmt). \
-         Inspect the added hot-path allocations or justify raising MAX_FALLBACK_POINT_SELECT_ALLOCS."
+        allocs_per_stmt <= max_allocs,
+        "{label} ({expected_kind:?}) allocations regressed: {allocs_per_stmt:.1} allocs/stmt \
+         exceeds guardrail {max_allocs:.1} ({bytes_per_stmt:.1} bytes/stmt). \
+         Inspect the added hot-path allocations or justify raising the guardrail cap."
+    );
+}
+
+/// CI regression guardrail for prepared `Point_Get` heap allocations per statement
+/// (`Router::execute` in `--new-stack=fallback` with live privilege verification enabled).
+///
+/// The budget is set to ~12% above the measured steady-state allocation count.
+/// If this test fails, investigate the new hot-path allocation first; if an intentional
+/// increase is unavoidable, explain why in the PR description and explicitly raise the cap.
+#[test]
+fn prepared_point_select_allocs_per_stmt_guardrail() {
+    // Re-baselined after #1416 fixed `sbtest1.id` to carry `PriKeyFlag | NotNullFlag` so the
+    // statement genuinely executes on the `Point_Get` fast plan (measured 226.0 allocs/stmt,
+    // ~12% headroom -> 255.0).
+    const MAX_FALLBACK_POINT_SELECT_ALLOCS: f64 = 255.0;
+    run_prepared_select_allocs_guardrail(
+        "prepared_point_select_allocs_per_stmt_guardrail",
+        "SELECT c FROM sbtest1 WHERE id = ?",
+        tidb_planner::PhysicalKind::PointGet,
+        MAX_FALLBACK_POINT_SELECT_ALLOCS,
+    );
+}
+
+/// CI regression guardrail for prepared non-fast-plan (`TableReader`) heap allocations per
+/// statement (`Router::execute` in `--new-stack=fallback` with live privilege verification),
+/// covering the non-`Point_Get` execution path separately from `Point_Get` (#1416).
+#[test]
+fn prepared_table_reader_select_allocs_per_stmt_guardrail() {
+    // Measured 435.0 allocs/stmt on `SELECT c FROM sbtest1 WHERE k = ?` (~12% headroom -> 490.0).
+    const MAX_FALLBACK_TABLE_READER_ALLOCS: f64 = 490.0;
+    run_prepared_select_allocs_guardrail(
+        "prepared_table_reader_select_allocs_per_stmt_guardrail",
+        "SELECT c FROM sbtest1 WHERE k = ?",
+        tidb_planner::PhysicalKind::TableReader,
+        MAX_FALLBACK_TABLE_READER_ALLOCS,
     );
 }

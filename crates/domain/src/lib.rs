@@ -37,6 +37,7 @@ pub mod schema_validator;
 pub mod server_id;
 pub mod stats_history;
 pub mod stats_kv;
+pub mod status_vars;
 pub mod syncer;
 pub mod sysvar_sync;
 pub mod topn_slow_query;
@@ -48,11 +49,13 @@ pub use analyze_jobs::{
     sort_and_limit_analyze_jobs,
 };
 pub use bind_info::{
-    BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache, BindInfoRow, BindInfoSnapshot, BindingCache,
-    DEFAULT_BIND_INFO_LEASE, ERR_BINDING_CACHE_MEM_EXCEEDED, FuzzyBindingCache,
-    LAST_PLAN_BINDING_UPDATE_TIME, PrepareBindingHintsFn, calc_bind_cache_kv_mem,
-    count_enabled_bindings_in_storage, load_bind_info_entries_for_digest, load_bind_info_snapshot,
-    load_bind_info_snapshot_with_loc, parse_bind_info_lease, set_prepare_binding_hints,
+    BIND_INFO_TIME_LAG_TOLERANCE_SECS, BUILTIN_PSEUDO_SQL_FOR_BIND_LOCK, BindInfoCache,
+    BindInfoRow, BindInfoSnapshot, BindingCache, BindingValidationOutcome, DEFAULT_BIND_INFO_LEASE,
+    ERR_BINDING_CACHE_MEM_EXCEEDED, FuzzyBindingCache, LAST_PLAN_BINDING_UPDATE_TIME,
+    PrepareBindingHintsFn, calc_bind_cache_kv_mem, count_enabled_bindings_in_storage,
+    is_binding_hint_preparer_registered, load_bind_info_entries_for_digest,
+    load_bind_info_snapshot, load_bind_info_snapshot_with_loc, parse_bind_info_lease,
+    set_prepare_binding_hints,
 };
 pub use bind_info_capture::{
     CaptureFilter, CaptureTableFilter, extract_capture_filter_from_rows, generate_binding_sql,
@@ -137,6 +140,11 @@ pub use server_id::{
 pub use server_id::{ServerIdLease, find_server_rpc_url};
 pub use stats_history::table_historical_stats_to_json;
 pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
+pub use status_vars::{
+    DdlStatusProvider, GcStatusProvider, STATUS_VAR_DDL_SCHEMA_VERSION, STATUS_VAR_SERVER_ID,
+    STATUS_VAR_TIDB_GC_LAST_RUN_TIME, STATUS_VAR_TIDB_GC_LEADER_DESC,
+    STATUS_VAR_TIDB_GC_LEADER_LEASE, STATUS_VAR_TIDB_GC_LEADER_UUID, STATUS_VAR_TIDB_GC_SAFE_POINT,
+};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,

@@ -9602,3 +9602,63 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
 
     block_on(dom.close());
 }
+
+#[test]
+fn show_status_reports_domain_ddl_and_gc_statusvars() {
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    let dom = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn Storage>
+    ));
+
+    let mut local_info = tidb_domain::ServerInfo::new("127.0.0.1".into(), 4000, 10080);
+    local_info.ddl_id = "node-ddl-uuid-1327".to_owned();
+    dom.set_info_syncer(tidb_domain::InfoSyncer::new_unregistered(
+        local_info, None, None, None,
+    ));
+
+    let mut is_builder =
+        tidb_infoschema::new_builder(None, None, tidb_infoschema::infoschema_v2::new_data());
+    block_on(is_builder.init_with_db_infos(vec![], vec![], vec![], 77)).unwrap();
+    dom.info_cache()
+        .insert(Arc::new(block_on(is_builder.build(u64::MAX))), 0);
+
+    dom.set_tidb_table(Arc::new(RwLock::new(HashMap::from([
+        ("tikv_gc_leader_uuid".to_owned(), "gc-uuid-1327".to_owned()),
+        (
+            "tikv_gc_leader_desc".to_owned(),
+            "host:127.0.0.1, pid:42".to_owned(),
+        ),
+        (
+            "tikv_gc_safe_point".to_owned(),
+            "20261224-21:00:00.000 +0000".to_owned(),
+        ),
+    ]))));
+
+    s.set_domain(Some(Arc::clone(&dom)));
+
+    let (_, sid_rows) = run_text(&mut s, "SHOW GLOBAL STATUS LIKE 'server_id'").unwrap();
+    assert_eq!(sid_rows, vec![vec!["server_id", "node-ddl-uuid-1327"]]);
+
+    let (_, ver_rows) = run_text(&mut s, "SHOW SESSION STATUS LIKE 'ddl_schema_version'").unwrap();
+    assert_eq!(ver_rows, vec![vec!["ddl_schema_version", "77"]]);
+
+    let (_, mut gc_rows) = run_text(&mut s, "SHOW GLOBAL STATUS LIKE 'tidb_gc_%'").unwrap();
+    gc_rows.sort();
+    assert_eq!(
+        gc_rows,
+        vec![
+            vec!["tidb_gc_last_run_time", ""],
+            vec!["tidb_gc_leader_desc", "host:127.0.0.1, pid:42"],
+            vec!["tidb_gc_leader_lease", ""],
+            vec!["tidb_gc_leader_uuid", "gc-uuid-1327"],
+            vec!["tidb_gc_safe_point", "20261224-21:00:00.000 +0000"],
+        ],
+        "all five tidb_gc_* keys must appear, with empty strings for absent mysql.tidb rows"
+    );
+
+    block_on(dom.close());
+}
