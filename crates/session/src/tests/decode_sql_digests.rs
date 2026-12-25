@@ -1,10 +1,12 @@
-//! End-to-end tests for `TIDB_DECODE_SQL_DIGESTS` (`#1526` PR-1):
-//! constant argument, `ProjectionExec`, `SelectionExec`, `SetExecutor`, prepared statements
-//! with plan cache hit, side-effect / volatile `arg0` handling, `IF` warning suppression,
-//! `PROCESS` privilege enforcement, empty-input zero-query invariant, two-branch `WHERE digest IN`
-//! with cluster fallback, timeout vs `KILL QUERY` vs internal SQL error, unsupported-operator
-//! refusal (Agg/Sort/Join/Window in PR-2), and `--runtime-topology no-steal` non-blocking
-//! execution.
+//! End-to-end tests for `TIDB_DECODE_SQL_DIGESTS` (`#1526` PR-1 + PR-2):
+//! constant argument, `ProjectionExec`, `SelectionExec`, `SetExecutor`, `HashAgg`, `StreamAgg`,
+//! `Sort`, `TopN`, `HashJoin` (v1 & v2), `MergeJoin`, `IndexJoin` / `IndexHashJoin`,
+//! `NestedLoopApply`, `Window` (classic & pipelined), `Expand`, prepared statements with plan
+//! cache hit, side-effect / volatile `arg0` handling, `IF` warning suppression, `PROCESS`
+//! privilege enforcement, empty-input zero-query invariant, Go-exact `RetrieveLocal` per-row
+//! cluster fallback (`#1630`), timeout vs `KILL QUERY` / `max_execution_time` vs internal SQL
+//! error, concurrent `UnionExec` + `HashJoin` isolation, and `--runtime-topology no-steal`
+//! non-blocking execution.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -15,7 +17,6 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tidb_base::Error;
-use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{PrivilegeType, ProcessPriv};
 use tidb_memory::sqlkiller::{MaxExecTimeExceeded, QueryInterrupted};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
@@ -566,28 +567,35 @@ fn decode_sql_digests_side_effects_if_warnings_priv_empty_two_branch_and_unsuppo
         "empty / NULL / [] / null / invalid-JSON inputs must send 0 internal SQL queries"
     );
 
-    // 6. Unsupported operator in PR-1 (`HashJoin` `OtherCondition`, where
-    //    `TIDB_DECODE_SQL_DIGESTS` is evaluated directly inside the join operator rather than a
-    //    child `ProjectionExec`) must fail explicitly with `blocked("D00.3")`, never returning `[null]`.
-    let join_err = exec_rows(
+    // 6. `HashJoin` `OtherCondition` (now supported in PR-2 via per-operator lazy full-snapshot
+    //    prefetch) succeeds and accounts memory back to 0 on statement close.
+    let join_rows = exec_rows(
         &mut s,
-        "SELECT a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
-         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c)",
+        "SELECT a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+         WHERE a.id IN (1, 3) ORDER BY a.id",
     )
-    .unwrap_err();
+    .unwrap();
     assert_eq!(
-        blocked_by(&join_err),
-        Some("D00.3"),
-        "HashJoin OtherCondition must still report unsupported (blocked-by:D00.3) in PR-1, got {join_err:?}"
+        join_rows,
+        vec![
+            vec![Some("1".to_owned()), Some("1".to_owned())],
+            vec![Some("3".to_owned()), Some("3".to_owned())],
+        ]
     );
-    assert_eq!(spy.call_count(), 0);
+    assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
+    let _ = spy.take_calls();
 
-    // 7. Missing PROCESS privilege returns MySQL 1227 and sends ZERO internal SQL queries.
+    // 7. Missing PROCESS privilege returns MySQL 1227 and sends ZERO internal SQL queries
+    //    (including on HashJoin OtherCondition).
     s.set_privilege_manager(Some(Arc::new(DenyProcessPrivMgr)));
     for sql in [
         r#"SELECT TIDB_DECODE_SQL_DIGESTS('["d1"]')"#,
         "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 1",
         r#"SET @x = TIDB_DECODE_SQL_DIGESTS('["d1"]')"#,
+        "SELECT a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c) \
+         WHERE a.id = 1",
     ] {
         let err = exec_rows(&mut s, sql).unwrap_err();
         assert!(
@@ -940,12 +948,13 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
     }
 }
 
-/// Regression test for `#1623` Must-fix 1: two concurrent `ProjectionExec` children inside
-/// `UnionExec` (with interleaved `SLEEP`) must NEVER leak armed state onto an enclosing
-/// unsupported `HashJoin` `left_conditions` — every run must deterministically return
-/// `blocked("D00.3")` instead of silently returning `[null]`.
+/// Regression test for `#1623` Must-fix 1 + `#1526` PR-2: two concurrent `ProjectionExec`
+/// children inside `UnionExec` (with interleaved `SLEEP`) feeding an enclosing `HashJoin` with
+/// `TIDB_DECODE_SQL_DIGESTS` in `left_conditions` each use their own per-operator
+/// `ArmedSqlDigestEvalContext`, returning Go's exact `(4, 3, 24)` result on every run without any
+/// cross-operator state or error race.
 #[test]
-fn decode_sql_digests_union_all_concurrent_projections_never_arm_join() {
+fn decode_sql_digests_union_all_concurrent_projections_with_hash_join() {
     let (_store, mut s) = custom_rows_session(
         &[
             (1, r#"["nope"]"#),
@@ -963,16 +972,23 @@ fn decode_sql_digests_union_all_concurrent_projections_never_arm_join() {
          UNION ALL \
          SELECT id, TIDB_DECODE_SQL_DIGESTS(c) x, SLEEP(0.04) s FROM sbtest1 WHERE id BETWEEN 3 AND 4) u \
         LEFT JOIN sbtest1 t ON u.id = t.id \
-         AND TIDB_DECODE_SQL_DIGESTS(IF(u.id > 0, '[\"d_known\"]', NULL)) = '[\"select ?\"]'";
+         AND TIDB_DECODE_SQL_DIGESTS(IF(u.id > 1, '[\"d_known\"]', NULL)) = '[\"select ?\"]'";
 
     for iter in 0..10 {
-        let err = exec_rows(&mut s, sql).unwrap_err();
+        let rows = exec_rows(&mut s, sql).unwrap_or_else(|e| {
+            panic!("iteration {iter}: concurrent UnionExec + HashJoin failed: {e:?}")
+        });
         assert_eq!(
-            blocked_by(&err),
-            Some("D00.3"),
-            "iteration {iter}: concurrent UnionExec projections must never leak armed state to HashJoin, got {err:?}"
+            rows,
+            vec![vec![
+                Some("4".to_owned()),
+                Some("3".to_owned()),
+                Some("24".to_owned()),
+            ]],
+            "iteration {iter}: unexpected result for concurrent UnionExec + HashJoin"
         );
     }
+    assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
 }
 
 /// Regression test for `#1623` Must-fix 3 (`#1630`): matches Go v8.5.8 `RetrieveLocal` /
@@ -1081,4 +1097,482 @@ fn decode_sql_digests_cache_accounts_memory_to_stmt_tracker() {
         0,
         "Drop must release all accounted bytes"
     );
+}
+
+/// `#1526` PR-2: verifies per-operator lazy full-snapshot async prefetch across all join operators
+/// (`HashJoin` v1 & v2, `MergeJoin`, `IndexJoin`, `IndexHashJoin`, `NestedLoopApply`), including:
+/// - exact decoded results on `OtherCondition` (evaluated directly inside the join operator)
+/// - ZERO internal SQL queries when either side of an `OtherCondition`-only join is empty
+/// - statement memory tracker returns to 0 after statement close
+/// - `EXPLAIN ANALYZE` does not expose any phantom wrapper operator row.
+#[test]
+fn decode_sql_digests_joins_hash_v1_v2_merge_index_and_apply() {
+    let (_store, mut s) = custom_rows_session(&[(1, r#"["d_a"]"#), (2, r#"["d_b"]"#)], false);
+    let spy = SpySqlExecutor::new(&[("d_a", "select 'aaa'")], &[("d_b", "select 'bbb'")]);
+    s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    // 1. HashJoin v1 (`legacy`) and v2 (`optimized`) with `OtherCondition`.
+    for hj_ver in ["legacy", "optimized"] {
+        exec_rows(&mut s, &format!("SET tidb_hash_join_version = '{hj_ver}'")).unwrap();
+        let eq_rows = exec_rows(
+            &mut s,
+            "SELECT /*+ HASH_JOIN(a, b) */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+             ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+             ORDER BY a.id, b.id",
+        )
+        .unwrap();
+        assert_eq!(
+            eq_rows,
+            vec![
+                vec![Some("1".to_owned()), Some("1".to_owned())],
+                vec![Some("2".to_owned()), Some("2".to_owned())],
+            ],
+            "HashJoin ({hj_ver}) equi-join OtherCondition mismatch"
+        );
+        assert_eq!(
+            spy.take_calls().len(),
+            2,
+            "HashJoin ({hj_ver}) equi-join should do 1 full snapshot (local + cluster)"
+        );
+        assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
+
+        let rows = exec_rows(
+            &mut s,
+            "SELECT /*+ HASH_JOIN(a, b) */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+             ON a.k < b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c) \
+             ORDER BY a.id, b.id",
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Some("1".to_owned()), Some("2".to_owned())],
+                vec![Some("2".to_owned()), None],
+            ],
+            "HashJoin ({hj_ver}) OtherCondition mismatch"
+        );
+        assert_eq!(
+            spy.take_calls().len(),
+            2,
+            "HashJoin ({hj_ver}) should do 1 full snapshot (local + cluster)"
+        );
+        assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
+
+        // Empty left side -> ZERO internal SQL queries.
+        let empty_l = exec_rows(
+            &mut s,
+            "SELECT /*+ HASH_JOIN(a, b) */ a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+             ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c) \
+             WHERE a.id = 999",
+        )
+        .unwrap();
+        assert!(empty_l.is_empty());
+        assert_eq!(
+            spy.call_count(),
+            0,
+            "HashJoin ({hj_ver}) with empty left side must send 0 internal SQL queries"
+        );
+
+        // Empty right side -> ZERO internal SQL queries.
+        let empty_r = exec_rows(
+            &mut s,
+            "SELECT /*+ HASH_JOIN(a, b) */ a.id, b.id FROM sbtest1 a LEFT JOIN \
+             (SELECT * FROM sbtest1 WHERE id = 999) b \
+             ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c) \
+             ORDER BY a.id",
+        )
+        .unwrap();
+        assert_eq!(
+            empty_r,
+            vec![
+                vec![Some("1".to_owned()), None],
+                vec![Some("2".to_owned()), None],
+            ]
+        );
+        assert_eq!(
+            spy.call_count(),
+            0,
+            "HashJoin ({hj_ver}) with empty right side must send 0 internal SQL queries"
+        );
+    }
+
+    // 2. MergeJoin (`/*+ MERGE_JOIN(a, b) */`).
+    let mj_rows = exec_rows(
+        &mut s,
+        "SELECT /*+ MERGE_JOIN(a, b) */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+         ORDER BY a.id",
+    )
+    .unwrap();
+    assert_eq!(
+        mj_rows,
+        vec![
+            vec![Some("1".to_owned()), Some("1".to_owned())],
+            vec![Some("2".to_owned()), Some("2".to_owned())],
+        ]
+    );
+    let _ = spy.take_calls();
+
+    let mj_empty = exec_rows(
+        &mut s,
+        "SELECT /*+ MERGE_JOIN(a, b) */ a.id FROM sbtest1 a INNER JOIN \
+         (SELECT * FROM sbtest1 WHERE id = 999) b \
+         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c)",
+    )
+    .unwrap();
+    assert!(mj_empty.is_empty());
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "MergeJoin with empty side must send 0 internal SQL queries"
+    );
+
+    // 3. IndexJoin (`INL_JOIN`) and IndexHashJoin (`INL_HASH_JOIN`).
+    for hint in ["INL_JOIN(b)", "INL_HASH_JOIN(b)"] {
+        let inl_rows = exec_rows(
+            &mut s,
+            &format!(
+                "SELECT /*+ {hint} */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+                 ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+                 ORDER BY a.id"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            inl_rows,
+            vec![
+                vec![Some("1".to_owned()), Some("1".to_owned())],
+                vec![Some("2".to_owned()), Some("2".to_owned())],
+            ],
+            "{hint} result mismatch"
+        );
+        let _ = spy.take_calls();
+
+        let inl_empty_outer = exec_rows(
+            &mut s,
+            &format!(
+                "SELECT /*+ {hint} */ a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+                 ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+                 WHERE a.id = 999"
+            ),
+        )
+        .unwrap();
+        assert!(inl_empty_outer.is_empty());
+        assert_eq!(
+            spy.call_count(),
+            0,
+            "{hint} with empty outer side must send 0 internal SQL queries"
+        );
+
+        let inl_empty_inner = exec_rows(
+            &mut s,
+            &format!(
+                "SELECT /*+ {hint} */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+                 ON b.k = a.k + 9999 AND TIDB_DECODE_SQL_DIGESTS(a.c) <= TIDB_DECODE_SQL_DIGESTS(b.c) \
+                 ORDER BY a.id"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            inl_empty_inner,
+            vec![
+                vec![Some("1".to_owned()), None],
+                vec![Some("2".to_owned()), None],
+            ]
+        );
+        assert_eq!(
+            spy.call_count(),
+            0,
+            "{hint} with empty inner lookup must send 0 internal SQL queries"
+        );
+    }
+
+    // 4. NestedLoopApply (correlated EXISTS subquery with `TIDB_DECODE_SQL_DIGESTS`).
+    let apply_rows = exec_rows(
+        &mut s,
+        "SELECT a.id FROM sbtest1 a WHERE EXISTS (\
+         SELECT 1 FROM sbtest1 b WHERE b.k > a.k \
+         AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c)) ORDER BY a.id",
+    )
+    .unwrap();
+    assert_eq!(apply_rows, vec![vec![Some("1".to_owned())]]);
+    let _ = spy.take_calls();
+
+    let apply_empty = exec_rows(
+        &mut s,
+        "SELECT a.id FROM sbtest1 a WHERE a.id = 999 AND EXISTS (\
+         SELECT 1 FROM sbtest1 b WHERE b.k > a.k \
+         AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c))",
+    )
+    .unwrap();
+    assert!(apply_empty.is_empty());
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "Apply with empty outer must send 0 internal SQL queries"
+    );
+
+    // 5. EXPLAIN ANALYZE must not expose any internal prefetch wrapper operator.
+    let explain = exec_rows(
+        &mut s,
+        "EXPLAIN ANALYZE SELECT /*+ HASH_JOIN(a, b) */ a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+         ON a.k = b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c)",
+    )
+    .unwrap();
+    for row in &explain {
+        let line = row.first().and_then(|v| v.as_deref()).unwrap_or("");
+        assert!(
+            !line.contains("SqlDigestPrefetch"),
+            "EXPLAIN ANALYZE must not show internal wrapper: {line}"
+        );
+    }
+}
+
+/// `#1526` PR-2: verifies per-operator lazy full-snapshot async prefetch across `HashAgg`,
+/// `StreamAgg`, `Sort`, `TopN`, `Window` (classic & pipelined), and `Expand` (`WITH ROLLUP`),
+/// including empty-table zero-query invariant and statement memory tracker cleanup.
+#[test]
+fn decode_sql_digests_agg_sort_topn_window_and_expand() {
+    let (_store, mut s) = custom_rows_session(
+        &[(1, r#"["d_b"]"#), (2, r#"["d_a"]"#), (3, r#"["d_b"]"#)],
+        false,
+    );
+    let spy = SpySqlExecutor::new(&[("d_a", "select 'aaa'")], &[("d_b", "select 'bbb'")]);
+    s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    // 1. HashAgg (`GROUP_CONCAT` + `COUNT(DISTINCT)`).
+    let hash_agg = exec_rows(
+        &mut s,
+        "SELECT /*+ HASH_AGG() */ COUNT(DISTINCT TIDB_DECODE_SQL_DIGESTS(c)), \
+         GROUP_CONCAT(TIDB_DECODE_SQL_DIGESTS(c) ORDER BY id SEPARATOR '|') \
+         FROM sbtest1",
+    )
+    .unwrap();
+    assert_eq!(
+        hash_agg,
+        vec![vec![
+            Some("2".to_owned()),
+            Some(r#"["select 'bbb'"]|["select 'aaa'"]|["select 'bbb'"]"#.to_owned()),
+        ]]
+    );
+    assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
+    let _ = spy.take_calls();
+
+    // 2. StreamAgg (`GROUP BY` + `GROUP_CONCAT`).
+    let stream_agg = exec_rows(
+        &mut s,
+        "SELECT /*+ STREAM_AGG() */ id, GROUP_CONCAT(TIDB_DECODE_SQL_DIGESTS(c)) \
+         FROM sbtest1 GROUP BY id ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(
+        stream_agg,
+        vec![
+            vec![Some("1".to_owned()), Some(r#"["select 'bbb'"]"#.to_owned())],
+            vec![Some("2".to_owned()), Some(r#"["select 'aaa'"]"#.to_owned())],
+            vec![Some("3".to_owned()), Some(r#"["select 'bbb'"]"#.to_owned())],
+        ]
+    );
+    let _ = spy.take_calls();
+
+    // 3. Sort and TopN (`ORDER BY TIDB_DECODE_SQL_DIGESTS(c)` with/without `LIMIT`).
+    let sorted = exec_rows(
+        &mut s,
+        "SELECT id FROM sbtest1 ORDER BY TIDB_DECODE_SQL_DIGESTS(c), id",
+    )
+    .unwrap();
+    assert_eq!(
+        sorted,
+        vec![
+            vec![Some("2".to_owned())],
+            vec![Some("1".to_owned())],
+            vec![Some("3".to_owned())],
+        ]
+    );
+    let _ = spy.take_calls();
+
+    let topn = exec_rows(
+        &mut s,
+        "SELECT id FROM sbtest1 ORDER BY TIDB_DECODE_SQL_DIGESTS(c), id LIMIT 1",
+    )
+    .unwrap();
+    assert_eq!(topn, vec![vec![Some("2".to_owned())]]);
+    let _ = spy.take_calls();
+
+    // 4. Window (classic and pipelined).
+    for pipelined in [0, 1] {
+        exec_rows(
+            &mut s,
+            &format!("SET tidb_enable_pipelined_window_function = {pipelined}"),
+        )
+        .unwrap();
+        let win = exec_rows(
+            &mut s,
+            "SELECT id, FIRST_VALUE(TIDB_DECODE_SQL_DIGESTS(c)) OVER (ORDER BY id) \
+             FROM sbtest1 ORDER BY id",
+        )
+        .unwrap();
+        assert_eq!(
+            win,
+            vec![
+                vec![Some("1".to_owned()), Some(r#"["select 'bbb'"]"#.to_owned())],
+                vec![Some("2".to_owned()), Some(r#"["select 'bbb'"]"#.to_owned())],
+                vec![Some("3".to_owned()), Some(r#"["select 'bbb'"]"#.to_owned())],
+            ],
+            "Window (pipelined={pipelined}) mismatch"
+        );
+        let _ = spy.take_calls();
+    }
+
+    // 5. Expand (`GROUP BY ... WITH ROLLUP`).
+    let rollup = exec_rows(
+        &mut s,
+        "SELECT k, MAX(TIDB_DECODE_SQL_DIGESTS(c)) FROM sbtest1 GROUP BY k WITH ROLLUP ORDER BY k",
+    )
+    .unwrap();
+    assert_eq!(rollup.len(), 4);
+    assert_eq!(
+        rollup[0],
+        vec![None, Some(r#"["select 'bbb'"]"#.to_owned())]
+    );
+    let _ = spy.take_calls();
+
+    // 6. Empty input on EVERY operator sends ZERO internal SQL queries.
+    for empty_sql in [
+        "SELECT /*+ HASH_AGG() */ COUNT(DISTINCT TIDB_DECODE_SQL_DIGESTS(c)) FROM sbtest1 WHERE id = 999",
+        "SELECT /*+ STREAM_AGG() */ id, GROUP_CONCAT(TIDB_DECODE_SQL_DIGESTS(c)) FROM sbtest1 WHERE id = 999 GROUP BY id",
+        "SELECT id FROM sbtest1 WHERE id = 999 ORDER BY TIDB_DECODE_SQL_DIGESTS(c)",
+        "SELECT id FROM sbtest1 WHERE id = 999 ORDER BY TIDB_DECODE_SQL_DIGESTS(c) LIMIT 1",
+        "SELECT id, FIRST_VALUE(TIDB_DECODE_SQL_DIGESTS(c)) OVER (ORDER BY id) FROM sbtest1 WHERE id = 999",
+        "SELECT k, MAX(TIDB_DECODE_SQL_DIGESTS(c)) FROM sbtest1 WHERE id = 999 GROUP BY k WITH ROLLUP",
+    ] {
+        let _ = exec_rows(&mut s, empty_sql).unwrap();
+    }
+    assert_eq!(
+        spy.call_count(),
+        0,
+        "empty input on Agg/Sort/TopN/Window/Expand must send 0 internal SQL queries"
+    );
+}
+
+/// `#1526` PR-2: verifies that lazy full-snapshot prefetch on `HashJoin` `OtherCondition` never
+/// blocks a single-threaded (`--runtime-topology no-steal`) Tokio worker thread and surfaces
+/// exact `1317` (`QueryInterrupted`) and `3024` (`MaxExecTimeExceeded`) at the post-prefetch
+/// checkpoint (matching Go's `context.WithTimeout` semantics).
+#[test]
+fn decode_sql_digests_join_no_steal_non_blocking_and_kill() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("single-thread runtime");
+
+    let (_store, mut s_join) = custom_rows_session(&[(1, r#"["d1"]"#), (2, r#"["d2"]"#)], false);
+    let (_store2, mut s_peer) = custom_rows_session(&[(1, r#"["d1"]"#)], false);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let spy = Arc::new(SpySqlExecutor {
+        calls: Mutex::new(Vec::new()),
+        local_summary: [("d1".to_owned(), "select 'a'".to_owned())].into(),
+        local_history: HashMap::new(),
+        cluster_summary: [("d2".to_owned(), "select 'b'".to_owned())].into(),
+        cluster_history: HashMap::new(),
+        fail_with: None,
+        delay: None,
+        gate_started: Some(Arc::clone(&started)),
+        gate_release: Some(Arc::clone(&release)),
+    });
+    s_join.core.sctx.test_restricted_sql_executor_override =
+        Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    // 1. Peer `SELECT 1` makes progress while HashJoin prefetch is suspended on the same 1 worker.
+    rt.block_on(async {
+        let join_fut = exec_rows_async(
+            &mut s_join,
+            "SELECT /*+ HASH_JOIN(a, b) */ a.id, b.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+             ON a.k < b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c) \
+             ORDER BY a.id",
+        );
+        let peer_fut = async {
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("HashJoin prefetch must start");
+            let peer_rows = tokio::time::timeout(
+                Duration::from_secs(5),
+                exec_rows_async(&mut s_peer, "SELECT 1"),
+            )
+            .await
+            .expect("peer SELECT 1 must not be blocked on 1-worker runtime")
+            .unwrap();
+            assert_eq!(peer_rows, vec![vec![Some("1".to_owned())]]);
+            // Release both local and cluster calls of full snapshot.
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("cluster summary call must start");
+            release.notify_one();
+        };
+        let (join_res, ()) = tokio::join!(join_fut, peer_fut);
+        assert_eq!(
+            join_res.unwrap(),
+            vec![
+                vec![Some("1".to_owned()), Some("2".to_owned())],
+                vec![Some("2".to_owned()), None],
+            ]
+        );
+    });
+
+    // 2. Both `QueryInterrupted` (1317) and `MaxExecTimeExceeded` (3024) are reported verbatim
+    //    at the post-prefetch checkpoint (matching Go `builtin_info.go:1309`).
+    for (sig_name, sig, expect_code) in [
+        ("KILL QUERY", QueryInterrupted, "1317"),
+        ("MAX_EXECUTION_TIME", MaxExecTimeExceeded, "3024"),
+    ] {
+        let started_kill = Arc::new(tokio::sync::Notify::new());
+        let release_kill = Arc::new(tokio::sync::Notify::new());
+        let spy_kill = Arc::new(SpySqlExecutor {
+            calls: Mutex::new(Vec::new()),
+            local_summary: HashMap::new(),
+            local_history: HashMap::new(),
+            cluster_summary: HashMap::new(),
+            cluster_history: HashMap::new(),
+            fail_with: None,
+            delay: None,
+            gate_started: Some(Arc::clone(&started_kill)),
+            gate_release: Some(Arc::clone(&release_kill)),
+        });
+        s_join.core.sctx.test_restricted_sql_executor_override =
+            Some(Arc::clone(&spy_kill) as SQLExecutorRef);
+        let killer = s_join.sql_killer();
+        rt.block_on(async {
+            let join_fut = exec_rows_async(
+                &mut s_join,
+                "SELECT /*+ HASH_JOIN(a, b) */ a.id FROM sbtest1 a LEFT JOIN sbtest1 b \
+                 ON a.k < b.k AND TIDB_DECODE_SQL_DIGESTS(a.c) < TIDB_DECODE_SQL_DIGESTS(b.c)",
+            );
+            let kill_fut = async {
+                tokio::time::timeout(Duration::from_secs(5), started_kill.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("{sig_name}: HashJoin prefetch must start"));
+                killer.send_kill_signal(sig);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Release local and cluster calls so the post-prefetch checkpoint fires.
+                release_kill.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), started_kill.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("{sig_name}: cluster summary call must start"));
+                release_kill.notify_one();
+            };
+            let (join_res, ()) = tokio::join!(join_fut, kill_fut);
+            let err = join_res.expect_err("killed HashJoin prefetch must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expect_code),
+                "{sig_name}: expected error code {expect_code}, got: {msg}"
+            );
+            assert!(
+                !msg.contains("Retrieving cancelled internally"),
+                "{sig_name}: must not be wrapped as Retrieving cancelled internally: {msg}"
+            );
+        });
+    }
 }

@@ -26,20 +26,34 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::mysql::ProcessPriv;
 use tidb_chunk::Row;
 use tidb_chunk::chunk::Chunk;
+use tidb_execdetails::execdetails::BasicRuntimeStats;
+use tidb_expression::aggregation::AggFuncDesc;
 use tidb_expression::expression::{EvalState, ExprRef};
-use tidb_expression::util::{collect_decode_sql_digest_args, extract_digests_from_json_array};
-use tidb_memory::tracker::Tracker;
-use tidb_sessionctx::exprctx::{EvalContext, EvalContextRef};
-use tidb_sessionctx::expropt::{
-    ArmedSqlDigestEvalContext, PrefetchedSqlDigests, PrivilegeCheckerPropReader, RestrictedSqlArg,
-    RestrictedSqlOptions, SQLExecutorRef, SessionVarsPropReader, SilentWarnEvalContext,
+use tidb_expression::util::{
+    collect_decode_sql_digest_args, expr_has_decode_sql_digests, extract_digests_from_json_array,
 };
+use tidb_memory::sqlkiller::SqlKiller;
+use tidb_memory::tracker::Tracker;
+use tidb_planner::util::ByItems;
+use tidb_sessionctx::exprctx::{EvalContext, EvalContextRef, ExprContextRef};
+use tidb_sessionctx::expropt::{
+    ArmedSqlDigestEvalContext, ArmedSqlDigestExprContext, PrefetchedSqlDigests,
+    PrivilegeCheckerPropReader, RestrictedSqlArg, RestrictedSqlOptions, SQLExecutorRef,
+    SessionVarsPropReader, SilentWarnEvalContext,
+};
+use tidb_sessionctx::variable::session::SessionVars;
+
+use crate::exec::ExecCtx;
+use crate::glue::SessionContext;
+use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
 
 /// Go `SQLDigestTextRetriever.fetchAllLimit` (`pkg/expression/util.go`): above this threshold,
 /// query the statements summary tables without an `IN (...)` filter.
@@ -447,4 +461,403 @@ pub(crate) async fn prefetch_for_scalar_expr(
         Arc::clone(eval_ctx),
         op_cache,
     )))
+}
+
+/// Determines which child input side(s) must produce at least one row before
+/// [`LazyFullSnapshotPrefetch`] issues its single full-snapshot internal SQL query (`#1526` PR-2).
+///
+/// This guarantees empty tables (and `other_conditions`-only joins where either side is empty)
+/// send ZERO internal SQL queries.
+// glue: lazy prefetch trigger condition for non-Projection/Selection/Set operators (#1526)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TriggerCondition {
+    /// Trigger once the specified child side (`0` or `1`) yields a non-empty chunk.
+    Side(u8),
+    /// Trigger once any wrapped child yields a non-empty chunk.
+    Any,
+    /// Trigger only after BOTH side `0` and side `1` have yielded at least one non-empty chunk
+    /// (used for `other_conditions`-only joins so an empty build or probe side sends zero queries).
+    Both,
+}
+
+impl TriggerCondition {
+    fn is_met(self, seen_mask: u8) -> bool {
+        match self {
+            TriggerCondition::Side(bit) => (seen_mask & (1u8 << bit)) != 0,
+            TriggerCondition::Any => seen_mask != 0,
+            TriggerCondition::Both => (seen_mask & 0b11) == 0b11,
+        }
+    }
+}
+
+/// Per-operator lazy full-snapshot async prefetcher attached to one or more
+/// [`SqlDigestPrefetchChildExec`] wrappers (or directly to `UnionScanExec`) for operators that
+/// evaluate expressions outside `ProjectionExec` / `SelectionExec` / `SetExecutor` (`HashAgg`,
+/// `StreamAgg`, `Sort`, `TopN`, joins, `Window`, `Expand`, `Shuffle`, `UnionScan`; `#1526` PR-2).
+///
+/// Each instance owns a private [`PrefetchedSqlDigests`] cache exposed exclusively through this
+/// operator's [`ArmedSqlDigestEvalContext`] / [`ArmedSqlDigestExprContext`]: it never mutates
+/// shared statement-wide arming or error state across concurrent operators.
+///
+/// The first call to [`Self::on_non_empty_chunk`] that satisfies [`TriggerCondition`] serializes
+/// concurrent child/worker tasks under `fetch_lock` and fetches the full statements-summary
+/// snapshot once (accounted to `stmt_mem_tracker`, released on drop) under Go's
+/// `min(max_execution_time, 20s)` timeout.
+// glue: per-operator lazy full-snapshot async prefetch coordinator (#1526)
+pub struct LazyFullSnapshotPrefetch {
+    eval_ctx: EvalContextRef,
+    /// Private cache belonging exclusively to this operator.
+    op_cache: Arc<PrefetchedSqlDigests>,
+    /// Base session compile cache, consulted ONLY to consume a preserved compile-time timeout
+    /// error once via `take_preserved_compile_error`.
+    compile_cache: Option<Arc<PrefetchedSqlDigests>>,
+    exec: SQLExecutorRef,
+    seen_mask: AtomicU8,
+    trigger: TriggerCondition,
+    fetch_lock: tokio::sync::Mutex<bool>,
+}
+
+impl LazyFullSnapshotPrefetch {
+    /// Constructs a per-operator lazy prefetcher from session context when a restricted SQL
+    /// executor is available.
+    // glue: constructor from SessionContext for ExecutorBuilder (#1526)
+    pub(crate) fn from_session(
+        sctx: &dyn SessionContext,
+        trigger: TriggerCondition,
+    ) -> Option<Arc<Self>> {
+        let exec = sctx.get_restricted_sql_executor()?;
+        let compile_cache = sctx.prefetched_sql_digests();
+        let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        let stmt_mem_tracker = sctx.get_session_vars().stmt_ctx().mem_tracker.clone();
+        Self::from_parts(
+            eval_ctx,
+            compile_cache,
+            Some(exec),
+            stmt_mem_tracker,
+            trigger,
+        )
+    }
+
+    /// Constructs a per-operator lazy prefetcher from already-captured components (used by
+    /// `AggBuildEnv` and `UnionScanExec` where `&dyn SessionContext` is not held under N2).
+    // glue: constructor from captured components for N2 builders (#1526)
+    pub(crate) fn from_parts(
+        eval_ctx: EvalContextRef,
+        compile_cache: Option<Arc<PrefetchedSqlDigests>>,
+        exec: Option<SQLExecutorRef>,
+        stmt_mem_tracker: Option<Arc<Tracker>>,
+        trigger: TriggerCondition,
+    ) -> Option<Arc<Self>> {
+        let exec = exec?;
+        let op_cache = Arc::new(PrefetchedSqlDigests::new());
+        if let Some(tracker) = stmt_mem_tracker {
+            op_cache.set_mem_tracker(Some(tracker));
+        }
+        Some(Arc::new(Self {
+            eval_ctx,
+            op_cache,
+            compile_cache,
+            exec,
+            seen_mask: AtomicU8::new(0),
+            trigger,
+            fetch_lock: tokio::sync::Mutex::new(false),
+        }))
+    }
+
+    /// Wraps `base` in a per-operator [`ArmedSqlDigestEvalContext`] bound strictly to this
+    /// operator's private [`PrefetchedSqlDigests`] cache.
+    // glue: per-operator EvalContext wrapper constructor (#1526)
+    pub(crate) fn armed_eval_ctx(&self, base: EvalContextRef) -> EvalContextRef {
+        Arc::new(ArmedSqlDigestEvalContext::new(
+            base,
+            Arc::clone(&self.op_cache),
+        ))
+    }
+
+    /// Wraps `base` in a per-operator [`ArmedSqlDigestExprContext`] whose `get_eval_ctx()`
+    /// returns an [`ArmedSqlDigestEvalContext`] bound strictly to this operator's private cache.
+    // glue: per-operator ExprContext wrapper constructor (#1526)
+    pub(crate) fn armed_expr_ctx(&self, base: ExprContextRef) -> ExprContextRef {
+        Arc::new(ArmedSqlDigestExprContext::new(
+            base,
+            Arc::clone(&self.op_cache),
+        ))
+    }
+
+    /// Records that `side_bit` produced at least one row; once `trigger` is satisfied, fetches the
+    /// full statements-summary snapshot asynchronously into `self.op_cache` (unless caller lacks
+    /// `PROCESS` privilege or a compile-time timeout error is being handed off).
+    // glue: lazy full-snapshot trigger called from SqlDigestPrefetchChildExec / UnionScanExec (#1526)
+    pub async fn on_non_empty_chunk(&self, side_bit: u8) -> Result<(), Error> {
+        let prev = self.seen_mask.fetch_or(1u8 << side_bit, Ordering::AcqRel);
+        let mask = prev | (1u8 << side_bit);
+        if !self.trigger.is_met(mask) {
+            return Ok(());
+        }
+        let mut done = self.fetch_lock.lock().await;
+        if *done {
+            return Ok(());
+        }
+        if let Some(err) = self
+            .compile_cache
+            .as_ref()
+            .and_then(|c| c.take_preserved_compile_error())
+        {
+            self.op_cache.record_error(err);
+            *done = true;
+            return Ok(());
+        }
+        if has_process_priv(&*self.eval_ctx) {
+            let timeout = decode_sql_digests_timeout(&*self.eval_ctx);
+            fetch_sql_digests_into_cache(&self.op_cache, &self.exec, &[], true, timeout).await?;
+        }
+        *done = true;
+        Ok(())
+    }
+}
+
+/// Transparent pass-through executor wrapper that triggers [`LazyFullSnapshotPrefetch`] on the
+/// first non-empty chunk from its child (`#1526` PR-2).
+///
+/// Uses `id = 0` and returns `runtime_stats() = None` so `EXPLAIN ANALYZE` output is completely
+/// unchanged, while delegating `agg_is_child_return_empty`, `is_union_exec`, and `as_projection`
+/// transparently to its child.
+// glue: transparent child wrapper triggering lazy async SQL digest prefetch (#1526)
+pub(crate) struct SqlDigestPrefetchChildExec {
+    base: BaseExecutorV2,
+    prefetch: Arc<LazyFullSnapshotPrefetch>,
+    side_bit: u8,
+}
+
+#[async_trait]
+impl Executor for SqlDigestPrefetchChildExec {
+    fn go_type_name(&self) -> &'static str {
+        self.base
+            .meta
+            .child_ref(0)
+            .expect("SqlDigestPrefetchChildExec always wraps a child executor")
+            .go_type_name()
+    }
+
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+
+    fn runtime_stats(&self) -> Option<&Arc<BasicRuntimeStats>> {
+        None
+    }
+
+    fn can_detach(&self) -> bool {
+        false
+    }
+
+    fn detach(&self) -> Option<Box<dyn Executor>> {
+        None
+    }
+
+    fn as_point_get(&mut self) -> Option<&mut dyn crate::glue::PointGetExecutor> {
+        self.all_children_mut()
+            .first_mut()
+            .and_then(|c| c.as_point_get())
+    }
+
+    fn as_projection(&self) -> Option<&crate::projection::ProjectionExec> {
+        self.base.meta.child_ref(0).and_then(|c| c.as_projection())
+    }
+
+    fn agg_is_child_return_empty(&self) -> Option<bool> {
+        self.base
+            .meta
+            .child_ref(0)
+            .and_then(|c| c.agg_is_child_return_empty())
+    }
+
+    fn is_union_exec(&self) -> bool {
+        self.base
+            .meta
+            .child_ref(0)
+            .is_some_and(|c| c.is_union_exec())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.base.meta.child_ref(0).and_then(|c| c.as_any())
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.all_children_mut()
+            .first_mut()
+            .and_then(|c| c.as_any_mut())
+    }
+
+    async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.base.open(ctx).await
+    }
+
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        exec::next(ctx, self.base.meta.children(0).as_mut(), req).await?;
+        if req.num_rows() > 0 {
+            self.prefetch.on_non_empty_chunk(self.side_bit).await?;
+            self.base.killer.handle_sql_killer_signal()?;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), Error> {
+        self.base.close().await
+    }
+}
+
+/// Reports whether any expression in `exprs` calls `TIDB_DECODE_SQL_DIGESTS`.
+// glue: expression-slice scan for TIDB_DECODE_SQL_DIGESTS (#1526)
+pub(crate) fn exprs_have_decode_sql_digests(exprs: &[ExprRef]) -> bool {
+    exprs.iter().any(|e| expr_has_decode_sql_digests(e))
+}
+
+/// Reports whether any `ByItems` expression calls `TIDB_DECODE_SQL_DIGESTS`.
+// glue: ByItems scan for TIDB_DECODE_SQL_DIGESTS (#1526)
+pub(crate) fn by_items_have_decode_sql_digests(by_items: &[ByItems]) -> bool {
+    by_items
+        .iter()
+        .any(|item| expr_has_decode_sql_digests(&item.expr))
+}
+
+/// Reports whether any `GROUP BY` item or aggregate argument/`ORDER BY` calls
+/// `TIDB_DECODE_SQL_DIGESTS`.
+// glue: aggregation expression scan for TIDB_DECODE_SQL_DIGESTS (#1526)
+pub(crate) fn agg_has_decode_sql_digests(
+    group_by_items: &[ExprRef],
+    agg_funcs: &[AggFuncDesc],
+) -> bool {
+    exprs_have_decode_sql_digests(group_by_items)
+        || agg_funcs.iter().any(|desc| {
+            exprs_have_decode_sql_digests(&desc.base.args)
+                || by_items_have_decode_sql_digests(&desc.order_by_items)
+        })
+}
+
+/// Wraps `child` in a [`SqlDigestPrefetchChildExec`] using `vars`/`killer`.
+// glue: wrap child executor with lazy SQL digest prefetch (#1526)
+pub(crate) fn wrap_child_with_prefetch(
+    child: Box<dyn Executor>,
+    prefetch: Arc<LazyFullSnapshotPrefetch>,
+    side_bit: u8,
+    vars: &SessionVars,
+    killer: &Arc<SqlKiller>,
+) -> Box<dyn Executor> {
+    let schema = child.schema();
+    let ret_types = Arc::from(child.ret_field_types().to_vec());
+    let base = exec::new_base_executor_v2_with_ret_types(
+        vars,
+        killer,
+        Some(schema),
+        Some(ret_types),
+        0,
+        vec![child],
+    );
+    Box::new(SqlDigestPrefetchChildExec {
+        base,
+        prefetch,
+        side_bit,
+    })
+}
+
+/// Wraps `child` in a [`SqlDigestPrefetchChildExec`] built from a prototype `BaseExecutorV2`
+/// (used by N2 builders such as `AggBuildEnv` and `DataReaderBuilder`).
+// glue: wrap child executor with lazy SQL digest prefetch from prototype base (#1526)
+pub(crate) fn wrap_child_with_prefetch_from_proto(
+    child: Box<dyn Executor>,
+    prefetch: Arc<LazyFullSnapshotPrefetch>,
+    side_bit: u8,
+    proto: &BaseExecutorV2,
+) -> Box<dyn Executor> {
+    let schema = child.schema();
+    let base = proto.build_new_base_executor_v2(None, Some(schema), 0, vec![child]);
+    Box::new(SqlDigestPrefetchChildExec {
+        base,
+        prefetch,
+        side_bit,
+    })
+}
+
+/// Wraps a single child executor when `needs_prefetch` is true and a restricted SQL executor is
+/// available, returning `(child, Some(prefetch))` so the caller can arm its own `EvalContext` /
+/// `ExprContext`.
+// glue: single-child lazy prefetch wrapper helper for ExecutorBuilder (#1526)
+pub(crate) fn maybe_wrap_single_child(
+    sctx: &dyn SessionContext,
+    child: Box<dyn Executor>,
+    needs_prefetch: bool,
+) -> (Box<dyn Executor>, Option<Arc<LazyFullSnapshotPrefetch>>) {
+    if !needs_prefetch {
+        return (child, None);
+    }
+    let Some(prefetch) = LazyFullSnapshotPrefetch::from_session(sctx, TriggerCondition::Side(0))
+    else {
+        return (child, None);
+    };
+    let killer = sctx.sql_killer();
+    let wrapped = wrap_child_with_prefetch(
+        child,
+        Arc::clone(&prefetch),
+        0,
+        sctx.get_session_vars(),
+        &killer,
+    );
+    (wrapped, Some(prefetch))
+}
+
+/// Return tuple of [`maybe_wrap_join_children`]: `(left_exec, right_exec, optional_prefetch)`.
+pub(crate) type WrappedJoinChildren = (
+    Box<dyn Executor>,
+    Box<dyn Executor>,
+    Option<Arc<LazyFullSnapshotPrefetch>>,
+);
+
+/// Wraps two-child join inputs (`left_exec` = side 0, `right_exec` = side 1) with a shared
+/// per-operator [`LazyFullSnapshotPrefetch`] using the narrowest [`TriggerCondition`] that
+/// preserves the empty-input zero-query invariant (`#1526` PR-2), returning `Some(prefetch)` so the
+/// join builder arms its own `EvalContext`.
+// glue: two-child join lazy prefetch wrapper helper for ExecutorBuilder (#1526)
+pub(crate) fn maybe_wrap_join_children(
+    sctx: &dyn SessionContext,
+    left_exec: Box<dyn Executor>,
+    right_exec: Box<dyn Executor>,
+    left_has: bool,
+    right_has: bool,
+    other_has: bool,
+) -> WrappedJoinChildren {
+    let trigger = match (left_has, right_has, other_has) {
+        (false, false, false) => return (left_exec, right_exec, None),
+        (true, true, _) => TriggerCondition::Any,
+        (true, false, _) => TriggerCondition::Side(0),
+        (false, true, _) => TriggerCondition::Side(1),
+        (false, false, true) => TriggerCondition::Both,
+    };
+    let Some(prefetch) = LazyFullSnapshotPrefetch::from_session(sctx, trigger) else {
+        return (left_exec, right_exec, None);
+    };
+    let killer = sctx.sql_killer();
+    let vars = sctx.get_session_vars();
+    match trigger {
+        TriggerCondition::Side(0) => (
+            wrap_child_with_prefetch(left_exec, Arc::clone(&prefetch), 0, vars, &killer),
+            right_exec,
+            Some(prefetch),
+        ),
+        TriggerCondition::Side(1) => (
+            left_exec,
+            wrap_child_with_prefetch(right_exec, Arc::clone(&prefetch), 1, vars, &killer),
+            Some(prefetch),
+        ),
+        TriggerCondition::Any | TriggerCondition::Both => (
+            wrap_child_with_prefetch(left_exec, Arc::clone(&prefetch), 0, vars, &killer),
+            wrap_child_with_prefetch(right_exec, Arc::clone(&prefetch), 1, vars, &killer),
+            Some(prefetch),
+        ),
+        TriggerCondition::Side(_) => unreachable!(),
+    }
 }

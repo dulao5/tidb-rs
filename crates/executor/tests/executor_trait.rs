@@ -242,6 +242,16 @@ fn production_executors_go_type_names_match_go_v858() {
                 .next()
                 .unwrap_or_default()
                 .to_owned();
+            // `SqlDigestPrefetchChildExec` (`#1526` PR-2) is an internal Rust-only transparent
+            // pass-through child wrapper with no Go counterpart; it delegates `go_type_name()`
+            // directly to its wrapped inner child instead of fabricating a Go type name.
+            if ty == "SqlDigestPrefetchChildExec" {
+                assert!(
+                    prod_section.contains(".go_type_name()"),
+                    "SqlDigestPrefetchChildExec must delegate go_type_name() to its inner child"
+                );
+                continue;
+            }
             // Look ahead inside the impl block for `fn go_type_name(&self) -> &'static str`
             let mut go_name: Option<String> = None;
             for j in (i + 1)..(i + 25).min(lines.len()) {

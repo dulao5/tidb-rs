@@ -851,6 +851,15 @@ impl ExecutorBuilder {
             return None;
         }
         let child_exec = child_exec?;
+        let window_has_decode = v
+            .window_func_descs
+            .iter()
+            .any(|desc| crate::decode_sql_digests::exprs_have_decode_sql_digests(&desc.base.args));
+        let (child_exec, window_prefetch) = crate::decode_sql_digests::maybe_wrap_single_child(
+            &*sctx,
+            child_exec,
+            window_has_decode,
+        );
         let killer = sctx.sql_killer();
         let vars = sctx.get_session_vars();
         let enable_vec = vars.enable_vectorized_expression;
@@ -876,7 +885,10 @@ impl ExecutorBuilder {
         let order_by_col_vals: Vec<tidb_expression::Column> =
             order_by_cols.iter().map(|c| (**c).clone()).collect();
 
-        let expr_ctx = sctx.get_expr_ctx();
+        let mut expr_ctx = sctx.get_expr_ctx();
+        if let Some(ref prefetch) = window_prefetch {
+            expr_ctx = prefetch.armed_expr_ctx(expr_ctx);
+        }
         let eval_ctx = expr_ctx.get_eval_ctx();
         let mut window_funcs = Vec::with_capacity(v.window_func_descs.len());
         let mut partial_results = Vec::with_capacity(v.window_func_descs.len());
@@ -1076,7 +1088,22 @@ impl ExecutorBuilder {
             Vec::new(),
         );
         let concurrency = v.concurrency.max(1);
-        let eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        let shuffle_has_decode = v
+            .by_item_arrays
+            .iter()
+            .any(|items| crate::decode_sql_digests::exprs_have_decode_sql_digests(items));
+        let shuffle_prefetch = if shuffle_has_decode {
+            crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                &*sctx,
+                crate::decode_sql_digests::TriggerCondition::Any,
+            )
+        } else {
+            None
+        };
+        let mut eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref prefetch) = shuffle_prefetch {
+            eval_ctx = prefetch.armed_eval_ctx(eval_ctx);
+        }
 
         // 1. Initialize the splitters.
         let mut splitters = Vec::with_capacity(v.by_item_arrays.len());
@@ -1116,7 +1143,17 @@ impl ExecutorBuilder {
             if self.err.is_some() {
                 return None;
             }
-            data_sources.push(exec?);
+            let mut exec = exec?;
+            if let Some(ref prefetch) = shuffle_prefetch {
+                exec = crate::decode_sql_digests::wrap_child_with_prefetch(
+                    exec,
+                    Arc::clone(prefetch),
+                    0,
+                    sctx.get_session_vars(),
+                    &killer,
+                );
+            }
+            data_sources.push(exec);
         }
 
         // 3. Initialize the workers.
@@ -1278,7 +1315,7 @@ impl ExecutorBuilder {
             .iter()
             .map(|ft| (**ft).clone())
             .collect();
-        let (outer_exec, inner_exec, outer_filter, inner_filter) = if inner_idx == 0 {
+        let (mut outer_exec, mut inner_exec, outer_filter, inner_filter) = if inner_idx == 0 {
             (
                 right_child,
                 left_child,
@@ -1293,17 +1330,58 @@ impl ExecutorBuilder {
                 v.right_conditions.clone(),
             )
         };
+        let outer_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&outer_filter);
+        let inner_or_other_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&inner_filter)
+                || crate::decode_sql_digests::exprs_have_decode_sql_digests(&other_conditions);
+        let (apply_prefetch, apply_inner_prefetch) = if outer_has_decode {
+            let (wrapped_outer, prefetch) =
+                crate::decode_sql_digests::maybe_wrap_single_child(&*sctx, outer_exec, true);
+            outer_exec = wrapped_outer;
+            (prefetch, None)
+        } else if inner_or_other_has_decode {
+            let prefetch = crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                &*sctx,
+                crate::decode_sql_digests::TriggerCondition::Both,
+            );
+            if let Some(ref p) = prefetch {
+                let killer = sctx.sql_killer();
+                let vars = sctx.get_session_vars();
+                outer_exec = crate::decode_sql_digests::wrap_child_with_prefetch(
+                    outer_exec,
+                    Arc::clone(p),
+                    0,
+                    vars,
+                    &killer,
+                );
+                inner_exec = crate::decode_sql_digests::wrap_child_with_prefetch(
+                    inner_exec,
+                    Arc::clone(p),
+                    1,
+                    vars,
+                    &killer,
+                );
+            }
+            (prefetch.clone(), prefetch)
+        } else {
+            (None, None)
+        };
 
         let vars = sctx.get_session_vars();
         let sc = vars.stmt_ctx();
+        let mut apply_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = apply_prefetch {
+            apply_eval_ctx = p.armed_eval_ctx(apply_eval_ctx);
+        }
         let joiner_ctx = JoinerCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: Arc::clone(&apply_eval_ctx),
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
         };
         let apply_ctx = crate::join::apply_join_core::ApplyExecCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: apply_eval_ctx,
             enable_vectorized_expression: vars.enable_vectorized_expression,
             mem_quota_apply_cache: vars.mem_quota_apply_cache,
             stmt_mem_tracker: sc.mem_tracker.clone(),
@@ -1368,8 +1446,19 @@ impl ExecutorBuilder {
                     parallel_ok = false;
                     break;
                 };
+                let mut worker_inner_exec = cloned_inner_exec.expect("checked Some");
+                if let Some(ref p) = apply_inner_prefetch {
+                    let killer = sctx.sql_killer();
+                    worker_inner_exec = crate::decode_sql_digests::wrap_child_with_prefetch(
+                        worker_inner_exec,
+                        Arc::clone(p),
+                        1,
+                        sctx.get_session_vars(),
+                        &killer,
+                    );
+                }
                 workers.push(crate::join::parallel_apply::ParallelApplyInnerWorker::new(
-                    cloned_inner_exec.expect("checked Some"),
+                    worker_inner_exec,
                     worker_joiner,
                     inner_filter.clone(),
                     cor_col,
@@ -2663,6 +2752,21 @@ impl ExecutorBuilder {
         if self.err.is_some() {
             return None;
         }
+        let expand_has_decode = v
+            .level_exprs
+            .iter()
+            .any(|exprs| crate::decode_sql_digests::exprs_have_decode_sql_digests(exprs));
+        let (child_exec, expand_prefetch) = match child_exec {
+            Some(c) => {
+                let (wrapped, p) = crate::decode_sql_digests::maybe_wrap_single_child(
+                    &*sctx,
+                    c,
+                    expand_has_decode,
+                );
+                (Some(wrapped), p)
+            }
+            None => (None, None),
+        };
         let mut level_es = Vec::with_capacity(v.level_exprs.len());
         for exprs in &v.level_exprs {
             // column evaluator can always refer others inside expand.
@@ -2672,9 +2776,13 @@ impl ExecutorBuilder {
             let level_e = new_evaluator_suite(exprs, true);
             level_es.push(level_e);
         }
+        let mut proj_ctx = new_projection_executor_context(&*sctx);
+        if let Some(ref p) = expand_prefetch {
+            proj_ctx.eval_ctx = p.armed_eval_ctx(proj_ctx.eval_ctx);
+        }
         let vars = sctx.get_session_vars();
         let mut e = crate::expand::ExpandExec::new(
-            new_projection_executor_context(&*sctx),
+            proj_ctx,
             new_base_executor_v2_with_ret_types(
                 vars,
                 &sctx.sql_killer(),
@@ -3215,6 +3323,9 @@ pub struct AggBuildEnv {
     pub enable_parallel_hashagg_spill: bool,
     pub hash_agg_final_concurrency: i64,
     pub hash_agg_partial_concurrency: i64,
+    pub prefetched_sql_digests: Option<Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>>,
+    pub restricted_sql_executor: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
+    pub stmt_mem_tracker: Option<Arc<Tracker>>,
 }
 
 impl AggBuildEnv {
@@ -3231,6 +3342,9 @@ impl AggBuildEnv {
             enable_parallel_hashagg_spill: vars.enable_parallel_hashagg_spill,
             hash_agg_final_concurrency: vars.hash_agg_final_concurrency(),
             hash_agg_partial_concurrency: vars.hash_agg_partial_concurrency(),
+            prefetched_sql_digests: sctx.prefetched_sql_digests(),
+            restricted_sql_executor: sctx.get_restricted_sql_executor(),
+            stmt_mem_tracker: vars.stmt_ctx().mem_tracker.clone(),
         }
     }
 
@@ -3246,7 +3360,39 @@ impl AggBuildEnv {
             enable_parallel_hashagg_spill: self.enable_parallel_hashagg_spill,
             hash_agg_final_concurrency: self.hash_agg_final_concurrency,
             hash_agg_partial_concurrency: self.hash_agg_partial_concurrency,
+            prefetched_sql_digests: self.prefetched_sql_digests.clone(),
+            restricted_sql_executor: self.restricted_sql_executor.clone(),
+            stmt_mem_tracker: self.stmt_mem_tracker.clone(),
         }
+    }
+
+    /// Wraps `child_exec` with per-operator lazy full-snapshot async prefetch and returns an
+    /// armed `ExprContextRef` when `group_by_items` or `agg_funcs` evaluate
+    /// `TIDB_DECODE_SQL_DIGESTS` (`#1526` PR-2).
+    // glue: per-operator lazy TIDB_DECODE_SQL_DIGESTS child wrapper for HashAgg / StreamAgg (#1526)
+    fn maybe_wrap_agg_child(
+        &self,
+        child_exec: Box<dyn Executor>,
+        group_by_items: &[ExprRef],
+        agg_funcs: &[AggFuncDesc],
+    ) -> (Box<dyn Executor>, ExprContextRef) {
+        if !crate::decode_sql_digests::agg_has_decode_sql_digests(group_by_items, agg_funcs) {
+            return (child_exec, Arc::clone(&self.expr_ctx));
+        }
+        let Some(prefetch) = crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_parts(
+            self.expr_ctx.get_eval_ctx(),
+            self.prefetched_sql_digests.clone(),
+            self.restricted_sql_executor.clone(),
+            self.stmt_mem_tracker.clone(),
+            crate::decode_sql_digests::TriggerCondition::Side(0),
+        ) else {
+            return (child_exec, Arc::clone(&self.expr_ctx));
+        };
+        let armed_expr_ctx = prefetch.armed_expr_ctx(Arc::clone(&self.expr_ctx));
+        let wrapped = crate::decode_sql_digests::wrap_child_with_prefetch_from_proto(
+            child_exec, prefetch, 0, &self.base,
+        );
+        (wrapped, armed_expr_ctx)
     }
 
     /// `exec.NewBaseExecutor(b.sctx, schema, id, children...)` from the prototype.
@@ -3284,8 +3430,12 @@ pub fn build_stream_agg_from_child_exec_with_env(
     group_by_items: &[ExprRef],
     agg_funcs: &[AggFuncDesc],
 ) -> Result<StreamAggExec, Error> {
-    let expr_ctx = &env.expr_ctx;
-    let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
+    let (child_exec, expr_ctx) = env.maybe_wrap_agg_child(
+        child_exec.expect("invalid memory address or nil pointer dereference"),
+        group_by_items,
+        agg_funcs,
+    );
+    let expr_ctx = &expr_ctx;
     let mut e = new_stream_agg_exec(
         env.new_base_executor(schema, id, vec![child_exec]),
         new_vec_group_checker(
@@ -3337,8 +3487,12 @@ pub fn build_hash_agg_from_child_exec_with_env(
     group_by_items: &[ExprRef],
     agg_funcs: &[AggFuncDesc],
 ) -> Result<HashAggExec, Error> {
-    let expr_ctx = &env.expr_ctx;
-    let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
+    let (child_exec, expr_ctx) = env.maybe_wrap_agg_child(
+        child_exec.expect("invalid memory address or nil pointer dereference"),
+        group_by_items,
+        agg_funcs,
+    );
+    let expr_ctx = &expr_ctx;
     let final_con = env.hash_agg_final_concurrency;
     let partial_con = env.hash_agg_partial_concurrency;
 
@@ -3435,7 +3589,15 @@ fn new_sort_exec_of(
 ) -> SortExec {
     let killer = sctx.sql_killer();
     let vars = sctx.get_session_vars();
-    let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
+    let (child_exec, sort_prefetch) = crate::decode_sql_digests::maybe_wrap_single_child(
+        sctx,
+        child_exec.expect("invalid memory address or nil pointer dereference"),
+        crate::decode_sql_digests::by_items_have_decode_sql_digests(by_items),
+    );
+    let mut expr_ctx = sctx.get_expr_ctx();
+    if let Some(ref p) = sort_prefetch {
+        expr_ctx = p.armed_expr_ctx(expr_ctx);
+    }
     new_sort_exec(
         new_base_executor_with_ret_types(
             vars,
@@ -3447,7 +3609,7 @@ fn new_sort_exec_of(
         ),
         by_items.to_vec(),
         schema.clone(),
-        sctx.get_expr_ctx(),
+        expr_ctx,
         vars.mem_root.get_bytes_limit(),
         vars.executor_concurrency,
     )
@@ -3754,13 +3916,25 @@ impl ExecutorBuilder {
             v.id() as isize,
             Vec::new(),
         );
-        let expr_ctx = sctx.get_expr_ctx();
+        let mut expr_ctx = sctx.get_expr_ctx();
         let stmt_ctx = vars.stmt_ctx_arc();
         let loc = vars.location();
         let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
         let connection_id = vars.connection_id;
         let enable_vectorized_expression = vars.enable_vectorized_expression;
         let in_dml = self.in_update_stmt || self.in_delete_stmt || self.in_insert_stmt;
+        let sql_digest_prefetch =
+            if crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.conditions) {
+                crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                    &*sctx,
+                    crate::decode_sql_digests::TriggerCondition::Side(0),
+                )
+            } else {
+                None
+            };
+        if let Some(ref p) = sql_digest_prefetch {
+            expr_ctx = p.armed_expr_ctx(expr_ctx);
+        }
         match build_union_scan_from_reader_inner(
             reader,
             v,
@@ -3774,6 +3948,7 @@ impl ExecutorBuilder {
             in_dml,
             enable_vectorized_expression,
             None,
+            sql_digest_prefetch,
         ) {
             Ok(exec) => Some(exec),
             Err(err) => {
@@ -3824,6 +3999,7 @@ fn build_union_scan_from_reader_inner(
     in_dml: bool,
     enable_vectorized_expression: bool,
     pre_resolved_cache: Option<Option<Arc<tidb_infoschema::table::ImmutableKvCache>>>,
+    sql_digest_prefetch: Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>>,
 ) -> Result<Box<dyn Executor>, Error> {
     // If reader is UnionExec (partition table), wrap each child recursively.
     if reader
@@ -3850,6 +4026,7 @@ fn build_union_scan_from_reader_inner(
                 pre_resolved_cache
                     .as_ref()
                     .map(|o| o.as_ref().map(Arc::clone)),
+                sql_digest_prefetch.clone(),
             )?);
         }
         let _ = reader.base_mut().meta.replace_children(wrapped);
@@ -3917,6 +4094,7 @@ fn build_union_scan_from_reader_inner(
         },
         enable_vectorized_expression,
         row_decoder_meta: v.sealed_row_decoder_meta().cloned(),
+        sql_digest_prefetch,
     };
 
     // Unwrap optional SelectionExec to inspect/mutate the underlying data source reader.
@@ -4866,6 +5044,7 @@ impl ExecutorBuilder {
             dctx,
             select_result_hook: SelectResultHook::default(),
             index_join_inner: None,
+            sql_digest_prefetch: None,
         })
     }
 
@@ -5349,6 +5528,9 @@ pub struct DataReaderBuilder {
     /// the part of each task's inner executor that needs the session. `None` for the table
     /// lookups of `IndexLookUpExecutor`.
     pub index_join_inner: Option<Arc<parking_lot::Mutex<IndexJoinInner>>>,
+    /// Optional per-operator lazy full-snapshot async prefetch for `TIDB_DECODE_SQL_DIGESTS` in an
+    /// enclosing `IndexJoin` / `IndexMergeJoin` `other_conditions` (side 1; `#1526` PR-2).
+    pub sql_digest_prefetch: Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>>,
 }
 
 impl Clone for DataReaderBuilder {
@@ -5361,6 +5543,7 @@ impl Clone for DataReaderBuilder {
             dctx: Arc::clone(&self.dctx),
             select_result_hook: self.select_result_hook.clone(),
             index_join_inner: self.index_join_inner.clone(),
+            sql_digest_prefetch: self.sql_digest_prefetch.clone(),
         }
     }
 }
@@ -6160,9 +6343,29 @@ impl ExecutorBuilder {
             &[v.children()[0].schema(), v.children()[1].schema()],
         );
         let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let eq_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.equal_conditions)
+                || crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.na_equal_conditions);
+        let (left_exec, right_exec, hj_prefetch) =
+            crate::decode_sql_digests::maybe_wrap_join_children(
+                &*sctx,
+                left_exec,
+                right_exec,
+                eq_has_decode
+                    || crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.left_conditions),
+                eq_has_decode
+                    || crate::decode_sql_digests::exprs_have_decode_sql_digests(
+                        &v.right_conditions,
+                    ),
+                crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.other_conditions),
+            );
         let vars = sctx.get_session_vars();
+        let mut hj_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = hj_prefetch {
+            hj_eval_ctx = p.armed_eval_ctx(hj_eval_ctx);
+        }
         let joiner_ctx = JoinerCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: hj_eval_ctx,
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
@@ -6464,6 +6667,37 @@ impl ExecutorBuilder {
             }
         }
 
+        let outer_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&outer_filter);
+        let other_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.other_conditions);
+        let (outer_exec, inl_prefetch) = if outer_has_decode {
+            crate::decode_sql_digests::maybe_wrap_single_child(&*sctx, outer_exec, true)
+        } else if other_has_decode {
+            if let Some(prefetch) =
+                crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                    &*sctx,
+                    crate::decode_sql_digests::TriggerCondition::Both,
+                )
+            {
+                let killer = sctx.sql_killer();
+                let vars = sctx.get_session_vars();
+                reader_builder.sql_digest_prefetch = Some(Arc::clone(&prefetch));
+                let wrapped = crate::decode_sql_digests::wrap_child_with_prefetch(
+                    outer_exec,
+                    Arc::clone(&prefetch),
+                    0,
+                    vars,
+                    &killer,
+                );
+                (wrapped, Some(prefetch))
+            } else {
+                (outer_exec, None)
+            }
+        } else {
+            (outer_exec, None)
+        };
+
         let vars = sctx.get_session_vars();
         let base = new_base_executor(
             vars,
@@ -6483,8 +6717,12 @@ impl ExecutorBuilder {
             &[v.children()[0].schema(), v.children()[1].schema()],
         );
         let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let mut inl_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = inl_prefetch {
+            inl_eval_ctx = p.armed_eval_ctx(inl_eval_ctx);
+        }
         let joiner_ctx = JoinerCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: Arc::clone(&inl_eval_ctx),
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
@@ -6558,7 +6796,7 @@ impl ExecutorBuilder {
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
             outer_filter_ctx: OuterFilterCtx {
-                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                eval_ctx: inl_eval_ctx,
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
@@ -6629,6 +6867,15 @@ impl ExecutorBuilder {
             .iter()
             .map(|f| (**f).clone())
             .collect();
+        let (left_exec, right_exec, mj_prefetch) =
+            crate::decode_sql_digests::maybe_wrap_join_children(
+                &*sctx,
+                left_exec,
+                right_exec,
+                crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.left_conditions),
+                crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.right_conditions),
+                crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.other_conditions),
+            );
         let vars = sctx.get_session_vars();
         let base = new_base_executor_with_ret_types(
             vars,
@@ -6643,8 +6890,12 @@ impl ExecutorBuilder {
             &[v.children()[0].schema(), v.children()[1].schema()],
         );
         let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let mut mj_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = mj_prefetch {
+            mj_eval_ctx = p.armed_eval_ctx(mj_eval_ctx);
+        }
         let joiner_ctx = JoinerCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: Arc::clone(&mj_eval_ctx),
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
@@ -6697,7 +6948,7 @@ impl ExecutorBuilder {
             inner_table,
             outer_table,
             MergeJoinCtx {
-                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                eval_ctx: mj_eval_ctx,
                 enable_vectorized_expression: vars.enable_vectorized_expression,
                 // `e.MaxChunkSize()`: read again when the executor opens.
                 max_chunk_size: vars.max_chunk_size as usize,
@@ -6837,6 +7088,37 @@ impl ExecutorBuilder {
             }
         }
 
+        let outer_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&outer_filter);
+        let other_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.other_conditions);
+        let (outer_exec, inl_merge_prefetch) = if outer_has_decode {
+            crate::decode_sql_digests::maybe_wrap_single_child(&*sctx, outer_exec, true)
+        } else if other_has_decode {
+            if let Some(prefetch) =
+                crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                    &*sctx,
+                    crate::decode_sql_digests::TriggerCondition::Both,
+                )
+            {
+                let killer = sctx.sql_killer();
+                let vars = sctx.get_session_vars();
+                reader_builder.sql_digest_prefetch = Some(Arc::clone(&prefetch));
+                let wrapped = crate::decode_sql_digests::wrap_child_with_prefetch(
+                    outer_exec,
+                    Arc::clone(&prefetch),
+                    0,
+                    vars,
+                    &killer,
+                );
+                (wrapped, Some(prefetch))
+            } else {
+                (outer_exec, None)
+            }
+        } else {
+            (outer_exec, None)
+        };
+
         let vars = sctx.get_session_vars();
         let base = new_base_executor(
             vars,
@@ -6858,8 +7140,12 @@ impl ExecutorBuilder {
         );
         let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
         let concurrency = vars.index_lookup_join_concurrency().max(1) as usize;
+        let mut inl_merge_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = inl_merge_prefetch {
+            inl_merge_eval_ctx = p.armed_eval_ctx(inl_merge_eval_ctx);
+        }
         let joiner_ctx = JoinerCtx {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: Arc::clone(&inl_merge_eval_ctx),
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
@@ -6933,7 +7219,7 @@ impl ExecutorBuilder {
             concurrency,
             max_batch_size: vars.index_join_batch_size.max(0) as usize,
             outer_filter_ctx: OuterFilterCtx {
-                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                eval_ctx: inl_merge_eval_ctx,
                 enable_vectorized_expression: vars.enable_vectorized_expression,
             },
         };
@@ -7112,9 +7398,29 @@ impl ExecutorBuilder {
             (left_types, right_types, lhs_types)
         };
 
+        let eq_has_decode =
+            crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.equal_conditions)
+                || crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.na_equal_conditions);
+        let (left_exec, right_exec, hj_v2_prefetch) =
+            crate::decode_sql_digests::maybe_wrap_join_children(
+                &*sctx,
+                left_exec,
+                right_exec,
+                eq_has_decode
+                    || crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.left_conditions),
+                eq_has_decode
+                    || crate::decode_sql_digests::exprs_have_decode_sql_digests(
+                        &v.right_conditions,
+                    ),
+                crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.other_conditions),
+            );
         let vars = sctx.get_session_vars();
+        let mut hj_v2_eval_ctx = sctx.get_expr_ctx().get_eval_ctx();
+        if let Some(ref p) = hj_v2_prefetch {
+            hj_v2_eval_ctx = p.armed_eval_ctx(hj_v2_eval_ctx);
+        }
         let cfg = crate::join::hash_join_v2::HashJoinV2Config {
-            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            eval_ctx: hj_v2_eval_ctx,
             enable_vectorized_expression: vars.enable_vectorized_expression,
             init_chunk_size: vars.init_chunk_size as usize,
             max_chunk_size: vars.max_chunk_size as usize,
@@ -7233,6 +7539,7 @@ pub enum IndexJoinInner {
         /// Cached-table snapshot resolved once pre-open in `prepare_index_join_inner`
         /// (`rs-native-opt`, #658) instead of re-resolving on every inner lookup task.
         resolved_cache: Option<Arc<tidb_infoschema::table::ImmutableKvCache>>,
+        sql_digest_prefetch: Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>>,
         child: Box<IndexJoinInner>,
     },
 }
@@ -7328,6 +7635,7 @@ impl IndexJoinInner {
                 in_dml,
                 enable_vectorized_expression,
                 resolved_cache,
+                sql_digest_prefetch,
                 child,
             } => IndexJoinInner::UnionScan {
                 plan: Arc::clone(plan),
@@ -7341,6 +7649,7 @@ impl IndexJoinInner {
                 in_dml: *in_dml,
                 enable_vectorized_expression: *enable_vectorized_expression,
                 resolved_cache: resolved_cache.clone(),
+                sql_digest_prefetch: sql_digest_prefetch.clone(),
                 child: Box::new(child.copy_for_task()),
             },
         }
@@ -7495,6 +7804,19 @@ pub async fn prepare_index_join_inner(
         // `TableCacheLease.load(SeqCst)` + `try_read_from_cache` per inner lookup task.
         let resolved_cache =
             resolve_cached_table_for_index_join_inner(&mut child, &stmt_ctx, start_ts, in_dml);
+        let sql_digest_prefetch =
+            if crate::decode_sql_digests::exprs_have_decode_sql_digests(&v.conditions) {
+                crate::decode_sql_digests::LazyFullSnapshotPrefetch::from_session(
+                    &*sctx,
+                    crate::decode_sql_digests::TriggerCondition::Side(0),
+                )
+            } else {
+                None
+            };
+        let mut expr_ctx = sctx.get_expr_ctx();
+        if let Some(ref p) = sql_digest_prefetch {
+            expr_ctx = p.armed_expr_ctx(expr_ctx);
+        }
         return Ok(IndexJoinInner::UnionScan {
             plan: Arc::clone(plan),
             base: new_base_executor_v2(
@@ -7504,7 +7826,7 @@ pub async fn prepare_index_join_inner(
                 v.id() as isize,
                 Vec::new(),
             ),
-            expr_ctx: sctx.get_expr_ctx(),
+            expr_ctx,
             stmt_ctx,
             loc: vars.location(),
             sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
@@ -7513,6 +7835,7 @@ pub async fn prepare_index_join_inner(
             in_dml,
             enable_vectorized_expression: vars.enable_vectorized_expression,
             resolved_cache,
+            sql_digest_prefetch,
             child: Box::new(child),
         });
     }
@@ -7928,19 +8251,30 @@ impl DataReaderBuilder {
             .ok_or_else(|| tidb_base::errors::new("Wrong plan type for dataReaderBuilder"))?
             .lock()
             .copy_for_task();
-        self.build_executor_for_index_join_internal(
-            ctx,
-            inner,
-            lookup_contents,
-            index_ranges,
-            key_off2_idx_off,
-            cwc,
-            st,
-            can_reorder_handles,
-            mem_tracker,
-            interrupt_signal,
-        )
-        .await
+        let mut inner_exec = self
+            .build_executor_for_index_join_internal(
+                ctx,
+                inner,
+                lookup_contents,
+                index_ranges,
+                key_off2_idx_off,
+                cwc,
+                st,
+                can_reorder_handles,
+                mem_tracker,
+                interrupt_signal,
+            )
+            .await?;
+        if let Some(ref prefetch) = self.sql_digest_prefetch {
+            let proto_base = inner_exec.base().clone_without_children();
+            inner_exec = crate::decode_sql_digests::wrap_child_with_prefetch_from_proto(
+                inner_exec,
+                Arc::clone(prefetch),
+                1,
+                &proto_base,
+            );
+        }
+        Ok(inner_exec)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8175,6 +8509,7 @@ impl DataReaderBuilder {
                     in_dml,
                     enable_vectorized_expression,
                     resolved_cache,
+                    sql_digest_prefetch,
                     child,
                 } => {
                     let v = plan
@@ -8194,6 +8529,7 @@ impl DataReaderBuilder {
                         in_dml,
                         enable_vectorized_expression,
                         resolved_cache,
+                        sql_digest_prefetch,
                         *child,
                         lookup_contents,
                         index_ranges,
@@ -8227,6 +8563,7 @@ impl DataReaderBuilder {
         in_dml: bool,
         enable_vectorized_expression: bool,
         resolved_cache: Option<Arc<tidb_infoschema::table::ImmutableKvCache>>,
+        sql_digest_prefetch: Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>>,
         child: IndexJoinInner,
         lookup_contents: &[IndexJoinLookUpContent<'_>],
         index_ranges: &mut [Range],
@@ -8264,11 +8601,20 @@ impl DataReaderBuilder {
             in_dml,
             enable_vectorized_expression,
             Some(resolved_cache),
+            sql_digest_prefetch,
         )?;
+        let cached_prefetch = ret
+            .as_any()
+            .and_then(|a| a.downcast_ref::<crate::union_scan::UnionScanExec>())
+            .and_then(|us| us.cached_sql_digest_prefetch());
+        if let Some(prefetch) = cached_prefetch {
+            prefetch.on_non_empty_chunk(0).await?;
+        }
         if let Some(us) = ret
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<crate::union_scan::UnionScanExec>())
         {
+            us.base.base.killer.handle_sql_killer_signal()?;
             us.open_self(ctx)?;
         }
         Ok(ret)

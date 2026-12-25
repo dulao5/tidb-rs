@@ -32,11 +32,11 @@
 //! privilege checker (delegated to the session's `PrivilegeManager`, allowing all checks when
 //! `None` as in Go's nil-manager branch), the session variables provider (`SessionVars` via
 //! `ExprSessionVars`), the read-only sequence operator (`InfoSchemaV2` sequence lookup for
-//! `LASTVAL`; write methods `GetSequenceNextVal`/`SetSequenceVal` are blocked-by:X), and the
+//! `LASTVAL`; write methods `GetSequenceNextVal`/`SetSequenceVal` are blocked-by:X), the
 //! read-only advisory-lock provider (`RELEASE_LOCK`/`RELEASE_ALL_LOCKS` return `false`/`0` on an
 //! always-empty session lock map; write-path `GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK` are
-//! blocked-by:X). Only the restricted SQL executor (`D00.3`, tracked in `dulao5/tidb-rs#1526`)
-//! remains a boundary stub.
+//! blocked-by:X), and the non-blocking restricted SQL executor (`PrefetchedOnlySqlExecutor`,
+//! backed by compile-time or per-operator async prefetch for `TIDB_DECODE_SQL_DIGESTS`, `#1526`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -215,7 +215,7 @@ impl SessionView {
             domain_info_schema,
             killer,
             None,
-            Arc::new(PrefetchedSqlDigests::new()),
+            Arc::new(PrefetchedSqlDigests::new_compile_only()),
         )
     }
 
@@ -877,8 +877,7 @@ impl PrivilegeChecker for SessionPrivilegeChecker {
 /// shared by every context (Go builds them once per session, with its `ExprContext`; the
 /// session's context is built per use here, N2, so they would be allocated for every use).
 ///
-/// The restricted SQL executor (`D00.3`, tracked in `dulao5/tidb-rs#1526`) stays a boundary stub
-/// here until ported; the read-only advisory-lock provider (`RELEASE_*` returns `false`/`0`,
+/// The read-only advisory-lock provider (`RELEASE_*` returns `false`/`0`,
 /// `GET_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK` return `blocked-by:X`) and the DDL owner answer
 /// (always `false` on tidb-rs) are stateless and remain shared.
 // glue: the session-independent providers of NewEvalContext, shared (perf, N2); a provider leaves this set when ported
@@ -1263,23 +1262,16 @@ fn info_schema_prop(sctx: Arc<SessionView>) -> InfoSchemaPropProvider {
     }))
 }
 
-/// `sqlExecutorProp`: returns a non-blocking [`PrefetchedOnlySqlExecutor`] ONLY during
-/// compile-time constant folding (`#1526` PR-1). During execution, the base `SessionEvalContext`
-/// ALWAYS returns `blocked("D00.3", ...)` so unsupported operators fail deterministically; each
-/// supported operator (`ProjectionExec`/`SelectionExec`/`SetExecutor`) wraps its own
-/// [`ArmedSqlDigestEvalContext`] around a private cache without mutating shared statement state.
-// go: sqlExecutorProp L2 (compile-time PrefetchedOnlySqlExecutor only; runtime operators wrap ArmedSqlDigestEvalContext; remaining operators blocked-by:D00.3 in dulao5/tidb-rs#1526 PR-2)
+/// `sqlExecutorProp`: returns the non-blocking [`PrefetchedOnlySqlExecutor`] backed by the
+/// session's compile-time [`PrefetchedSqlDigests`] cache (`#1526`). Outside compile-time constant
+/// folding, lookups on this base cache fail loudly (`TIDB_DECODE_SQL_DIGESTS evaluated without
+/// async prefetch`); every runtime operator that evaluates `TIDB_DECODE_SQL_DIGESTS` wraps its
+/// own [`ArmedSqlDigestEvalContext`] around a private per-operator cache without mutating shared
+/// statement state.
+// go: sqlExecutorProp L2 (non-blocking PrefetchedOnlySqlExecutor; compile-time cache on base context, per-operator ArmedSqlDigestEvalContext at runtime, #1526)
 fn sql_executor_prop(compile_cache: Arc<PrefetchedSqlDigests>) -> SQLExecutorPropProvider {
     SQLExecutorPropProvider(Arc::new(move || -> Result<SQLExecutorRef, Error> {
-        if compile_cache.is_compile_fold_active() {
-            Ok(Arc::new(PrefetchedOnlySqlExecutor(Arc::clone(&compile_cache))) as SQLExecutorRef)
-        } else {
-            // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
-            Err(blocked(
-                "D00.3",
-                "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",
-            ))
-        }
+        Ok(Arc::new(PrefetchedOnlySqlExecutor(Arc::clone(&compile_cache))) as SQLExecutorRef)
     }))
 }
 
