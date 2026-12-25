@@ -49,7 +49,8 @@ use tidb_types::convert::{
     str_to_uint,
 };
 use tidb_types::datum::{
-    produce_dec_with_specified_tp, produce_float_with_specified_tp, produce_str_with_specified_tp,
+    dec_fits_specified_tp, produce_dec_with_specified_tp, produce_float_with_specified_tp,
+    produce_str_with_specified_tp,
 };
 use tidb_types::errors::{
     DateTimeStr, ErrCastAsSignedOverflow, ErrCastNegIntAsUnsigned, ErrIncorrectDatetimeValue,
@@ -501,6 +502,9 @@ fn produce_dec(
     f: &BuiltinFunc,
     res: MyDecimal,
 ) -> Result<Option<MyDecimal>, Error> {
+    if dec_fits_specified_tp(&res, &f.tp) {
+        return Ok(Some(res));
+    }
     let (res, err) = produce_dec_with_specified_tp(&ctx.type_ctx_ref(), res, &f.tp);
     if let Err(e) = err {
         err_ctx(ctx).handle_error(e)?;
