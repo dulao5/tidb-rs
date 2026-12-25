@@ -104,10 +104,6 @@ impl ConnControl {
             let notify = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify.notify())));
         }
-        {
-            let notify = kill_cancel.clone();
-            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
-        }
         Arc::new(Self {
             conn_id,
             killer,
@@ -156,7 +152,7 @@ impl ConnControl {
     /// Creates a [`ConnControl`] bound to an existing session's `killer`, `kill_cancel`, and
     /// `process_info` slot while preserving the connection's persistent `conn_shutdown` token and
     /// `wait_shutdown` flag across `ctx` swaps (`COM_CHANGE_USER` / `COM_RESET_CONNECTION`),
-    /// without overwriting the session's `on_kill` / `on_reset` hooks.
+    /// without overwriting the session's `on_kill` hook.
     // glue: shared control over session killer/process_info and connection shutdown state
     pub fn from_parts_with_shutdown(
         conn_id: u64,
@@ -247,10 +243,6 @@ impl ConnControl {
         {
             let notify = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify.notify())));
-        }
-        {
-            let notify = kill_cancel.clone();
-            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
         }
         Self::from_parts(
             conn_id,

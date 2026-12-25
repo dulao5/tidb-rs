@@ -631,7 +631,7 @@ impl ClientConn {
     /// using the active session's own `SqlKiller`, `KillCancel`, and `ProcessInfo` slot paired
     /// with this connection's persistent `conn_shutdown` token and `wait_shutdown` flag.
     ///
-    /// Preserves the session's own `on_kill`/`on_reset` hooks and keeps per-connection
+    /// Preserves the session's own `on_kill` hook and keeps per-connection
     /// `KILL CONNECTION` state intact across `ctx` swaps (`COM_CHANGE_USER`,
     /// `COM_RESET_CONNECTION`, and `COM_CHANGE_USER` failure rollback).
     // glue: ServerSessionManager ConnControl sync across handshake and ctx swaps

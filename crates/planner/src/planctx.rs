@@ -196,6 +196,45 @@ impl SessionPlanCtx {
         }
     }
 
+    /// Moves the parts out of `ctx` for a nested `Optimize` of the same statement, instead of
+    /// copying every handle; [`Self::put_back`] returns them. Only the expression context stays
+    /// in `ctx`.
+    // glue: N2 (the planning context of the same statement)
+    pub(crate) fn take_from(ctx: &mut PlanCtx<'_>) -> SessionPlanCtx {
+        SessionPlanCtx {
+            expr_ctx: Arc::clone(&ctx.expr_ctx),
+            refresh_expr_ctx: ctx.refresh_expr_ctx.take(),
+            client: ctx.client.take(),
+            has_dirty_content: ctx.has_dirty_content.take(),
+            advise_txn_warmup: ctx.advise_txn_warmup.take(),
+            domain_info_schema: ctx.domain_info_schema.take(),
+            instance_plan_cache: ctx.instance_plan_cache.take(),
+            privilege_manager: ctx.privilege_manager.take(),
+            session_manager: ctx.session_manager.take(),
+            domain_accessor: ctx.domain_accessor.take(),
+            stats_handle: ctx.stats_handle.take(),
+            eval_subquery_first_row: ctx.eval_subquery_first_row.take(),
+            plan_cache_stale_read: ctx.plan_cache_stale_read.take(),
+        }
+    }
+
+    /// Returns the parts taken by [`Self::take_from`].
+    // glue: N2 (the planning context of the same statement)
+    pub(crate) fn put_back(self, ctx: &mut PlanCtx<'_>) {
+        ctx.refresh_expr_ctx = self.refresh_expr_ctx;
+        ctx.client = self.client;
+        ctx.has_dirty_content = self.has_dirty_content;
+        ctx.advise_txn_warmup = self.advise_txn_warmup;
+        ctx.domain_info_schema = self.domain_info_schema;
+        ctx.instance_plan_cache = self.instance_plan_cache;
+        ctx.privilege_manager = self.privilege_manager;
+        ctx.session_manager = self.session_manager;
+        ctx.domain_accessor = self.domain_accessor;
+        ctx.stats_handle = self.stats_handle;
+        ctx.eval_subquery_first_row = self.eval_subquery_first_row;
+        ctx.plan_cache_stale_read = self.plan_cache_stale_read;
+    }
+
     /// The parts of an existing planning context (for the nested `Optimize` of the plan
     /// cache's miss path, which gets the session variables again).
     // glue: N2 (the planning context of the same statement)

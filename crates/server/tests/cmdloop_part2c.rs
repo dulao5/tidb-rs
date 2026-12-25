@@ -432,10 +432,6 @@ impl IDriver for CmdTestDriver {
             let notify = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify.notify())));
         }
-        {
-            let notify = kill_cancel.clone();
-            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
-        }
         Ok(Box::new(CmdTestCtx {
             conn_id,
             capability,

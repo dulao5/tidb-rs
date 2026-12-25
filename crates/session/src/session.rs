@@ -38,9 +38,11 @@ use tidb_planner::core::plan_cache_utils::{
     PlanCacheStmt, PlanCacheStmtRef, get_prepared_stmt, session_plan_cache_key,
 };
 use tidb_runtime::cancel::KillCancel;
+use tidb_sessionctx::exprstatic::evalctx::{with_param_list, with_warn_handler};
+use tidb_sessionctx::exprstatic::exprctx::with_eval_ctx;
 use tidb_sessionctx::session_mgr::{
-    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, ProcessInfoSlot, SessionManager,
-    TxnInfoProvider, TxnInfoSnapshot, assign_str,
+    AtomicUnixTime, OOMAlarmVariablesInfo, PlanExplainRows, ProcessInfo, ProcessInfoSlot,
+    SessionManager, TxnInfoProvider, TxnInfoSnapshot, assign_str,
 };
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
@@ -2283,6 +2285,74 @@ impl SessCtx {
         Arc::clone(&guard)
     }
 
+    /// `GetExplainRowsForPlan(plan)` for the process info, rendered when `EXPLAIN FOR CONNECTION`
+    /// first reads it. The reader is another session and may come while or after later statements
+    /// run here, so everything the rows depend on is taken now: the expression context with the
+    /// values of the plan cache parameters, and the variables that rendering reads.
+    // glue: not a Go port (rs-native-opt: Go renders the rows of every statement, session.go:1441)
+    fn explain_rows_for_process_info(&mut self, plan: &CurrentPlan) -> PlanExplainRows {
+        use tidb_planner::core::common_plans as cp;
+        let expr_ctx = self.expr_ctx();
+        let ctx_ref = Arc::clone(&expr_ctx) as tidb_sessionctx::exprctx::ExprContextRef;
+        let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.vars, ctx_ref);
+        let (plan, is_execute) = match plan {
+            CurrentPlan::Physical(plan) if cp::root_has_explain_row(plan) => {
+                (Arc::clone(plan), false)
+            }
+            CurrentPlan::Physical(plan) => {
+                let rows = cp::get_explain_rows_for_plan(&plan_ctx, Some(Arc::clone(plan)));
+                return PlanExplainRows::rendered(rows);
+            }
+            CurrentPlan::Execute(execute) => match &execute.plan {
+                Some(plan) => (Arc::clone(plan), true),
+                None => {
+                    let rows = cp::get_explain_rows_for_execute(&plan_ctx, execute);
+                    return PlanExplainRows::rendered(rows);
+                }
+            },
+        };
+        cp::init_plan_cost_for_explain(&plan_ctx, &plan);
+        drop(plan_ctx);
+
+        let vars = &self.vars;
+        let sc = vars.stmt_ctx();
+        let params = vars.state.plan_cache_params.lock().clone();
+        let scalar_sub_queries = vars.state.map_scalar_sub_q.clone();
+        let globals = vars.global_vars_accessor.clone();
+        let redact = vars.enable_redact_log.clone();
+        let late_materialization = vars.enable_late_materialization;
+        let mpp_version = vars.mpp_version;
+        let cost_model_version = vars.cost_model_version;
+        let dynamic_prune = sc.use_dynamic_prune_mode;
+        let ignore_id_suffix = sc.ignore_explain_id_suffix;
+        PlanExplainRows::deferred(move || {
+            let mut vars = SessionVars::new(Box::new(globals.clone()));
+            vars.enable_redact_log = redact.clone();
+            vars.enable_late_materialization = late_materialization;
+            vars.mpp_version = mpp_version;
+            vars.cost_model_version = cost_model_version;
+            vars.state.map_scalar_sub_q = scalar_sub_queries.clone();
+            let sc = vars.stmt_ctx_mut();
+            sc.use_dynamic_prune_mode = dynamic_prune;
+            sc.ignore_explain_id_suffix = ignore_id_suffix;
+            let frozen = expr_ctx.into_static();
+            let eval = frozen.get_static_eval_ctx().apply(vec![
+                with_param_list(params.all_param_values()),
+                with_warn_handler(None),
+            ]);
+            let frozen = frozen.apply(vec![with_eval_ctx(eval)]);
+            let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut vars, frozen);
+            if is_execute {
+                let execute = cp::ProcessExecute {
+                    plan: Some(Arc::clone(&plan)),
+                    params: Arc::new(parking_lot::Mutex::new(params.clone())),
+                };
+                return cp::get_explain_rows_for_execute(&plan_ctx, &execute);
+            }
+            cp::get_explain_rows_for_plan(&plan_ctx, Some(Arc::clone(&plan)))
+        })
+    }
+
     /// The session's expression context (`sessionexpr.NewExprContext(s)`) over a view of the
     /// session as it is now (spec §8).
     // glue: N2 (sessionexpr over a view of the session, cached across identical snapshots)
@@ -2298,6 +2368,7 @@ impl SessCtx {
                 self.privilege_manager.as_ref(),
             )
         {
+            cached.sctx().follow_current_ts(&self.vars);
             return Arc::clone(cached);
         }
         let readonly = self
@@ -3428,19 +3499,9 @@ impl SessionCore {
             },
             execute => execute,
         });
-        let plan_explain_rows: Option<Arc<Vec<Vec<String>>>> = current_plan.as_ref().map(|plan| {
-            use tidb_planner::core::common_plans as cp;
-            let expr_ctx = self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef;
-            let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.sctx.vars, expr_ctx);
-            Arc::new(match plan {
-                CurrentPlan::Physical(plan) => {
-                    cp::get_explain_rows_for_plan(&plan_ctx, Some(Arc::clone(plan)))
-                }
-                CurrentPlan::Execute(execute) => {
-                    cp::get_explain_rows_for_execute(&plan_ctx, execute)
-                }
-            })
-        });
+        let plan_explain_rows = current_plan
+            .as_ref()
+            .map(|plan| Arc::new(self.sctx.explain_rows_for_process_info(plan)));
         let plan_any: Option<Arc<dyn std::any::Any + Send + Sync>> =
             current_plan.map(|plan| match plan {
                 CurrentPlan::Physical(plan) => Arc::new(plan) as _,
@@ -4244,7 +4305,10 @@ impl SessionContext for SessionCore {
     }
     // go: pkg/planner/plannersession/context.go PlanCtxExtended.SetReadonlyUserVarMap L1
     fn set_readonly_user_var_map(&mut self, readonly_user_vars: std::collections::HashSet<String>) {
-        self.sctx.readonly_user_vars = Some(readonly_user_vars);
+        // An empty set means the same as no set, and only the latter lets `SessCtx::expr_ctx`
+        // reuse the expression context of the statement.
+        self.sctx.readonly_user_vars =
+            (!readonly_user_vars.is_empty()).then_some(readonly_user_vars);
     }
     // go: pkg/planner/plannersession/context.go PlanCtxExtended.Reset L1
     fn reset_plan_ctx(&mut self) {
@@ -5681,10 +5745,6 @@ impl Session {
         {
             let notify_kill = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify_kill.notify())));
-        }
-        {
-            let notify_reset = kill_cancel.clone();
-            killer.set_on_reset(Some(Box::new(move || notify_reset.on_reset())));
         }
         let txn = LazyTxn::with_kill(killer.signal_handle(), kill_cancel.clone());
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);

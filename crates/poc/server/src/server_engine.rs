@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(pi_bob.command, mysql::ComSleep);
 
         // 3. COM_RESET_CONNECTION -> ServerSessionManager re-registers the reset session's
-        //    ConnControl, preserves on_kill/on_reset hooks + wait_shutdown, and updates ProcessInfo.
+        //    ConnControl, preserves the on_kill hook + wait_shutdown, and updates ProcessInfo.
         write_pkt(&mut c, 0, &[mysql::ComResetConnection]).await;
         let (_seq, ok_reset) = read_pkt(&mut c).await;
         assert_eq!(ok_reset[0], mysql::OKHeader);

@@ -144,6 +144,9 @@ pub struct Tracker {
     children: Mutex<Option<Children>>,
     /// Go `parMu.parent`.
     parent: Mutex<Weak<Tracker>>,
+    /// Whether `parent` is set; written under its lock. Walks up the tree end at a tracker
+    /// without a parent, several times per statement: this answers it without the lock.
+    has_parent: AtomicBool,
     label: AtomicIsize,
     bytes_consumed: AtomicI64,
     bytes_released: AtomicI64,
@@ -184,6 +187,7 @@ impl Default for Tracker {
             killer: Mutex::new(None),
             children: Mutex::new(None),
             parent: Mutex::new(Weak::new()),
+            has_parent: AtomicBool::new(false),
             label: AtomicIsize::new(0),
             bytes_consumed: AtomicI64::new(0),
             bytes_released: AtomicI64::new(0),
@@ -203,7 +207,7 @@ pub fn init_tracker(t: &Tracker, label: isize, bytes_limit: i64, action: Option<
     *t.children.lock() = None;
     *t.action_mu_for_hard_limit.lock() = action;
     *t.action_mu_for_soft_limit.lock() = None;
-    *t.parent.lock() = Weak::new();
+    t.set_parent(None);
 
     t.label.store(label, SeqCst);
     t.bytes_hard_limit
@@ -886,12 +890,20 @@ impl Tracker {
 
     // go: Tracker.getParent L1
     pub fn get_parent(&self) -> Option<Arc<Tracker>> {
+        if !self.has_parent.load(SeqCst) {
+            return None;
+        }
         self.parent.lock().upgrade()
     }
 
     // go: Tracker.setParent L1
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        *self.parent.lock() = parent.map(Arc::downgrade).unwrap_or_default();
+        if parent.is_none() && !self.has_parent.load(SeqCst) {
+            return;
+        }
+        let mut g = self.parent.lock();
+        *g = parent.map(Arc::downgrade).unwrap_or_default();
+        self.has_parent.store(parent.is_some(), SeqCst);
     }
 
     /// The memory used by the tree, keyed by the label path (`[a] <- [b]`).
@@ -932,6 +944,7 @@ impl Tracker {
         }
         *self.children.get_mut() = None;
         *self.parent.get_mut() = Weak::new();
+        *self.has_parent.get_mut() = false;
         self.label.store(0, SeqCst);
         self.bytes_consumed.store(0, SeqCst);
         self.bytes_released.store(0, SeqCst);

@@ -173,7 +173,10 @@ pub struct SessionView {
     in_dml: bool,
     killer: Arc<SqlKiller>,
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
-    tidb_current_ts: u64,
+    /// `SessionVars.TxnCtx.StartTS` for `@@tidb_current_ts`. Changes within the statement when its
+    /// transaction starts, after planning; `SessCtx::expr_ctx` then updates it here (Go reads
+    /// the field through the session) instead of building another view.
+    tidb_current_ts: AtomicU64,
 
     // The cells shared with the session variables.
     user_vars: Arc<UserVars>,
@@ -296,7 +299,7 @@ impl SessionView {
             in_dml: sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt,
             killer,
             mem_tracker: sc.mem_tracker.clone(),
-            tidb_current_ts: vars.state.txn_ctx.start_ts,
+            tidb_current_ts: AtomicU64::new(vars.state.txn_ctx.start_ts),
             user_vars: Arc::clone(&vars.state.user_vars),
             sequence_state: Arc::clone(&vars.sequence_state),
             plan_cache_params: vars.state.plan_cache_params.share(),
@@ -307,6 +310,15 @@ impl SessionView {
             info_schema,
             domain_info_schema,
             prefetched_sql_digests,
+        }
+    }
+
+    /// Takes over the start timestamp of the statement's transaction (see the field).
+    // glue: Go reads SessionVars.TxnCtx.StartTS through the session
+    pub(crate) fn follow_current_ts(&self, vars: &SessionVars) {
+        let ts = vars.state.txn_ctx.start_ts;
+        if self.tidb_current_ts.load(Ordering::SeqCst) != ts {
+            self.tidb_current_ts.store(ts, Ordering::SeqCst);
         }
     }
 
@@ -355,7 +367,6 @@ impl SessionView {
             plan_cache_tracker,
             in_dml,
             mem_tracker,
-            tidb_current_ts,
             info_schema: view_info_schema,
             domain_info_schema: view_domain_info_schema,
             // Per-StmtCtx shared handles: `ctx_id` changes whenever `StmtCtx` is replaced.
@@ -364,6 +375,8 @@ impl SessionView {
             stale_tso: _,
             stmt_cache: _,
             table_ids: _,
+            // Follows the session: updated by `follow_current_ts` after a match.
+            tidb_current_ts: _,
             // Session-lifetime shared handles: invariant for the life of a `Session`.
             killer: _,
             user_vars: _,
@@ -388,7 +401,6 @@ impl SessionView {
             _ => false,
         };
         if *ctx_id != sc.ctx_id()
-            || *tidb_current_ts != vars.state.txn_ctx.start_ts
             || !Arc::ptr_eq(view_info_schema, info_schema)
             || !Arc::ptr_eq(view_domain_info_schema, domain_info_schema)
             || !pm_matches
@@ -493,7 +505,10 @@ impl ExprSessionVars for SessionView {
             };
         }
         if name.eq_ignore_ascii_case(TiDBCurrentTS) {
-            return (self.tidb_current_ts.to_string(), true);
+            return (
+                self.tidb_current_ts.load(Ordering::SeqCst).to_string(),
+                true,
+            );
         }
         (String::new(), false)
     }

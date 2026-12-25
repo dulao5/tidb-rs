@@ -611,6 +611,81 @@ fn date_string_ending_in_a_sign_is_null_with_a_warning() {
     }
 }
 
+/// The explain rows of the process info are rendered when `EXPLAIN FOR CONNECTION` reads them.
+/// They must be the rows of the moment the statement started: later statements change the
+/// parameters and the redaction setting of the session.
+#[test]
+fn process_info_explain_rows_are_those_of_the_statement_start() {
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    s.set_command_value(tidb_base::mysql::ComQuery);
+    let rows_now = |s: &Session| {
+        let pi = s.core.sctx.process_info.load_full().unwrap();
+        Arc::clone(
+            pi.plan_explain_rows
+                .as_ref()
+                .expect("the last plan is kept"),
+        )
+    };
+    let run = |s: &mut Session, sql: &str| {
+        block_on(async {
+            if let Some(mut rs) = s.execute_stmt(parse(sql), sql).await? {
+                let mut chk = rs.new_chunk()?;
+                rs.next(s, &mut chk).await?;
+                rs.close(s).await?;
+            }
+            Ok::<_, tidb_base::Error>(())
+        })
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    run(
+        &mut s,
+        "PREPARE st FROM 'SELECT id + ? FROM sbtest1 WHERE id BETWEEN ? AND ?'",
+    );
+    run(&mut s, "SET @a = 7, @b = 1, @c = 2");
+    run(&mut s, "EXECUTE st USING @a, @b, @c");
+    let first = rows_now(&s);
+    run(&mut s, "SET @a = 9, @b = 3, @c = 4");
+    run(&mut s, "EXECUTE st USING @a, @b, @c");
+    let second = rows_now(&s);
+    s.vars_mut().enable_redact_log = "ON".to_owned();
+    run(&mut s, "SELECT id FROM sbtest1 WHERE id > 95");
+    let third = rows_now(&s);
+    s.vars_mut().enable_redact_log = "OFF".to_owned();
+
+    // Read only now, after the session moved on.
+    let text = |rows: &tidb_sessionctx::session_mgr::PlanExplainRows| {
+        assert!(!rows.is_empty());
+        let lines = rows.rows().iter().map(|r| r.join(" | "));
+        lines.collect::<Vec<String>>()
+    };
+    let (first, second, third) = (text(&first), text(&second), text(&third));
+    assert_eq!(
+        first,
+        [
+            "Projection_4 | 1.00 | root |  | plus(test.sbtest1.id, 7)->Column#5",
+            "└─TableReader_6 | 1.00 | root |  | data:TableRangeScan_5",
+            "  └─TableRangeScan_5 | 1.00 | cop[tikv] | table:sbtest1 | range:[1,2], keep order:false, stats:pseudo",
+        ]
+    );
+    assert_eq!(
+        second,
+        [
+            "Projection_4 | 1.00 | root |  | plus(test.sbtest1.id, 9)->Column#5",
+            "└─TableReader_6 | 1.00 | root |  | data:TableRangeScan_5",
+            "  └─TableRangeScan_5 | 1.00 | cop[tikv] | table:sbtest1 | range:[3,4], keep order:false, stats:pseudo",
+        ]
+    );
+    assert_eq!(
+        third,
+        [
+            "TableReader_6 | 3333.33 | root |  | data:TableRangeScan_5",
+            "└─TableRangeScan_5 | 3333.33 | cop[tikv] | table:sbtest1 | range:(?,+inf], keep order:false, stats:pseudo",
+        ]
+    );
+}
+
 /// Ranges over the primary key now run end-to-end on the new stack (`TableReaderExecutor` +
 /// `distsql` + `SortExec` / `TopNExec` / `LimitExec` / `SelectionExec` / `ProjectionExec`),
 /// as text queries and as prepared statements (both plan cache miss and plan cache hit with

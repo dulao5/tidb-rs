@@ -4546,10 +4546,24 @@ fn session_expr_ctx_reuses_cached_context_and_invalidates_on_mutations() {
     assert!(!Arc::ptr_eq(&c7, &c8));
     assert_eq!(c8.get_charset_info().0, "latin1");
 
-    // Changing start_ts invalidates.
+    // A new start_ts (the statement's transaction starts after planning) keeps the context, which
+    // then shows the new value, also to whoever took it before.
+    let current_ts = |c: &crate::sessionexpr::ExprContext| {
+        tidb_sessionctx::variable::expr_vars::ExprSessionVars::get_system_var(
+            c.sctx(),
+            "tidb_current_ts",
+        )
+    };
+    assert_eq!(current_ts(&c8), ("0".to_owned(), true));
     s.core.sctx.vars.state.txn_ctx.start_ts = 42;
     let c9 = s.core.sctx.expr_ctx();
-    assert!(!Arc::ptr_eq(&c8, &c9));
+    assert!(Arc::ptr_eq(&c8, &c9));
+    assert_eq!(current_ts(&c8), ("42".to_owned(), true));
+
+    // The preprocessor of nearly every statement finds no read-only variable: still the same.
+    s.core
+        .set_readonly_user_var_map(std::collections::HashSet::new());
+    assert!(Arc::ptr_eq(&c9, &s.core.sctx.expr_ctx()));
 
     // Setting readonly_user_vars bypasses the cache without polluting it.
     let mut ro = std::collections::HashSet::new();
