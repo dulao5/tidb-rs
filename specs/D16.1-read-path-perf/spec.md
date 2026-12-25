@@ -21,7 +21,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 
 **非目标（Explicit Non-goals）**：
 1. 不做缓存表加载时预解码、列式行存储或改动 `ImmutableKvCache` 现有字节布局。
-2. 本块不包含 `PlanCache/Compiler`（`idx_lookup t=8` 占 `9.3%`）、`Wire IO/TLS`（`17.3%`）、`PD TSO RPC`（`8.4%`）与 `HashAgg`/`ProjectionWorker`（`full_scan_tbl t=8` 占 `29.55% + 9.49%`）。
+2. Item 1–5 不包含 `PlanCache/Compiler`（点查的编译见 Item 6；`idx_lookup t=8` 占 `9.3%`）、`Wire IO/TLS`（`17.3%`）、`PD TSO RPC`（`8.4%`）与 `HashAgg`/`ProjectionWorker`（`full_scan_tbl t=8` 占 `29.55% + 9.49%`）。
 3. 除 §4.3.4 明确列出的多谓词批内告警顺序（需负责人裁决，或按多谓词/可能告警场景回退逐行路径以保持零差异）外，不改变任何 SQL 结果、行序、错误码、告警数、监控口径或 `SHOW` / `KILL` / `OOM` 行为。
 
 ## 2. 术语首现说明
@@ -46,6 +46,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 | Item 3 | PR-4 | 缓存表全表扫描 1024 行批解码 + 向量化过滤 | `full_scan_tbl t=8`：逐行 `eval_bool` `33.15%` + 逐行 `mem_chk` `9.71%` = `42.86%` | `full_scan_tbl` 降 CPU `~35%–39%`，QPS `+1.5x–1.6x` | 单谓词零差异；多谓词 NULL 短路与 Go `memTableReader` 一致，仅批内告警顺序需负责人裁决或回退逐行 | 低-中 |
 | Item 4 | PR-1 | `#658` 统计信息缓存 LFU 64 分片无锁读快照 + `StatsCacheImpl` `ArcSwap` + 预缓存 hit/miss 指标 | `lfu.rs` 全局 `Mutex`；`cache/mod.rs` `RwLock::read` 计数弹跳；`tidb-metrics` 每次查 `MetricVec` 读锁 | 消除高并发规划期统计读取互斥阻塞（`tc_100k` 收益小，多表并发 3.7x–5.2x） | 热点项（`freq >= 16`）1/64 采样近似排序（同 Go `ristretto` TinyLFU 采样口径）；冷项淘汰序与指标口径不变 | 低 |
 | Item 5 | PR-1 | `#658` Schema 缓存 SIEVE 64 分片无锁读快照 + hook 移出锁外 | `sieve.rs` 全局 `parking_lot::Mutex` 且锁内调指标 hook | 消除高并发多表 `table_cache.get` 排他锁阻塞（纯缓存查表 57–88 Mops/s） | 零语义差异（写锁内驱逐逻辑不变；`Entry::size()` 计入 `SharedSlot<V>` 属 A3 口径） | 低 |
+| Item 6 | 单独 PR | 缓存点查的 EXECUTE 短编译路径（§4.6） | 点查每条语句的 `Compile` 要先建好“可能中途重来”的状态和完整的规划上下文，命中缓存时都用不上 | 见 §4.6.3（实测） | 零差异：不满足条件就走普通路径；检查、缓存键、重建都是同一个函数 | 中 |
 
 ---
 
@@ -271,6 +272,44 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 #### 4.5.5 验证方法
 - 保留并跑通 `sieve.rs` 全部单测（含 `test_sieve_policy`、`test_purge`、`test_cache_size`）。
 - 新增快照失效线性一致性单测、多线程并发 `get` + `set` + `remove` + `purge` + `set_status_hook` 压测（验证无死锁、无 panic、size 账目最终一致）、8 线程 `Sieve::get` 读微基准，以及 `N = 1k/10k/50k` 读写混合 churn 基准（`miss + set + 3*get` 交替，确认相对 `main` 无退化）。
+
+### Item 6：缓存点查的 EXECUTE 短编译路径
+
+#### 4.6.1 现状
+预处理的主键点查（二进制协议 EXECUTE、自动提交）第二次执行起，计划在实例级 plan cache 里，点查执行器存在预处理语句里（D05.3 spec §10）。这时编译只剩：检查参数、算缓存键、查缓存、检查权限、按参数重建计划。
+
+但普通编译路径在这之前要准备很多只有缓存未命中才用得上的东西：规划中途停下重来的状态（等统计信息、等表结构、等子查询）、Preprocess、名字解析上下文、完整的规划上下文、PlanBuilder。Go 没有“中途重来”这套状态（它在 goroutine 里直接等），每条语句的这部分开销也小，所以 Go 不需要单独的短路径。
+
+#### 4.6.2 做法
+会话先试短路径（`Session::compile_cached_point_get`），条件不满足就把语句原样交回，走普通路径（`compile_stmt`）。
+
+1. **不重复写规则**。参数检查、缓存键、查缓存、权限检查、按参数重建，两条路调用同一个函数 `get_cached_plan`（由 `GetPlanFromPlanCache` 拆出）；`Optimize` 之后的部分也是同一个 `finish_compile`。以后改缓存失效规则只需改一处。
+2. **只认最简单的情形**，下面任何一条不满足都走普通路径：
+   - 语句：二进制协议的 EXECUTE；预处理语句里存着点查执行器；schema 版本与预处理时相同；可缓存；不是 stale read、不加锁、没有子查询；参数个数一致。
+   - 会话：plan cache 打开；自动提交且不在显式事务中；没有 trace、优化器调试跟踪、历史快照、外部时间戳读、`tidb_read_staleness`、`tx_read_ts`；`tidb_replica_read` 不是就近读；没有打开全局只读开关；没有事务内的临时表信息；没有被淘汰、需要重新装入的 SQL binding。
+   - 缓存里的计划：是不加锁的点查，没有 SET_VAR 和资源组 hint。
+3. **退回时不留痕迹**。短路径途中加的 warning 先截掉再交给普通路径，由普通路径重新加一次；出错也交给普通路径报。
+
+#### 4.6.3 预期收益
+预处理点查，每条语句的 CPU（Linux arm64，服务端 8 核，满速，同一天同一台机器轮流测 2–3 轮，各轮相差不超过 1 µs）：
+
+| 连接数 | Go v8.5.8 | 改动前 | 改动后 | 改动前（PGO） | 改动后（PGO） |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 128 | 82–83 µs | 79–80 µs | **71–72 µs** | 56–57 µs | **52 µs** |
+| 16 | 99 µs | 106 µs | **96 µs** | 76 µs | **72 µs** |
+
+128 连接的吞吐：改动前 9.6 万/s，改动后 10.5 万/s；PGO 为 12.7 万/s → 13.3 万/s。sysbench 只读混合、小 join、10 行范围查询没有变化（相差 1% 以内）。PGO 的收益较小，因为 PGO 已经把准备工作的一部分优化掉了；两次 PGO 各用自己的二进制重新采样训练。
+
+#### 4.6.4 对 Go 行为的影响
+没有用户可见的差别。语句上下文里仍然是 Execute 计划，慢日志、语句摘要、`last_plan_from_cache`、warning 都与普通路径相同。
+
+维护上的代价：普通路径以后如果新增“对每条语句都要做”的步骤，要同时判断短路径是否需要。会话测试把两条路的结果逐项比较，漏掉时会失败（只对测试比较的项有效）。
+
+#### 4.6.5 验证方法
+- `cached_point_get_compiles_with_the_same_effects_on_both_paths`：同一串 EXECUTE 分别走两条路，比较结果和会话、语句上下文里留下的内容。
+- `cached_point_get_takes_the_general_compile_path_when_something_asks_for_it`：逐条打开上面的条件，确认走普通路径。
+- `cached_point_get_that_cannot_be_rebuilt_reports_its_warnings_once`：计划不能按参数重建时（例如参数为 NULL），warning 只出现一次。
+- `tools/ab` 与 Go 对比 0 差异；协议字节与改动前的二进制对比 0 差异；Linux 上改动前后的每语句 CPU 和指令数。
 
 ---
 
