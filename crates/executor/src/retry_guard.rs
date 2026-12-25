@@ -23,6 +23,17 @@ use tidb_base::Error;
 use tidb_base::dbterror::plannererrors::ErrNotSupportedYet;
 use tidb_parser::ast;
 
+/// The end of every refusal text of [`check_retry_safe_subqueries`] (each names "a subquery").
+const REFUSAL_TAIL: &str = " on tidb-rs";
+
+/// Whether `err` is a refusal of [`check_retry_safe_subqueries`]: a statement Go runs, which
+/// shadow execution counts as unsupported, not as a mismatch.
+// glue: classifier of the retry guard's 1235 (shadow verdicts)
+pub fn is_retry_unsafe_error(err: &Error) -> bool {
+    err.code() == tidb_base::errno::ErrNotSupportedYet as isize
+        && String::from_utf8_lossy(&err.get_msg()).contains(&format!("a subquery{REFUSAL_TAIL}"))
+}
+
 /// The 1235 error for a statement whose subqueries are not safe to plan more than once, or
 /// `None`. Only statements with a subquery can be refused, so callers may skip the walk when
 /// the statement has none.
@@ -38,7 +49,7 @@ pub fn check_retry_safe_subqueries(stmt: &ast::Stmt) -> Result<(), Error> {
         None => return Ok(()),
     };
     Err(ErrNotSupportedYet
-        .gen_with_stack_by_args(tidb_base::go_args![format!("{what} on tidb-rs")]))
+        .gen_with_stack_by_args(tidb_base::go_args![format!("{what}{REFUSAL_TAIL}")]))
 }
 
 #[derive(Default)]
@@ -284,7 +295,23 @@ impl Walker {
 
 #[cfg(test)]
 mod tests {
-    use super::check_retry_safe_subqueries;
+    use super::{check_retry_safe_subqueries, is_retry_unsafe_error};
+
+    #[test]
+    fn classifies_its_own_refusals_only() {
+        for sql in [
+            "SELECT (SELECT SLEEP(0))",
+            "SELECT (SELECT @v := 1)",
+            "SELECT @@tidb_current_ts, (SELECT 1)",
+        ] {
+            let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+            let err = check_retry_safe_subqueries(&parsed.stmts[0]).unwrap_err();
+            assert!(is_retry_unsafe_error(&err), "{sql}: {err}");
+        }
+        let other = tidb_base::dbterror::plannererrors::ErrNotSupportedYet
+            .gen_with_stack_by_args(tidb_base::go_args!["something else"]);
+        assert!(!is_retry_unsafe_error(&other));
+    }
 
     fn check(sql: &str) -> Result<(), String> {
         let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
