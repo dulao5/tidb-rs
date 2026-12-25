@@ -9619,8 +9619,8 @@ fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
     p.values.current_db = Some("test".into());
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
-    // Prepare a PoC-only statement (`SHOW VARIABLES` with allow_params=true -> Owner::Poc).
-    block_on(r.prepare(&mut p, 78, "SHOW VARIABLES")).unwrap();
+    // Prepare a PoC-only statement (`SHOW WARNINGS` stays on PoC until #1627 R1-S2 -> Owner::Poc).
+    block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(get(&mut r, "character_set_client"), "gbk");
     // 1. New-stack Blocked (POINT on stand-in store): fail closed with try_new's real Blocked
@@ -9849,15 +9849,22 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
     let parsed_cancel = tidb_parser::parse("ADMIN CANCEL DDL JOBS 1", &Default::default()).unwrap();
     assert!(matches!(parsed_cancel.stmts[0], ast::Stmt::Unported { .. }));
 
-    // Prepared ADMIN SHOW / ADMIN RELOAD BINDINGS are not admitted to the new stack.
-    for admin_sql in ["ADMIN SHOW DDL", "ADMIN RELOAD BINDINGS"] {
+    // Prepared ADMIN SHOW / ADMIN RELOAD BINDINGS are admitted to the new stack (#1627 R1-S1).
+    for admin_sql in [
+        "ADMIN SHOW DDL",
+        "ADMIN SHOW DDL JOBS WHERE DB_NAME = ?",
+        "ADMIN RELOAD BINDINGS",
+    ] {
         let parsed_admin = tidb_parser::parse(admin_sql, &Default::default()).unwrap();
         let ast::Stmt::Admin(ref admin) = parsed_admin.stmts[0] else {
             panic!("expected Stmt::Admin for `{admin_sql}`");
         };
-        assert!(precheck::admin_precheck(admin, false).is_ok());
-        assert!(precheck::admin_precheck(admin, true).is_err());
-        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0]).is_err());
+        assert_eq!(
+            precheck::admin_precheck(admin, false).is_ok(),
+            !admin_sql.contains('?')
+        );
+        assert!(precheck::admin_precheck(admin, true).is_ok());
+        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0]).is_ok());
     }
 }
 
@@ -9882,13 +9889,12 @@ fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
 
-    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SHOW VARIABLES`).
+    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SHOW WARNINGS`).
     rt.block_on(r.prepare(&mut p, 77, POINT)).unwrap();
     if let Some(Owner::Both { columns, .. }) = r.owner(77).cloned() {
         p.columns = columns;
     }
-    rt.block_on(r.prepare(&mut p, 78, "SHOW VARIABLES"))
-        .unwrap();
+    rt.block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
 
     // Unsynced session variables execute on the new stack (not PoC).
     rt.block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64"))
@@ -9978,8 +9984,7 @@ fn set2_non_default_global_value_guards_poc_fallback() {
         .set_domain_info_schema(sbtest_info_schema());
     let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
     assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
-    rt.block_on(r.prepare(&mut p, 78, "SHOW VARIABLES"))
-        .unwrap();
+    rt.block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
 
     // SHOW [GLOBAL|SESSION] VARIABLES runs on the new stack and reflects global `1` even under
     // `tidb_cost_model_version = 1` (pure metadata SHOW plan does not depend on cost model v1).
@@ -10067,7 +10072,7 @@ fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 
     // Explicit `SET collation_database` diverging from PoC DOES trip the guard.
-    block_on(r.prepare(&mut p, 78, "SHOW VARIABLES")).unwrap();
+    block_on(r.prepare(&mut p, 78, "SHOW WARNINGS")).unwrap();
     block_on(r.query(&mut p, "SET collation_database = 'utf8_bin'")).unwrap();
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);
@@ -10235,8 +10240,8 @@ fn d132_s5_binding_ddl_and_admin_bindings_routing() {
             "admin_precheck(false) mismatch for `{sql}`"
         );
         assert!(
-            precheck::admin_precheck(admin, true).is_err(),
-            "admin_precheck(true) must reject `{sql}`"
+            precheck::admin_precheck(admin, true).is_ok(),
+            "admin_precheck(true) must admit `{sql}` (#1627 R1-S1)"
         );
     }
 
@@ -11954,6 +11959,187 @@ fn issue_1612_concurrent_ddl_between_refresh_and_schema_check_stays_on_new_stack
             tidb_metrics::poc_schema_full_load_total(),
             loads_before,
             "mode={mode:?}: tidbrs_poc_schema_full_load_total must remain unchanged"
+        );
+    }
+}
+
+/// `#1627` R1-S1: prepared `SHOW`, `DESC`/`EXPLAIN <tbl>`, and `ADMIN SHOW` statements route
+/// exclusively to `Engine::New` across both text (`PREPARE`/`EXECUTE`) and binary
+/// (`COM_STMT_PREPARE`/`COM_STMT_EXECUTE`) protocols, in both `Strict` and `Fallback` modes,
+/// including `WHERE`/`LIKE` parameters and repeated executions with changing parameter values.
+#[test]
+fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    // Precheck checks: allow_params=true admits SHOW/DESC/ADMIN SHOW with `?` while
+    // allow_params=false still rejects raw `?` and non-COUNT(*) SHOW WARNINGS/ERRORS stays on PoC until S2.
+    for (sql, want_direct, want_prepared) in [
+        ("SHOW VARIABLES", true, true),
+        ("SHOW VARIABLES LIKE ?", false, true),
+        ("SHOW VARIABLES WHERE Variable_name = ?", false, true),
+        ("SHOW COLUMNS FROM sbtest1 WHERE Field = ?", false, true),
+        ("DESC sbtest1", true, true),
+        ("EXPLAIN sbtest1", true, true),
+        ("ADMIN SHOW DDL", true, true),
+        ("ADMIN SHOW DDL JOBS WHERE DB_NAME = ?", false, true),
+        ("SHOW WARNINGS", false, false),
+        ("SHOW ERRORS", false, false),
+        ("SHOW COUNT(*) WARNINGS", true, true),
+    ] {
+        let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+        let stmt = &parsed.stmts[0];
+        assert_eq!(
+            Router::candidate(stmt, false, "test").is_ok(),
+            want_direct,
+            "direct candidate mismatch for `{sql}`"
+        );
+        assert_eq!(
+            Router::candidate(stmt, true, "test").is_ok(),
+            want_prepared,
+            "prepared candidate mismatch for `{sql}`"
+        );
+        assert_eq!(
+            precheck::check_prepared_inner_stmt(stmt).is_ok(),
+            want_prepared,
+            "check_prepared_inner_stmt mismatch for `{sql}`"
+        );
+    }
+
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+
+        // 1. Text protocol PREPARE + EXECUTE with WHERE/LIKE `?` and changing parameters.
+        rt.block_on(r.query(
+            &mut p,
+            "PREPARE p_var FROM 'SHOW VARIABLES WHERE Variable_name = ?'",
+        ))
+        .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        rt.block_on(r.query(&mut p, "SET @v = 'autocommit'"))
+            .unwrap();
+        let res1 = rt
+            .block_on(r.query(&mut p, "EXECUTE p_var USING @v"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(
+            decode_encoded_rows(res1).1,
+            vec![vec![Some("autocommit".to_owned()), Some("ON".to_owned())]]
+        );
+
+        rt.block_on(r.query(&mut p, "SET @v = 'tidb_max_chunk_size'"))
+            .unwrap();
+        let res2 = rt
+            .block_on(r.query(&mut p, "EXECUTE p_var USING @v"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(
+            decode_encoded_rows(res2).1,
+            vec![vec![
+                Some("tidb_max_chunk_size".to_owned()),
+                Some("1024".to_owned())
+            ]]
+        );
+
+        // Text protocol: SHOW COLUMNS FROM sbtest1 WHERE Field = ? and DESC sbtest1.
+        rt.block_on(r.query(
+            &mut p,
+            "PREPARE p_col FROM 'SHOW COLUMNS FROM sbtest1 WHERE Field = ?'",
+        ))
+        .unwrap();
+        rt.block_on(r.query(&mut p, "SET @c = 'id'")).unwrap();
+        let col_res = rt
+            .block_on(r.query(&mut p, "EXECUTE p_col USING @c"))
+            .unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(decode_encoded_rows(col_res).1[0][0].as_deref(), Some("id"));
+
+        rt.block_on(r.query(&mut p, "PREPARE p_desc FROM 'DESC sbtest1'"))
+            .unwrap();
+        let desc_res = rt.block_on(r.query(&mut p, "EXECUTE p_desc")).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!decode_encoded_rows(desc_res).1.is_empty());
+
+        // 2. Binary protocol COM_STMT_PREPARE + COM_STMT_EXECUTE: SHOW VARIABLES LIKE ?
+        let prep_info = rt
+            .block_on(r.prepare(&mut p, 101, "SHOW VARIABLES LIKE ?"))
+            .unwrap();
+        assert_eq!(prep_info.param_count, 1);
+        assert_eq!(prep_info.columns.len(), 2);
+        assert!(
+            matches!(r.owner(101), Some(Owner::New { .. } | Owner::Both { .. })),
+            "{mode:?}: expected New/Both owner for prepared SHOW, got {:?}",
+            r.owner(101)
+        );
+
+        let bin_str_param = |s: &str| {
+            let mut vals = Vec::new();
+            vals.push(s.len() as u8);
+            vals.extend_from_slice(s.as_bytes());
+            (
+                RawParams {
+                    null_bitmap: vec![0],
+                    param_types: vec![tidb_base::mysql::TypeVarString, 0],
+                    param_values: vals,
+                    bound: vec![None],
+                },
+                vec![Param {
+                    ty: tidb_mysql_protocol::ColumnType::VarString,
+                    unsigned: false,
+                    value: tidb_mysql_protocol::Value::Bytes(s.as_bytes().to_vec()),
+                }],
+            )
+        };
+        let (raw1, p1) = bin_str_param("autocommit");
+        r.set_execute_raw_params(raw1);
+        let b1 = rt.block_on(r.execute(&mut p, 101, p1)).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(
+            decode_binary_rows(b1).1,
+            vec![vec![Some("autocommit".to_owned()), Some("ON".to_owned())]]
+        );
+
+        let (raw2, p2) = bin_str_param("tidb_max_chunk_size");
+        r.set_execute_raw_params(raw2);
+        let b2 = rt.block_on(r.execute(&mut p, 101, p2)).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(
+            decode_binary_rows(b2).1,
+            vec![vec![
+                Some("tidb_max_chunk_size".to_owned()),
+                Some("1024".to_owned())
+            ]]
+        );
+
+        // 3. Binary protocol COM_STMT_PREPARE of ADMIN SHOW DDL JOBS WHERE DB_NAME = ?.
+        let admin_prep = rt
+            .block_on(r.prepare(&mut p, 102, "ADMIN SHOW DDL JOBS WHERE DB_NAME = ?"))
+            .unwrap();
+        assert_eq!(admin_prep.param_count, 1);
+        assert!(!admin_prep.columns.is_empty());
+        assert!(
+            matches!(r.owner(102), Some(Owner::New { .. } | Owner::Both { .. })),
+            "{mode:?}: expected New/Both owner for prepared ADMIN SHOW, got {:?}",
+            r.owner(102)
+        );
+        // Reaching `unwired test store` proves execution ran on Engine::New rather than PoC.
+        let (raw3, p3) = bin_str_param("test");
+        r.set_execute_raw_params(raw3);
+        let admin_err = rt.block_on(r.execute(&mut p, 102, p3)).unwrap_err();
+        assert_eq!(admin_err.message, "unwired test store", "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+
+        assert!(
+            !p.log
+                .iter()
+                .any(|l| l.starts_with("run ") || l == "execute"),
+            "{mode:?}: PoC must not execute any prepared SHOW/ADMIN SHOW: {:?}",
+            p.log
         );
     }
 }
