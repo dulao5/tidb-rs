@@ -1548,6 +1548,22 @@ fn new_result_chunk(fields: &[Arc<FieldType>], rows: usize) -> Chunk {
     tidb_chunk::chunk::new(&fields, rows, rows)
 }
 
+/// A result chunk is sent before it has `max_chunk_size` rows once its rows take this many
+/// bytes. The chunks between the generator and the reader hold copies that no memory tracker
+/// counts, so wide rows must not pile up there.
+// glue: the unit of the result channel (see ResultSender)
+const ResultChunkBytes: usize = 1 << 20;
+
+/// Whether the rows of `rows` take [`ResultChunkBytes`]. Asked after each row: that is little next
+/// to copying the row, which goes through the same columns.
+// glue: the unit of the result channel (see ResultSender)
+fn result_chunk_is_large(rows: &Chunk) -> bool {
+    let bytes = (0..rows.num_cols())
+        .map(|i| rows.column(i).data_bytes().len())
+        .sum::<usize>();
+    bytes >= ResultChunkBytes
+}
+
 /// The state of the chunk fetcher's task (Go's goroutine reads `e.Children(0)` and
 /// `e.Parallel`): it owns the child while it runs and hands it back when it ends.
 struct ChunkFetcher {
@@ -1850,6 +1866,9 @@ impl ResultGenerator {
                     break;
                 };
                 rows.append_row(row.row());
+                if result_chunk_is_large(&rows) {
+                    break;
+                }
             }
 
             if rows.num_rows() == 0
@@ -1931,6 +1950,9 @@ impl ResultGenerator {
                         Ok(None) => break,
                         Err(err) => return (multi_way_merge, Err(err)),
                     }
+                    if result_chunk_is_large(&rows) {
+                        break;
+                    }
                 }
                 (multi_way_merge, Ok(rows))
             })
@@ -1982,17 +2004,15 @@ mod generator_tests {
     use super::*;
     use crate::sortexec::sort_util::yield_test::{PollCount, int_keys, runtime, sorted_runs};
 
-    /// The generator's merge yields at its time-sliced checkpoints (N3-A1 §3.1 item 5) in an
-    /// instrumented task, also when every send finds room in the result channel (here the
-    /// channel holds all the rows, and the task runs unconstrained: no tokio budget).
-    #[test]
-    fn generate_result_from_memory_yields() {
-        let rt = runtime();
-        let pool = rt.pool().clone();
-        let runs = sorted_runs(8, 40_000);
-        let (result_tx, mut result_rx) = mpsc::channel(10_001);
-        let (_finish_tx, finish_ch) = new_finish_ch();
-        let mut generator = ResultGenerator {
+    /// A generator of the rows of `runs`, whose first column is the sort key.
+    fn memory_generator(
+        runs: Vec<SharedSortedRowsIter>,
+        types: &[u8],
+        max_chunk_size: usize,
+        result_channel: ResultSender,
+        finish_ch: FinishCh,
+    ) -> ResultGenerator {
+        ResultGenerator {
             ctx: ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx())),
             merger: Some(new_multi_way_merger(
                 MemorySource {
@@ -2001,7 +2021,7 @@ mod generator_tests {
                 int_keys(),
             )),
             sorted_rows_iters: runs,
-            result_channel: Some(result_tx),
+            result_channel: Some(result_channel),
             finish_ch: finish_ch.clone(),
             spill_helper: Arc::new(new_parallel_sort_spill_helper(
                 Vec::new(),
@@ -2012,13 +2032,73 @@ mod generator_tests {
                 int_keys(),
                 String::new(),
             )),
-            max_chunk_size: 32,
-            fields: vec![Arc::new(tidb_types::field_type::new_field_type(
-                tidb_base::mysql::TypeLonglong,
-            ))],
+            max_chunk_size,
+            fields: types
+                .iter()
+                .map(|&tp| Arc::new(tidb_types::field_type::new_field_type(tp)))
+                .collect(),
             less_row: int_keys(),
             final_detach: None,
-        };
+        }
+    }
+
+    /// Wide rows are sent in chunks of about [`ResultChunkBytes`], not of `max_chunk_size` rows.
+    #[test]
+    fn wide_rows_are_sent_in_small_chunks() {
+        const ROWS: usize = 100;
+        const WIDTH: usize = 100_000;
+        let types = [
+            tidb_base::mysql::TypeLonglong,
+            tidb_base::mysql::TypeVarString,
+        ];
+        let fields = types.map(tidb_types::field_type::new_field_type);
+        let mut chk = tidb_chunk::chunk::new(&fields.each_ref(), ROWS, ROWS);
+        for i in 0..ROWS {
+            chk.append_int64(0, i as i64);
+            chk.append_bytes(1, &vec![i as u8; WIDTH]);
+        }
+        let chk = Arc::new(chk);
+        let rows = (0..ROWS)
+            .map(|i| tidb_chunk::row::RowHandle::new(Arc::clone(&chk), i))
+            .collect();
+        let run = Arc::new(parking_lot::Mutex::new(new_sorted_rows_iter(rows)));
+        let (result_tx, mut result_rx) = mpsc::channel(ROWS);
+        let (_finish_tx, finish_ch) = new_finish_ch();
+        let mut generator = memory_generator(vec![run], &types, 1024, result_tx, finish_ch);
+        runtime()
+            .block_on(async move { generator.generate_result_from_memory().await })
+            .unwrap();
+        let mut n = 0;
+        while let Ok(r) = result_rx.try_recv() {
+            let rows = r.row.unwrap();
+            let bytes = rows.column(1).data_bytes().len();
+            assert!(bytes < ResultChunkBytes + WIDTH, "{bytes}");
+            for i in 0..rows.num_rows() {
+                assert_eq!(rows.get_row(i).get_int64(0), n);
+                assert_eq!(rows.get_row(i).get_bytes(1), vec![n as u8; WIDTH]);
+                n += 1;
+            }
+        }
+        assert_eq!(n, ROWS as i64);
+    }
+
+    /// The generator's merge yields at its time-sliced checkpoints (N3-A1 §3.1 item 5) in an
+    /// instrumented task, also when every send finds room in the result channel (here the
+    /// channel holds all the rows, and the task runs unconstrained: no tokio budget).
+    #[test]
+    fn generate_result_from_memory_yields() {
+        let rt = runtime();
+        let pool = rt.pool().clone();
+        let runs = sorted_runs(8, 40_000);
+        let (result_tx, mut result_rx) = mpsc::channel(10_001);
+        let (_finish_tx, finish_ch) = new_finish_ch();
+        let mut generator = memory_generator(
+            runs,
+            &[tidb_base::mysql::TypeLonglong],
+            32,
+            result_tx,
+            finish_ch,
+        );
         let polls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&polls);
         let spill = rt.block_on(async move {
