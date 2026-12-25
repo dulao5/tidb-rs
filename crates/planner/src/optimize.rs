@@ -253,7 +253,7 @@ fn get_plan_from_non_prepared_plan_cache(
             && stmt_ctx.in_explain_stmt
             && stmt_ctx.explain_format == ExplainFormatPlanCache
         {
-            stmt_ctx.append_warning(Error::plain(format!(
+            stmt_ctx.append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "skip non-prepared plan-cache: {reason}"
             )));
         }
@@ -743,14 +743,15 @@ fn optimize_stmt_plan(
                 let bind_sql = matched.entry.bind_sql.clone();
                 ctx.vars.stmt_ctx_mut().bind_sql = bind_sql.clone();
                 ctx.vars.found_in_binding = true;
-                let note = Error::plain(format!("Using the bindSQL: {bind_sql}"));
+                let note =
+                    tidb_base::errors::new_no_stack_error(format!("Using the bindSQL: {bind_sql}"));
                 if ctx.vars.stmt_ctx().in_verbose_explain {
                     ctx.vars.stmt_ctx().append_note(note);
                 } else {
                     ctx.vars.stmt_ctx().append_extra_note(note);
                 }
                 if has_table_hints {
-                    ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+                    ctx.vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(format!(
                         "The system ignores the hints in the current query and uses the hints specified in the bindSQL: {bind_sql}"
                     )));
                 }
@@ -780,7 +781,9 @@ fn optimize_stmt_plan(
                 handle_invalid_binding(ctx.vars, matched.scope, &matched.entry);
                 ctx.vars
                     .stmt_ctx()
-                    .append_warning(Error::plain("no plan generated from bindings"));
+                    .append_warning(tidb_base::errors::new_no_stack_error(
+                        "no plan generated from bindings",
+                    ));
             }
         }
     }
@@ -1137,7 +1140,7 @@ fn build_and_optimize_with_builder<'ast>(
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
-        let dealloc_plan = builder.build_deallocate(ctx, raw);
+        let dealloc_plan = builder.build_deallocate(raw);
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
@@ -1148,7 +1151,7 @@ fn build_and_optimize_with_builder<'ast>(
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
-        let simple = builder.build_set_session_states(ctx, raw);
+        let simple = builder.build_set_session_states(raw);
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
@@ -1221,7 +1224,7 @@ fn build_and_optimize_with_builder<'ast>(
             let Stmt::Trace(ref mut trace) = *node.node else {
                 unreachable!()
             };
-            builder.build_trace(ctx, trace)?
+            builder.build_trace(trace)?
         };
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
@@ -1529,7 +1532,7 @@ fn hypo_index_checker(
             return Err(err);
         }
         Err(_) => {
-            return Err(tidb_base::errors::new(format!(
+            return Err(tidb_base::errors::new_no_stack_error(format!(
                 "table '{}.{}' doesn't exist",
                 db.o, tbl.o
             )));
@@ -1542,7 +1545,7 @@ fn hypo_index_checker(
             }
         }
     }
-    Err(tidb_base::errors::new(format!(
+    Err(tidb_base::errors::new_no_stack_error(format!(
         "can't find column {} in table {}.{}",
         col.o, db.o, tbl.o
     )))

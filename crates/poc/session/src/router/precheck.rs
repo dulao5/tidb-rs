@@ -235,24 +235,20 @@ fn ast_precheck_inner(
     Ok(())
 }
 
-/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5, `#1627` R1-S2):
-/// - Direct `SHOW` statements — including non-`COUNT(*)` `SHOW WARNINGS` and `SHOW ERRORS` —
-///   route to the new stack; prepared `SHOW` (`allow_params == true`) is handled in `#1627` R1-S1.
-/// - All parsed `SHOW` statements validate their `Table`, `Pattern`, `Where`, `Limit`, and
-///   `ShowProfileLimit` expressions before entering the new stack (unported `ShowStmtType`
-///   variants stop at `ExecutorBuilder::build_show` before `open` and fall back cleanly in
-///   `fallback` mode).
+/// Step 1–2 for `SHOW` statements (`specs/D12.12-show/spec.md` §1.5, `#1627`): direct
+/// (`allow_params == false`) and prepared (`allow_params == true`, text `EXECUTE` and binary
+/// `COM_STMT_PREPARE`/`COM_STMT_EXECUTE`) `SHOW` statements, including `SHOW WARNINGS` and
+/// `SHOW ERRORS`, route to the new stack once their `Table`, `Pattern`, `Where`, `Limit` and
+/// `ShowProfileLimit` expressions are valid there (unported `ShowStmtType` variants stop at
+/// `ExecutorBuilder::build_show` before `open` and fall back cleanly in `fallback` mode).
 pub(super) fn show_precheck(
     show: &tidb_parser::ast::ShowStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    if allow_params {
-        return Err(Reject::reason(super::Reason::Kind));
-    }
     if show.unported.is_some() {
         return Err(Reject::reason(super::Reason::Ast("unported syntax")));
     }
-    let mut v = Walker::new(false);
+    let mut v = Walker::new(allow_params);
     if let Some(pat) = &show.pattern {
         v.step(pat)?;
     }
@@ -280,20 +276,23 @@ pub(super) fn show_precheck(
     Ok(())
 }
 
-/// Step 1–2 for read-only `ADMIN SHOW` statements (`D12.12 Slice 4`):
-/// - Prepared `ADMIN SHOW` (`allow_params == true`) stays on PoC (`Reason::Kind`).
+/// Step 1–2 for `ADMIN` statements (`D12.12 Slice 4`, `#1627` R1-S1):
+/// - Both direct and prepared (`allow_params == true`) `ADMIN SHOW` (and typed `ADMIN`)
+///   statements route to the new stack.
 /// - Validates any `WHERE` expression on `ADMIN SHOW DDL JOBS [num] WHERE ...`.
 pub(super) fn admin_precheck(
     admin: &tidb_parser::ast::AdminStmt,
     allow_params: bool,
 ) -> Result<(), Reject> {
-    if allow_params {
-        return Err(Reject::reason(super::Reason::Kind));
-    }
     if let Some(w) = &admin.where_ {
-        let mut v = Walker::new(false);
+        let mut v = Walker::new(allow_params);
         v.step(w)?;
         v.finish(Ok(()))?;
+        if v.has_subquery && v.reads_tidb_current_ts {
+            return Err(Reject::reason(super::Reason::Ast(
+                "tidb_current_ts with subquery",
+            )));
+        }
     }
     Ok(())
 }

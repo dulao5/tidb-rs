@@ -23,8 +23,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::Arg;
-use crate::errors::Error;
-use crate::gofmt::sprintf;
+use crate::errors::{Error, new_no_stack_error, new_no_stack_errorf};
 use crate::gostd::json::DecodeError;
 use crate::gostd::json::{self, Decoder, Raw};
 
@@ -482,12 +481,6 @@ impl std::fmt::Debug for PlanCacheTracker {
     }
 }
 
-/// `errors.NewNoStackErrorf`: a plain error without a stack.
-// go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.NewNoStackErrorf L1 [M-ERR]
-fn new_no_stack_errorf(format: &str, args: &[Arg]) -> Error {
-    Error::plain(sprintf(format, args))
-}
-
 impl PlanCacheTracker {
     // glue: sync.Mutex.Lock
     fn lock(&self) -> std::sync::MutexGuard<'_, PlanCacheState> {
@@ -534,7 +527,7 @@ impl PlanCacheTracker {
     fn warn_skip_plan_cache_locked(&self, s: &mut PlanCacheState, reason: &str) {
         reason.clone_into(&mut s.plan_cache_unqualified);
         match s.cache_type {
-            DefaultNoCache => self.append_warning(Error::plain("unknown cache type")),
+            DefaultNoCache => self.append_warning(new_no_stack_error("unknown cache type")),
             SessionPrepared => self.append_warning(new_no_stack_errorf(
                 "skip prepared plan-cache: %s",
                 &[Arg::from(reason.to_owned())],

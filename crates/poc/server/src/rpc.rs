@@ -1390,11 +1390,11 @@ mod tests {
             .await;
         });
 
-        let kv = poc_kv::KvClient::connect(vec![pd.clone()])
-            .await
-            .expect("KvClient::connect");
         let storage: std::sync::Arc<dyn tidb_kv::kv::Storage> =
-            std::sync::Arc::new(kv.store_driver().expect("store_driver"));
+            tidb_store::driver::TiKVDriver::new()
+                .open(&format!("tikv://{pd}"))
+                .await
+                .expect("TiKVDriver::open");
         let server_info = tidb_domain::ServerInfo::new(
             "127.0.0.1".to_owned(),
             u32::from(status_port.saturating_add(1)),

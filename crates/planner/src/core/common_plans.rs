@@ -55,7 +55,7 @@ use crate::core::plan_cache_utils::PlanCacheStmtRef;
 use crate::core::plan_cost_ver2::{defaultVer2Factors, get_plan_cost, get_plan_cost_impl};
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::resolve::ContextRef;
-use crate::physicalop::{BasePhysicalPlan, new_base_physical_plan};
+use crate::physicalop::BasePhysicalPlan;
 use crate::planctx::PlanCtx;
 use crate::property::RootTaskType;
 use crate::util::costusage::{CostFlagRecalculate, CostFlagTrace, CostFlagUseTrueCardinality};
@@ -139,17 +139,24 @@ pub struct Simple {
     pub resolve_ctx: Option<ContextRef>,
 }
 
+/// The embedded base of the plans Go builds with a struct literal (`&Simple{...}`, `&Set{}`,
+/// `&ShowDDL{}`, ...), without `Init`: no operator type and ID 0. `flattenSingle` skips them, so
+/// they have no row in `EXPLAIN FOR CONNECTION` and no encoded plan.
+// glue: Go's zero value of the embedded baseSchemaProducer
+pub(crate) fn uninitialized_base_plan() -> BasePhysicalPlan {
+    BasePhysicalPlan::default()
+}
+
 impl Simple {
     /// Constructs a [`Simple`] plan from an already-lowered [`SimpleStmt`].
     // glue: constructor of plannercore.Simple
     pub fn from_stmt(
-        ctx: &PlanCtx<'_>,
         stmt: SimpleStmt,
         stale_txn_start_ts: u64,
         resolve_ctx: Option<ContextRef>,
     ) -> Simple {
         Simple {
-            base: new_base_physical_plan(ctx, "Simple", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             stmt,
@@ -162,14 +169,13 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::KillStmt`.
     // glue: constructor of plannercore.Simple for KillStmt
-    pub fn from_kill(ctx: &PlanCtx<'_>, raw: &KillStmt) -> Simple {
+    pub fn from_kill(raw: &KillStmt) -> Simple {
         let (expr_func_name, expr_invalid) = match &raw.expr {
             None => (None, false),
             Some(ast::Expr::FuncCall(fc)) => (Some(fc.fn_name.l()), false),
             Some(_) => (None, true),
         };
         Self::from_stmt(
-            ctx,
             SimpleStmt::Kill(SimpleKillStmt {
                 query: raw.query,
                 connection_id: raw.connection_id,
@@ -185,13 +191,11 @@ impl Simple {
     /// Constructs a [`Simple`] plan from an `ast::BeginStmt`.
     // glue: constructor of plannercore.Simple for BeginStmt
     pub fn from_begin(
-        ctx: &PlanCtx<'_>,
         raw: &BeginStmt,
         stale_txn_start_ts: u64,
         resolve_ctx: Option<ContextRef>,
     ) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::Begin(SimpleBeginStmt {
                 mode: raw.mode,
                 causal_consistency_only: raw.causal_consistency_only,
@@ -205,13 +209,8 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::CommitStmt`.
     // glue: constructor of plannercore.Simple for CommitStmt
-    pub fn from_commit(
-        ctx: &PlanCtx<'_>,
-        raw: &CommitStmt,
-        resolve_ctx: Option<ContextRef>,
-    ) -> Simple {
+    pub fn from_commit(raw: &CommitStmt, resolve_ctx: Option<ContextRef>) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::Commit(SimpleCommitStmt {
                 completion_type: raw.completion_type,
             }),
@@ -222,13 +221,8 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::RollbackStmt`.
     // glue: constructor of plannercore.Simple for RollbackStmt
-    pub fn from_rollback(
-        ctx: &PlanCtx<'_>,
-        raw: &RollbackStmt,
-        resolve_ctx: Option<ContextRef>,
-    ) -> Simple {
+    pub fn from_rollback(raw: &RollbackStmt, resolve_ctx: Option<ContextRef>) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::Rollback(SimpleRollbackStmt {
                 completion_type: raw.completion_type,
                 savepoint_name: raw.savepoint_name.clone(),
@@ -240,9 +234,8 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::UseStmt`.
     // glue: constructor of plannercore.Simple for UseStmt
-    pub fn from_use(ctx: &PlanCtx<'_>, raw: &UseStmt, resolve_ctx: Option<ContextRef>) -> Simple {
+    pub fn from_use(raw: &UseStmt, resolve_ctx: Option<ContextRef>) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::Use(SimpleUseStmt {
                 db_name: raw.db_name.clone(),
             }),
@@ -253,13 +246,8 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::SetRoleStmt`.
     // glue: constructor of plannercore.Simple for SetRoleStmt
-    pub fn from_set_role(
-        ctx: &PlanCtx<'_>,
-        raw: &SetRoleStmt,
-        resolve_ctx: Option<ContextRef>,
-    ) -> Simple {
+    pub fn from_set_role(raw: &SetRoleStmt, resolve_ctx: Option<ContextRef>) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::SetRole(SimpleSetRoleStmt {
                 set_role_opt: raw.set_role_opt,
                 role_list: raw.role_list.clone(),
@@ -271,9 +259,9 @@ impl Simple {
 
     /// Constructs a [`Simple`] plan from an `ast::SetSessionStatesStmt`.
     // glue: Go PlanBuilder.buildSimple / Simple constructor for SET SESSION_STATES
-    pub fn from_set_session_states(ctx: &PlanCtx<'_>, raw: &SetSessionStatesStmt) -> Simple {
+    pub fn from_set_session_states(raw: &SetSessionStatesStmt) -> Simple {
         Simple {
-            base: new_base_physical_plan(ctx, "Simple", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             stmt: SimpleStmt::SetSessionStates(raw.session_states.clone()),
@@ -287,12 +275,10 @@ impl Simple {
     /// Constructs a [`Simple`] plan from an `ast::SetResourceGroupStmt`.
     // glue: constructor of plannercore.Simple for SetResourceGroupStmt
     pub fn from_set_resource_group(
-        ctx: &PlanCtx<'_>,
         raw: &SetResourceGroupStmt,
         resolve_ctx: Option<ContextRef>,
     ) -> Simple {
         Self::from_stmt(
-            ctx,
             SimpleStmt::SetResourceGroup(tidb_parser::model::CIStr::new(&raw.name.o)),
             0,
             resolve_ctx,
@@ -302,16 +288,10 @@ impl Simple {
     /// Constructs a [`Simple`] plan from an `ast::DropQueryWatchStmt` (D15.2 Option 1B).
     // glue: constructor of plannercore.Simple for DropQueryWatchStmt
     pub fn from_drop_query_watch(
-        ctx: &PlanCtx<'_>,
         raw: &DropQueryWatchStmt,
         resolve_ctx: Option<ContextRef>,
     ) -> Simple {
-        Self::from_stmt(
-            ctx,
-            SimpleStmt::DropQueryWatch(raw.int_value),
-            0,
-            resolve_ctx,
-        )
+        Self::from_stmt(SimpleStmt::DropQueryWatch(raw.int_value), 0, resolve_ctx)
     }
 }
 
@@ -392,9 +372,9 @@ pub struct Set {
 impl Set {
     /// Constructs an empty [`Set`] plan.
     // glue: constructor of plannercore.Set
-    pub fn new(ctx: &PlanCtx<'_>, var_assigns: Vec<tidb_expression::VarAssignment>) -> Set {
+    pub fn new(var_assigns: Vec<tidb_expression::VarAssignment>) -> Set {
         Set {
-            base: new_base_physical_plan(ctx, "Set", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             var_assigns,
@@ -444,9 +424,9 @@ pub struct Prepare {
 impl Prepare {
     /// Constructs a [`Prepare`] plan.
     // glue: constructor of plannercore.Prepare
-    pub fn new(ctx: &PlanCtx<'_>, name: String, sql_text: String) -> Prepare {
+    pub fn new(name: String, sql_text: String) -> Prepare {
         Prepare {
-            base: new_base_physical_plan(ctx, "Prepare", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             name,
@@ -496,9 +476,9 @@ pub struct Deallocate {
 impl Deallocate {
     /// Constructs a [`Deallocate`] plan.
     // glue: constructor of plannercore.Deallocate
-    pub fn new(ctx: &PlanCtx<'_>, name: String) -> Deallocate {
+    pub fn new(name: String) -> Deallocate {
         Deallocate {
-            base: new_base_physical_plan(ctx, "Deallocate", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             name,
@@ -594,10 +574,7 @@ pub struct DDL {
 impl DDL {
     /// Constructs a [`DDL`] plan for `CREATE [UNIQUE] INDEX ... TYPE HYPO`.
     // glue: constructor of plannercore.DDL for CreateIndexStmt (TYPE HYPO)
-    pub fn from_create_hypo_index(
-        ctx: &PlanCtx<'_>,
-        raw: &tidb_parser::ast::CreateIndexStmt,
-    ) -> DDL {
+    pub fn from_create_hypo_index(raw: &tidb_parser::ast::CreateIndexStmt) -> DDL {
         let parts = raw
             .index_part_specifications
             .iter()
@@ -618,7 +595,7 @@ impl DDL {
                 has_condition: opt.condition.is_some(),
             });
         DDL {
-            base: new_base_physical_plan(ctx, "DDL", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             stmt: DDLStmt::CreateHypoIndex(CreateHypoIndexSpec {
@@ -635,9 +612,9 @@ impl DDL {
 
     /// Constructs a [`DDL`] plan for `DROP HYPO INDEX`.
     // glue: constructor of plannercore.DDL for DropIndexStmt (IsHypo)
-    pub fn from_drop_hypo_index(ctx: &PlanCtx<'_>, raw: &tidb_parser::ast::DropIndexStmt) -> DDL {
+    pub fn from_drop_hypo_index(raw: &tidb_parser::ast::DropIndexStmt) -> DDL {
         DDL {
-            base: new_base_physical_plan(ctx, "DDL", 0),
+            base: uninitialized_base_plan(),
             schema: new_schema(Vec::new()),
             output_names: NameSlice::new(),
             stmt: DDLStmt::DropHypoIndex(DropHypoIndexSpec {
@@ -1380,7 +1357,7 @@ impl ExplainRendered {
                             .get_plan_cost_ver2(&cost_ctx, RootTaskType, &default_opt)
                         && let Some(trace) = cost.get_trace()
                     {
-                        sc.append_warning(errors::new(format!(
+                        sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                             "cost formula: {}",
                             trace.get_formula()
                         )));
@@ -1392,13 +1369,15 @@ impl ExplainRendered {
                         let data = match marshal_float_map(&sorted_costs) {
                             Ok(s) => s,
                             Err(err) => {
-                                sc.append_warning(errors::new(format!(
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                                     "marshal factor costs error {err}"
                                 )));
                                 String::new()
                             }
                         };
-                        sc.append_warning(errors::new(format!("factor costs: {data}")));
+                        sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
+                            "factor costs: {data}"
+                        )));
 
                         // output cost factor weights for cost calibration
                         let factors = defaultVer2Factors.tolist();
@@ -1413,12 +1392,14 @@ impl ExplainRendered {
                         }
                         match marshal_float_map(&weights) {
                             Err(err) => {
-                                sc.append_warning(errors::new(format!(
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                                     "marshal weights error {err}"
                                 )));
                             }
                             Ok(wstr) => {
-                                sc.append_warning(errors::new(format!("factor weights: {wstr}")));
+                                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
+                                    "factor weights: {wstr}"
+                                )));
                             }
                         }
                     }
@@ -1441,7 +1422,7 @@ impl ExplainRendered {
                     }
                 }
             } else {
-                sc.append_warning(errors::new(
+                sc.append_warning(tidb_base::errors::new_no_stack_error(
                     "'explain format=true_card_cost' cannot support this plan",
                 ));
             }
@@ -1734,6 +1715,10 @@ pub struct Explain {
     pub output_names: NameSlice,
 
     pub target_plan: Option<PhysicalPlanRef>,
+    /// Set when Go's `TargetPlan` is an `Execute` plan, whose inner plan is `target_plan`
+    /// (`Execute` is not a [`PhysicalPlan`] here): `EXPLAIN FOR CONNECTION` after a text
+    /// `EXECUTE`. The value is the parameter list of the session that ran it.
+    pub execute_params: Option<SharedPlanCacheParams>,
     pub format: String,
     pub analyze: bool,
     pub runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
@@ -1774,6 +1759,34 @@ impl PhysicalPlan for Explain {
     fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
         Ok(Arc::new(self.clone()))
     }
+}
+
+/// The plan cache parameters of a session (`SessionVars.PlanCacheParams`), shared.
+pub type SharedPlanCacheParams =
+    Arc<parking_lot::Mutex<tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList>>;
+
+/// What the process info keeps of the `Execute` plan of a text `EXECUTE`. Go keeps the plan
+/// itself, whose parameters are read through the context of the session that ran it
+/// (`p.SCtx()`), also when another session renders the plan.
+// glue: Go's `*Execute` as `ProcessInfo.Plan` (plans do not hold their session here)
+pub struct ProcessExecute {
+    pub plan: Option<PhysicalPlanRef>,
+    pub params: SharedPlanCacheParams,
+}
+
+/// [`get_explain_rows_for_plan`] of an `Execute` plan.
+// glue: the Execute case of GetExplainRowsForPlan (Execute is not a PhysicalPlan here)
+pub fn get_explain_rows_for_execute(
+    ctx: &PlanCtx<'_>,
+    execute: &ProcessExecute,
+) -> Vec<Vec<String>> {
+    let explain = Explain {
+        target_plan: execute.plan.clone(),
+        execute_params: Some(Arc::clone(&execute.params)),
+        format: ExplainFormatROW.to_owned(),
+        ..Default::default()
+    };
+    explain.render_result(ctx).unwrap_or_default()
 }
 
 /// GetExplainRowsForPlan gets explain rows for plan.
@@ -2027,11 +2040,7 @@ impl Explain {
             | ExplainFormatCostTrace
             | ExplainFormatPlanCache => {
                 if self.rows.is_none() || self.analyze {
-                    if let Some(flat) = crate::core::flat_plan::flatten_physical_plan_with_vars(
-                        Some(render_target),
-                        true,
-                        Some(ctx.vars),
-                    ) {
+                    if let Some(flat) = self.flatten_target(ctx, render_target, true) {
                         self.explain_flat_plan_in_row_format(ctx, &flat, &mut out)?;
                     }
                     if memory_debug_mode {
@@ -2040,14 +2049,12 @@ impl Explain {
                 }
             }
             ExplainFormatDOT => {
-                self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
+                if self.execute_params.is_none() && is_physical_plan(target_plan.as_ref()) {
+                    self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
+                }
             }
             ExplainFormatHint => {
-                let mut hints = match crate::core::flat_plan::flatten_physical_plan_with_vars(
-                    Some(target_plan),
-                    false,
-                    Some(ctx.vars),
-                ) {
+                let mut hints = match self.flatten_target(ctx, target_plan, false) {
                     Some(flat) => {
                         crate::core::hint_utils::gen_hints_from_flat_plan(ctx.vars, &flat)
                     }
@@ -2057,6 +2064,10 @@ impl Explain {
                 out.rows
                     .push(vec![crate::hint::restore_optimizer_hints(&hints)]);
             }
+            // binaryDataFromFlatPlan: no binary plan for an Execute plan.
+            ExplainFormatBinary if self.execute_params.is_some() => {
+                out.rows.push(vec![String::new()]);
+            }
             ExplainFormatBinary => {
                 return Err(blocked(
                     "D10.9",
@@ -2064,11 +2075,7 @@ impl Explain {
                 ));
             }
             ExplainFormatTiDBJSON => {
-                let encodes = match crate::core::flat_plan::flatten_physical_plan_with_vars(
-                    Some(target_plan),
-                    true,
-                    Some(ctx.vars),
-                ) {
+                let encodes = match self.flatten_target(ctx, target_plan, true) {
                     Some(flat) => self.explain_flat_plan_in_json_format(ctx, &flat)?,
                     None => None,
                 };
@@ -2086,6 +2093,21 @@ impl Explain {
             }
         }
         Ok(out)
+    }
+
+    /// `FlattenPhysicalPlan(e.TargetPlan, buildSideFirst)`.
+    // glue: selects the Execute form of FlattenPhysicalPlan (Execute is not a PhysicalPlan here)
+    fn flatten_target(
+        &self,
+        ctx: &PlanCtx<'_>,
+        target: &PhysicalPlanRef,
+        build_side_first: bool,
+    ) -> Option<FlatPhysicalPlan> {
+        use crate::core::flat_plan::{flatten_execute_plan, flatten_physical_plan_with_vars};
+        if self.execute_params.is_some() {
+            return Some(flatten_execute_plan(Some(target), build_side_first));
+        }
+        flatten_physical_plan_with_vars(Some(target), build_side_first, Some(ctx.vars))
     }
 
     // go: Explain.explainFlatPlanInRowFormat L1 [M-CTX]

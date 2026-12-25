@@ -343,7 +343,7 @@ impl TiDBCodecFuncHelper {
         let mut key = match go_hex_decode(s) {
             Ok(k) => k,
             Err(partial) => {
-                tc.append_warning(Error::plain(format!(
+                tc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                     "invalid key: {}",
                     hex_encode_upper(&partial)
                 )));
@@ -356,14 +356,14 @@ impl TiDBCodecFuncHelper {
         }
         let table_id = tablecodec::decode_table_id(&key);
         if table_id <= 0 {
-            tc.append_warning(Error::plain(format!(
+            tc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "invalid key: {}",
                 hex_encode_upper(&key)
             )));
             return s.to_vec();
         }
         let Some(is) = is_ver.and_then(|v| v.as_any().downcast_ref::<InfoSchemaV2>()) else {
-            tc.append_warning(Error::plain(format!(
+            tc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "infoschema not found when decoding key: {}",
                 hex_encode_upper(&key)
             )));
@@ -402,7 +402,7 @@ impl TiDBCodecFuncHelper {
                 }
             }
         } else {
-            tc.append_warning(Error::plain(format!(
+            tc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "invalid key: {}",
                 hex_encode_upper(&key)
             )));

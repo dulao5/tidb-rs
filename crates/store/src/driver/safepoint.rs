@@ -7,17 +7,204 @@
 //! the cache has not been refreshed within [`GC_SAFE_POINT_CACHE_INTERVAL`] minus
 //! [`GC_CPU_TIME_INACCURACY_BOUND`] (`99s`).
 //!
-//! Keeping this cache in `tidb-store` (rank 11) with no `etcd-client` dependency lets both
-//! [`crate::driver`] and [`crate::copr::client_rust`] check visibility locally while callers
-//! with etcd access (such as `poc-kv`) drive the periodic updates.
+//! Keeping this cache in `tidb-store` (rank 11) lets both [`crate::driver`] and
+//! [`crate::copr::client_rust`] check visibility locally while the optional `etcd` feature
+//! drives the periodic background refresh on `ControlRuntime`.
 
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "etcd")]
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::gofmt::Arg;
 
 use crate::driver::error::{ErrGCTooEarly, ErrPDServerTimeout};
+
+/// Drops the background GC safe-point checker when the owning [`crate::driver::TikvStore`] drops.
+pub(crate) struct SafePointCheckerGuard {
+    #[cfg_attr(not(feature = "etcd"), allow(dead_code))]
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for SafePointCheckerGuard {
+    // glue: signal background safe-point etcd checker task to stop on store drop
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+#[cfg(feature = "etcd")]
+const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "etcd")]
+// glue: connects to PD embedded etcd for GC safe-point polling
+async fn connect_etcd(
+    pd_endpoints: &[String],
+    tls: Option<&tidb_kv::kv::TlsConfig>,
+) -> std::result::Result<etcd_client::Client, String> {
+    let cfg = tidb_base::config::get_global_config();
+    crate::etcd::connect_etcd_with_config(pd_endpoints, &cfg, tls.cloned(), ETCD_OP_TIMEOUT, None)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "etcd")]
+// glue: reads /tidb/store/gcworker/saved_safe_point once from PD etcd
+async fn load_safe_point_once(etcd: &mut etcd_client::Client) -> std::result::Result<u64, String> {
+    let resp = tokio::time::timeout(ETCD_OP_TIMEOUT, etcd.get(GC_SAVED_SAFE_POINT, None))
+        .await
+        .map_err(|_| "etcd get saved_safe_point timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let Some(kv) = resp.kvs().first() else {
+        return Ok(0);
+    };
+    let s = std::str::from_utf8(kv.value())
+        .map_err(|e| format!("invalid utf-8 in saved_safe_point: {e}"))?;
+    if s.is_empty() {
+        return Ok(0);
+    }
+    s.parse::<u64>()
+        .map_err(|e| format!("invalid saved_safe_point {s:?}: {e}"))
+}
+
+#[cfg(feature = "etcd")]
+// glue: background periodic GC safe-point refresh loop running on ControlRuntime
+async fn run_safe_point_checker(
+    pd_endpoints: Vec<String>,
+    tls: Option<tidb_kv::kv::TlsConfig>,
+    mut etcd: Option<etcd_client::Client>,
+    safe_point: Weak<SafePointCache>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    mut delay: Duration,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = stop.changed() => break,
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let Some(cache) = safe_point.upgrade() else {
+            break;
+        };
+        let sp_cached_time = Instant::now();
+        if etcd.is_none() {
+            match connect_etcd(&pd_endpoints, tls.as_ref()).await {
+                Ok(cli) => etcd = Some(cli),
+                Err(err_str) => {
+                    tidb_base::log_error!(
+                        "fail to load safepoint from pd",
+                        "error" => err_str.as_str(),
+                    );
+                    delay = GC_SAFE_POINT_QUICK_REPEAT_INTERVAL;
+                    continue;
+                }
+            }
+        }
+        let res = match etcd.as_mut() {
+            Some(cli) => load_safe_point_once(cli).await,
+            None => unreachable!(),
+        };
+        match res {
+            Ok(sp) => {
+                cache.update(sp, sp_cached_time);
+                delay = GC_SAFE_POINT_UPDATE_INTERVAL;
+            }
+            Err(err_str) => {
+                tidb_base::log_error!(
+                    "fail to load safepoint from pd",
+                    "error" => err_str.as_str(),
+                );
+                etcd = None;
+                delay = GC_SAFE_POINT_QUICK_REPEAT_INTERVAL;
+            }
+        }
+    }
+}
+
+/// Performs the initial best-effort GC safe-point fetch from PD's embedded etcd and starts the
+/// background refresh loop on `ctrl_handle` (when supplied) so tonic HTTP/2 I/O stays isolated on
+/// `ControlRuntime`.
+#[cfg(feature = "etcd")]
+// glue: initializes SafePointCache from PD etcd and spawns periodic refresher on ControlRuntime
+pub(crate) async fn start_safe_point_checker(
+    pd_endpoints: Vec<String>,
+    tls: Option<tidb_kv::kv::TlsConfig>,
+    safe_point: Arc<SafePointCache>,
+    ctrl_handle: Option<tokio::runtime::Handle>,
+) -> Result<Option<Arc<SafePointCheckerGuard>>, Error> {
+    if pd_endpoints.is_empty() {
+        return Ok(None);
+    }
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sp_for_init = Arc::clone(&safe_point);
+    let endpoints_for_init = pd_endpoints.clone();
+    let tls_for_init = tls.clone();
+    let init_and_spawn = async move {
+        let mut etcd = None;
+        let mut initial_ok = false;
+        match connect_etcd(&endpoints_for_init, tls_for_init.as_ref()).await {
+            Ok(mut cli) => {
+                match load_safe_point_once(&mut cli).await {
+                    Ok(sp) => {
+                        sp_for_init.update(sp, Instant::now());
+                        initial_ok = true;
+                    }
+                    Err(err_str) => {
+                        tidb_base::log_warn!(
+                            "initial GC safe point load failed; retrying in background",
+                            "error" => err_str.as_str(),
+                        );
+                    }
+                }
+                etcd = Some(cli);
+            }
+            Err(err_str) => {
+                tidb_base::log_warn!(
+                    "connecting to PD etcd for safe point failed; retrying in background",
+                    "error" => err_str.as_str(),
+                );
+            }
+        }
+        let delay = if initial_ok {
+            GC_SAFE_POINT_UPDATE_INTERVAL
+        } else {
+            GC_SAFE_POINT_QUICK_REPEAT_INTERVAL
+        };
+        (etcd, delay)
+    };
+    if let Some(ref handle) = ctrl_handle {
+        // Connect etcd on `ctrl_handle` so tonic's HTTP/2 driver and socket reactor live on
+        // `ControlRuntime`, never on `ExecPool`.
+        let (etcd, delay) = handle.spawn(init_and_spawn).await.map_err(|e| {
+            crate::driver::error::to_tidb_err(crate::driver::error::TiKVError::from(
+                tikv_client::Error::JoinError(e),
+            ))
+        })?;
+        handle.spawn(run_safe_point_checker(
+            pd_endpoints,
+            tls,
+            etcd,
+            Arc::downgrade(&safe_point),
+            stop_rx,
+            delay,
+        ));
+    } else {
+        let (etcd, delay) = init_and_spawn.await;
+        tokio::spawn(run_safe_point_checker(
+            pd_endpoints,
+            tls,
+            etcd,
+            Arc::downgrade(&safe_point),
+            stop_rx,
+            delay,
+        ));
+    }
+    Ok(Some(Arc::new(SafePointCheckerGuard { stop: stop_tx })))
+}
 
 /// etcd key where Go TiDB's GC worker persists the current safe point
 /// (`client-go/tikv/safepoint.go`).

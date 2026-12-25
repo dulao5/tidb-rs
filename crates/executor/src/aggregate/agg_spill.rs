@@ -113,7 +113,7 @@ pub(crate) fn new_spill_helper(
     spill_chunk_field_types: Vec<FieldType>,
 ) -> Result<ParallelHashAggSpillHelper, Error> {
     if agg_funcs_for_restoring.len() != final_worker_agg_funcs.len() {
-        return Err(Error::plain(
+        return Err(tidb_base::errors::new_no_stack_error(
             "len(aggFuncsForRestoring) != len(finalWorkerAggFuncs)",
         ));
     }

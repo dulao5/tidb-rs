@@ -293,6 +293,20 @@ pub fn errorf(format: impl AsRef<[u8]>, args: &[Arg]) -> Error {
     Error::plain(gofmt::sprintf(format, args))
 }
 
+/// `errors.NewNoStackError`: a plain error without a stack. Go gives it an empty stack, so
+/// `HasStack` is `false` and a later [`trace`] still captures one. Use it wherever Go does:
+/// capturing a stack takes a process-wide lock, which a per-statement warning must not do.
+// go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.NewNoStackError L1 [M-ERR]
+pub fn new_no_stack_error(message: impl IntoGoString) -> Error {
+    Error::empty(Kind::Plain, message.into_go_string())
+}
+
+/// `errors.NewNoStackErrorf`: [`new_no_stack_error`] with a formatted message.
+// go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.NewNoStackErrorf L1 [M-ERR]
+pub fn new_no_stack_errorf(format: impl AsRef<[u8]>, args: &[Arg]) -> Error {
+    new_no_stack_error(gofmt::sprintf(format, args))
+}
+
 /// `errors.Cause`: returns the underlying error without outer `annotate` wrappers.
 // go-dep: github.com/pingcap/errors@v0.11.5-0.20250523034308-74f78ae071ee.Cause L1
 pub fn cause(err: &Error) -> Error {
@@ -1298,5 +1312,25 @@ mod frame_format_tests {
             String::from_utf8_lossy(&wrapped.error())
                 .starts_with("convert to MySQL enum failed: item z: ")
         );
+    }
+}
+
+#[cfg(test)]
+mod no_stack_tests {
+    use super::*;
+
+    /// `TestNewNoStackError` / `TestNewNoStackErrorf` of pingcap/errors: no stack until `Trace`.
+    #[test]
+    fn no_stack_error_gets_its_stack_from_trace() {
+        let err = new_no_stack_errorf("test error %s", &["yes".into()]);
+        assert_eq!(err.error(), b"test error yes");
+        assert!(!err.has_stack());
+        assert_eq!(err.error_verbose(), b"test error yes");
+
+        let traced = err.trace();
+        assert!(traced.has_stack());
+        assert!(traced.error_verbose().starts_with(b"test error yes\n"));
+
+        assert!(new("test error").has_stack());
     }
 }

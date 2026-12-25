@@ -42,6 +42,9 @@ skip_deps=0
 skip_build=0
 dry_run=0
 allow_low_mem=0
+allow_dirty=0
+worktree_dirty=0
+worktree_status=""
 target_cpus=""
 other_cpus=""
 base_port=36000
@@ -49,6 +52,7 @@ swap_host_threshold_pages="${SWAP_HOST_THRESHOLD_PAGES:-256}"
 pd_bin=""
 tikv_bin=""
 go_tidb_bin=""
+go_tidb_source=""
 rust_bin=""
 
 usage() {
@@ -69,6 +73,7 @@ Options:
   --skip-build                 Skip building Go & Rust tidb-server (use --go-tidb-bin / --rust-bin or existing build)
   --dry-run                    Run preflight checks and print planned steps/commands without executing
   --allow-low-mem              Allow running on < 32 GiB RAM or restricted memory cgroup (for testing)
+  --allow-dirty                Allow running on a dirty tidb-rs working tree in full mode (records git status)
   --target-cpus <list>         CPU set for target tidb-server (forwarded to e2e_run.sh)
   --other-cpus <list>          CPU set for PD/TiKV/DDL/client/reload (forwarded to e2e_run.sh)
   --base-port <port>           Base TCP port for cluster (default: 36000)
@@ -99,13 +104,20 @@ while [ $# -gt 0 ]; do
     --skip-build) skip_build=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --allow-low-mem) allow_low_mem=1; shift ;;
+    --allow-dirty) allow_dirty=1; shift ;;
     --target-cpus) target_cpus="$2"; shift 2 ;;
     --other-cpus) other_cpus="$2"; shift 2 ;;
     --base-port) base_port="$2"; shift 2 ;;
     --swap-host-threshold-pages) swap_host_threshold_pages="$2"; shift 2 ;;
     --pd-bin) pd_bin="$2"; shift 2 ;;
     --tikv-bin) tikv_bin="$2"; shift 2 ;;
-    --go-tidb-bin) go_tidb_bin="$2"; shift 2 ;;
+    --go-tidb-bin)
+      go_tidb_bin="$2"
+      case "$go_tidb_bin" in
+        */.tiup/components/tidb/*) go_tidb_source="tiup-prebuilt" ;;
+        *) go_tidb_source="user-supplied" ;;
+      esac
+      shift 2 ;;
     --rust-bin) rust_bin="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -284,6 +296,14 @@ preflight() {
   local out_check out_fs out_avail_kb out_avail_gib
   local data_check data_fs data_avail_kb data_avail_gib
   local soft_nofile hard_nofile
+  local dirty_count=0 worktree_summary="clean"
+
+  worktree_status=$(git -C "$root" status --porcelain 2>/dev/null || true)
+  if [ -n "$worktree_status" ]; then
+    worktree_dirty=1
+    dirty_count=$(printf '%s\n' "$worktree_status" | wc -l | xargs)
+    worktree_summary="DIRTY (${dirty_count} entries)"
+  fi
 
   ncpu=$(nproc)
   mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -334,14 +354,27 @@ Output dir: $out (fs=$out_fs, free=${out_avail_gib} GiB)
 Cluster data dir: $data_dir (fs=$data_fs, free=${data_avail_gib} GiB)
 Open files (ulimit -Sn/-Hn): $soft_nofile / $hard_nofile
 tidb-rs HEAD: $(git -C "$root" rev-parse --short=12 HEAD) ($(git -C "$root" rev-parse --abbrev-ref HEAD))
+tidb-rs worktree: $worktree_summary
 Go reference lock: $tidb_tag ($tidb_commit)
 Tiers: $tiers (tables=$tables, dbs=$dbs, smoke=$smoke)
 EOF
 )
+  if [ "$worktree_dirty" = 1 ]; then
+    env_summary+=$'\n'"tidb-rs git status --porcelain:"
+    env_summary+=$'\n'"$(printf '%s\n' "$worktree_status" | sed 's/^/  /')"
+  fi
   log "Host preflight:"
   printf '%s\n' "$env_summary" >&2
   if [ "$dry_run" = 0 ]; then
     printf '%s\n' "$env_summary" >"$out/env.txt"
+  fi
+
+  if [ "$worktree_dirty" = 1 ]; then
+    if [ "$smoke" = 0 ] && [ "$allow_dirty" = 0 ]; then
+      echo "ERROR: tidb-rs working tree ($root) is dirty (${dirty_count} entries in 'git status --porcelain'). Commit or stash local edits so -V SHA matches the benchmarked source, or pass --allow-dirty to override." >&2
+      exit 1
+    fi
+    log "WARNING: tidb-rs working tree ($root) is dirty (${dirty_count} entries); -V SHA does not reflect local edits."
   fi
 
   if [ "$smoke" = 0 ]; then
@@ -588,6 +621,7 @@ for l in sys.stdin:
       CGO_ENABLED=1 GO111MODULE=on "$GO_BIN" build -tags codes -ldflags "$go_ldflags" -o "$go_tidb_bin" ./cmd/tidb-server
     )
     [ -x "$go_tidb_bin" ] || { echo "ERROR: failed to build Go tidb-server" >&2; exit 1; }
+    go_tidb_source="built-from-source"
   fi
 }
 
@@ -613,6 +647,14 @@ verify_binaries() {
   fi
   if [ -z "$go_tidb_bin" ] && [ -x "$HOME/.tiup/components/tidb/${tidb_tag}/tidb-server" ]; then
     go_tidb_bin="$HOME/.tiup/components/tidb/${tidb_tag}/tidb-server"
+    go_tidb_source="tiup-release-fallback"
+  elif [ "$go_tidb_source" = "user-supplied" ]; then
+    case "$(readlink -f "$go_tidb_bin" 2>/dev/null || printf '%s' "$go_tidb_bin")" in
+      */.tiup/components/tidb/*) go_tidb_source="tiup-prebuilt" ;;
+    esac
+  fi
+  if [ -z "$go_tidb_source" ]; then
+    go_tidb_source="unknown"
   fi
 
   for pair in "pd-server:$pd_bin" "tikv-server:$tikv_bin" "go-tidb-server:$go_tidb_bin" "rust-tidb-server:$rust_bin"; do
@@ -627,11 +669,11 @@ verify_binaries() {
   go_ver=$("$go_tidb_bin" -V 2>&1 || true)
   {
     echo "=== Binary Verification ==="
-    echo "pd-server:   $pd_bin ($("$pd_bin" -V 2>&1 | head -n 1 || true))"
-    echo "tikv-server: $tikv_bin ($("$tikv_bin" -V 2>&1 | head -n 1 || true))"
-    echo "go-tidb:     $go_tidb_bin"
+    echo "pd-server:      $pd_bin ($("$pd_bin" -V 2>&1 | head -n 1 || true))"
+    echo "tikv-server:    $tikv_bin ($("$tikv_bin" -V 2>&1 | head -n 1 || true))"
+    echo "go-tidb:        $go_tidb_bin (source=$go_tidb_source)"
     printf '%s\n' "$go_ver"
-    echo "rust-tidb:   $rust_bin"
+    echo "rust-tidb:      $rust_bin"
     printf '%s\n' "$rust_ver"
   } | tee "$out/versions.txt" >&2
 
@@ -789,11 +831,67 @@ done
 # ---------------------------------------------------------------------------
 # Step 5: Consolidated Report
 # ---------------------------------------------------------------------------
+emit_validity_section() {
+  local go_note="$1"
+  python3 - "$out" "$tiers" "$worktree_dirty" "$go_note" <<'PY'
+import os
+import re
+import sys
+
+out_dir, tiers_csv, dirty_flag, go_note = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+marker_re = re.compile(r"\b(INVALID|WARNING|UNSTABILIZED|SANITY_MISMATCH)\b")
+
+items = []
+if dirty_flag == "1":
+    items.append(
+        "[run] WARNING: tidb-rs working tree had uncommitted changes (`git status --porcelain` recorded under Environment); `-V` SHA does not uniquely identify local edits."
+    )
+if go_note:
+    items.append(f"[run] WARNING: {go_note}")
+
+for raw_tier in tiers_csv.split(","):
+    tier = raw_tier.strip()
+    if not tier:
+        continue
+    summary_path = os.path.join(out_dir, f"tier-{tier}", "summary.md")
+    if not os.path.isfile(summary_path):
+        items.append(f"[tier={tier}] INVALID: missing `{summary_path}`")
+        continue
+    with open(summary_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            if marker_re.search(s):
+                items.append(f"[tier={tier}] {s}")
+
+if not items:
+    print("- None (all tiers passed with no `INVALID`, `WARNING`, `UNSTABILIZED`, or `SANITY_MISMATCH` markers).")
+else:
+    for item in items:
+        print(f"- {item}")
+PY
+}
+
+go_tidb_note=""
+case "$go_tidb_source" in
+  tiup-release-fallback|tiup-prebuilt)
+    go_tidb_note="Go tidb-server used PingCAP's prebuilt tiup release binary (\`$go_tidb_bin\`) via \`--skip-build\`/\`--go-tidb-bin\` rather than building from pinned source; it may have been compiled with a different Go toolchain and build flags."
+    ;;
+  user-supplied)
+    go_tidb_note="Go tidb-server used a prebuilt binary supplied via \`--go-tidb-bin\` (\`$go_tidb_bin\`) rather than building from pinned source; verify its Go toolchain and build flags in the \`-V\` output below."
+    ;;
+esac
+
 report="$out/REPORT.md"
 {
   echo "# InfoSchema 700k Final Go vs Rust E2E Report (#560)"
   echo
   echo "Generated: \`$(date -u '+%Y-%m-%d %H:%M:%SZ')\`"
+  echo
+  echo "## Validity"
+  echo
+  emit_validity_section "$go_tidb_note"
   echo
   echo "## Environment"
   echo
@@ -803,6 +901,10 @@ report="$out/REPORT.md"
   echo
   echo "## Verified Binaries"
   echo
+  if [ -n "$go_tidb_note" ]; then
+    echo "> **Note**: $go_tidb_note"
+    echo
+  fi
   echo '```text'
   cat "$out/versions.txt"
   echo '```'

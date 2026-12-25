@@ -45,7 +45,8 @@ use tidb_expression::builtin_cast::{
     wrap_with_cast_as_string, wrap_with_cast_as_time,
 };
 use tidb_expression::builtin_compare::{
-    get_accurate_cmp_type, refine_compared_constant, remove_mutable_const, resolve_type4_between,
+    arg_after_eq, get_accurate_cmp_type, refine_compared_constant, remove_mutable_const,
+    resolve_type4_between,
 };
 use tidb_expression::builtin_control::infer_type4_control_funcs;
 use tidb_expression::collation::{
@@ -2975,6 +2976,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 // param1 = param2
                 let func_compare =
                     self.construct_binary_op_function(&param1, &param2, fnames::EQ)?;
+                // Go's comparison may have changed param1's type in place.
+                let param1 = arg_after_eq(self.sctx, &param1, &param2);
                 // NULL
                 let mut null_tp = new_field_type(TypeNull);
                 let (flen, decimal) = mysql::get_default_field_length_and_decimal(TypeNull);

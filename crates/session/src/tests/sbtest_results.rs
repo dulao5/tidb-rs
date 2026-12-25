@@ -30,13 +30,13 @@ const SBTEST1_TABLE_INFO: &str = include_str!("sbtest1_table_info.json");
 /// a weak-ref closure tied to the test's temporary store, and `SHOW VARIABLES`, which invokes it).
 static EXTERNAL_TS_HOOK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-struct ExternalTsHookGuard {
+pub(super) struct ExternalTsHookGuard {
     prev: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
     _lock: parking_lot::MutexGuard<'static, ()>,
 }
 
 impl ExternalTsHookGuard {
-    fn lock_and_install(
+    pub(super) fn lock_and_install(
         override_fn: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
     ) -> Self {
         let lock = EXTERNAL_TS_HOOK_LOCK.lock();
@@ -257,6 +257,11 @@ pub(super) fn run_text(s: &mut Session, sql: &str) -> Result<Ran, Error> {
     block_on(rs.close(s)).unwrap();
     assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
     Ok((cols, rows))
+}
+
+/// Reads every row of `rs` as strings (`NULL` as `"NULL"`).
+pub(super) fn rows_of_public(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<Vec<String>> {
+    rows_of(s, rs)
 }
 
 /// Runs an EXECUTE of a prepared statement to the end.
@@ -489,6 +494,120 @@ fn constant_and_empty_results() {
         let (got_cols, got_rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(got_cols, cols, "{sql}");
         assert_eq!(got_rows, rows, "{sql}");
+    }
+}
+
+/// #1640: `NULLIF(a, b)` compared as REAL has the wider decimal that Go's comparison gives `a`;
+/// another comparison type and a column keep the type of `a`.
+#[test]
+fn nullif_result_type_follows_a_real_comparison() {
+    use tidb_base::mysql::{TypeLonglong, TypeNewDecimal};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let d = TypeNewDecimal;
+    for (expr, tp, decimal, want) in [
+        (
+            "NULLIF(77.15, PI())",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(77.15, 'a')",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(-77.15, 1e0)",
+            d,
+            30,
+            "-77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(77.15, 1e0) + 1",
+            d,
+            30,
+            "78.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(12345678901234567890123456789012345678901.5, 1e0)",
+            d,
+            22,
+            "12345678901234567890123456789012345678901.5000000000000000000000",
+        ),
+        (
+            "AVG(NULLIF(77.15, PI()))",
+            d,
+            34,
+            "77.1500000000000000000000000000000000",
+        ),
+        ("NULLIF(77.15, 1)", d, 2, "77.15"),
+        ("NULLIF(77.15, NULL)", d, 2, "77.15"),
+        (
+            "NULLIF(77.15, CAST(NULL AS DOUBLE))",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        ("NULLIF(5, 1e0)", TypeLonglong, 0, "5"),
+    ] {
+        let sql = format!("SELECT {expr}");
+        let (cols, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, texts(&[&[want]]), "{sql}");
+        let col = &cols[0];
+        assert_eq!(
+            (cols.len(), col.name.as_str(), col.tp, col.decimal),
+            (1, expr, tp, decimal),
+            "{sql}"
+        );
+    }
+}
+
+/// #1640: under the plan cache the first argument is a constant over the parameter. Go's
+/// vectorised evaluation reads its expression, so the value keeps its own scale although the
+/// column is described with the wider one.
+#[test]
+fn prepared_nullif_over_a_parameter_keeps_the_scale_of_the_value() {
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let info = block_on(s.prepare_stmt("SELECT NULLIF(CAST(? AS DECIMAL(10,2)), 1e0) a")).unwrap();
+    for _ in 0..2 {
+        let param = tidb_types::datum::new_string_datum("77.15");
+        let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![param]).unwrap();
+        assert_eq!(rows, texts(&[&["77.15"]]));
+        assert_eq!((cols[0].flen, cols[0].decimal), (48, 30));
+    }
+}
+
+/// #1640: a sign that uses up the last field of a date string without separators ends the
+/// input, so the value is an incorrect datetime (NULL and a warning), not an error.
+#[test]
+fn date_string_ending_in_a_sign_is_null_with_a_warning() {
+    let (_store, mut s) = sysbench_session();
+    for (value, tp) in [
+        ("1111111111-", "DATE"),
+        ("1111111111-", "DATETIME"),
+        ("1111111111+", "DATETIME"),
+        ("111111-", "DATETIME"),
+    ] {
+        let sql = format!("SELECT CAST('{value}' AS {tp})");
+        let (_, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, texts(&[&["NULL"]]), "{sql}");
+        let warns: Vec<String> = s
+            .vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert_eq!(
+            warns,
+            [format!("[types:1292]Incorrect datetime value: '{value}'")],
+            "{sql}"
+        );
     }
 }
 
@@ -3373,7 +3492,7 @@ fn explain_analyze_end_to_end() {
     }
 
     // 2. Verbose: estCost, a reader over a cop selection.
-    let sql = "EXPLAIN ANALYZE FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50";
+    let sql = "EXPLAIN ANALYZE FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE id BETWEEN 1 AND 5";
     let (cols, rows) = run_text(&mut s, sql).unwrap();
     assert_eq!(
         cols,
@@ -3392,7 +3511,7 @@ fn explain_analyze_end_to_end() {
     );
     let (_, plain) = run_text(
         &mut s,
-        "EXPLAIN FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE k BETWEEN 10 AND 50",
+        "EXPLAIN FORMAT = 'verbose' SELECT * FROM sbtest1 WHERE id BETWEEN 1 AND 5",
     )
     .unwrap();
     assert_eq!(rows.len(), plain.len());
@@ -9815,4 +9934,46 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
     );
 
     block_on(dom.close());
+}
+
+/// The warnings and notes that ordinary statements leave behind carry no stack: Go creates them
+/// with `errors.NewNoStackError`. Capturing one takes a process-wide lock on every statement, so
+/// concurrent sessions wait for each other.
+#[test]
+fn warnings_of_ordinary_statements_capture_no_stack() {
+    let (_store, mut s) = sysbench_cached_session();
+    let notes = |s: &Session| -> Vec<(String, bool)> {
+        let sc = s.vars().stmt_ctx();
+        let (warnings, extra) = (sc.get_warnings(), sc.get_extra_warnings());
+        warnings
+            .iter()
+            .chain(extra.iter())
+            .map(|w| (w.err.to_string(), w.err.has_stack()))
+            .collect()
+    };
+
+    // The note of a plan search that dropped an access path (here the index `k_1`).
+    run_text(&mut s, "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5").unwrap();
+    let got = notes(&s);
+    assert!(
+        got.iter().any(|(m, _)| m.contains("remain after pruning")),
+        "{got:?}"
+    );
+    assert!(got.iter().all(|(_, stack)| !stack), "{got:?}");
+
+    // The reason why a prepared statement does not use the plan cache.
+    let info = block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE id = ? LIMIT ?")).unwrap();
+    run_prepared(
+        &mut s,
+        info.stmt_id,
+        vec![new_int_datum(6), new_int_datum(0)],
+    )
+    .unwrap();
+    assert_eq!(
+        notes(&s),
+        vec![(
+            "skip prepared plan-cache: get a TableDual plan".to_owned(),
+            false
+        )]
+    );
 }

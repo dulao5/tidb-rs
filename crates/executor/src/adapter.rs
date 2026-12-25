@@ -1062,7 +1062,9 @@ impl ExecStmt {
                 || to_check.as_deallocate_mut().is_some()
                 || to_check.as_ddl_mut().is_some()
                 || to_check.is_sql_bind()
-                || to_check.is_show();
+                || to_check.is_show()
+                // `EXPLAIN FOR CONNECTION` of a connection without a plan has no columns.
+                || to_check.is_explain();
             if is_pessimistic && !is_non_dml {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (
@@ -2101,7 +2103,7 @@ fn binary_plan_of(
         }
     };
     let parts = sctx.get_plan_ctx();
-    let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+    let ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
     let binary_plan = binary_plan_str_from_flat_plan(&ctx, flat.as_deref())?;
     writes.binary_plan = Some(binary_plan.clone());
     Ok(binary_plan)
@@ -2192,7 +2194,7 @@ fn encoded_plan_of(
     }
     if encoded_plan.is_empty() {
         let parts = sctx.get_plan_ctx();
-        let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+        let ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
         encoded_plan = encode_flat_plan(&ctx, flat.as_deref());
         writes.encoded_plan = Some(encoded_plan.clone());
     }
@@ -2256,7 +2258,7 @@ pub fn get_plan_digest(sctx: &mut dyn SessionContext) -> (String, Digest) {
     };
     let (normalized, plan_digest) = {
         let parts = sctx.get_plan_ctx();
-        let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+        let ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
         normalize_flat_plan(&ctx, flat.as_deref())
     };
     if let Some(stmt_ctx) = sctx.get_session_vars_mut().try_stmt_ctx_mut() {

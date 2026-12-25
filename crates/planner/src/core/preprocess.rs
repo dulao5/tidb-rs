@@ -1517,7 +1517,7 @@ impl Preprocessor<'_> {
             if !matched_by_alias && !matched_alias_l.is_empty() {
                 let warn_key = format!("{ref_schema_l}.{ref_name_l}->{matched_alias_l}");
                 if warned_compat_refs.insert(warn_key) {
-                    self.vars.stmt_ctx().append_warning(Error::plain(format!(
+                    self.vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(format!(
                         "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{}' in OF to make the lock target explicit.",
                         matched.alias.o
                     )));

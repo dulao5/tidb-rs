@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 
 use tidb_base::Error;
 use tidb_base::contextutil::WarnAppender;
-use tidb_base::gostd::time::{Location, utc};
+use tidb_base::gostd::time::{HeldLocation, Location, utc};
 
 /// StrictFlags is a flags with the fields unset.
 pub const StrictFlags: Flags = Flags(0);
@@ -180,7 +180,7 @@ pub type WarnHandler = Arc<dyn WarnAppender + Send + Sync>;
 #[derive(Clone)]
 pub struct Context {
     flags: Flags,
-    loc: Arc<Location>,
+    loc: HeldLocation,
     warn_handler: WarnHandler,
 }
 
@@ -199,7 +199,7 @@ impl std::fmt::Debug for Context {
 pub fn new_context(flags: Flags, loc: Arc<Location>, handler: WarnHandler) -> Context {
     Context {
         flags,
-        loc,
+        loc: loc.into(),
         warn_handler: handler,
     }
 }
@@ -223,7 +223,7 @@ impl Context {
     // go: Context.WithLocation L1
     pub fn with_location(&self, loc: Arc<Location>) -> Context {
         let mut ctx = self.clone();
-        ctx.loc = loc;
+        ctx.loc = loc.into();
         ctx
     }
 

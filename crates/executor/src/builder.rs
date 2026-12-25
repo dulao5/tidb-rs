@@ -1160,7 +1160,7 @@ impl ExecutorBuilder {
         let head = Arc::clone(&v.children()[0]);
         let stubs: Vec<PhysicalShuffleReceiverStub> = {
             let parts = sctx.get_plan_ctx();
-            let plan_ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+            let plan_ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
             v.data_sources
                 .iter()
                 .map(|ds| {
@@ -2640,15 +2640,28 @@ impl ExecutorBuilder {
         }
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
-        let plan_ctx = parts.plan_ctx(vars);
+        // `EXPLAIN FOR CONNECTION` of an EXECUTE: Go reads the parameters through the plan's own
+        // session, as they are now. The rows are rendered below without waiting, so the values
+        // stand in this session's list for that time.
+        let own_params = v.execute_params.as_ref().map(|params| {
+            let params = params.lock().clone();
+            std::mem::replace(&mut *vars.state.plan_cache_params.lock(), params)
+        });
+        let plan_ctx = parts.into_plan_ctx(vars);
         let mut v = v.clone();
-        if let Err(err) =
-            v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs)
-        {
-            self.err = Some(err);
-            return None;
+        let built =
+            v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs);
+        let rendered = built.map(|()| v.render_result_deferred(&plan_ctx));
+        if let Some(own) = own_params {
+            *plan_ctx.vars.state.plan_cache_params.lock() = own;
         }
-        let rendered = v.render_result_deferred(&plan_ctx);
+        let rendered = match rendered {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
         // Go returns a rendering error from Next, after the target plan ran. A boundary stub
         // (`blocked`) is returned here instead, before any executor opens, so the statement
         // can still fall back (a `Blocked` after an executor opened is a bug, adapter).
@@ -4112,9 +4125,9 @@ fn build_union_scan_from_reader_inner(
         reader.as_mut()
     };
 
-    let any = inner_reader
-        .as_any_mut()
-        .ok_or_else(|| Error::plain("unexpected operator under UnionScan"))?;
+    let any = inner_reader.as_any_mut().ok_or_else(|| {
+        tidb_base::errors::new_no_stack_error("unexpected operator under UnionScan")
+    })?;
 
     if let Some(x) = any.downcast_mut::<TableReaderExecutor>() {
         us.compare_exec.desc = x.desc;
@@ -4210,7 +4223,9 @@ fn build_union_scan_from_reader_inner(
         };
         // Go `builder.go:1517`: IndexMerge does NOT call handleCachedTable; reads TiKV directly.
     } else {
-        return Err(Error::plain("unexpected operator under UnionScan"));
+        return Err(tidb_base::errors::new_no_stack_error(
+            "unexpected operator under UnionScan",
+        ));
     }
 
     let _ = us.base.base.meta.replace_children(vec![reader]);
@@ -4536,7 +4551,7 @@ pub(crate) fn partition_pruning_exec(
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
-        let plan_ctx = parts.plan_ctx(vars);
+        let plan_ctx = parts.into_plan_ctx(vars);
         tidb_planner::core::partition_prune::partition_pruning(
             &plan_ctx,
             tbl,
@@ -4595,7 +4610,7 @@ pub(crate) fn get_partition_ids_after_pruning(
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
-        let plan_ctx = parts.plan_ctx(vars);
+        let plan_ctx = parts.into_plan_ctx(vars);
         tidb_planner::core::partition_prune::partition_pruning(
             &plan_ctx,
             tbl,

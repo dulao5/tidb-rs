@@ -2398,7 +2398,7 @@ fn find_best_task4_data_source_paths(
         && !t.invalid()
         && !pruning_info.is_empty()
     {
-        let warn_err = Error::plain(pruning_info.clone());
+        let warn_err = tidb_base::errors::new_no_stack_error(pruning_info.clone());
         let sc = ctx.vars.stmt_ctx();
         if sc.in_verbose_explain {
             sc.append_note(warn_err);

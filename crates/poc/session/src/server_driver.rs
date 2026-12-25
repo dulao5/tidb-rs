@@ -43,6 +43,15 @@ use tidb_server::util::append_format_float;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState, TxnInfoProvider};
 use tidb_sessionctx::variable::tidb_defs::{DefMaxAllowedPacket, DefWaitTimeout};
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
+
+/// Constructs a [`SqlError`] from a parser error on raw SQL bytes, preserving error code and
+/// source text (inlined from `tidb_sql::ir::parse_error_bytes` so `server_driver` has no
+/// production dependency on `tidb-sql`).
+fn parse_error_bytes(sql: &[u8], e: &tidb_parser::ParseError) -> SqlError {
+    let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, e);
+    SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
+        .with_source_err(tidb_parser::format_parse_error_bytes(sql, e))
+}
 #[cfg(test)]
 use tidb_types::datum::{self, Datum};
 use tidb_types::enum_type::Enum;
@@ -2217,7 +2226,7 @@ impl QueryCtx for PocSessionCtx {
         let out = match tidb_parser::parse_bytes(sql, &opts) {
             Ok(out) => out,
             Err(e) => {
-                let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
+                let sqle = parse_error_bytes(sql, &e);
                 let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
                 if self.session.router.is_some() {
                     let (wrapped, is_new) = {
@@ -3289,7 +3298,7 @@ mod tests {
             let out = match tidb_parser::parse_bytes(sql, &opts) {
                 Ok(out) => out,
                 Err(e) => {
-                    let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
+                    let sqle = parse_error_bytes(sql, &e);
                     let sql_str = tidb_parser::go_utf8_replace_per_byte(sql);
                     let wrapped = self
                         .router
@@ -3904,9 +3913,11 @@ mod tests {
             0
         );
 
-        // 2. Prepare `SHOW VARIABLES` -> Owner::Poc -> streams via MaterializedResultSet + multi-batch cursor!
+        // 2. Prepare a PoC-owned statement (`SET @@global.tidb_opt_agg_push_down = 1`, which stays
+        //    on PoC after #1648 and #1652) -> Owner::Poc -> streams via MaterializedResultSet +
+        //    multi-batch cursor!
         let mut prep_poc = vec![mysql::ComStmtPrepare];
-        prep_poc.extend_from_slice(b"SHOW VARIABLES");
+        prep_poc.extend_from_slice(b"SET @@global.tidb_opt_agg_push_down = 1");
         send(&mut client_io, &prep_poc).await;
         let (_, hdr2) = read_packet(&mut client_io).await;
         assert_eq!(hdr2[0], 0);
@@ -6196,7 +6207,7 @@ mod tests {
             let out = match tidb_parser::parse_bytes(sql, &opts) {
                 Ok(out) => out,
                 Err(e) => {
-                    let sqle = tidb_sql::ir::parse_error_bytes(sql, &e);
+                    let sqle = parse_error_bytes(sql, &e);
                     let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
                     if let Some(router) = self.router.as_mut() {
                         let wrapped = router.handle_parse_error(&mut self.poc, &sql_for_log, sqle);
