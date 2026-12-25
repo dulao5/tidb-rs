@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), boundary stubs, Go math / conv (M-F2I), mysql constants.
 tidb-base = { workspace = true }
+# Waits on a runtime thread, recorded by call site (N3, rank 1).
+tidb-runtime = { workspace = true }
 # Prometheus metrics for stats cache, healthy gauges, and delta load histogram (D14.1, rank 0).
 tidb-metrics = { workspace = true }
 # System memory total and analyze memory tracker (D15.1, rank 1).

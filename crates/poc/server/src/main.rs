@@ -164,8 +164,10 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     token_limit: usize,
     /// Thread topology of the runtime (N3 3.1): `steal` (work-stealing, default) or
-    /// `no-steal` (one current-thread runtime per worker; a connection stays on its thread).
-    #[arg(long, default_value = "steal", value_parser = ["steal", "no-steal"])]
+    /// `no-steal` (one current-thread runtime per worker; a connection stays on its thread) or
+    /// `pinned` (a connection stays on its thread; the tasks it spawns and background work run on
+    /// a work-stealing pool of the same size; experimental).
+    #[arg(long, default_value = "steal", value_parser = ["steal", "no-steal", "pinned"])]
     runtime_topology: String,
     /// Deprecated, without effect: every statement runs on the ported stack, which answers it or
     /// refuses it with error 1235. `off` and `fallback`, which ran statements on the retired
@@ -719,10 +721,10 @@ fn main() {
         maxprocs: worker_threads(),
     });
     let runtime = match tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
-        topology: if args.runtime_topology == "no-steal" {
-            tidb_runtime::Topology::NoSteal
-        } else {
-            tidb_runtime::Topology::Steal
+        topology: match args.runtime_topology.as_str() {
+            "no-steal" => tidb_runtime::Topology::NoSteal,
+            "pinned" => tidb_runtime::Topology::Pinned,
+            _ => tidb_runtime::Topology::Steal,
         },
         worker_threads: worker_threads(),
         thread_name: "tidb-rs-worker".to_owned(),

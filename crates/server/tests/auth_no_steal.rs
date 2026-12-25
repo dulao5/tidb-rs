@@ -167,11 +167,21 @@ fn nonblocking_unix_pair() -> (StdUnixStream, StdUnixStream) {
 /// handshake is hashing, both a peer timer/task and a peer MySQL handshake scheduled on the same
 /// single-worker runtime must still make progress within a small bound.
 #[test]
+fn no_steal_full_auth_password_hashing_does_not_block_worker() {
+    full_auth_password_hashing_does_not_block_worker(Topology::NoSteal);
+}
+
+/// The same with the connections of one session thread of `--runtime-topology pinned`.
+#[test]
+fn pinned_full_auth_password_hashing_does_not_block_worker() {
+    full_auth_password_hashing_does_not_block_worker(Topology::Pinned);
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the synchronous #[test] thread waits on mpsc channels and drives the runtimes; it is not an async worker"
 )]
-fn no_steal_full_auth_password_hashing_does_not_block_worker() {
+fn full_auth_password_hashing_does_not_block_worker(topology: Topology) {
     let mut mp = MySQLPrivilege::new();
     mp.add_user(
         UserRecord::new("%", "u_sha2", mysql::SelectPriv)
@@ -201,9 +211,9 @@ fn no_steal_full_auth_password_hashing_does_not_block_worker() {
     let mgr = ServerSessionManager::new_simple();
     let server = Server::new(driver, mgr, None);
 
-    // 1-worker no-steal runtime (same topology as `--runtime-topology no-steal`).
+    // One thread for all connections.
     let server_rt = Runtime::new(RuntimeConfig {
-        topology: Topology::NoSteal,
+        topology,
         worker_threads: 1,
         slice: SliceConfig {
             stall_threshold: Duration::from_secs(60),

@@ -620,7 +620,7 @@ impl StmtSummary {
                     rt.block_on(wait_bg);
                 }
                 Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                    tokio::task::block_in_place(|| {
+                    tidb_runtime::block_in_place("stmt_summary_close", || {
                         #[allow(clippy::disallowed_methods)]
                         rt.block_on(wait_bg);
                     });

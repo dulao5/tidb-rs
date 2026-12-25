@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), errno, dbterror classes, mysql constants, Go std ports.
 tidb-base = { workspace = true }
+# Waits on a runtime thread, recorded by call site (N3, rank 1).
+tidb-runtime = { workspace = true }
 # Datum, FieldType, conversions and comparison (D01.1, D01.4).
 tidb-types = { workspace = true }
 # chunk.Row (D01.7).

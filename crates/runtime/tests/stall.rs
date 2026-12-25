@@ -22,7 +22,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 #[test]
 fn stall_detection() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for topology in [Topology::Steal, Topology::NoSteal] {
+    for topology in [Topology::Steal, Topology::NoSteal, Topology::Pinned] {
         let rt = Runtime::new(RuntimeConfig {
             topology,
             worker_threads: 1,
@@ -71,7 +71,7 @@ fn stall_detection() {
 #[test]
 fn chunk_level_checkpoints_do_not_stall() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    for topology in [Topology::Steal, Topology::NoSteal] {
+    for topology in [Topology::Steal, Topology::NoSteal, Topology::Pinned] {
         let rt = Runtime::new(RuntimeConfig {
             topology,
             worker_threads: 1,

@@ -3,13 +3,15 @@
 //! - **One runtime, no hand-off.** Network, statement execution and the KV client all run on
 //!   it. A connection task is also its statement task; a new task is spawned only where Go
 //!   starts a goroutine (mapping rule M-GO).
-//! - **Two topologies, same code** (D32). [`Topology::Steal`] is a tokio multi-thread
+//! - **Three topologies, same code** (D32). [`Topology::Steal`] is a tokio multi-thread
 //!   (work-stealing) runtime, the default. [`Topology::NoSteal`] is N tokio current-thread
 //!   runtimes, each on its own OS thread: a connection is placed on one of them
 //!   ([`ExecPool::spawn_connection`], round robin) and the tasks it spawns stay on that thread
-//!   (pingora-runtime's NoSteal, without the dependency). All code must be `Send` and must not
-//!   rely on thread-local state, so that both topologies stay possible; the test suite runs on
-//!   both.
+//!   (pingora-runtime's NoSteal, without the dependency). [`Topology::Pinned`] keeps each
+//!   connection on one thread as well, so its state stays in that core's cache, but runs
+//!   everything the connections spawn on a work-stealing pool. All code must be `Send` and must
+//!   not rely on thread-local state, so that every topology stays possible; the runtime's tests
+//!   run on all of them.
 //! - **`spawn_with_recover`** is Go `util.WithRecovery(exec, recoverFn)` for a task:
 //!   `on_exit` runs whether or not the task panicked, and a panic is turned into a
 //!   [`PanicError`] at the task boundary (mapping rule M-PANIC); it never crosses into other
@@ -19,12 +21,21 @@
 //! poll-stall detection, and a live-task gauge by name.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
+use std::time::Duration;
+use std::time::Instant;
 
+use parking_lot::Condvar;
+use parking_lot::Mutex;
 use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
 use crate::blocking::BlockingPool;
@@ -41,6 +52,14 @@ pub enum Topology {
     /// One tokio current-thread runtime per worker thread; a connection and the tasks it
     /// spawns stay on one thread.
     NoSteal,
+    /// One runtime of a single thread per worker for the connections, which stay on the thread
+    /// they were placed on, and a work-stealing runtime of the same size for the tasks they
+    /// spawn and for everything else.
+    ///
+    /// The connections' runtimes are multi-thread runtimes with one worker, not current-thread
+    /// ones: `block_in_place` works there, so a synchronous wait hands the other connections of
+    /// the thread to a replacement thread instead of stopping them.
+    Pinned,
 }
 
 /// Runtime configuration.
@@ -146,16 +165,150 @@ thread_local! {
 struct Inner {
     id: usize,
     handles: Vec<Handle>,
+    /// `Pinned`: where the connections run; else empty (they run on `handles`).
+    connection_handles: Vec<Handle>,
+    connections: Arc<ConnectionTasks>,
     next: AtomicUsize,
     slice: SliceConfig,
     topology: Topology,
     blocking: BlockingPool,
 }
 
+/// The connection tasks of a `Pinned` runtime that have not ended. They are stopped before any
+/// runtime is: a task may hold timers and sockets of a runtime other than the one it runs on,
+/// and polling those after their runtime has shut down panics.
+#[derive(Default)]
+struct ConnectionTasks {
+    state: Mutex<ConnectionTasksState>,
+    ended: Condvar,
+}
+
+#[derive(Default)]
+struct ConnectionTasksState {
+    next_id: u64,
+    closed: bool,
+    /// `None` until the task's handle is known.
+    live: HashMap<u64, Option<AbortHandle>>,
+}
+
+impl ConnectionTasks {
+    // glue: connection task registry of the Pinned topology
+    fn spawn<F>(self: &Arc<Self>, on: &Handle, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let id = {
+            let mut s = self.state.lock();
+            let id = s.next_id;
+            s.next_id += 1;
+            s.live.insert(id, None);
+            id
+        };
+        let task = ConnectionTask {
+            fut: Box::pin(fut),
+            _ended: ConnectionEnded {
+                tasks: self.clone(),
+                id,
+            },
+        };
+        // Not under the lock: a runtime that has shut down drops the task right here.
+        let h = on.spawn(task);
+        let mut s = self.state.lock();
+        let closed = s.closed;
+        if let Some(abort) = s.live.get_mut(&id) {
+            *abort = Some(h.abort_handle());
+            if closed {
+                h.abort();
+            }
+        }
+        h
+    }
+
+    /// Abort the tasks, including ones spawned from now on.
+    // glue: shutdown
+    fn abort_all(&self) {
+        let mut s = self.state.lock();
+        s.closed = true;
+        for h in s.live.values().flatten() {
+            h.abort();
+        }
+    }
+
+    /// Wait until every task's future has been dropped, at most until `deadline`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "called when the Runtime is dropped outside any runtime"
+    )]
+    // glue: shutdown
+    fn wait_ended(&self, deadline: Instant) {
+        let mut s = self.state.lock();
+        while !s.live.is_empty() {
+            if self.ended.wait_until(&mut s, deadline).timed_out() {
+                return;
+            }
+        }
+    }
+}
+
+/// Removes a connection task from the registry when dropped.
+struct ConnectionEnded {
+    tasks: Arc<ConnectionTasks>,
+    id: u64,
+}
+
+impl Drop for ConnectionEnded {
+    // glue: connection task registry of the Pinned topology
+    fn drop(&mut self) {
+        let mut s = self.tasks.state.lock();
+        s.live.remove(&self.id);
+        if s.live.is_empty() {
+            self.tasks.ended.notify_all();
+        }
+    }
+}
+
+/// A registered connection task. Fields are dropped in order: the task counts as ended only
+/// once its future is gone, also when it never ran.
+struct ConnectionTask<F> {
+    fut: Pin<Box<F>>,
+    _ended: ConnectionEnded,
+}
+
+impl<F: Future> Future for ConnectionTask<F> {
+    type Output = F::Output;
+
+    // glue: forwards to the connection's future
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+/// How long dropping a [`Runtime`] waits for tasks that do not stop by themselves.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A multi-thread runtime with `workers` workers.
+// glue: N3 3.1 runtime construction
+fn multi_thread(workers: usize, thread_name: String) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name(thread_name)
+        // An idle worker's buffered metric observations show up in scrapes, and
+        // idle workers flush any open Top SQL CPU window without lingering tags.
+        .on_thread_park(|| {
+            crate::local::flush_thread();
+            crate::topsql_cpu::flush_current_thread_if_nonempty();
+        })
+        .enable_all()
+        .build()
+}
+
 /// Owns the runtime threads. Dropping it shuts the runtime down.
 pub struct Runtime {
     pool: ExecPool,
     steal: Option<tokio::runtime::Runtime>,
+    /// `Pinned`: one per connection thread.
+    pinned: Vec<tokio::runtime::Runtime>,
     no_steal: Vec<(
         tokio::sync::oneshot::Sender<()>,
         std::thread::JoinHandle<()>,
@@ -167,23 +320,26 @@ impl Runtime {
     pub fn new(cfg: RuntimeConfig) -> std::io::Result<Runtime> {
         let n = cfg.worker_threads.max(1);
         match cfg.topology {
-            Topology::Steal => {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(n)
-                    .thread_name(cfg.thread_name.clone())
-                    // An idle worker's buffered metric observations show up in scrapes, and
-                    // idle workers flush any open Top SQL CPU window without lingering tags.
-                    .on_thread_park(|| {
-                        crate::local::flush_thread();
-                        crate::topsql_cpu::flush_current_thread_if_nonempty();
-                    })
-                    .enable_all()
-                    .build()?;
+            Topology::Steal | Topology::Pinned => {
+                let rt = multi_thread(n, cfg.thread_name.clone())?;
+                let mut pinned = Vec::new();
+                if cfg.topology == Topology::Pinned {
+                    for i in 0..n {
+                        pinned.push(multi_thread(1, format!("tidb-rs-conn-{i}"))?);
+                    }
+                }
                 let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
-                let pool = ExecPool::new(id, vec![rt.handle().clone()], cfg.slice, cfg.topology);
+                let pool = ExecPool::new(
+                    id,
+                    vec![rt.handle().clone()],
+                    pinned.iter().map(|rt| rt.handle().clone()).collect(),
+                    cfg.slice,
+                    cfg.topology,
+                );
                 Ok(Runtime {
                     pool,
                     steal: Some(rt),
+                    pinned,
                     no_steal: Vec::new(),
                 })
             }
@@ -213,10 +369,11 @@ impl Runtime {
                         })?;
                     threads.push((tx, t));
                 }
-                let pool = ExecPool::new(id, handles, cfg.slice, cfg.topology);
+                let pool = ExecPool::new(id, handles, Vec::new(), cfg.slice, cfg.topology);
                 Ok(Runtime {
                     pool,
                     steal: None,
+                    pinned: Vec::new(),
                     no_steal: threads,
                 })
             }
@@ -232,16 +389,16 @@ impl Runtime {
         clippy::disallowed_methods,
         reason = "entry point for main and tests, called outside the runtime"
     )]
-    /// Run `fut` as a connection-level task and wait for it from outside the runtime (the
-    /// process `main`, tests).
+    /// Run `fut` as a task and wait for it from outside the runtime (the process `main`,
+    /// tests). On `Pinned` it runs on the work-stealing pool, not on a connection's thread.
     // glue: entry point
     pub fn block_on<F>(&self, fut: F) -> F::Output
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let h = self.pool.spawn_connection("block_on", fut);
         let handle = self.pool.pick();
+        let h = handle.spawn(slice::instrument("block_on", self.pool.inner.slice, fut));
         match handle.block_on(h) {
             Ok(v) => v,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
@@ -256,13 +413,23 @@ impl Drop for Runtime {
         // block_on) blocking here would panic (tokio refuses to block a runtime thread) or,
         // on NoSteal, deadlock if this is one of our own threads: shut down without waiting.
         let in_async = Handle::try_current().is_ok();
-        if let Some(rt) = self.steal.take() {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        if !self.pinned.is_empty() {
+            self.pool.inner.connections.abort_all();
+            if !in_async {
+                self.pool.inner.connections.wait_ended(deadline);
+            }
+        }
+        // The connections' runtimes last: the tasks of the work-stealing one may use timers
+        // created on a connection's thread and the store connections served there, while what is
+        // left on the connections' runtimes uses only its own.
+        for rt in self.steal.take().into_iter().chain(self.pinned.drain(..)) {
             if in_async {
                 rt.shutdown_background();
             } else {
                 // Waits for the worker threads, which drop the remaining tasks (so their
                 // `spawn_with_recover` exit hooks run); blocking tasks get a bounded wait.
-                rt.shutdown_timeout(std::time::Duration::from_secs(5));
+                rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
         for (tx, t) in self.no_steal.drain(..) {
@@ -283,11 +450,19 @@ pub struct ExecPool {
 
 impl ExecPool {
     // glue: constructor
-    fn new(id: usize, handles: Vec<Handle>, slice: SliceConfig, topology: Topology) -> ExecPool {
+    fn new(
+        id: usize,
+        handles: Vec<Handle>,
+        connection_handles: Vec<Handle>,
+        slice: SliceConfig,
+        topology: Topology,
+    ) -> ExecPool {
         ExecPool {
             inner: Arc::new(Inner {
                 id,
                 handles,
+                connection_handles,
+                connections: Arc::default(),
                 next: AtomicUsize::new(0),
                 slice,
                 topology,
@@ -312,10 +487,26 @@ impl ExecPool {
         &self.inner.blocking
     }
 
-    /// Round robin over the runtimes (one for Steal).
+    /// `Pinned`: the runtimes of the connections, one per thread, in the order in which
+    /// [`Self::place_connection`] uses them; else empty.
+    // glue: accessor
+    pub fn connection_runtimes(&self) -> &[Handle] {
+        &self.inner.connection_handles
+    }
+
+    /// The work-stealing runtime; the first one on `NoSteal`, which has none.
+    // glue: accessor
+    pub fn shared_runtime(&self) -> &Handle {
+        &self.inner.handles[0]
+    }
+
+    /// Round robin over the runtimes (one for Steal and Pinned).
     // glue: placement
     fn pick(&self) -> &Handle {
         let h = &self.inner.handles;
+        if h.len() == 1 {
+            return &h[0];
+        }
         let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % h.len();
         &h[i]
     }
@@ -325,9 +516,6 @@ impl ExecPool {
     // glue: placement
     fn local(&self) -> &Handle {
         let h = &self.inner.handles;
-        if h.len() == 1 {
-            return &h[0];
-        }
         let (id, i) = NO_STEAL_THREAD.with(|c| c.get());
         if id == self.inner.id {
             return &h[i];
@@ -335,19 +523,51 @@ impl ExecPool {
         self.pick()
     }
 
-    /// Place a new connection (N3 3.1 第 2 条): round robin over the runtimes. Its statements
-    /// run in this task; tasks it spawns stay on its runtime.
+    /// The runtime of a new connection (N3 3.1 第 2 条), round robin. Register the connection's
+    /// socket there: the runtime that polls a socket is the one that wakes its reader. Then
+    /// start the connection with [`Self::spawn_connection_on`].
+    // glue: N3 3.1 connection placement
+    pub fn place_connection(&self) -> Handle {
+        let h = &self.inner.connection_handles;
+        if h.is_empty() {
+            return self.pick().clone();
+        }
+        h[self.inner.next.fetch_add(1, Ordering::Relaxed) % h.len()].clone()
+    }
+
+    /// Start a connection on `runtime`, which [`Self::place_connection`] returned.
+    // glue: N3 3.1 connection placement
+    pub fn spawn_connection_on<F>(
+        &self,
+        runtime: &Handle,
+        name: &'static str,
+        fut: F,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let fut = slice::instrument(name, self.inner.slice, fut);
+        if self.inner.topology == Topology::Pinned {
+            self.inner.connections.spawn(runtime, fut)
+        } else {
+            runtime.spawn(fut)
+        }
+    }
+
+    /// Place a new connection and start it. Its statements run in this task; the tasks it
+    /// spawns stay on its runtime (`NoSteal`) or run on the work-stealing one.
     // glue: N3 3.1 connection placement
     pub fn spawn_connection<F>(&self, name: &'static str, fut: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.pick()
-            .spawn(slice::instrument(name, self.inner.slice, fut))
+        self.spawn_connection_on(&self.place_connection(), name, fut)
     }
 
-    /// `go f()` (mapping rule M-GO): a task on the caller's runtime.
+    /// `go f()` (mapping rule M-GO): a task on the caller's runtime; on `Pinned`, on the
+    /// work-stealing one.
     // glue: N3 3.1 第 3 条 (M-GO)
     pub fn spawn<F>(&self, name: &'static str, fut: F) -> JoinHandle<F::Output>
     where

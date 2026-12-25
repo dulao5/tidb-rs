@@ -401,7 +401,7 @@ fn wait_without_starving_runtime(
     }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| waiter.wait_until(deadline))
+            tidb_runtime::block_in_place("stats_sync_load", || waiter.wait_until(deadline))
         }
         _ => waiter.wait_until(deadline),
     }

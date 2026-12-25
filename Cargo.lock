@@ -4642,6 +4642,7 @@ dependencies = [
  "tidb-memory",
  "tidb-model",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-sessionctx",
  "tidb-tablecodec",
  "tidb-types",
@@ -4680,6 +4681,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-model",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-sessionctx",
  "tidb-tablecodec",
  "tidb-types",
@@ -5138,6 +5140,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-model",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-sessionctx",
  "tidb-tablecodec",
  "tidb-types",
@@ -5372,7 +5375,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=32c586525225f95c15c4555b3106c1bfa4f2da2c#32c586525225f95c15c4555b3106c1bfa4f2da2c"
+source = "git+https://github.com/dulao5/client-rust.git?rev=24dddcf179b5d0b3c6ad7585aa93d438bf172534#24dddcf179b5d0b3c6ad7585aa93d438bf172534"
 dependencies = [
  "arc-swap 1.9.3",
  "async-recursion",

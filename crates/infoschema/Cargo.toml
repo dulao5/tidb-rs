@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), errno, dbterror classes, gofmt, gostd strconv.
 tidb-base = { workspace = true }
+# Waits on a runtime thread, recorded by call site (N3, rank 1).
+tidb-runtime = { workspace = true }
 # `tidbrs_unknown_metadata` gauge (D06.5 Part 2d L3).
 tidb-metrics = { workspace = true }
 # model.CIStr, parser/mysql constants.

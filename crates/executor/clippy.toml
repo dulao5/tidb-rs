@@ -23,4 +23,5 @@ disallowed-methods = [
   { path = "std::thread::sleep", reason = "blocks the thread: use tokio::time::sleep; see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
   { path = "futures::executor::block_on", reason = "blocks the thread and cannot drive tokio I/O: see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
   { path = "tokio::runtime::Handle::block_on", reason = "blocks the thread (panics inside async code unless wrapped in block_in_place): see the Go -> tokio checklist in .claude/skills/port-block/SKILL.md" },
+  { path = "tokio::task::block_in_place", reason = "use tidb_runtime::block_in_place, which records the wait by call site" },
 ]

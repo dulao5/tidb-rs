@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_runtime::ExecPool;
-use tidb_server::server::{ConnSpawner, Server};
+use tidb_server::server::Server;
 use tidb_server::session_mgr::ServerSessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
@@ -56,10 +56,7 @@ where
     }
 
     server.attach_listeners(tcp_listener, unix_listener);
-    let spawner: ConnSpawner = Arc::new(move |name, fut| {
-        pool.spawn_connection(name, fut);
-    });
-    server.set_conn_spawner(Some(spawner));
+    server.set_conn_pool(Some(pool));
 
     let run_fut = server.run();
     tokio::pin!(run_fut);

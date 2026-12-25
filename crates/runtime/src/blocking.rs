@@ -25,6 +25,22 @@ use crate::local::ShardedGauge;
 use crate::metrics::Queue;
 use crate::metrics::QueueMetrics;
 
+/// `tokio::task::block_in_place`, timed by call site: a synchronous wait on a runtime thread.
+/// Tokio starts a replacement for the thread, which goes on with its other tasks.
+///
+/// Panics on a current-thread runtime, as tokio's function does: check the runtime flavor first.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place that calls it, so that every such wait is counted"
+)]
+// glue: observability of synchronous waits (no Go counterpart: goroutines park)
+pub fn block_in_place<R>(site: &'static str, f: impl FnOnce() -> R) -> R {
+    let start = Instant::now();
+    let r = tokio::task::block_in_place(f);
+    crate::metrics::block_in_place(site, start.elapsed());
+    r
+}
+
 /// Category of blocking work; each has its own limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingKind {
