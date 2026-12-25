@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tidb_runtime::{Runtime, RuntimeConfig, Topology};
+use tidb_runtime::place::{command_ended, command_started};
+use tidb_runtime::{Runtime, RuntimeConfig, Topology, checkpoint};
 
 fn pinned(threads: usize) -> Runtime {
     Runtime::new(RuntimeConfig {
@@ -210,4 +211,108 @@ fn a_connection_after_shutdown_is_cancelled() {
         .block_on(h)
         .unwrap_err();
     assert!(e.is_cancelled());
+}
+
+/// 10 ms of work that yields as statements do.
+async fn long_work() {
+    let end = Instant::now() + Duration::from_millis(10);
+    while Instant::now() < end {
+        std::hint::spin_loop();
+        checkpoint(&()).await.unwrap();
+    }
+}
+
+fn at_home() -> bool {
+    thread_name() == "tidb-rs-conn-0"
+}
+
+#[test]
+fn a_long_command_goes_on_in_the_pool_and_the_next_one_starts_at_home() {
+    let rt = pinned(1);
+    let pool = rt.pool().clone();
+    rt.block_on(async move {
+        pool.spawn_connection("test-move", async {
+            // Outside a command nothing moves.
+            long_work().await;
+            assert!(at_home());
+            command_ended().await;
+            for _ in 0..3 {
+                command_started();
+                tokio::task::yield_now().await;
+                assert!(at_home(), "a short command moved");
+                command_ended().await;
+                command_started();
+                long_work().await;
+                assert!(!at_home(), "a long command stayed");
+                // Timers and wake-ups from other tasks reach it there.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(!at_home());
+                command_ended().await;
+                assert!(at_home(), "the connection did not come back");
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+/// A connection that ends or panics while it is on the pool ends its task the same way.
+#[test]
+fn the_end_of_a_moved_connection_reaches_its_task() {
+    let rt = pinned(1);
+    let pool = rt.pool().clone();
+    rt.block_on(async move {
+        let done = pool.spawn_connection("test-done", async {
+            command_started();
+            long_work().await;
+            assert!(!at_home());
+            7
+        });
+        assert_eq!(done.await.unwrap(), 7);
+        let panicked = pool.spawn_connection("test-panic", async {
+            command_started();
+            long_work().await;
+            assert!(!at_home());
+            panic!("on the pool");
+        });
+        let e = panicked.await.unwrap_err();
+        assert_eq!(*e.into_panic().downcast::<&str>().unwrap(), "on the pool");
+    });
+}
+
+/// Aborting a connection, or shutting down, stops the part that runs on the pool.
+#[test]
+fn a_moved_connection_can_be_stopped() {
+    for abort in [true, false] {
+        let rt = pinned(1);
+        let pool = rt.pool().clone();
+        let dropped: Arc<AtomicBool> = Arc::default();
+        let d = SetOnDrop(dropped.clone());
+        let (tx, moved) = mpsc::channel();
+        let conn = pool.spawn_connection("test-stop", async move {
+            let _d = d;
+            command_started();
+            loop {
+                long_work().await;
+                if !at_home() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        #[allow(clippy::disallowed_methods, reason = "a test, outside any runtime")]
+        moved.recv().unwrap();
+        if abort {
+            conn.abort();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !dropped.load(Ordering::SeqCst) {
+                assert!(Instant::now() < end, "the moved part goes on");
+                std::thread::yield_now();
+            }
+        }
+        drop(rt);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the moved part outlived the runtime"
+        );
+    }
 }

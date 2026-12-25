@@ -45,6 +45,9 @@ use tokio::sync::Notify;
 static USER_CONN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static GLOBAL_METRICS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The tests with connections on an `ExecPool`: one of them counts such connections.
+static POOL_CONN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 fn unique_temp_path(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -406,6 +409,21 @@ impl QueryCtx for LifecycleCtx {
                 .write()
                 .push((self.conn_id, thread));
             return Ok(None);
+        }
+        if lower == "select 'compute'" {
+            // Computes until it is stopped, and says where it runs.
+            loop {
+                let thread = std::thread::current().name().unwrap_or_default().to_owned();
+                let last = self.driver.stmt_threads.read().last().map(|t| t.1.clone());
+                if last.as_ref() != Some(&thread) {
+                    self.driver
+                        .stmt_threads
+                        .write()
+                        .push((self.conn_id, thread));
+                }
+                self.killer.handle_signal()?;
+                tidb_runtime::checkpoint(&()).await.ok();
+            }
         }
         if lower == "begin" {
             self.in_txn = true;
@@ -1635,6 +1653,7 @@ async fn force_init_stats_wait_exits_cleanly_on_close() {
 /// goes on after the runtime that accepted it is gone.
 #[test]
 fn pinned_connections_do_not_depend_on_the_accepting_runtime() {
+    let _serial = POOL_CONN_LOCK.lock();
     let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
         topology: tidb_runtime::Topology::Pinned,
         worker_threads: 2,
@@ -1725,4 +1744,115 @@ fn pinned_connections_do_not_depend_on_the_accepting_runtime() {
             "tidb-rs-conn-1"
         ]
     );
+}
+
+/// A long statement goes on in the pool of a `Topology::Pinned` runtime. Whatever stops a
+/// statement stops it there too, and the connection's next one runs on its own thread again.
+#[test]
+fn a_statement_that_left_its_connection_thread_can_be_stopped() {
+    let _serial = POOL_CONN_LOCK.lock();
+    let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
+        topology: tidb_runtime::Topology::Pinned,
+        worker_threads: 1,
+        ..tidb_runtime::RuntimeConfig::default()
+    })
+    .unwrap();
+    let client = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        ..Config::default()
+    };
+    let driver = LifecycleDriver::new(default_privs());
+    let threads = Arc::clone(&driver.stmt_threads);
+    let mgr = ServerSessionManager::new_standalone();
+    let srv = Server::new_server(cfg, driver, Arc::clone(&mgr), None).unwrap();
+    srv.set_allow_ephemeral_port(true);
+    srv.set_conn_pool(Some(rt.pool().clone()));
+
+    async fn query(c: &mut TcpStream, sql: &str) {
+        let mut packet = vec![mysql::ComQuery];
+        packet.extend_from_slice(sql.as_bytes());
+        write_mysql_packet(c, 0, &packet).await.unwrap();
+    }
+    let moved = |threads: &RwLock<Vec<(u64, String)>>| {
+        let t = threads.read();
+        t.last()
+            .filter(|t| !t.1.starts_with("tidb-rs-conn-"))
+            .map(|t| t.0)
+    };
+    client.block_on(async {
+        let mut ready = srv.ready_receiver();
+        let s = Arc::clone(&srv);
+        let run = tokio::spawn(async move { s.run().await });
+        ready.wait_for(|&v| v).await.unwrap();
+        let addr = srv.listen_addr().unwrap();
+        // Starts a statement and waits until it has left the connection's thread.
+        let compute = async |c: &mut TcpStream| {
+            threads.write().clear();
+            query(c, "select 'compute'").await;
+            loop {
+                if let Some(id) = moved(&threads) {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let connect = async || {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let ok = perform_handshake(&mut c, "root", mysql::AuthNativePassword, &[])
+                .await
+                .unwrap();
+            assert_eq!(ok[0], mysql::OKHeader);
+            c
+        };
+        let live = || tidb_runtime::metrics::live_tasks("mysql-conn");
+        let ended = async |what: &str| {
+            for _ in 0..5000 {
+                if live() == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("the statement goes on after {what}");
+        };
+
+        // KILL QUERY and max_execution_time: the statement fails, the connection stays.
+        let mut c = connect().await;
+        for (timeout, code) in [
+            (false, errno::ErrQueryInterrupted),
+            (true, errno::ErrMaxExecTimeExceeded),
+        ] {
+            let id = compute(&mut c).await;
+            mgr.kill(id, true, timeout, false);
+            let (_, err) = read_mysql_packet(&mut c).await.unwrap();
+            assert_eq!(err_code_from_packet(&err), code);
+            threads.write().clear();
+            query(&mut c, "select 'thread'").await;
+            assert_eq!(
+                read_mysql_packet(&mut c).await.unwrap().1[0],
+                mysql::OKHeader
+            );
+            assert_eq!(threads.read()[0].1, "tidb-rs-conn-0");
+        }
+        // KILL CONNECTION: the socket is closed as well.
+        let id = compute(&mut c).await;
+        mgr.kill(id, false, false, false);
+        while read_mysql_packet(&mut c).await.is_ok() {}
+        ended("KILL CONNECTION").await;
+
+        // Shutdown: the statement gets its grace period, then it is stopped.
+        let mut c = connect().await;
+        compute(&mut c).await;
+        srv.close().await;
+        run.await.unwrap().unwrap();
+        assert_eq!(live(), 1);
+        srv.drain_clients(Duration::from_millis(100), Duration::from_secs(10))
+            .await;
+        ended("the shutdown").await;
+    });
 }

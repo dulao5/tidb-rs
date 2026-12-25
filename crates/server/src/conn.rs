@@ -1779,6 +1779,8 @@ impl ClientConn {
         let loop_res = tidb_base::panic_guard::catch_unwind_future(async {
             let mut read_buf = Vec::with_capacity(256);
             loop {
+                // The last command's response is out: a long one may have left the thread.
+                tidb_runtime::place::command_ended().await;
                 self.sync_conn_control_fast();
                 if self
                     .server
@@ -1864,6 +1866,7 @@ impl ClientConn {
                     return;
                 }
 
+                tidb_runtime::place::command_started();
                 let start_time = Instant::now();
                 let cmd = read_buf[0];
                 let dispatch_res = self.dispatch(&read_buf).await;
