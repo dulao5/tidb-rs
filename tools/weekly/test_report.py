@@ -54,7 +54,7 @@ PART_LAYERS = {
 }
 
 
-def census_file(d, layer, new_stack=1, fallback=2, error=0, skipped=1, equal=1, expected=None,
+def census_file(d, layer, new_stack=1, fallback=0, error=0, skipped=1, equal=1, expected=None,
                 control="failed as required", status="ok", header=CENSUS_HEADER):
     """A census-summary.tsv as tools/ab writes it."""
     total = new_stack + fallback + error + skipped
@@ -729,7 +729,7 @@ class CensusTest(unittest.TestCase):
             with open(f"{d}/report.md") as f:
                 text = f.read()
             self.assertIn("## Coverage census", text)
-            self.assertIn("| workload-strict | 1 | 8 | 5 | 4 | 2 | 0 | 1 |", text)
+            self.assertIn("| workload-strict | 1 | 6 | 5 | 4 | 0 | 0 | 1 |", text)
             with open(f"{d}/census.tsv") as f:
                 rows = f.read().splitlines()
             self.assertEqual(len(rows), 3)
@@ -743,7 +743,7 @@ class CensusTest(unittest.TestCase):
             rc, first = report(d)
             self.assertEqual(rc, 1, first)
             with open(f"{d}/report.md") as f:
-                self.assertIn("INCOMPLETE CENSUS (4 of 5 statements)", f.read())
+                self.assertIn("INCOMPLETE CENSUS (2 of 5 statements)", f.read())
 
     def test_negative_control_passed_or_not_run_is_red(self):
         for control in ("PASSED (match)", "NOT RUN"):
