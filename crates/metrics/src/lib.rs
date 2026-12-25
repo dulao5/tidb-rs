@@ -1495,6 +1495,7 @@ pub(crate) fn register_all_eager_children() {
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
     }
+    LazyLock::force(&POC_SCHEMA_FULL_LOAD_TOTAL);
     LazyLock::force(&RUNAWAY_CHECKER_COUNTER);
     LazyLock::force(&RUNAWAY_SYNCER_DURATION_SYNC);
     LazyLock::force(&RUNAWAY_SYNCER_INTERVAL_SYNC);
@@ -1701,6 +1702,32 @@ static SYSVAR_CACHE_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
 /// The sysvar cache was built (`true`) or not yet (`false`).
 pub fn sysvar_cache_loaded(loaded: bool) {
     SYSVAR_CACHE_LOADED.set(i64::from(loaded));
+}
+
+/// `tidbrs_poc_schema_full_load_total`: legacy PoC `tidb_meta::InfoSchema::load` full-catalog
+/// scans triggered by `SchemaCache` (#1612). Must stay 0 for ported workloads so large catalogs
+/// (e.g. 700k tables) never trigger a full TiKV schema scan.
+static POC_SCHEMA_FULL_LOAD_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "poc_schema_full_load_total",
+                "Legacy PoC InfoSchema::load full-catalog scans triggered by SchemaCache.",
+            )
+            .namespace("tidbrs"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Records one legacy PoC full-catalog schema load (`tidbrs_poc_schema_full_load_total`).
+pub fn inc_poc_schema_full_load() {
+    POC_SCHEMA_FULL_LOAD_TOTAL.inc();
+}
+
+/// Current value of `tidbrs_poc_schema_full_load_total` (for tests).
+pub fn poc_schema_full_load_total() -> u64 {
+    POC_SCHEMA_FULL_LOAD_TOTAL.get()
 }
 
 /// Labels for `tidbrs_unknown_metadata{kind}` (D06.5 Part 2d mixed-cluster rolling upgrade).

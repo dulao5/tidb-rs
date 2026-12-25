@@ -723,6 +723,129 @@ fn metadata_lock_falls_back_to_domain_accessor_when_domain_is_none() {
     assert_eq!(mdl_map(&v), vec![(10, 9)]);
 }
 
+/// Regression test for `#1612`: when a statement starts with `domain_is` at schema version `N`
+/// and a concurrent DDL advances live `Domain` (`domain_accessor`) to `N+1` before `preprocess`
+/// locks MDL, `try_lock_mdl_and_update_schema_if_necessary` must read live `Domain` (`N+1`) after
+/// writing `0` into `relatedTableForMDL` (matching Go `preprocess.go:2118-2133`):
+/// 1. Unchanged table at `N+1` -> MDL locks `N+1` (not stale `N`).
+/// 2. Incompatible column modification at `N+1` -> MDL locks `N+1` and `check_table_change`
+///    returns `ErrInfoSchemaChanged` (`8028`).
+/// 3. SIEVE-evicted table at `N+1` -> returns typed `ErrLatestTableNotResident` sentinel so the
+///    session async retry loop warms the latest table from TiKV.
+#[test]
+fn issue_1612_mdl_uses_live_domain_accessor_when_domain_advances_past_statement_start() {
+    use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary as lock;
+    use crate::util::domainmisc::is_latest_table_not_resident;
+    use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
+
+    struct LiveAccessor {
+        ver: i64,
+        lookup: LatestTableByNameLookup,
+    }
+
+    impl DomainAccessor for LiveAccessor {
+        fn latest_schema_version(&self) -> Option<i64> {
+            Some(self.ver)
+        }
+        fn latest_table_by_id_resident(&self, _table_id: i64) -> LatestTableLookup {
+            LatestTableLookup::NotFound
+        }
+        fn latest_table_by_name_resident(
+            &self,
+            _schema: &CIStr,
+            _table: &CIStr,
+        ) -> LatestTableByNameLookup {
+            match &self.lookup {
+                LatestTableByNameLookup::Found(t) => LatestTableByNameLookup::Found(Arc::clone(t)),
+                LatestTableByNameLookup::NotFound => LatestTableByNameLookup::NotFound,
+                LatestTableByNameLookup::NotResident { schema_version } => {
+                    LatestTableByNameLookup::NotResident {
+                        schema_version: *schema_version,
+                    }
+                }
+                LatestTableByNameLookup::Incompatible(e) => {
+                    LatestTableByNameLookup::Incompatible(e.clone())
+                }
+            }
+        }
+    }
+
+    let db = CIStr::new("test");
+    let t_v10 = Arc::new(mdl_table(1));
+    let is_v10 = OneTable(10, Arc::clone(&t_v10));
+
+    // 1. Live Domain advanced to v11 with unchanged table -> MDL must lock v11, not v10.
+    let accessor_same = LiveAccessor {
+        ver: 11,
+        lookup: LatestTableByNameLookup::Found(Arc::clone(&t_v10)),
+    };
+    let mut v = mdl_vars(false, false);
+    let r = lock(
+        &mut v,
+        &db,
+        Arc::clone(&t_v10),
+        &is_v10,
+        Some(&is_v10),
+        Some(&accessor_same),
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&r, &t_v10));
+    assert_eq!(
+        mdl_map(&v),
+        vec![(10, 11)],
+        "MDL must record live Domain version 11, not statement-start version 10"
+    );
+
+    // 2. Live Domain advanced to v11 with an incompatible public column change -> check_table_change
+    //    must reject with ErrInfoSchemaChanged (8028), matching Go.
+    let mut t_v11_changed = mdl_table(2);
+    if let Some(c) = t_v11_changed.columns.as_mut().unwrap().get_mut(0) {
+        Arc::make_mut(c).id = 99;
+    }
+    let accessor_changed = LiveAccessor {
+        ver: 11,
+        lookup: LatestTableByNameLookup::Found(Arc::new(t_v11_changed)),
+    };
+    let mut v = mdl_vars(false, false);
+    let err = lock(
+        &mut v,
+        &db,
+        Arc::clone(&t_v10),
+        &is_v10,
+        Some(&is_v10),
+        Some(&accessor_changed),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code(),
+        tidb_base::errno::ErrInfoSchemaChanged as isize,
+        "incompatible column change at v11 must raise 8028, got: {err}"
+    );
+    // On error, Go's defer removes the MDL entry (`mdl.Delete(lockedID)`).
+    assert_eq!(mdl_map(&v), vec![]);
+
+    // 3. Live Domain advanced to v11 and table is SIEVE-evicted -> returns typed sentinel.
+    let accessor_evicted = LiveAccessor {
+        ver: 11,
+        lookup: LatestTableByNameLookup::NotResident { schema_version: 11 },
+    };
+    let mut v = mdl_vars(false, false);
+    let err = lock(
+        &mut v,
+        &db,
+        Arc::clone(&t_v10),
+        &is_v10,
+        Some(&is_v10),
+        Some(&accessor_evicted),
+    )
+    .unwrap_err();
+    assert_eq!(
+        is_latest_table_not_resident(&err),
+        Some(10),
+        "SIEVE-evicted table at v11 must return ErrLatestTableNotResident, got: {err}"
+    );
+}
+
 /// The table-change check: an index that became public after the transaction's InfoSchema
 /// is hidden in a copy (the shared definition keeps its state), a changed public column ID
 /// is 8028 with Go's text.
