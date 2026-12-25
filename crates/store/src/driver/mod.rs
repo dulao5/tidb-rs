@@ -650,8 +650,9 @@ impl TikvStore {
         Self::build_internal(client, pool, safe_point, None, None, true)
     }
 
-    /// Connects a lightweight control-plane [`TikvStore`] (`grpc_connection_count = 1` per TiKV
-    /// store) directly on `ctrl_handle`, so PD TSO (`TimestampOracle::run_tso`), TiKV
+    /// Connects a lightweight control-plane [`TikvStore`] directly on `ctrl_handle` using an
+    /// explicit [`tikv_client::Config`] and optional cluster [`TlsConfig`] (built via
+    /// [`TiKVDriver::build_tikv_client_config`]), so PD TSO (`TimestampOracle::run_tso`), TiKV
     /// `BatchConn::send_loop`, tonic HTTP/2 I/O, `StoreLiveness`, and the background GC
     /// safe-point etcd checker all live on `ControlRuntime` rather than `ExecPool`
     /// (`#474 R-5`, `#542 Part 4`).
@@ -659,24 +660,6 @@ impl TikvStore {
     /// Control-plane stores are deliberately excluded from the global `MC` cache so opening the
     /// multi-connection data-plane store for the same cluster via `store::new` does not reuse this
     /// 1-connection control-plane store.
-    #[cfg(feature = "etcd")]
-    // glue: connects control-plane TikvStore on ControlRuntime using global TiDB defaults
-    pub async fn connect_on_control(
-        pd_endpoints: Vec<String>,
-        ctrl_handle: tokio::runtime::Handle,
-    ) -> Result<Arc<TikvStore>, Error> {
-        let driver = TiKVDriver::from_global_defaults_with_options([with_tikv_connections(1)]);
-        let config = driver.build_tikv_client_config();
-        let tls = security_to_tls_config(
-            &tidb_base::config::get_global_config()
-                .security
-                .cluster_security(),
-        )?;
-        Self::connect_on_control_with_config(pd_endpoints, ctrl_handle, config, tls).await
-    }
-
-    /// Like [`TikvStore::connect_on_control`], using an explicit [`tikv_client::Config`] and
-    /// optional cluster [`TlsConfig`] (built via [`TiKVDriver::build_tikv_client_config`]).
     #[cfg(feature = "etcd")]
     // glue: connects control-plane TikvStore on ControlRuntime with explicit client-rust Config
     pub async fn connect_on_control_with_config(

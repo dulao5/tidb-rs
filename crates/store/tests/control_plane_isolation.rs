@@ -30,7 +30,10 @@ use tidb_kv::kv::Storage;
 use tidb_runtime::pool::Runtime;
 use tidb_runtime::pool::RuntimeConfig;
 use tidb_runtime::pool::Topology;
+use tidb_store::driver::TiKVDriver;
 use tidb_store::driver::TikvStore;
+use tidb_store::driver::security_to_tls_config;
+use tidb_store::driver::with_tikv_connections;
 
 const EXEC_WORKERS: usize = 2;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -73,9 +76,16 @@ fn check(topology: Topology) {
     // make the first TiKV request from the ExecPool.
     let ctrl_handle = ctrl.handle().clone();
     let store: Arc<dyn Storage> = exec.block_on(async move {
-        let store: Arc<dyn Storage> = TikvStore::connect_on_control(vec![pd], ctrl_handle)
-            .await
-            .expect("connect control-plane store");
+        let cluster_security = tidb_base::config::get_global_config()
+            .security
+            .cluster_security();
+        let config = TiKVDriver::from_global_defaults_with_options([with_tikv_connections(1)])
+            .build_tikv_client_config();
+        let tls = security_to_tls_config(&cluster_security).expect("valid cluster TLS config");
+        let store: Arc<dyn Storage> =
+            TikvStore::connect_on_control_with_config(vec![pd], ctrl_handle, config, tls)
+                .await
+                .expect("connect control-plane store");
         read_once(&store).await.expect("first read");
         store
     });
