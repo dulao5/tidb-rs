@@ -363,6 +363,14 @@ impl TiKVDriver {
             // StoreLiveness / LowResolutionTs / SafeTsCache spawn any background task (#474 R-5).
             client = client.with_liveness_runtime(handle.clone());
         }
+        if let Some(pool) = &d.exec_pool
+            && !pool.connection_runtimes().is_empty()
+        {
+            // Sessions stay on their threads: so do the store connections they use.
+            client = client
+                .with_connection_runtime(pool.shared_runtime().clone())
+                .with_request_runtimes(pool.connection_runtimes().to_vec());
+        }
 
         let uuid = format!("tikv-{}", client.cluster_id());
         if let Some(cached) = MC.lock().get(&uuid).map(Arc::clone) {

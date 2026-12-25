@@ -4520,7 +4520,7 @@ impl SessionContext for SessionCore {
                     };
                     let fut =
                         tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
-                    return tokio::task::block_in_place(|| handle.block_on(fut));
+                    return tidb_runtime::block_in_place("subquery_eval", || handle.block_on(fut));
                 }
                 let Some(state) = &eval_state else {
                     return Err(tidb_executor::select::err_subquery_needs_async_eval());

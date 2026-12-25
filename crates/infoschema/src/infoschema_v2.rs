@@ -3262,7 +3262,7 @@ impl InfoSchemaV2 {
 )]
 /// Runs an async InfoSchema cache-miss load synchronously from an expression evaluation
 /// callback:
-/// - Inside a multi-thread Tokio runtime, uses `tokio::task::block_in_place` so worker
+/// - Inside a multi-thread Tokio runtime, uses `tidb_runtime::block_in_place` so worker
 ///   threads and the I/O reactor are not starved.
 /// - Inside a current-thread Tokio runtime (e.g. `Topology::NoSteal`), refuses to block on a
 ///   TiKV-backed load because `futures::executor::block_on` cannot drive the Tokio reactor
@@ -3274,7 +3274,9 @@ impl InfoSchemaV2 {
 fn run_sync_load<F: std::future::Future>(has_store: bool, fut: F) -> Result<F::Output, Error> {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+            Ok(tidb_runtime::block_in_place("infoschema_load", || {
+                handle.block_on(fut)
+            }))
         }
         Ok(_) => {
             if has_store {

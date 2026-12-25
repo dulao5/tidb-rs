@@ -189,6 +189,22 @@ static TASKS: LazyLock<&'static ShardedGaugeVec> = LazyLock::new(|| {
     )
 });
 
+static BLOCK_IN_PLACE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register(
+        HistogramVec::new(
+            HistogramOpts::new(
+                "block_in_place_seconds",
+                "Synchronous waits on a runtime thread that handed its other tasks to another thread, by call site",
+            )
+            .namespace("tidb_rs")
+            .subsystem("runtime")
+            .buckets(buckets_1us()),
+            &["site"],
+        )
+        .expect("valid metric"),
+    )
+});
+
 static PANICS: LazyLock<IntCounter> = LazyLock::new(|| {
     register(
         IntCounter::with_opts(
@@ -298,6 +314,13 @@ pub(crate) fn cpu_slice(d: Duration, now: Instant) {
     CPU_SLICE.observe_at(d.as_secs_f64(), now);
 }
 
+// glue: metric (rare: resolved on demand)
+pub(crate) fn block_in_place(site: &str, d: Duration) {
+    BLOCK_IN_PLACE
+        .with_label_values(&[site])
+        .observe(d.as_secs_f64());
+}
+
 // glue: metric
 pub(crate) fn panic() {
     PANICS.inc();
@@ -330,5 +353,6 @@ pub fn init() {
     LazyLock::force(&POLL_STALL_DURATION);
     LazyLock::force(&CPU_SLICE);
     LazyLock::force(&TASKS);
+    LazyLock::force(&BLOCK_IN_PLACE);
     LazyLock::force(&PANICS);
 }

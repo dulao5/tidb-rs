@@ -153,6 +153,8 @@ struct LifecycleDriver {
     slow_query_gate: Arc<Notify>,
     slow_query_started: Arc<Notify>,
     in_txn_default: AtomicBool,
+    /// Connection id and thread name of every `select 'thread'`.
+    stmt_threads: Arc<RwLock<Vec<(u64, String)>>>,
 }
 
 impl LifecycleDriver {
@@ -162,6 +164,7 @@ impl LifecycleDriver {
             slow_query_gate: Arc::new(Notify::new()),
             slow_query_started: Arc::new(Notify::new()),
             in_txn_default: AtomicBool::new(false),
+            stmt_threads: Arc::default(),
         })
     }
 }
@@ -195,6 +198,7 @@ impl IDriver for LifecycleDriver {
                 slow_query_gate: Arc::clone(&self.slow_query_gate),
                 slow_query_started: Arc::clone(&self.slow_query_started),
                 in_txn_default: AtomicBool::new(self.in_txn_default.load(Ordering::SeqCst)),
+                stmt_threads: Arc::clone(&self.stmt_threads),
             }),
             conn_id,
             user: None,
@@ -393,6 +397,14 @@ impl QueryCtx for LifecycleCtx {
         if lower == "select 'wait_gate'" {
             self.driver.slow_query_started.notify_one();
             self.driver.slow_query_gate.notified().await;
+            return Ok(None);
+        }
+        if lower == "select 'thread'" {
+            let thread = std::thread::current().name().unwrap_or_default().to_owned();
+            self.driver
+                .stmt_threads
+                .write()
+                .push((self.conn_id, thread));
             return Ok(None);
         }
         if lower == "begin" {
@@ -1613,4 +1625,104 @@ async fn force_init_stats_wait_exits_cleanly_on_close() {
     assert!(res.is_ok());
     assert!(srv.listen_addr().is_none());
     assert!(!srv.is_healthy());
+}
+
+// ---------------------------------------------------------------------------
+// Connections on the threads of a `Topology::Pinned` pool
+// ---------------------------------------------------------------------------
+
+/// Each accepted connection runs on one thread of the pool, and its socket is served there: it
+/// goes on after the runtime that accepted it is gone.
+#[test]
+fn pinned_connections_do_not_depend_on_the_accepting_runtime() {
+    let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
+        topology: tidb_runtime::Topology::Pinned,
+        worker_threads: 2,
+        ..tidb_runtime::RuntimeConfig::default()
+    })
+    .unwrap();
+    let new_rt = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (acceptor, client) = (new_rt(), new_rt());
+    let socket = unique_temp_path("pinned");
+    let cfg = Config {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        socket: socket.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let driver = LifecycleDriver::new(default_privs());
+    let threads = Arc::clone(&driver.stmt_threads);
+    let srv =
+        Server::new_server(cfg, driver, ServerSessionManager::new_standalone(), None).unwrap();
+    srv.set_allow_ephemeral_port(true);
+    srv.set_conn_pool(Some(rt.pool().clone()));
+    let mut ready = srv.ready_receiver();
+    let s = Arc::clone(&srv);
+    acceptor.spawn(async move { s.run().await });
+
+    trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+    impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+    let mut conns = client.block_on(async {
+        ready.wait_for(|&v| v).await.unwrap();
+        let addr = srv.listen_addr().unwrap();
+        let mut conns: Vec<Box<dyn Stream>> = Vec::new();
+        for i in 0..4 {
+            let mut c: Box<dyn Stream> = if i < 3 {
+                Box::new(TcpStream::connect(addr).await.unwrap())
+            } else {
+                Box::new(UnixStream::connect(&socket).await.unwrap())
+            };
+            let reply = perform_handshake(&mut c, "root", mysql::AuthNativePassword, &[])
+                .await
+                .unwrap();
+            assert_eq!(reply[0], mysql::OKHeader);
+            conns.push(c);
+        }
+        conns
+    });
+    // Without closing the server: only its accept loops end here.
+    drop(acceptor);
+
+    client.block_on(async {
+        for _ in 0..5 {
+            for c in &mut conns {
+                let mut query = vec![mysql::ComQuery];
+                query.extend_from_slice(b"select 'thread'");
+                write_mysql_packet(c, 0, &query).await.unwrap();
+                let (_, ok) = tokio::time::timeout(Duration::from_secs(10), read_mysql_packet(c))
+                    .await
+                    .expect("the connection stopped with the accepting runtime")
+                    .unwrap();
+                assert_eq!(ok[0], mysql::OKHeader);
+            }
+        }
+    });
+    let _ = std::fs::remove_file(&socket);
+    let mut by_conn: HashMap<u64, Vec<String>> = HashMap::new();
+    for (conn, thread) in threads.read().iter() {
+        by_conn.entry(*conn).or_default().push(thread.clone());
+    }
+    let mut used: Vec<String> = Vec::new();
+    for mut t in by_conn.into_values() {
+        assert_eq!(t.len(), 5);
+        t.dedup();
+        assert_eq!(t.len(), 1, "a connection changed threads: {t:?}");
+        used.append(&mut t);
+    }
+    used.sort();
+    assert_eq!(
+        used,
+        [
+            "tidb-rs-conn-0",
+            "tidb-rs-conn-0",
+            "tidb-rs-conn-1",
+            "tidb-rs-conn-1"
+        ]
+    );
 }

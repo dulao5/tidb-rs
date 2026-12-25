@@ -22,6 +22,7 @@ use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use tidb_base::config::Config;
 use tidb_base::{Error, errno, errors, mysql, terror};
+use tidb_runtime::ExecPool;
 use tidb_runtime::admission::{Token, TokenLimiter};
 use tidb_sessionctx::session_mgr::{InternalSession, ProcessInfo, SessionManager, TxnInfoSnapshot};
 use tidb_sessionctx::variable::session_methods::{
@@ -30,6 +31,7 @@ use tidb_sessionctx::variable::session_methods::{
 use tidb_sessionctx::variable::statusvar::register_statistics;
 use tidb_sessionctx::variable::tidb_vars::EnableLocalTxn;
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -53,11 +55,6 @@ const NO_MAX_CONNECTIONS_OVERRIDE: u32 = u32::MAX;
 
 /// Callback invoked when a local `SHUTDOWN` command is authorized or a critical error occurs.
 pub type LifecycleHook = Arc<dyn Fn() + Send + Sync>;
-
-/// Task spawner hook used by [`Server::start_network_listener`] to place accepted connections on
-/// an external pool (such as `poc-server`'s `ExecPool`).
-pub type ConnSpawner =
-    Arc<dyn Fn(&'static str, Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
 
 /// Optional domain hooks injected via [`Server::set_domain`] (Go `*domain.Domain` surface used
 /// by `pkg/server/server.go`).
@@ -265,6 +262,43 @@ pub enum AcceptedStream {
     Buffered(Arc<BufferedReadConn>),
 }
 
+impl AcceptedStream {
+    /// Moves the socket to `runtime`, unless this is the current one. A socket belongs to the
+    /// runtime that accepted it, and that runtime's threads would wake the connection for each
+    /// command, whichever runtime the connection runs on.
+    // glue: connection placement (Go has one netpoller for all goroutines)
+    fn register_on(self, runtime: &Handle) -> std::io::Result<AcceptedStream> {
+        if Handle::current().id() == runtime.id() {
+            return Ok(self);
+        }
+        Ok(match self {
+            AcceptedStream::Tcp {
+                stream,
+                proxy_policy,
+            } => {
+                let stream = stream.into_std()?;
+                let _entered = runtime.enter();
+                AcceptedStream::Tcp {
+                    stream: TcpStream::from_std(stream)?,
+                    proxy_policy,
+                }
+            }
+            AcceptedStream::Unix {
+                stream,
+                proxy_policy,
+            } => {
+                let stream = stream.into_std()?;
+                let _entered = runtime.enter();
+                AcceptedStream::Unix {
+                    stream: UnixStream::from_std(stream)?,
+                    proxy_policy,
+                }
+            }
+            buffered @ AcceptedStream::Buffered(_) => buffered,
+        })
+    }
+}
+
 /// Active listener variant managed by [`Server::start_network_listener`].
 pub(crate) enum NetworkListener {
     Tcp {
@@ -314,7 +348,7 @@ pub struct Server {
     concurrent_limiter: RwLock<TokenLimiter>,
     shutdown_hook: ArcSwapOption<LifecycleHook>,
     critical_error_hook: ArcSwapOption<LifecycleHook>,
-    conn_spawner: ArcSwapOption<ConnSpawner>,
+    conn_pool: ArcSwapOption<ExecPool>,
     /// Bound TCP listener held until `Run()` takes it for accept loop or `closeListener()` drops it.
     tcp_listener: Mutex<Option<(TcpListener, Option<ProxyProtocolPolicy>)>>,
     /// Bound Unix socket listener held until `Run()` takes it or `closeListener()` drops it.
@@ -410,7 +444,7 @@ impl Server {
             concurrent_limiter: RwLock::new(TokenLimiter::new(token_limit)),
             shutdown_hook: ArcSwapOption::empty(),
             critical_error_hook: ArcSwapOption::empty(),
-            conn_spawner: ArcSwapOption::empty(),
+            conn_pool: ArcSwapOption::empty(),
             tcp_listener: Mutex::new(None),
             unix_listener: Mutex::new(None),
             listen_addr: RwLock::new(None),
@@ -601,7 +635,7 @@ impl Server {
             concurrent_limiter: RwLock::new(TokenLimiter::new(token_limit)),
             shutdown_hook: ArcSwapOption::empty(),
             critical_error_hook: ArcSwapOption::empty(),
-            conn_spawner: ArcSwapOption::empty(),
+            conn_pool: ArcSwapOption::empty(),
             tcp_listener: Mutex::new(None),
             unix_listener: Mutex::new(None),
             listen_addr: RwLock::new(None),
@@ -708,11 +742,11 @@ impl Server {
         }
     }
 
-    /// Installs an external task spawner for accepted client connections (used by `poc-server` to
-    /// isolate MySQL connection tasks onto `ExecPool`).
-    // glue: connection task spawner hook for ExecPool placement
-    pub fn set_conn_spawner(&self, spawner: Option<ConnSpawner>) {
-        self.conn_spawner.store(spawner.map(Arc::new));
+    /// Runs accepted client connections on `pool`, which also chooses their runtime; without a
+    /// pool they run on the runtime that accepts them.
+    // glue: connection placement on ExecPool
+    pub fn set_conn_pool(&self, pool: Option<ExecPool>) {
+        self.conn_pool.store(pool.map(Arc::new));
     }
 
     /// Returns the server's bound Unix domain socket path, if listening on a Unix socket.
@@ -1207,6 +1241,27 @@ impl Server {
                 None
             };
 
+            let placed = self
+                .conn_pool
+                .load_full()
+                .map(|pool| (pool.place_connection(), pool));
+            let stream = match &placed {
+                Some((runtime, _)) => match stream.register_on(runtime) {
+                    Ok(s) => s,
+                    Err(io_err) => {
+                        // Only this connection is lost; the listener is fine.
+                        let err = errors::new(io_err.to_string());
+                        // log-skip: Rust-only, moving a socket between runtimes has no Go counterpart
+                        tidb_base::log_error!(
+                            "failed to move a connection to its runtime",
+                            "error" => &err,
+                        );
+                        continue;
+                    }
+                },
+                None => stream,
+            };
+
             let mut client_conn = self.new_conn(stream);
             if is_unix_socket {
                 client_conn.is_unix_socket = true;
@@ -1227,16 +1282,16 @@ impl Server {
             }
 
             let server = Arc::clone(&self);
-            let fut = Box::pin(async move {
+            let fut = async move {
                 server.on_conn(client_conn).await;
-            });
-            if let Some(spawner) = self.conn_spawner.load_full() {
+            };
+            if let Some((runtime, pool)) = placed {
                 let name = if is_unix_socket {
                     "mysql-unix-conn"
                 } else {
                     "mysql-conn"
                 };
-                spawner(name, fut);
+                pool.spawn_connection_on(&runtime, name, fut);
             } else {
                 tokio::spawn(fut);
             }
@@ -1959,6 +2014,73 @@ mod tests {
         );
         let stat_arc: Arc<dyn Statistics> = srv;
         unregister_statistics(&stat_arc);
+    }
+
+    /// A connection placed on another runtime must not depend on the runtime that accepted it:
+    /// its commands would wake it from there.
+    #[test]
+    fn a_placed_socket_leaves_the_runtime_that_accepted_it() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let one = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (acceptor, session, client) = (one(), one(), one());
+        let path = std::env::temp_dir().join(format!("tidb-rs-placed-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let to = session.handle().clone();
+        let (tcp, mut tcp_peer, unix, mut unix_peer) = acceptor.block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let peer = client.spawn(async move { TcpStream::connect(addr).await.unwrap() });
+            let (stream, _) = l.accept().await.unwrap();
+            let tcp = AcceptedStream::Tcp {
+                stream,
+                proxy_policy: None,
+            };
+            let ul = UnixListener::bind(&path).unwrap();
+            let p = path.clone();
+            let upeer = client.spawn(async move { UnixStream::connect(p).await.unwrap() });
+            let (stream, _) = ul.accept().await.unwrap();
+            let unix = AcceptedStream::Unix {
+                stream,
+                proxy_policy: None,
+            };
+            (
+                tcp.register_on(&to).unwrap(),
+                peer.await.unwrap(),
+                unix.register_on(&to).unwrap(),
+                upeer.await.unwrap(),
+            )
+        });
+        let _ = std::fs::remove_file(&path);
+        drop(acceptor);
+        let (
+            AcceptedStream::Tcp {
+                stream: mut tcp, ..
+            },
+            AcceptedStream::Unix {
+                stream: mut unix, ..
+            },
+        ) = (tcp, unix)
+        else {
+            panic!("the kind of the stream changed");
+        };
+        let reads = session.spawn(async move {
+            let mut b = [0; 2];
+            tcp.read_exact(&mut b[..1]).await.unwrap();
+            unix.read_exact(&mut b[1..]).await.unwrap();
+            b
+        });
+        client.block_on(async {
+            tcp_peer.write_all(b"t").await.unwrap();
+            unix_peer.write_all(b"u").await.unwrap();
+        });
+        assert_eq!(&session.block_on(reads).unwrap(), b"tu");
     }
 
     #[test]

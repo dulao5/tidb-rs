@@ -172,7 +172,7 @@ impl SqlCpuCollector {
                 }
                 Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
                     // Wrapped in `block_in_place` so a multi-thread Tokio worker never stalls other tasks.
-                    tokio::task::block_in_place(|| {
+                    tidb_runtime::block_in_place("topsql_cpu_stop", || {
                         #[allow(clippy::disallowed_methods)]
                         let _ = rt.block_on(join);
                     });

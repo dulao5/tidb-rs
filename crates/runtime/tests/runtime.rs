@@ -31,7 +31,7 @@ use tidb_runtime::slice;
 use tidb_runtime::slice::CpuRecorder;
 
 fn runtimes(threads: usize) -> Vec<Runtime> {
-    [Topology::Steal, Topology::NoSteal]
+    [Topology::Steal, Topology::NoSteal, Topology::Pinned]
         .into_iter()
         .map(|topology| {
             Runtime::new(RuntimeConfig {
@@ -589,7 +589,7 @@ fn runtime_drop_inside_async_context() {
         .enable_all()
         .build()
         .unwrap();
-    for topology in [Topology::Steal, Topology::NoSteal] {
+    for topology in [Topology::Steal, Topology::NoSteal, Topology::Pinned] {
         let rt = Runtime::new(RuntimeConfig {
             topology,
             worker_threads: 2,

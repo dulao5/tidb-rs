@@ -2509,7 +2509,7 @@ where
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| handle.block_on(fut))
+            tidb_runtime::block_in_place("mvcc_info", || handle.block_on(fut))
         }
         Ok(_) => {
             // CurrentThread (e.g. Topology::NoSteal or #[tokio::test]): poll once for ready

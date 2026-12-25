@@ -550,7 +550,7 @@ impl ExprSessionVars for SessionView {
         if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            return tokio::task::block_in_place(f);
+            return tidb_runtime::block_in_place("sleep", f);
         }
         f()
     }
