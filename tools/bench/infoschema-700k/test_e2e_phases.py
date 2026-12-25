@@ -399,7 +399,7 @@ class TestTwoPhaseColdSteady(unittest.TestCase):
         self.assertIn("Go GC CPU% (cumulative since process start, not this regime)", out)
         self.assertIn("Go GC STW% (this regime, STW only)", out)
         self.assertIn("24.50%", out)
-        self.assertIn("0.050%", out)
+        self.assertIn("0.200%", out)
         self.assertIn("cumulative average since process start", out)
         # Context preserved in Section 4: VmSwap start->end and majflt.
         self.assertIn("128.0->64.0 MiB / 16384 / 16384p (64.00 MiB)", out)

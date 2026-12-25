@@ -654,9 +654,8 @@ def main():
             for x in rows:
                 gs = x.get("go_gc_sum_s")
                 dur = x.get("duration_s")
-                cores = x.get("target_cores")
-                if gs is not None and dur and dur > 0 and cores and cores > 0:
-                    stw_pcts.append(100.0 * gs / (dur * cores))
+                if gs is not None and dur and dur > 0:
+                    stw_pcts.append(100.0 * gs / dur)
             stw_med = med(stw_pcts)
             stw_s = f"{stw_med:.3f}%" if stw_med is not None else "—"
             if eng != "rust":
@@ -698,8 +697,8 @@ def main():
     print(
         "> **Notes**: **Go GC CPU%** comes from `go_memstats_gc_cpu_fraction`, which is a cumulative average "
         "since process start (mixing startup / cold-load GC) rather than a per-regime rate. "
-        "**Go GC STW%** is computed per regime as `Δgo_gc_duration_seconds_sum / (duration_s × target_cores)` "
-        "and measures stop-the-world GC pause time only (excluding concurrent mark CPU). "
+        "**Go GC STW%** is computed per regime as `Δgo_gc_duration_seconds_sum / duration_s` "
+        "(STW stops all cores, so wall-clock fraction is not divided by core count; excludes concurrent mark CPU). "
         "**PoC Full Loads** is the per-regime delta of `tidbrs_poc_schema_full_load_total` for Rust "
         "(`?` = unknown when one or both scrapes missed the metric; unknown is never treated as invalid)."
     )

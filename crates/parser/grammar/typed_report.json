@@ -2,21 +2,21 @@
  "_generated": "by tools/parser-port/convert_typed.py from pkg/parser/parser.y of TiDB v8.5.8 (8b857efa20). Regenerate with: tools/parser-port/regen.sh <tidb-checkout>",
  "nonterminals": 693,
  "productions": 2958,
- "distinct_rust_types": 242,
+ "distinct_rust_types": 243,
  "type_buckets": {
-  "AST enum (Expr/Stmt/ResultSetNode)": 180,
+  "AST enum (Expr/Stmt/ResultSetNode)": 179,
   "Box<concrete AST struct>": 147,
   "Vec<_>": 130,
   "String": 73,
+  "value struct / enum (CIStr, Op, JoinType, ...)": 70,
   "primitive": 69,
-  "value struct / enum (CIStr, Op, JoinType, ...)": 69,
   "catch-all Item (Box<dyn Any + Send + Sync>)": 17,
   "unit (untyped in goyacc)": 8
  },
  "type_source": {
   "assert": 389,
-  "tag": 238,
-  "handport": 21,
+  "tag": 237,
+  "handport": 22,
   "catch_all": 17,
   "own_action": 12,
   "untyped": 8,
@@ -29,9 +29,9 @@
  },
  "option_wrapped": 43,
  "action_kinds": {
-  "placeholder": 1064,
-  "implicit_passthrough": 959,
-  "ported": 708,
+  "placeholder": 1019,
+  "implicit_passthrough": 944,
+  "ported": 768,
   "bool_const": 93,
   "nil": 51,
   "explicit_passthrough": 35,
@@ -44,7 +44,7 @@
   "Item -> Box<FieldType>": 3,
   "TOKEN -> Item": 2
  },
- "stub_types_generated": 88,
+ "stub_types_generated": 85,
  "catch_all_nonterminals": [
   "CharsetOpt",
   "ConstraintWithVectorIndex",
@@ -2421,9 +2421,9 @@
    "tag"
   ],
   "TraceableStmt": [
-   "Stmt",
+   "(Stmt, usize)",
    "ast.StmtNode",
-   "tag"
+   "handport"
   ],
   "ExplainableStmt": [
    "Stmt",
