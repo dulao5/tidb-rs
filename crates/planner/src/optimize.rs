@@ -1424,7 +1424,6 @@ pub fn optimize_exec_stmt(
 
     reset_for_build(ctx.vars);
     let mut exec = builder.build_execute(ctx, exec_ast)?;
-    let parts = SessionPlanCtx::of(ctx);
     let prep_stmt = Arc::clone(&exec.prep_stmt);
     let mut prep_stmt = prep_stmt.lock();
     let before_visit_infos = Arc::clone(&prep_stmt.visit_infos);
@@ -1438,7 +1437,8 @@ pub fn optimize_exec_stmt(
         }
         return Err(blocked("X", "executing DML statement on read-only node"));
     }
-    let (plan, names) = get_plan_from_plan_cache_with_privs(
+    let parts = SessionPlanCtx::take_from(ctx);
+    let planned = get_plan_from_plan_cache_with_privs(
         &parts,
         ctx.vars,
         false,
@@ -1447,7 +1447,9 @@ pub fn optimize_exec_stmt(
         &mut prep_stmt,
         &exec.params,
         &mut |vars, node, is| optimize_ast_node_with_visit_infos(&parts, vars, node, is),
-    )?;
+    );
+    parts.put_back(ctx);
+    let (plan, names) = planned?;
     if !Arc::ptr_eq(&before_visit_infos, &prep_stmt.visit_infos) {
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(&prep_stmt.visit_infos);
     }

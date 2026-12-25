@@ -1,11 +1,11 @@
 //! Two-tier cooperative cancellation primitives for statements and operators (N3 §3.3, #542):
 //!
 //! - [`KillCancel`]: resettable session-level notification bound to `SqlKiller.signal`
-//!   (`Arc<AtomicU32>`). `SqlKiller::send_kill_signal` calls [`KillCancel::notify`] and
-//!   `SqlKiller::reset` calls [`KillCancel::on_reset`]; [`KillCancel::cancelled`] always
-//!   re-checks `signal != 0` after any watch wakeup so a reset (e.g. `ResetContextOfStmt`,
-//!   `Tracker::detach`, or `SLEEP`) never leaves a latched cancellation or causes a spurious
-//!   wakeup.
+//!   (`Arc<AtomicU32>`). `SqlKiller::send_kill_signal` calls [`KillCancel::notify`].
+//!   `SqlKiller::reset` wakes nobody: it only sets the signal back to 0, and every waiter waits
+//!   for a non-zero one. [`KillCancel::cancelled`] always re-checks `signal != 0` after a wakeup,
+//!   so a reset (e.g. `ResetContextOfStmt`, `Tracker::detach`, or `SLEEP`) never leaves a
+//!   latched cancellation.
 //! - [`ChildToken`]: one-shot, non-resettable operator-internal token (Go's private `closeCh` /
 //!   `finishCh`, e.g. `Limit` early completion or `FinishResultSet`).
 
@@ -19,11 +19,16 @@ use tokio::sync::watch;
 
 /// Session-level, resettable cancellation token bound to `SqlKiller.signal` (and optionally
 /// `SqlKiller.conn_id` so lower store/coprocessor layers format `[conn=<id>]` on `8175`/`8176`).
+///
+/// Copied several times per statement: one shared object, so a copy is one reference count.
 #[derive(Clone, Debug)]
-pub struct KillCancel {
+pub struct KillCancel(Arc<KillCancelInner>);
+
+#[derive(Debug)]
+struct KillCancelInner {
     signal: Arc<AtomicU32>,
     conn_id: Option<Arc<AtomicU64>>,
-    notify_tx: Arc<watch::Sender<u64>>,
+    notify_tx: watch::Sender<u64>,
 }
 
 impl Default for KillCancel {
@@ -37,65 +42,57 @@ impl KillCancel {
     /// Creates a `KillCancel` bound to `signal` (`killer.signal_handle()`).
     // glue: N3 §3.3 item 2 (bind cancellation wakeup to SqlKiller.Signal)
     pub fn new(signal: Arc<AtomicU32>) -> Self {
-        let (tx, _) = watch::channel(0u64);
-        Self {
-            signal,
-            conn_id: None,
-            notify_tx: Arc::new(tx),
-        }
+        Self::build(signal, None)
     }
 
     /// Creates a `KillCancel` bound to both `signal` (`killer.signal_handle()`) and
     /// `conn_id` (`killer.conn_id_handle()`).
     // glue: N3 §3.3 item 2 (carry live session ConnID into store cancellation errors)
     pub fn with_conn_id(signal: Arc<AtomicU32>, conn_id: Arc<AtomicU64>) -> Self {
-        let (tx, _) = watch::channel(0u64);
-        Self {
+        Self::build(signal, Some(conn_id))
+    }
+
+    // glue: the shared constructor of `new` and `with_conn_id`
+    fn build(signal: Arc<AtomicU32>, conn_id: Option<Arc<AtomicU64>>) -> Self {
+        Self(Arc::new(KillCancelInner {
             signal,
-            conn_id: Some(conn_id),
-            notify_tx: Arc::new(tx),
-        }
+            conn_id,
+            notify_tx: watch::Sender::new(0),
+        }))
     }
 
     /// Returns the bound session connection ID, if attached.
     // glue: N3 §3.3 item 2
     #[inline]
     pub fn conn_id(&self) -> Option<u64> {
-        self.conn_id.as_ref().map(|c| c.load(SeqCst))
+        self.0.conn_id.as_ref().map(|c| c.load(SeqCst))
     }
 
     /// Returns true when the underlying `SqlKiller` signal is non-zero.
     // glue: N3 §3.3 item 2 (signal == 0 is the single source of truth)
     #[inline]
     pub fn is_killed(&self) -> bool {
-        self.signal.load(SeqCst) != 0
+        self.0.signal.load(SeqCst) != 0
     }
 
     /// Returns the raw `SqlKiller` signal code (`0` when unset).
     // glue: N3 §3.3 item 2
     #[inline]
     pub fn signal(&self) -> u32 {
-        self.signal.load(SeqCst)
+        self.0.signal.load(SeqCst)
     }
 
     /// Returns the shared signal handle.
     // glue: N3 §3.3 item 2
     pub fn signal_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.signal)
+        Arc::clone(&self.0.signal)
     }
 
     /// Wakes waiters after `SqlKiller::send_kill_signal` stores a non-zero signal.
     // glue: N3 §3.3 item 2 (on_kill hook)
     pub fn notify(&self) {
-        self.notify_tx
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-    }
-
-    /// Advances the watch generation after `SqlKiller::reset` swaps `signal` back to `0`.
-    /// Waiters re-check `signal != 0`, so they remain suspended until the next kill.
-    // glue: N3 §3.3 item 2 (on_reset hook)
-    pub fn on_reset(&self) {
-        self.notify_tx
+        self.0
+            .notify_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
@@ -109,7 +106,7 @@ impl KillCancel {
         if self.is_killed() {
             return;
         }
-        let mut rx = self.notify_tx.subscribe();
+        let mut rx = self.0.notify_tx.subscribe();
         loop {
             if rx.wait_for(|_| self.is_killed()).await.is_ok() {
                 if self.is_killed() {
@@ -125,9 +122,12 @@ impl KillCancel {
 
 /// Operator-internal, one-shot non-resettable cancellation token (Go's `closeCh` / `finishCh`).
 #[derive(Clone, Debug)]
-pub struct ChildToken {
-    cancelled: Arc<AtomicBool>,
-    tx: Arc<watch::Sender<bool>>,
+pub struct ChildToken(Arc<ChildTokenInner>);
+
+#[derive(Debug)]
+struct ChildTokenInner {
+    cancelled: AtomicBool,
+    tx: watch::Sender<bool>,
 }
 
 impl Default for ChildToken {
@@ -141,25 +141,24 @@ impl ChildToken {
     /// Creates an uncancelled one-shot `ChildToken`.
     // glue: N3 §3.3 item 4
     pub fn new() -> Self {
-        let (tx, _) = watch::channel(false);
-        Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
-            tx: Arc::new(tx),
-        }
+        Self(Arc::new(ChildTokenInner {
+            cancelled: AtomicBool::new(false),
+            tx: watch::Sender::new(false),
+        }))
     }
 
     /// Returns true once [`ChildToken::cancel`] has been called.
     // glue: N3 §3.3 item 4
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(SeqCst)
+        self.0.cancelled.load(SeqCst)
     }
 
     /// Marks the token cancelled permanently and wakes all waiters.
     // glue: N3 §3.3 item 4
     pub fn cancel(&self) {
-        if !self.cancelled.swap(true, SeqCst) {
-            let _ = self.tx.send(true);
+        if !self.0.cancelled.swap(true, SeqCst) {
+            let _ = self.0.tx.send(true);
         }
     }
 
@@ -169,7 +168,7 @@ impl ChildToken {
         if self.is_cancelled() {
             return;
         }
-        let mut rx = self.tx.subscribe();
+        let mut rx = self.0.tx.subscribe();
         let _ = rx.wait_for(|_| self.is_cancelled()).await;
     }
 }
@@ -184,17 +183,17 @@ mod tests {
         let sig = Arc::new(AtomicU32::new(0));
         let cancel = KillCancel::new(Arc::clone(&sig));
 
-        // 1. Spurious on_reset while signal == 0 never completes cancelled().
+        // 1. A wakeup while signal == 0 never completes cancelled().
         let c1 = cancel.clone();
         let h1 = tokio::spawn(async move {
             c1.cancelled().await;
         });
         tokio::task::yield_now().await;
-        cancel.on_reset();
+        cancel.notify();
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
             !h1.is_finished(),
-            "on_reset must not trigger spurious cancellation"
+            "a wakeup without a signal must not trigger spurious cancellation"
         );
 
         // 2. Kill signal set -> cancelled() completes immediately; new waiters also return.
@@ -208,9 +207,8 @@ mod tests {
             .await
             .expect("already killed should resolve at once");
 
-        // 3. Reset signal -> 0 -> new waiter stays suspended across on_reset().
+        // 3. Reset signal -> 0 -> a new waiter stays suspended.
         sig.store(0, SeqCst);
-        cancel.on_reset();
         assert!(!cancel.is_killed());
 
         let c2 = cancel.clone();
@@ -232,6 +230,25 @@ mod tests {
             .unwrap();
     }
 
+    /// A reset wakes nobody: a waiter that was already waiting still sees the next kill.
+    #[tokio::test]
+    async fn kill_cancel_waiter_survives_silent_resets() {
+        let sig = Arc::new(AtomicU32::new(0));
+        let cancel = KillCancel::new(Arc::clone(&sig));
+        let c = cancel.clone();
+        let h = tokio::spawn(async move { c.cancelled().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for _ in 0..3 {
+            sig.store(0, SeqCst);
+        }
+        sig.store(1, SeqCst);
+        cancel.notify();
+        tokio::time::timeout(Duration::from_millis(500), h)
+            .await
+            .expect("the kill wakes the waiter")
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn kill_cancel_concurrent_notify_and_reset_before_poll() {
         let sig = Arc::new(AtomicU32::new(0));
@@ -246,7 +263,6 @@ mod tests {
         sig.store(1, SeqCst);
         cancel.notify();
         sig.store(0, SeqCst);
-        cancel.on_reset();
 
         tokio::time::sleep(Duration::from_millis(15)).await;
         assert!(

@@ -5682,10 +5682,6 @@ impl Session {
             let notify_kill = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify_kill.notify())));
         }
-        {
-            let notify_reset = kill_cancel.clone();
-            killer.set_on_reset(Some(Box::new(move || notify_reset.on_reset())));
-        }
         let txn = LazyTxn::with_kill(killer.signal_handle(), kill_cancel.clone());
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
         vars.state.session_binding_handle = Some(Arc::new(

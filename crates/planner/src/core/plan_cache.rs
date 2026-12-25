@@ -40,6 +40,7 @@ use crate::core::preprocess::{
     with_stale_read_inputs,
 };
 use crate::core::resolve::{NodeW, new_node_w, new_node_w_with_ctx};
+use crate::planctx::PlanCtx;
 use crate::planctx::SessionPlanCtx;
 
 /// The stale read inputs of the plan cache's second `Preprocess` of a prepared statement
@@ -595,7 +596,8 @@ fn adjust_cached_plan(
         stmt.definer_visit_infos = Arc::clone(dvis);
     }
     let plan = {
-        let mut ctx = parts.plan_ctx(vars);
+        // Rebuilding the ranges reads only the session variables and the expression context.
+        let mut ctx = PlanCtx::new(vars, Arc::clone(&parts.expr_ctx));
         match rebuild_plan4_cached_plan(&mut ctx, &cached_val.plan)? {
             Some(p) => p,
             None => return Ok(None),

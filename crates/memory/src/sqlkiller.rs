@@ -80,7 +80,6 @@ pub struct SqlKiller {
     /// Go `IsConnectionAlive`.
     pub is_connection_alive: ArcSwapOption<AliveFn>,
     on_kill: ArcSwapOption<FinishFn>,
-    on_reset: ArcSwapOption<FinishFn>,
     /// Monotonic epoch incremented on every [`Self::reset`] call.
     reset_epoch: AtomicU64,
     /// `epoch + 1` of the most recent [`Self::finish_result_set`] call (`0` = never triggered).
@@ -193,13 +192,6 @@ impl SqlKiller {
     // glue: wake-up hook of N3 3.3 item 2
     pub fn set_on_kill(&self, f: Option<FinishFn>) {
         self.on_kill.store(f.map(Arc::new));
-    }
-
-    /// Runs `f` after `Reset` swaps the kill signal back to `0` so the paired `KillCancel`
-    /// stays synchronized with `signal == 0`.
-    // glue: reset hook of N3 3.3 item 2
-    pub fn set_on_reset(&self, f: Option<FinishFn>) {
-        self.on_reset.store(f.map(Arc::new));
     }
 
     // go: SQLKiller.SendKillSignal L1
@@ -363,24 +355,23 @@ impl SqlKiller {
     pub fn handle_signal(&self) -> Result<(), Error> {
         // Checks if the connection is alive. For performance reasons, the check interval
         // should be at least `checkConnectionAliveDur` (1 second).
-        if self.alive_probe_enabled.load(Ordering::Acquire)
-            && let Some(f) = self.is_connection_alive.load().as_ref()
-        {
+        if self.alive_probe_enabled.load(Ordering::Acquire) {
             let check_connection_alive_dur = if in_test() {
                 Duration::from_millis(1)
             } else {
                 Duration::from_secs(1)
             };
             let now = Instant::now();
-            match self.last_check_time.load() {
-                None => self.last_check_time.store(Some(now)),
-                Some(last) if now.duration_since(last) > check_connection_alive_dur => {
-                    self.last_check_time.store(Some(now));
-                    if !f() {
-                        self.send_kill_signal(QueryInterrupted);
-                    }
+            let last = self.last_check_time.load();
+            // The callback is loaded only when a check is due: this runs several times per
+            // statement, and almost never has anything to do.
+            if last.is_none_or(|last| now.duration_since(last) > check_connection_alive_dur)
+                && let Some(f) = self.is_connection_alive.load().as_ref()
+            {
+                self.last_check_time.store(Some(now));
+                if last.is_some() && !f() {
+                    self.send_kill_signal(QueryInterrupted);
                 }
-                Some(_) => {}
             }
         }
 
@@ -429,9 +420,6 @@ impl SqlKiller {
         }
         self.last_check_time.store(None);
         self.last_server_mem_kill_log.store(None);
-        if let Some(f) = self.on_reset.load().as_ref() {
-            f();
-        }
     }
 }
 
@@ -560,24 +548,20 @@ mod tests {
     }
 
     #[test]
-    fn on_kill_and_on_reset_hooks_fire_in_order() {
+    fn on_kill_hook_fires_once_per_kill() {
         let k = SqlKiller::new();
         let killed_hits = Arc::new(AtomicU32::new(0));
-        let reset_hits = Arc::new(AtomicU32::new(0));
         let kh = killed_hits.clone();
-        let rh = reset_hits.clone();
         k.set_on_kill(Some(Box::new(move || {
             kh.fetch_add(1, SeqCst);
         })));
-        k.set_on_reset(Some(Box::new(move || {
-            rh.fetch_add(1, SeqCst);
-        })));
         k.send_kill_signal(QueryInterrupted);
         assert_eq!(killed_hits.load(SeqCst), 1);
-        assert_eq!(reset_hits.load(SeqCst), 0);
         k.reset();
         assert_eq!(k.get_kill_signal(), UnspecifiedKillSignal);
-        assert_eq!(reset_hits.load(SeqCst), 1);
+        assert_eq!(killed_hits.load(SeqCst), 1);
+        k.send_kill_signal(QueryInterrupted);
+        assert_eq!(killed_hits.load(SeqCst), 2);
     }
 
     #[test]

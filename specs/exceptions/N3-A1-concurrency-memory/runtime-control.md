@@ -130,7 +130,7 @@
 1. **会话级可复位取消通知器 `KillCancel`**（绑定共享 `signal: Arc<AtomicU32>`，即 `killer.signal_handle()`）：
    - 内部持有 `signal: Arc<AtomicU32>` 与 `notify_tx: tokio::sync::watch::Sender<u64>`（代际/事件序号，初始 `0`）。
    - **`notify(&self)`**：由 `SqlKiller::send_kill_signal` 的 `on_kill` 回调调用，在 `signal` 已 CAS `0 -> reason` 后递增 `notify_tx` 序号，唤醒所有异步等待者。
-   - **`on_reset(&self)`**：由 `SqlKiller::reset()`（在将 `signal.swap(0, SeqCst)` 之后）调用，递增 `notify_tx` 或保持状态与 `signal == 0` 同步，**绝不留下永久卡死的 `true` 标志**。
+   - **复位不唤醒任何人**：`SqlKiller::reset()` 只把 `signal` 换回 `0`。等待者只等非零信号，被复位唤醒后也只会继续等，所以没有 `on_reset` 回调（每条语句复位 4 次，原来每次都要唤醒 `watch` 的全部 8 个通知槽，是纯开销）。`signal` 是唯一事实来源，**不会留下永久卡死的 `true` 标志**。
    - **`is_killed(&self) -> bool`**：单次原子读 `self.signal.load(SeqCst) != 0`（随 `SqlKiller::reset()` 立刻复位为 `false`！）。
    - **`async fn cancelled(&self)`**（核心竞态防线）：
      ```rust
@@ -182,7 +182,7 @@ pub struct ExecCtx {
 - **关键不变量——为什么 `ExecCtx::check()` 绝对不调用 `stmt.mem_tracker.checkpoint()`**：
   如 `crates/memory/src/tracker.rs:525-535`（`A1` §3.3）所证，`Tracker::checkpoint()` 会清空所有祖先 `grew` 标志。若祖先 `ExecCtx::check()` 提前调用，会破坏叶子 `TrackedAlloc` 的单次增长语义。所有分配了内存的叶子算子继续自行调 `self.mem_tracker.checkpoint()?`；需要组合检查的循环使用 `OpCheckpoint { ctx, mem }` 先 `mem.checkpoint()?` 后 `ctx.check()?`。
 - **per-statement `SqlKiller` ↔ `KillCancel` 绑定**：
-  `SessionShared` 与 `SqlKiller` 持有成对绑定的 `kill_cancel: KillCancel`（`on_kill` 触发 `kill_cancel.notify()`，`on_reset` 触发 `kill_cancel.on_reset()`）。即使语句发生跨 `await`、内部 `reset()`（如 `SLEEP`），所有持有 `ExecCtx.cancel` 或 `DistSQLContext.kill_cancel` 的等待点与 `SqlKiller` 状态永远保持单一事实来源。
+  `SessionShared` 与 `SqlKiller` 持有成对绑定的 `kill_cancel: KillCancel`（`on_kill` 触发 `kill_cancel.notify()`；复位只清零 `signal`，不唤醒等待者）。即使语句发生跨 `await`、内部 `reset()`（如 `SLEEP`），所有持有 `ExecCtx.cancel` 或 `DistSQLContext.kill_cancel` 的等待点与 `SqlKiller` 状态永远保持单一事实来源。
 - **`SLEEP()` 对齐契约（待内置 `SLEEP()` 移植时遵守 Go `builtin_miscellaneous_vec.go:370-378`）**：
   当无表且非 INSERT/UPDATE/DELETE 的 `SELECT SLEEP(N)` 在 `tokio::select! { _ = ctx.cancel.cancelled() => ... }` 唤醒并确认 `killer.handle_signal().is_err()` 时，必须调用 **`killer.reset()`** 并返回标量 `1`（连接与会话均正常继续，不返回 `1317`/`3024`）；若当前语句带有表或属于 DML，则不重置 `killer`，错误按正常链路返回。
 - **`tidb-store`、`client-rust` 与所有算子 `checkpoint(&())` 统一替换**：
