@@ -1191,7 +1191,7 @@ impl<'ast> PlanBuilder<'ast> {
             process_info
                 .plan_explain_rows
                 .as_ref()
-                .map(|r| (**r).clone())
+                .map(|r| r.rows().to_vec())
                 .unwrap_or_default()
         } else {
             Vec::new()

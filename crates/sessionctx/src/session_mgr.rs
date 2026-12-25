@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_base::Error;
@@ -167,6 +167,50 @@ pub fn assign_str(dst: &mut String, src: &str) {
     }
 }
 
+/// The `FORMAT='row'` explain rows of the plan in a [`ProcessInfo`].
+///
+/// Not a Go port: Go renders the rows for every statement, although only `EXPLAIN FOR
+/// CONNECTION` reads them. Here they are rendered on the first read, from a snapshot taken when
+/// the process info was set, so the reader sees what Go would have stored.
+pub struct PlanExplainRows {
+    rows: OnceLock<Vec<Vec<String>>>,
+    render: Option<Box<dyn Fn() -> Vec<Vec<String>> + Send + Sync>>,
+}
+
+impl PlanExplainRows {
+    /// Rows that are already rendered.
+    // glue: not a Go port (rs-native-opt)
+    pub fn rendered(rows: Vec<Vec<String>>) -> Self {
+        Self {
+            rows: OnceLock::from(rows),
+            render: None,
+        }
+    }
+
+    /// Rows that `render` produces on the first read. The caller knows that there is at least
+    /// one: [`is_empty`](Self::is_empty) answers without rendering.
+    // glue: not a Go port (rs-native-opt)
+    pub fn deferred(render: impl Fn() -> Vec<Vec<String>> + Send + Sync + 'static) -> Self {
+        Self {
+            rows: OnceLock::new(),
+            render: Some(Box::new(render)),
+        }
+    }
+
+    /// `len(PlanExplainRows) == 0`.
+    // glue: not a Go port (rs-native-opt)
+    pub fn is_empty(&self) -> bool {
+        self.rows.get().is_some_and(Vec::is_empty)
+    }
+
+    /// The rows; the first call renders them.
+    // glue: not a Go port (rs-native-opt)
+    pub fn rows(&self) -> &[Vec<String>] {
+        self.rows
+            .get_or_init(|| self.render.as_ref().map(|r| r()).unwrap_or_default())
+    }
+}
+
 /// ProcessInfo is a struct used for show processlist, kill, and expensive-query monitoring.
 #[derive(Clone)]
 pub struct ProcessInfo {
@@ -179,9 +223,9 @@ pub struct ProcessInfo {
     /// `ProcessInfo.Plan`: type-erased physical plan (`Arc<PhysicalPlanRef>`) of the active or
     /// most recently completed statement, used by `EXPLAIN FOR CONNECTION`.
     pub plan: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// `ProcessInfo.PlanExplainRows`: pre-rendered `FORMAT='row'` explain rows for `plan`,
-    /// cached at `SetProcessInfo` time for `EXPLAIN FOR CONNECTION`.
-    pub plan_explain_rows: Option<Arc<Vec<Vec<String>>>>,
+    /// `ProcessInfo.PlanExplainRows`: the `FORMAT='row'` explain rows of `plan` as of
+    /// `SetProcessInfo`, for `EXPLAIN FOR CONNECTION`.
+    pub plan_explain_rows: Option<Arc<PlanExplainRows>>,
     pub time: SystemTime,
     pub state: u16,
     pub info: String,

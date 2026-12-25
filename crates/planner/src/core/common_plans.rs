@@ -1804,6 +1804,30 @@ pub fn get_explain_rows_for_plan(
     explain.render_result(ctx).unwrap_or_default()
 }
 
+/// Whether [`get_explain_rows_for_plan`] gives at least one row, known without rendering when the
+/// root operator has an explain ID (an uninitialized operator is skipped, `flattenSingle`).
+// glue: not a Go port (rs-native-opt: explain rows of the process info are rendered on demand)
+pub fn root_has_explain_row(plan: &PhysicalPlanRef) -> bool {
+    !(plan.tp().is_empty() && plan.id() == 0)
+}
+
+/// Computes the cost of `plan` as rendering its explain rows does. Plans remember their cost, so
+/// rows that are rendered later, by another session, must not be the first to compute it.
+// glue: not a Go port (rs-native-opt: explain rows of the process info are rendered on demand)
+pub fn init_plan_cost_for_explain(ctx: &PlanCtx<'_>, plan: &PhysicalPlanRef) {
+    let p = plan.as_ref();
+    if !is_physical_plan(p) {
+        return;
+    }
+    let opt = new_default_plan_cost_option();
+    // Rendering ignores the errors too (getOperatorInfo).
+    if ctx.vars.cost_model_version == MODEL_VER2 {
+        let _ = p.get_plan_cost_ver2(ctx, RootTaskType, &opt);
+    } else {
+        let _ = get_plan_cost(ctx, p, RootTaskType, &opt);
+    }
+}
+
 impl Explain {
     /// prepareSchema prepares explain's result schema.
     // go: Explain.prepareSchema L1
