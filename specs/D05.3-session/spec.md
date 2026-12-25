@@ -387,6 +387,8 @@ Go `pkg/executor/compiler.go` 的 `Compiler.Compile`（L45）现在照 Go 依次
    - 复用的执行器还留着上一次的 snapshot（Go 也是，MaxTS 下 snapshot 与事务无关）。client-rust 的 snapshot 会缓存读到的值，于是复用之后读不到别处新写入的值；存储驱动改为 MaxTS 的读每次新建 client-rust snapshot（D07.1 spec §3）。在 playground 上验证：Go TiDB 改了某一行之后，同一连接上的下一次 EXECUTE 读到新值（修正前一直是旧值）。
 4. 计划可能来自实例级 plan cache（多个会话共享），执行器只读它，不写（`crates/executor/clippy.toml` 禁止取得计划的可写引用）。
 
+从第二次 EXECUTE 起，上面第 1 步的编译本身也有一条更短的路（tidb-rs 自己的优化，不对应 Go），见 D16.1（读路径性能优化）spec §4.6；它只省准备工作，得到的 `ExecStmt` 与这里写的相同。
+
 **普通路径**（三件中有一件不成立，例如显式事务、`autocommit=0`、schema 变了、stale read；或 Execute 里不是点查）：
 
 1. `Compile` 把 Execute 计划交给 `ExecStmt`（`execute_plan` 字段，对应 Go `Plan` 字段为 Execute 的情形），语句上下文的计划也是这个 Execute 计划（Go 两处存的是同一个指针，这里共享一个 `Arc`）。`AdviseOptimizeWithPlanAndThenWarmUp` 收到 Execute 里面的物理计划：Go 每个事务上下文 provider 的 `AdviseOptimizeWithPlan` 都先把 Execute 拆开（`if execute, ok := plan.(*plannercore.Execute)`），所以结果相同。
