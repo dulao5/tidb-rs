@@ -691,38 +691,6 @@ impl KvClient {
         })
     }
 
-    /// Connect a lightweight control-plane [`KvClient`] (`grpc_connection_count = 1` per TiKV
-    /// store) directly on `ctrl_handle`, so PD TSO (`TimestampOracle::run_tso`), TiKV
-    /// `BatchConn::send_loop`, tonic HTTP/2 I/O, `StoreLiveness`, and the GC safe-point checker
-    /// all live on `ControlRuntime` rather than `ExecPool` (`#474 R-5`, `#542 Part 4`).
-    pub async fn connect_on_control(
-        pd_endpoints: Vec<String>,
-        ctrl_handle: tokio::runtime::Handle,
-    ) -> Result<KvClient> {
-        let handle = ctrl_handle.clone();
-        ctrl_handle
-            .spawn(async move { Self::connect_with_control(pd_endpoints, 1, Some(handle)).await })
-            .await
-            .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?
-    }
-
-    /// Like [`KvClient::connect_on_control`], using an explicit [`tikv_client::Config`] and
-    /// optional cluster [`tidb_kv::kv::TlsConfig`] (built via `TiKVDriver::build_tikv_client_config`).
-    pub async fn connect_on_control_with_config(
-        pd_endpoints: Vec<String>,
-        ctrl_handle: tokio::runtime::Handle,
-        config: tikv_client::Config,
-        tls: Option<tidb_kv::kv::TlsConfig>,
-    ) -> Result<KvClient> {
-        let handle = ctrl_handle.clone();
-        ctrl_handle
-            .spawn(async move {
-                Self::connect_with_config_and_control(pd_endpoints, config, tls, Some(handle)).await
-            })
-            .await
-            .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?
-    }
-
     /// Stop any running background `StoreLiveness` health-check loops on this client.
     pub fn shutdown_liveness(&self) {
         self.inner.shutdown_liveness();
@@ -756,6 +724,25 @@ impl KvClient {
             driver,
             copr,
             pool: Some(pool),
+            safe_point,
+            _safe_point_checker: None,
+        })
+    }
+
+    /// Builds a lightweight [`KvClient`] view over a control-plane [`tidb_store::driver::TikvStore`]
+    /// with zero extra PD/TiKV connections and no `ExecPool` binding (used solely for the legacy
+    /// startup `mysql.tidb` read until the prototype session is retired).
+    pub fn from_control_store(store: &tidb_store::driver::TikvStore) -> Result<KvClient> {
+        let inner = store.client().as_ref().clone();
+        let safe_point = Arc::clone(store.safe_point_cache());
+        let driver = driver_point_gets().then(|| Arc::clone(store.kv_store()));
+        let copr = Arc::new(copr_store(&inner, None, &safe_point)?);
+        Ok(KvClient {
+            inner,
+            retry: tidb_retry_options(),
+            driver,
+            copr,
+            pool: None,
             safe_point,
             _safe_point_checker: None,
         })
@@ -884,7 +871,7 @@ impl TsFuture {
 /// Register tikv-client's client-go / PD client metrics (`tidb_tikvclient_*`,
 /// `pd_client_*`) so they are exported from the start.
 pub fn register_client_metrics() {
-    tikv_client::metrics::register();
+    tidb_store::driver::register_client_metrics();
 }
 
 /// Reads at one snapshot timestamp. Locks met on the read path are resolved (or waited for)

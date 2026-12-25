@@ -763,7 +763,7 @@ fn main() {
     // forwards startup sysvars through the registered v2 hooks instead of hitting a no-op.
     apply_startup_global_vars(&tidb_cfg, effective_port);
     let pool = runtime.pool().clone();
-    poc_kv::register_client_metrics();
+    tidb_store::driver::register_client_metrics();
     let socket_for_err = tidb_cfg.socket.clone();
     let result = runtime.block_on(async move {
         // Bind the status port on ControlRuntime so its TCP listener reactor and accepted
@@ -814,12 +814,12 @@ fn main() {
             (None, Some(l)) => l.local_addr()?.port(),
             (None, None) => 0,
         };
-        // Dedicated lightweight control-plane KV client (1 gRPC connection per TiKV store)
+        // Dedicated lightweight control-plane TiKV store (1 gRPC connection per TiKV store)
         // connected directly on ControlRuntime so PD TSO, BatchConn, tonic HTTP/2 I/O,
         // StoreLiveness, and safe-point refresh are isolated from ExecPool (#474 R-5).
         // Reuse `TiKVDriver::build_tikv_client_config` with `grpc_connection_count = 1` so
-        // `ctrl_kv` shares `[security]` cluster TLS (CA-only or mTLS), `[tikv-client]` batch and
-        // HTTP/2 keepalive config, and `[pd-client]` `pd-server-timeout`.
+        // `ctrl_tikv_store` shares `[security]` cluster TLS (CA-only or mTLS), `[tikv-client]`
+        // batch and HTTP/2 keepalive config, and `[pd-client]` `pd-server-timeout`.
         let cluster_security = tidb_cfg.security.cluster_security();
         let ctrl_tikv_cfg = tidb_store::driver::TiKVDriver::from_global_defaults_with_options([
             tidb_store::driver::with_security(cluster_security.clone()),
@@ -828,7 +828,7 @@ fn main() {
         .build_tikv_client_config();
         let ctrl_tls = tidb_store::driver::security_to_tls_config(&cluster_security)
             .map_err(|e| std::io::Error::other(format!("invalid cluster TLS config: {e}")))?;
-        let ctrl_kv = KvClient::connect_on_control_with_config(
+        let ctrl_tikv_store = tidb_store::driver::TikvStore::connect_on_control_with_config(
             args.pd.clone(),
             ctrl_handle.clone(),
             ctrl_tikv_cfg,
@@ -843,9 +843,7 @@ fn main() {
         // runs without schema sync have it too; the domain, when built, re-registers it over
         // its own control-plane store. The store lives until `main` returns.
         let ctrl_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
-            std::sync::Arc::new(ctrl_kv.store_driver().map_err(|e| {
-                std::io::Error::other(format!("control-plane store driver: {e}"))
-            })?);
+            std::sync::Arc::clone(&ctrl_tikv_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>;
         {
             let ctrl = ctrl_handle.clone();
             tidb_domain::domain_sysvars::register_get_external_timestamp(
@@ -862,7 +860,7 @@ fn main() {
             tidb_store::driver::with_exec_pool(pool.clone()),
             tidb_store::driver::with_control_handle(ctrl_handle.clone()),
             tidb_store::driver::with_shared_safe_point(std::sync::Arc::clone(
-                ctrl_kv.safe_point_cache(),
+                ctrl_tikv_store.safe_point_cache(),
             )),
         ];
         if let Some(conns) = cli_tikv_conns {
@@ -912,9 +910,14 @@ fn main() {
             .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
         let kv_for_shutdown = kv.clone();
         let schema = SchemaCache::new(kv.clone());
-        let tidb_table = poc_session::TidbTable::read(&ctrl_kv)
-            .await
-            .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?;
+        let tidb_table = {
+            let ctrl_tidb_kv = KvClient::from_control_store(&ctrl_tikv_store).map_err(|e| {
+                std::io::Error::other(format!("control-plane mysql.tidb client: {e}"))
+            })?;
+            poc_session::TidbTable::read(&ctrl_tidb_kv)
+                .await
+                .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?
+        };
         let upgrade_guard = std::sync::Arc::new(tidb_domain::UpgradeGuard::new());
         tidb_table.observe_upgrade_guard(&upgrade_guard);
         // Go: `BootstrapSession` reads mysql.tidb system_tz (failing when it is missing),
@@ -994,7 +997,7 @@ fn main() {
                     sys_vars.shutdown();
                     let _ = data_store_for_fatal.close();
                     kv_for_shutdown.shutdown_liveness();
-                    ctrl_kv.shutdown_liveness();
+                    ctrl_tikv_store.shutdown_liveness();
                     tidb_memory::disk::cleanup();
                     let _ = tidb_log::sync();
                     std::process::exit(1);
@@ -1401,7 +1404,7 @@ fn main() {
                 let priv_sync_for_fatal = priv_sync.clone();
                 let data_store_for_fatal = std::sync::Arc::clone(&data_store_for_catchup);
                 let kv_for_fatal = kv_for_shutdown.clone();
-                let ctrl_kv_for_fatal = ctrl_kv.clone();
+                let ctrl_tikv_store_for_fatal = std::sync::Arc::clone(&ctrl_tikv_store);
                 let ca_r = ssl_ca.clone();
                 let key_r = ssl_key.clone();
                 let cert_r = ssl_cert.clone();
@@ -1445,7 +1448,7 @@ fn main() {
                             priv_sync_for_fatal.shutdown();
                             let _ = data_store_for_fatal.close();
                             kv_for_fatal.shutdown_liveness();
-                            ctrl_kv_for_fatal.shutdown_liveness();
+                            ctrl_tikv_store_for_fatal.shutdown_liveness();
                             tidb_memory::disk::cleanup();
                             let _ = tidb_log::sync();
                             std::process::exit(1);
@@ -1799,11 +1802,11 @@ fn main() {
         // `ControlRuntime` and `ExecPool`.
         let _ = data_store_for_shutdown.close();
         kv_for_shutdown.shutdown_liveness();
-        ctrl_kv.shutdown_liveness();
+        ctrl_tikv_store.shutdown_liveness();
         drop(domain);
         drop(priv_sync);
         drop(sys_vars);
-        drop(ctrl_kv);
+        drop(ctrl_tikv_store);
         drop(ctrl_store);
         drop(kv_for_shutdown);
         drop(data_store_for_shutdown);
