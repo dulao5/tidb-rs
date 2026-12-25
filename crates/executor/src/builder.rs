@@ -1854,6 +1854,7 @@ impl ExecutorBuilder {
                 | T::FunctionStatus
                 | T::Events
                 | T::Profiles
+                | T::Profile
                 | T::Plugins
                 | T::HistogramsInFlight
                 | T::AnalyzeStatus

@@ -1822,6 +1822,18 @@ pub enum ShowStmtType {
     Affinity,
 }
 
+// go: pkg/parser/ast/dml.go ProfileType* L1
+pub const PROFILE_TYPE_INVALID: i64 = 0;
+pub const PROFILE_TYPE_CPU: i64 = 1;
+pub const PROFILE_TYPE_MEMORY: i64 = 2;
+pub const PROFILE_TYPE_BLOCK_IO: i64 = 3;
+pub const PROFILE_TYPE_CONTEXT_SWITCH: i64 = 4;
+pub const PROFILE_TYPE_PAGE_FAULTS: i64 = 5;
+pub const PROFILE_TYPE_IPC: i64 = 6;
+pub const PROFILE_TYPE_SWAPS: i64 = 7;
+pub const PROFILE_TYPE_SOURCE: i64 = 8;
+pub const PROFILE_TYPE_ALL: i64 = 9;
+
 /// `ast.ShowStmt` (the fields the ported alternatives set).
 #[derive(Debug, Default)]
 pub struct ShowStmt {
@@ -1842,6 +1854,9 @@ pub struct ShowStmt {
     pub pattern: Option<Expr>,
     pub where_: Option<Expr>,
     pub limit: Option<Box<Limit>>,
+    pub show_profile_types: Vec<i64>,
+    pub show_profile_args: Option<i64>,
+    pub show_profile_limit: Option<Box<Limit>>,
     pub import_job_id: Option<i64>,
     pub distribution_job_id: Option<i64>,
     pub user: Option<Box<AuthUserIdentity>>,

@@ -3860,7 +3860,7 @@ ShowStmt -> Stmt:
   | show Replica status { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::ReplicaStatus, ..Default::default() })) }
   | show OptFull processlist { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::ProcessList, full: $2, ..Default::default() })) }
   | show profiles { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Profiles, ..Default::default() })) }
-  | show profile ShowProfileTypesOpt ShowProfileArgsOpt SelectStmtLimitOpt { ph("ShowStmt#18", $span, vec![Box::new($3) as Item, Box::new($4) as Item, Box::new($5) as Item]) }
+  | show profile ShowProfileTypesOpt ShowProfileArgsOpt SelectStmtLimitOpt { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Profile, show_profile_types: $3, show_profile_args: $4, show_profile_limit: $5, ..Default::default() })) }
   | show privileges { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Privileges, ..Default::default() })) }
   | show builtins { Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Builtins, ..Default::default() })) }
   | show placement forKwd ShowPlacementTarget { Stmt::Show($4) }
@@ -3883,23 +3883,23 @@ ShowProfileTypesOpt -> Vec<i64>:
   | ShowProfileTypes { $1 }
   ;
 ShowProfileTypes -> Vec<i64>:
-    ShowProfileType { ph("ShowProfileTypes#0", $span, vec![Box::new($1) as Item]) }
-  | ShowProfileTypes ',' ShowProfileType { ph("ShowProfileTypes#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    ShowProfileType { vec![$1] }
+  | ShowProfileTypes ',' ShowProfileType { { let mut v = $1; v.push($3); v } }
   ;
 ShowProfileType -> i64:
-    cpu { ph("ShowProfileType#0", $span, vec![]) }
-  | memory { ph("ShowProfileType#1", $span, vec![]) }
-  | block io { ph("ShowProfileType#2", $span, vec![]) }
-  | context switchesSym { ph("ShowProfileType#3", $span, vec![]) }
-  | pageSym faultsSym { ph("ShowProfileType#4", $span, vec![]) }
-  | ipc { ph("ShowProfileType#5", $span, vec![]) }
-  | swaps { ph("ShowProfileType#6", $span, vec![]) }
-  | source { ph("ShowProfileType#7", $span, vec![]) }
-  | all { ph("ShowProfileType#8", $span, vec![]) }
+    cpu { PROFILE_TYPE_CPU }
+  | memory { PROFILE_TYPE_MEMORY }
+  | block io { PROFILE_TYPE_BLOCK_IO }
+  | context switchesSym { PROFILE_TYPE_CONTEXT_SWITCH }
+  | pageSym faultsSym { PROFILE_TYPE_PAGE_FAULTS }
+  | ipc { PROFILE_TYPE_IPC }
+  | swaps { PROFILE_TYPE_SWAPS }
+  | source { PROFILE_TYPE_SOURCE }
+  | all { PROFILE_TYPE_ALL }
   ;
-ShowProfileArgsOpt -> Item:
-     { Box::new(()) as Item }
-  | forKwd query Int64Num { ph("ShowProfileArgsOpt#1", $span, vec![Box::new($3) as Item]) }
+ShowProfileArgsOpt -> Option<i64>:
+     { None }
+  | forKwd query Int64Num { Some($3) }
   ;
 UsingRoles -> Vec<AuthRoleIdentity>:
      { Vec::new() }

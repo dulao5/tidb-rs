@@ -271,6 +271,12 @@ pub(super) fn show_precheck(
             v.step(o)?;
         }
     }
+    if let Some(l) = &show.show_profile_limit {
+        v.step(&l.count)?;
+        if let Some(o) = &l.offset {
+            v.step(o)?;
+        }
+    }
     v.finish(Ok(()))?;
     if v.has_subquery && v.reads_tidb_current_ts {
         return Err(Reject::reason(super::Reason::Ast(
