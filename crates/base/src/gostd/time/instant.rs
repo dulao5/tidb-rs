@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    ABSOLUTE_TO_UNIX, AbsDays, Duration, INTERNAL_TO_UNIX, Location, MAX_DURATION, MIN_DURATION,
-    SECOND, SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, UNIX_TO_ABSOLUTE,
+    ABSOLUTE_TO_UNIX, AbsDays, Duration, HeldLocation, INTERNAL_TO_UNIX, Location, MAX_DURATION,
+    MIN_DURATION, SECOND, SECONDS_PER_DAY, SECONDS_PER_HOUR, SECONDS_PER_MINUTE, UNIX_TO_ABSOLUTE,
     UNIX_TO_INTERNAL, abs_clock, abs_seconds_days, date_to_abs_days, less_than_half, utc,
 };
 
@@ -24,7 +24,7 @@ pub type Weekday = i64;
 pub struct Time {
     sec: i64,
     nsec: i32,
-    loc: Option<Arc<Location>>,
+    loc: Option<HeldLocation>,
 }
 
 const DAYS: [&str; 7] = [
@@ -80,7 +80,7 @@ pub fn now() -> Time {
 pub fn from_system_time(st: std::time::SystemTime) -> Time {
     let d = st.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut t = unix_time(d.as_secs() as i64, d.subsec_nanos() as i32);
-    t.set_loc(super::local());
+    t.loc = Some(HeldLocation::local());
     t
 }
 
@@ -175,7 +175,7 @@ impl Time {
         if super::is_utc(&loc) {
             self.loc = None;
         } else {
-            self.loc = Some(loc);
+            self.loc = Some(loc.into());
         }
     }
 

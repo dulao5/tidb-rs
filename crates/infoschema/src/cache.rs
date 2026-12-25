@@ -203,13 +203,8 @@ impl InfoCache {
     /// `InfoCache.GetLatest`.
     // go: InfoCache.GetLatest L1
     pub fn get_latest(&self) -> Option<Arc<InfoSchemaV2>> {
-        let m = crate::metrics_vars::metrics_vars();
-        m.get_latest_counter.inc();
-        let res = self.get_latest_uncounted();
-        if res.is_some() {
-            m.hit_latest_counter.inc();
-        }
-        res
+        self.count_get_latest();
+        self.get_latest_uncounted()
     }
 
     /// Reads the newest information schema without incrementing `tidb_domain_infocache_counters`.
@@ -220,8 +215,28 @@ impl InfoCache {
     // glue: uncounted wait-free latest-schema read for tidb-rs internal plumbing
     #[inline]
     pub fn get_latest_uncounted(&self) -> Option<Arc<InfoSchemaV2>> {
+        self.with_latest_uncounted(Arc::clone)
+    }
+
+    /// Reads the newest information schema in place, uncounted like [`Self::get_latest_uncounted`].
+    /// Every session reads this object, so a caller that only looks at it must not write its
+    /// reference count.
+    // glue: borrowed latest-schema read for tidb-rs internal plumbing
+    #[inline]
+    pub fn with_latest_uncounted<R>(&self, f: impl FnOnce(&Arc<InfoSchemaV2>) -> R) -> Option<R> {
         let guard = self.latest.load();
-        guard.as_deref().map(|e| Arc::clone(&e.infoschema))
+        guard.as_deref().map(|e| f(&e.infoschema))
+    }
+
+    /// The counters of [`Self::get_latest`] without taking the schema, for a caller that keeps
+    /// reading the one it already holds.
+    // glue: the counter half of get_latest, shared with it
+    pub fn count_get_latest(&self) {
+        let m = crate::metrics_vars::metrics_vars();
+        m.get_latest_counter.inc();
+        if self.with_latest_uncounted(|_| ()).is_some() {
+            m.hit_latest_counter.inc();
+        }
     }
 
     /// Len returns the size of the cache

@@ -1,15 +1,15 @@
-//! The control-plane KV client keeps serving reads while every ExecPool worker is blocked.
+//! The control-plane KV store keeps serving reads while every ExecPool worker is blocked.
 //!
 //! Skipped unless `TIDB_RS_PD` (PD address, e.g. `127.0.0.1:23379`) is set. For example:
 //!
 //! ```sh
 //! PLAYGROUND_TAG=maya-kv PLAYGROUND_OFFSET=21000 scripts/playground.sh start
-//! TIDB_RS_PD=127.0.0.1:23379 cargo test -p poc-kv --test control_plane_isolation -- --nocapture
+//! TIDB_RS_PD=127.0.0.1:23379 cargo test -p tidb-store --features etcd --test control_plane_isolation -- --nocapture
 //! ```
 //!
-//! The server connects the control-plane client from its `main` task, which runs on the
+//! The server connects the control-plane store from its `main` task, which runs on the
 //! ExecPool, and makes its first TiKV request there too (reading `mysql.tidb`). The stats
-//! sync-load workers later read through this client from ControlRuntime while the sessions
+//! sync-load workers later read through this store from ControlRuntime while the sessions
 //! that wait for them occupy the ExecPool workers. The client's per-store connection tasks
 //! (the gRPC connection, the `BatchCommands` send and receive loops) must therefore run on
 //! ControlRuntime, not on the runtime that happened to make the first request.
@@ -24,13 +24,16 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
-use poc_kv::KvClient;
 use tidb_kv::Context;
 use tidb_kv::Key;
 use tidb_kv::kv::Storage;
 use tidb_runtime::pool::Runtime;
 use tidb_runtime::pool::RuntimeConfig;
 use tidb_runtime::pool::Topology;
+use tidb_store::driver::TiKVDriver;
+use tidb_store::driver::TikvStore;
+use tidb_store::driver::security_to_tls_config;
+use tidb_store::driver::with_tikv_connections;
 
 const EXEC_WORKERS: usize = 2;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
@@ -53,7 +56,6 @@ async fn read_once(store: &Arc<dyn Storage>) -> Result<(), String> {
 
 fn check(topology: Topology) {
     let Ok(pd) = std::env::var("TIDB_RS_PD") else {
-        eprintln!("TIDB_RS_PD not set; skipping");
         return;
     };
     let ctrl = tokio::runtime::Builder::new_multi_thread()
@@ -74,10 +76,16 @@ fn check(topology: Topology) {
     // make the first TiKV request from the ExecPool.
     let ctrl_handle = ctrl.handle().clone();
     let store: Arc<dyn Storage> = exec.block_on(async move {
-        let kv = KvClient::connect_on_control(vec![pd], ctrl_handle)
-            .await
-            .expect("connect control-plane client");
-        let store: Arc<dyn Storage> = Arc::new(kv.store_driver().unwrap());
+        let cluster_security = tidb_base::config::get_global_config()
+            .security
+            .cluster_security();
+        let config = TiKVDriver::from_global_defaults_with_options([with_tikv_connections(1)])
+            .build_tikv_client_config();
+        let tls = security_to_tls_config(&cluster_security).expect("valid cluster TLS config");
+        let store: Arc<dyn Storage> =
+            TikvStore::connect_on_control_with_config(vec![pd], ctrl_handle, config, tls)
+                .await
+                .expect("connect control-plane store");
         read_once(&store).await.expect("first read");
         store
     });
@@ -108,12 +116,11 @@ fn check(topology: Topology) {
             .map_err(|_| format!("read did not finish within {READ_TIMEOUT:?}"))
             .and_then(|r| r)
     });
-    let took = start.elapsed();
+    let _took = start.elapsed();
     drop(releases);
     res.unwrap_or_else(|e| {
         panic!("{topology:?}: control-plane read stalled while the ExecPool was blocked: {e}")
     });
-    eprintln!("{topology:?}: control-plane read took {took:?} with the ExecPool blocked");
 }
 
 #[test]

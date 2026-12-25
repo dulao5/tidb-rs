@@ -497,6 +497,120 @@ fn constant_and_empty_results() {
     }
 }
 
+/// #1640: `NULLIF(a, b)` compared as REAL has the wider decimal that Go's comparison gives `a`;
+/// another comparison type and a column keep the type of `a`.
+#[test]
+fn nullif_result_type_follows_a_real_comparison() {
+    use tidb_base::mysql::{TypeLonglong, TypeNewDecimal};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_session();
+    let d = TypeNewDecimal;
+    for (expr, tp, decimal, want) in [
+        (
+            "NULLIF(77.15, PI())",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(77.15, 'a')",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(-77.15, 1e0)",
+            d,
+            30,
+            "-77.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(77.15, 1e0) + 1",
+            d,
+            30,
+            "78.150000000000000000000000000000",
+        ),
+        (
+            "NULLIF(12345678901234567890123456789012345678901.5, 1e0)",
+            d,
+            22,
+            "12345678901234567890123456789012345678901.5000000000000000000000",
+        ),
+        (
+            "AVG(NULLIF(77.15, PI()))",
+            d,
+            34,
+            "77.1500000000000000000000000000000000",
+        ),
+        ("NULLIF(77.15, 1)", d, 2, "77.15"),
+        ("NULLIF(77.15, NULL)", d, 2, "77.15"),
+        (
+            "NULLIF(77.15, CAST(NULL AS DOUBLE))",
+            d,
+            30,
+            "77.150000000000000000000000000000",
+        ),
+        ("NULLIF(5, 1e0)", TypeLonglong, 0, "5"),
+    ] {
+        let sql = format!("SELECT {expr}");
+        let (cols, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, texts(&[&[want]]), "{sql}");
+        let col = &cols[0];
+        assert_eq!(
+            (cols.len(), col.name.as_str(), col.tp, col.decimal),
+            (1, expr, tp, decimal),
+            "{sql}"
+        );
+    }
+}
+
+/// #1640: under the plan cache the first argument is a constant over the parameter. Go's
+/// vectorised evaluation reads its expression, so the value keeps its own scale although the
+/// column is described with the wider one.
+#[test]
+fn prepared_nullif_over_a_parameter_keeps_the_scale_of_the_value() {
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let info = block_on(s.prepare_stmt("SELECT NULLIF(CAST(? AS DECIMAL(10,2)), 1e0) a")).unwrap();
+    for _ in 0..2 {
+        let param = tidb_types::datum::new_string_datum("77.15");
+        let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![param]).unwrap();
+        assert_eq!(rows, texts(&[&["77.15"]]));
+        assert_eq!((cols[0].flen, cols[0].decimal), (48, 30));
+    }
+}
+
+/// #1640: a sign that uses up the last field of a date string without separators ends the
+/// input, so the value is an incorrect datetime (NULL and a warning), not an error.
+#[test]
+fn date_string_ending_in_a_sign_is_null_with_a_warning() {
+    let (_store, mut s) = sysbench_session();
+    for (value, tp) in [
+        ("1111111111-", "DATE"),
+        ("1111111111-", "DATETIME"),
+        ("1111111111+", "DATETIME"),
+        ("111111-", "DATETIME"),
+    ] {
+        let sql = format!("SELECT CAST('{value}' AS {tp})");
+        let (_, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, texts(&[&["NULL"]]), "{sql}");
+        let warns: Vec<String> = s
+            .vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .map(|w| w.err.to_string())
+            .collect();
+        assert_eq!(
+            warns,
+            [format!("[types:1292]Incorrect datetime value: '{value}'")],
+            "{sql}"
+        );
+    }
+}
+
 /// Ranges over the primary key now run end-to-end on the new stack (`TableReaderExecutor` +
 /// `distsql` + `SortExec` / `TopNExec` / `LimitExec` / `SelectionExec` / `ProjectionExec`),
 /// as text queries and as prepared statements (both plan cache miss and plan cache hit with

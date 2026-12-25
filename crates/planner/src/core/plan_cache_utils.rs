@@ -1071,6 +1071,9 @@ pub struct PlanCacheStmt {
     /// count, then its offset).
     pub limit_params: Vec<usize>,
     pub has_subquery: bool,
+    /// Whether `prepared_ast` contains a subquery anywhere, computed by the first `EXECUTE`.
+    /// Unlike `has_subquery`, which the cacheability walk may leave unset when it stops early.
+    pub ast_has_subquery: std::sync::OnceLock<bool>,
 
     pub normalized_sql: String,
     /// The normalized plan and plan digest of the plan generated for the cache
@@ -1152,6 +1155,7 @@ impl Default for PlanCacheStmt {
             limits: 0,
             limit_params: Vec::new(),
             has_subquery: false,
+            ast_has_subquery: std::sync::OnceLock::new(),
             normalized_sql: String::new(),
             normalized_plan: String::new(),
             plan_digest: None,
@@ -1483,6 +1487,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             limits: 0,
             limit_params: Vec::new(),
             has_subquery: false,
+            ast_has_subquery: std::sync::OnceLock::new(),
             cache_key: PlanCacheKey::default(),
             preload_tables: Some(preload_tables),
         };
@@ -1666,7 +1671,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         let Stmt::Trace(ref mut trace) = *prepared.stmt else {
             unreachable!()
         };
-        let trace_plan = dest_builder.build_trace(ctx, trace)?;
+        let trace_plan = dest_builder.build_trace(trace)?;
         if let Some(inner) = trace_plan.stmt_node.lock().take() {
             trace.stmt = inner;
         }
@@ -1698,7 +1703,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 })
             }
             Stmt::SetSessionStates(raw) => {
-                let simple = dest_builder.build_set_session_states(ctx, raw);
+                let simple = dest_builder.build_set_session_states(raw);
                 Some(BuiltPlanInfo {
                     schema: simple.schema.clone(),
                     output_names: simple.output_names.clone(),
@@ -1812,6 +1817,7 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         limits: 0,
         limit_params: Vec::new(),
         has_subquery: false,
+        ast_has_subquery: std::sync::OnceLock::new(),
         cache_key: PlanCacheKey::default(),
         preload_tables: Some(preload_tables),
     };
@@ -2901,7 +2907,6 @@ mod vs2_09_tests {
         .unwrap();
         assert!(pcs.stmt_cacheable, "Fix49736 sets stmt_cacheable=true");
         let simple = Simple::from_stmt(
-            &new_ctx(&mut vars),
             SimpleStmt::Commit(crate::core::common_plans::SimpleCommitStmt {
                 completion_type: tidb_parser::ast::CompletionType::Default,
             }),

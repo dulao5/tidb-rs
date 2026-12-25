@@ -175,6 +175,27 @@ impl SessionPlanCtx {
         ctx
     }
 
+    /// [`Self::plan_ctx`] from parts used only once: moves the handles, most of which every
+    /// session shares, instead of copying them.
+    // glue: NewPlanCtxExtended over owned parts
+    pub fn into_plan_ctx<'s>(self, vars: &'s mut SessionVars) -> PlanCtx<'s> {
+        PlanCtx {
+            refresh_expr_ctx: self.refresh_expr_ctx,
+            client: self.client,
+            has_dirty_content: self.has_dirty_content,
+            advise_txn_warmup: self.advise_txn_warmup,
+            domain_info_schema: self.domain_info_schema,
+            instance_plan_cache: self.instance_plan_cache,
+            privilege_manager: self.privilege_manager,
+            session_manager: self.session_manager,
+            domain_accessor: self.domain_accessor,
+            stats_handle: self.stats_handle,
+            eval_subquery_first_row: self.eval_subquery_first_row,
+            plan_cache_stale_read: self.plan_cache_stale_read,
+            ..PlanCtx::new(vars, self.expr_ctx)
+        }
+    }
+
     /// The parts of an existing planning context (for the nested `Optimize` of the plan
     /// cache's miss path, which gets the session variables again).
     // glue: N2 (the planning context of the same statement)

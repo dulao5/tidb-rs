@@ -79,3 +79,7 @@ flate2 = "1.0"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "control_plane_isolation"
+required-features = ["etcd"]

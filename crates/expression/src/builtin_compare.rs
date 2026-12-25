@@ -38,7 +38,7 @@ use tidb_types::time::{Duration, Time, adjust_year_checked};
 use tidb_types::vector::VectorFloat32;
 
 use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_tp};
-use crate::builtin_cast::wrap_with_cast_as_duration;
+use crate::builtin_cast::{propagate_type, wrap_with_cast_as_duration};
 use crate::builtin_registry::FunctionClass;
 use crate::collation::check_and_derive_collation_from_exprs;
 use crate::constant::{Constant, new_one, new_zero};
@@ -46,8 +46,8 @@ use crate::constant_fold::maybe_over_optimized4_plan_cache;
 use crate::context::{BuildContext, EvalContext, type_ctx};
 use crate::eval::{Args, BuiltinFunc, SigDesc, SigExtra, SigView};
 use crate::expression::{EvalState, Expr, ExprRef};
-use crate::scalar_function::new_function_internal;
-use crate::util::disable_parse_json_flag4_expr;
+use crate::scalar_function::{new_function_internal, type_infer_for_null};
+use crate::util::{disable_parse_json_flag4_expr, get_row_len};
 use tidb_expression_macros::eval_fn;
 
 // ---------------------------------------------------------------- the opcode tables
@@ -591,6 +591,43 @@ pub fn refine_compared_constant(
 fn match_refine_rule3_pattern(con_eval_type: EvalType, expr_type: &FieldType) -> bool {
     (expr_type.get_type() == TypeTimestamp || expr_type.get_type() == TypeDatetime)
         && (con_eval_type == ETReal || con_eval_type == ETDecimal || con_eval_type == ETInt)
+}
+
+/// `arg` as Go's callers see it after `arg = other` was built. A comparison as REAL wraps a
+/// DECIMAL argument in `CAST(.. AS REAL)`, whose `PropagateType` widens the type of the one node
+/// everybody holds; here nodes are immutable, so a caller that uses `arg` again asks for the
+/// widened copy. Follows the steps that decide whether Go casts `arg` itself: the type of a NULL
+/// literal, the refinement of a constant compared with a datetime (which replaces the argument),
+/// and the comparison type. A column is cloned by Go before the change and keeps its type.
+// glue: Go's in-place PropagateType seen by a second use of the node (expressionRewriter.funcCallToExpression, NULLIF)
+pub fn arg_after_eq(ctx: &dyn BuildContext, arg: &ExprRef, other: &ExprRef) -> ExprRef {
+    let unchanged = || Arc::clone(arg);
+    let ev = ctx.get_eval_ctx();
+    let tp = arg.get_type(&*ev).into_owned();
+    if matches!(**arg, Expr::Column(_) | Expr::CorrelatedColumn(_))
+        || tp.hybrid()
+        || tp.eval_type() != ETDecimal
+        || get_row_len(other) != 1
+    {
+        return unchanged();
+    }
+    let mut args = vec![Arc::clone(arg), Arc::clone(other)];
+    type_infer_for_null(&*ev, &mut args);
+    if args[0].as_constant().is_some()
+        && args[1].as_constant().is_none()
+        && match_refine_rule3_pattern(ETDecimal, &args[1].get_type(&*ev))
+        && allow_cmp_args_refining4_plan_cache(ctx, &args)
+    {
+        args = EQ_CLASS.refine_numeric_constant_cmp_datetime(ctx, args, 0);
+        if !Arc::ptr_eq(&args[0], arg) {
+            return unchanged();
+        }
+    }
+    if get_accurate_cmp_type(&*ev, &args[0], &args[1]) != ETReal {
+        return unchanged();
+    }
+    propagate_type(&*ev, ETReal, &mut args[..1]);
+    args.swap_remove(0)
 }
 
 /// RemoveMutableConst used to remove the `ParamMarker` and `DeferredExpr` in the `Constant`

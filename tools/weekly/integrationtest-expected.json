@@ -79,6 +79,24 @@
     "reason": "SET default_storage_engine = @@GLOBAL.default_storage_engine (a value expression) rejected by the prototype's SET",
     "issue": "#810"
   },
+  "expression/builtin:1458": {
+    "class": "bug",
+    "category": "existing issue",
+    "reason": "ruling R87: COMPRESS() writes the zlib bytes of MySQL and TiKV, Go writes an extra empty block; both decompress to the same value",
+    "issue": "#1640"
+  },
+  "expression/issues:739": {
+    "class": "bug",
+    "category": "existing issue",
+    "reason": "declared length of to_base64(longtext): Go lowers it to 67108864 while it evaluates the first row, tidb-rs keeps the planned length; the rows are equal",
+    "issue": "#1640"
+  },
+  "expression/issues:741": {
+    "class": "bug",
+    "category": "existing issue",
+    "reason": "declared length of to_base64(longtext): Go lowers it to 67108864 while it evaluates the first row, tidb-rs keeps the planned length; the rows are equal",
+    "issue": "#1640"
+  },
   "expression/time:296": {
     "class": "bug",
     "category": "existing issue",

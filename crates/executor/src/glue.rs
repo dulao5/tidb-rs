@@ -277,6 +277,17 @@ pub trait SessionContext: Send {
     /// `planner.Optimize` and PREPARE build the same planning context.
     // glue: interface method sessionctx.Context.GetPlanCtx (the session's parts of the planning context, N2)
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx;
+    /// The two services of [`SessionContext::get_plan_ctx`] that `Preprocess` reads.
+    // glue: interface method sessionctx.Context.GetPlanCtx (the part Preprocess needs)
+    fn preprocess_services(
+        &self,
+    ) -> (
+        Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
+        Option<tidb_privilege::PrivilegeManagerRef>,
+    ) {
+        let plan_ctx = self.get_plan_ctx();
+        (plan_ctx.domain_accessor, plan_ctx.privilege_manager)
+    }
     /// Builds the `EvalSubqueryFirstRow` hook used by `PlanBuilder` when evaluating
     /// uncorrelated subqueries during planning. Only called from `compiler::planner_optimize`
     /// (for statements that contain a subquery, a view, or `EXECUTE`) and `prepared::prepare_stmt`,

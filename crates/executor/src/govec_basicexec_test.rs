@@ -999,10 +999,8 @@ async fn prepare_exec(cfg: &Value) -> Result<Value, Error> {
             }
             tidb_parser::ast::Stmt::Deallocate(dealloc_stmt) => {
                 let plan: Plan = {
-                    let expr_ctx = sctx.get_expr_ctx();
-                    let pctx = tidb_planner::PlanCtx::new(&mut sctx.vars, expr_ctx);
                     let mut pb = tidb_planner::core::planbuilder::PlanBuilder::default();
-                    Arc::new(pb.build_deallocate(&pctx, dealloc_stmt))
+                    Arc::new(pb.build_deallocate(dealloc_stmt))
                 };
                 let mut b = new_executor_builder(
                     &sctx,

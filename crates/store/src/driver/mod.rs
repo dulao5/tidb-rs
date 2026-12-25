@@ -17,6 +17,13 @@ pub mod txn;
 
 pub use store_limit::{install_store_limit_hook, register_store_limit_client};
 
+/// Registers `tikv-client`'s client-go / PD client Prometheus metrics (`tidb_tikvclient_*`,
+/// `pd_client_*`) so they are exported from startup.
+// glue: registers client-rust / PD Prometheus metrics
+pub fn register_client_metrics() {
+    tikv_client::metrics::register();
+}
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -620,6 +627,8 @@ pub struct TikvStore {
     tls_config: Option<TlsConfig>,
     enable_gc: bool,
     pd_members_fetcher: PdMembersFetcher,
+    /// Stops the background GC safe-point etcd checker once the owning control-plane store drops.
+    _safe_point_checker: Option<Arc<safepoint::SafePointCheckerGuard>>,
 }
 
 impl TikvStore {
@@ -639,6 +648,66 @@ impl TikvStore {
         safe_point: Arc<SafePointCache>,
     ) -> Result<TikvStore, Error> {
         Self::build_internal(client, pool, safe_point, None, None, true)
+    }
+
+    /// Connects a lightweight control-plane [`TikvStore`] directly on `ctrl_handle` using an
+    /// explicit [`tikv_client::Config`] and optional cluster [`TlsConfig`] (built via
+    /// [`TiKVDriver::build_tikv_client_config`]), so PD TSO (`TimestampOracle::run_tso`), TiKV
+    /// `BatchConn::send_loop`, tonic HTTP/2 I/O, `StoreLiveness`, and the background GC
+    /// safe-point etcd checker all live on `ControlRuntime` rather than `ExecPool`
+    /// (`#474 R-5`, `#542 Part 4`).
+    ///
+    /// Control-plane stores are deliberately excluded from the global `MC` cache so opening the
+    /// multi-connection data-plane store for the same cluster via `store::new` does not reuse this
+    /// 1-connection control-plane store.
+    #[cfg(feature = "etcd")]
+    // glue: connects control-plane TikvStore on ControlRuntime with explicit client-rust Config
+    pub async fn connect_on_control_with_config(
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+        config: tikv_client::Config,
+        tls: Option<TlsConfig>,
+    ) -> Result<Arc<TikvStore>, Error> {
+        let handle = ctrl_handle.clone();
+        ctrl_handle
+            .spawn(async move {
+                let mut client = TransactionClient::new_with_config(pd_endpoints.clone(), config)
+                    .await
+                    .map_err(|e| to_tidb_err(error::TiKVError::from(e)))?;
+                // Install the control-plane liveness and connection runtime handles immediately
+                // after client construction, strictly before any store health checks or region
+                // requests can initialize StoreLiveness or open TiKV store connections on ExecPool.
+                client = client
+                    .with_liveness_runtime(handle.clone())
+                    .with_connection_runtime(handle.clone());
+                let safe_point = Arc::new(SafePointCache::new());
+                let checker_guard = safepoint::start_safe_point_checker(
+                    pd_endpoints.clone(),
+                    tls.clone(),
+                    Arc::clone(&safe_point),
+                    Some(handle),
+                )
+                .await?;
+                let mut store = TikvStore::build_internal(
+                    Arc::new(client),
+                    None,
+                    safe_point,
+                    Some(pd_endpoints),
+                    tls,
+                    true,
+                )?;
+                store._safe_point_checker = checker_guard;
+                Ok(Arc::new(store))
+            })
+            .await
+            .map_err(|e| to_tidb_err(error::TiKVError::from(tikv_client::Error::JoinError(e))))?
+    }
+
+    /// Stops any running background `StoreLiveness` health-check loops on this store without
+    /// modifying the global `MC` cache (used for standalone control-plane stores).
+    // glue: stops StoreLiveness background tasks on control-plane TikvStore
+    pub fn shutdown_liveness(&self) {
+        self.kv_store.client().shutdown_liveness();
     }
 
     // glue: unified constructor shared by new_with_safe_point and TiKVDriver::open_with_options
@@ -666,6 +735,7 @@ impl TikvStore {
             tls_config,
             enable_gc,
             pd_members_fetcher: default_pd_members_fetcher(),
+            _safe_point_checker: None,
         })
     }
 
@@ -798,10 +868,19 @@ impl TikvStore {
         Ok(Box::new(txn::txn_driver::new_tikv_txn(txn)))
     }
 
-    /// Close unregisters the store from `MC` and stops background liveness / cache loops.
+    /// Close unregisters the store from `MC` (if this exact instance is cached there) and stops
+    /// background liveness / cache loops.
     // go: tikvStore.Close L2 (no GCWorker or separate etcd client owned by TikvStore; stops liveness & background loops)
     pub fn close(&self) -> Result<(), Error> {
-        MC.lock().remove(&self.uuid());
+        let uuid = self.uuid();
+        let mut cache = MC.lock();
+        if cache
+            .get(&uuid)
+            .is_some_and(|cached| std::ptr::eq(Arc::as_ptr(cached), self))
+        {
+            cache.remove(&uuid);
+        }
+        drop(cache);
         self.kv_store.set_low_resolution_ts_refresh_enabled(false);
         self.kv_store.set_safe_ts_refresh_enabled(false);
         self.kv_store.client().shutdown_liveness();

@@ -112,6 +112,47 @@ pub fn is_local(loc: &Arc<Location>) -> bool {
     Arc::ptr_eq(loc, &LOCAL)
 }
 
+/// A stored `*Location`. Go copies the pointer; an `Arc` copy writes the reference count of the
+/// one `time.Local` / `time.UTC` object every session shares, so those two are held by reference.
+// glue: Go *Location field without a process-wide reference count for time.Local / time.UTC
+#[derive(Clone, Debug)]
+pub enum HeldLocation {
+    Static(&'static Arc<Location>),
+    Shared(Arc<Location>),
+}
+
+impl HeldLocation {
+    /// `time.Local`.
+    // glue: HeldLocation of time.Local
+    pub fn local() -> HeldLocation {
+        HeldLocation::Static(&LOCAL)
+    }
+}
+
+impl From<Arc<Location>> for HeldLocation {
+    // glue: HeldLocation constructor
+    fn from(loc: Arc<Location>) -> HeldLocation {
+        if is_local(&loc) {
+            HeldLocation::Static(&LOCAL)
+        } else if is_utc(&loc) {
+            HeldLocation::Static(&UTC)
+        } else {
+            HeldLocation::Shared(loc)
+        }
+    }
+}
+
+impl std::ops::Deref for HeldLocation {
+    type Target = Arc<Location>;
+    // glue: HeldLocation read access
+    fn deref(&self) -> &Arc<Location> {
+        match self {
+            HeldLocation::Static(loc) => loc,
+            HeldLocation::Shared(loc) => loc,
+        }
+    }
+}
+
 impl Location {
     /// String returns a descriptive name for the time zone information,
     /// corresponding to the name argument to LoadLocation or FixedZone.
