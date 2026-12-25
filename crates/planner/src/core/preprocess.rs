@@ -142,46 +142,44 @@ pub fn with_trace_span(span: Option<tidb_execdetails::tracing::util::SpanHandle>
     Box::new(move |p| p.trace_span = span)
 }
 
+/// The LIMIT that `TryAddExtraLimit` sets on a copy of the statement when it is empty; `None` for
+/// a statement it leaves alone, and for EXPLAIN (Go changes the statement inside it for good).
+// glue: the statement kinds Go's TryAddExtraLimit copies, shared with the caller that undoes it
+pub(crate) fn extra_limit_slot(node: &mut Stmt) -> Option<&mut Option<Box<ast::Limit>>> {
+    match node {
+        Stmt::Select(sel) if sel.select_into_opt.is_none() => Some(&mut sel.limit),
+        Stmt::SetOpr(set_opr) => Some(&mut set_opr.limit),
+        Stmt::Show(show) if show.need_limit_rs_row() => Some(&mut show.limit),
+        _ => None,
+    }
+}
+
 /// TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
 ///
 /// Go returns a shallow copy of the statement with `Limit` set; the statement is changed in
-/// place here (the callers replace their node with the result). The EXPLAIN and SHOW arms
-/// need those statements in the AST (D02.2) and leave them as they are.
-// go: TryAddExtraLimit L1
+/// place here, and `Optimize` takes the LIMIT out again after planning, because a prepared
+/// statement is planned again later. Under EXPLAIN, Go stores the copy in the EXPLAIN, so there
+/// the LIMIT stays: a prepared EXPLAIN keeps the limit of its first EXECUTE.
+// go: TryAddExtraLimit L2 (changes the statement in place, see above)
 pub fn try_add_extra_limit(vars: &SessionVars, node: &mut Stmt) {
     if vars.select_limit == u64::MAX || vars.in_restricted_sql {
         return;
     }
-    let limit = || {
-        Box::new(ast::Limit {
+    if let Stmt::Explain(explain) = node {
+        try_add_extra_limit(vars, &mut explain.stmt);
+        return;
+    }
+    if let Some(limit) = extra_limit_slot(node)
+        && limit.is_none()
+    {
+        *limit = Some(Box::new(ast::Limit {
             count: Expr::Value(Box::new(ast::ValueExpr::new(
                 ast::Datum::Uint(vars.select_limit),
                 "",
                 "",
             ))),
             offset: None,
-        })
-    };
-    match node {
-        Stmt::Select(sel) => {
-            if sel.limit.is_some() || sel.select_into_opt.is_some() {
-                return;
-            }
-            sel.limit = Some(limit());
-        }
-        Stmt::SetOpr(set_opr) => {
-            if set_opr.limit.is_some() {
-                return;
-            }
-            set_opr.limit = Some(limit());
-        }
-        Stmt::Explain(explain) => {
-            try_add_extra_limit(vars, &mut explain.stmt);
-        }
-        Stmt::Show(show) if show.limit.is_none() && show.need_limit_rs_row() => {
-            show.limit = Some(limit());
-        }
-        _ => {}
+        }));
     }
 }
 
