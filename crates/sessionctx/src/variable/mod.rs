@@ -28,6 +28,7 @@ pub(crate) mod setvar_affect;
 pub mod slow_log;
 pub mod slow_log_rules;
 pub mod statusvar;
+mod systems;
 pub mod sysvar_data;
 pub mod tidb_defs;
 pub mod tidb_vars;

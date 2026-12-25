@@ -189,7 +189,7 @@ pub struct SessionVars {
     /// GlobalVarsAccessor is used to set and get global variables.
     pub global_vars_accessor: SharedGlobalVarAccessor,
     /// systems variables, don't modify it directly, use GetSystemVar/SetSystemVar method.
-    pub(crate) systems: HashMap<String, String>,
+    pub(crate) systems: super::systems::Systems,
     /// The scalar fields of Go's `SessionVars` (generated, D05.2 T2), reached through
     /// `Deref` as Go code reads them on the struct itself.
     pub fields: super::session_fields::SessionVarsFields,
@@ -648,7 +648,7 @@ impl SessionVars {
             stmt_ctx,
             chunk_pool: None,
             global_vars_accessor: SharedGlobalVarAccessor::new(global_vars_accessor),
-            systems: HashMap::from([
+            systems: super::systems::Systems::from([
                 // charset.GetDefaultCharsetAndCollate()
                 (CharacterSetConnection.to_owned(), "utf8mb4".to_owned()),
                 (CollationConnection.to_owned(), "utf8mb4_bin".to_owned()),
@@ -933,7 +933,7 @@ impl SessionVars {
     /// The session values (`systems`), for inspection by tests and SHOW (Go reads the map
     /// directly inside the package).
     // glue: read access to SessionVars.systems
-    pub fn systems(&self) -> &HashMap<String, String> {
+    pub fn systems(&self) -> &super::systems::Systems {
         &self.systems
     }
 

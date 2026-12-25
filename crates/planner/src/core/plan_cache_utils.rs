@@ -2352,7 +2352,7 @@ pub fn new_plan_cache_key(
         }
         None => 0,
     };
-    let (conn_charset, conn_collation) = vars.get_charset_info();
+    let (conn_charset, conn_collation) = vars.get_charset_info_ref();
 
     // Do not allow sharing the same plan among different users for safety (A3 decision 9, R16):
     // `key.push_str` length-prefixes `user_name` and `host_name` separately so e.g.
@@ -2360,7 +2360,7 @@ pub fn new_plan_cache_key(
     let (user_name, host_name) = tidb_parser::auth::get_user_and_host_name(vars.user.as_ref());
 
     // the user might switch the prune mode dynamically
-    let prune_mode = vars.state.partition_prune_mode.clone();
+    let prune_mode = &vars.state.partition_prune_mode;
 
     let key = &mut stmt.cache_key;
     key.reset_bytes(&stmt.stmt_raw_bytes);
@@ -2369,7 +2369,7 @@ pub fn new_plan_cache_key(
     key.push_str(stmt_db);
     key.push_u64(stmt.schema_version as u64);
     hash_int64_uint64_map(key, &stmt.relate_version);
-    key.push_str(&prune_mode);
+    key.push_str(prune_mode);
     // Only be set in rc or for update read and leave it default otherwise.
     key.push_u64(latest_schema_version as u64);
     key.push_u64(stmt.parse_sql_mode as u64);
@@ -2383,8 +2383,8 @@ pub fn new_plan_cache_key(
     key.env.push(engine_bits);
     key.push_u64(vars.select_limit);
     key.push_str(&binding);
-    key.push_str(&conn_charset);
-    key.push_str(&conn_collation);
+    key.push_str(conn_charset);
+    key.push_str(conn_collation);
     key.push_bool(vars.in_restricted_sql);
     key.push_bool(
         tidb_sessionctx::variable::tidb_vars::RestrictedReadOnly

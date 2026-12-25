@@ -350,7 +350,7 @@ fn fields(vars: &SessionVars) -> BTreeMap<String, String> {
 fn systems(vars: &SessionVars) -> BTreeMap<String, String> {
     vars.systems()
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
+        .map(|(k, v)| (k.to_owned(), v.clone()))
         .collect()
 }
 
