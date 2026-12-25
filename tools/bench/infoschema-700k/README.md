@@ -62,14 +62,18 @@ TIDB_SRC=/home/admin/src/tidb-v8.5.8 tools/bench/infoschema-700k/e2e_run.sh \
   --reload-interval-s 15 --ddl-interval-ms 500 --order go,rust,rust,go \
   --reuse-data-dir /tmp/is-e2e-700k-data -o /tmp/is-e2e-700k
 
-# One-command run on a brand-new 64 GiB Ubuntu 24.04 machine (installs apt/rustup/Go/tiup,
-# builds BOTH Go TiDB v8.5.8 and Rust tidb-rs from source, verifies -V SHAs, seeds 700k tables
-# once into $HOME/infoschema-700k-run-<UTC>/cluster-data, runs main + cache256 + readers16 tiers,
-# and writes a consolidated REPORT.md):
+# One-command run on a brand-new 64 GiB Ubuntu 24.04 machine (run inside `tmux` so SSH
+# disconnects do not abort the multi-hour run; disable swap first):
+tmux new -s bench700k
+sudo swapoff -a
+# Installs apt/rustup/exact Go from go.mod/tiup, builds BOTH Go TiDB v8.5.8 and Rust tidb-rs
+# from source, strictly verifies -V SHAs and physical-core-disjoint CPU pinning, seeds 700k
+# tables once into $HOME/infoschema-700k-run-<UTC>/cluster-data, runs main + cache256 +
+# readers16 tiers, and writes a consolidated REPORT.md:
 tools/bench/infoschema-700k/ubuntu_one_shot.sh
 
 # Dry-run preflight + planned commands (or fast 16k smoke validation):
-tools/bench/infoschema-700k/ubuntu_one_shot.sh --dry-run --allow-low-mem
+tools/bench/infoschema-700k/ubuntu_one_shot.sh --dry-run --smoke --allow-low-mem
 tools/bench/infoschema-700k/ubuntu_one_shot.sh --smoke --allow-low-mem
 ```
 

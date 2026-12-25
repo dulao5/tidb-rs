@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # One-command Ubuntu 24.04 end-to-end runner for the #560 700k-table InfoSchema benchmark:
-#   1. Host preflight (RAM >= 32 GiB, cgroup memory.max, disk space, non-tmpfs data dir, ulimit -n)
-#   2. Install all system dependencies (apt, rustup + rust-toolchain.toml, Go matching TiDB go.mod,
-#      tiup + pd/tikv pinned to tidb-reference.lock)
+#   1. Host preflight (RAM >= 32 GiB, cgroup memory.max, swap disabled, disk space & non-tmpfs
+#      for both --out and --data-dir, physical-core-disjoint CPU pinning via lscpu, ulimit -n)
+#   2. Install all system dependencies (apt, rustup + rust-toolchain.toml, exact Go matching
+#      TiDB go.mod, tiup + pd/tikv pinned to tidb-reference.lock)
 #   3. Fetch verified Go TiDB source via scripts/tidb-reference.sh and build BOTH Go tidb-server
-#      and Rust tidb-server (--release) from source, verifying `-V` commit SHAs
+#      and Rust tidb-server (--release) from source, strictly verifying `-V` commit SHAs
 #   4. Seed 700,000 tables once into --data-dir and run all configured E2E tiers via e2e_run.sh
 #   5. Produce a consolidated Markdown report at <out>/REPORT.md
 #
-# Typical usage on a fresh 64 GiB Ubuntu 24.04 machine:
+# Typical usage on a fresh 64 GiB Ubuntu 24.04 machine (run inside tmux):
+#   tmux new -s bench700k
 #   git clone https://github.com/dulao5/tidb-rs.git && cd tidb-rs
+#   sudo swapoff -a
 #   tools/bench/infoschema-700k/ubuntu_one_shot.sh
 #
 # Fast 16k-table validation:
@@ -141,17 +144,153 @@ if [ -z "$data_dir" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Helper: Physical-core-disjoint CPU pinning via `lscpu -e=CPU,CORE,SOCKET`
+# ---------------------------------------------------------------------------
+resolve_cpu_pinning() {
+  local res
+  res=$(python3 - "$target_cpus" "$other_cpus" "$smoke" <<'PY'
+import collections
+import subprocess
+import sys
+
+given_target, given_other, smoke_s = sys.argv[1], sys.argv[2], sys.argv[3]
+smoke = smoke_s == "1"
+
+def parse_cpu_set(spec):
+    out = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            out.update(range(int(lo), int(hi) + 1))
+        else:
+            out.add(int(part))
+    return out
+
+def format_cpu_list(cpus):
+    s = sorted(set(cpus))
+    if not s:
+        return ""
+    ranges = []
+    start = prev = s[0]
+    for c in s[1:]:
+        if c == prev + 1:
+            prev = c
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = c
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(ranges)
+
+# Parse online CPU -> (socket, core) from `lscpu -e=CPU,CORE,SOCKET`.
+cpu_to_core = {}
+core_to_cpus = collections.defaultdict(list)
+try:
+    out = subprocess.check_output(
+        ["lscpu", "-e=CPU,CORE,SOCKET"], text=True, stderr=subprocess.DEVNULL
+    )
+    for line in out.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 2 or not cols[0].isdigit():
+            continue
+        cpu = int(cols[0])
+        core = int(cols[1]) if cols[1].isdigit() else cpu
+        sock = int(cols[2]) if len(cols) >= 3 and cols[2].isdigit() else 0
+        key = (sock, core)
+        cpu_to_core[cpu] = key
+        core_to_cpus[key].append(cpu)
+except Exception:
+    pass
+
+if not cpu_to_core:
+    # Fallback when lscpu is unavailable: treat each online logical CPU as its own core.
+    import os
+    n = os.cpu_count() or 1
+    for cpu in range(n):
+        cpu_to_core[cpu] = (0, cpu)
+        core_to_cpus[(0, cpu)].append(cpu)
+
+phys_cores = sorted(core_to_cpus.keys())
+all_cpus = sorted(cpu_to_core.keys())
+
+if not given_target and not given_other:
+    if len(phys_cores) >= 2:
+        t_cnt = len(phys_cores) // 2
+        if len(phys_cores) <= 10 and t_cnt > 4:
+            t_cnt = 4
+        t_cpus = [c for k in phys_cores[:t_cnt] for c in core_to_cpus[k]]
+        o_cpus = [c for k in phys_cores[t_cnt:] for c in core_to_cpus[k]]
+        given_target = format_cpu_list(t_cpus)
+        given_other = format_cpu_list(o_cpus)
+    elif len(all_cpus) >= 2:
+        if not smoke:
+            sys.stderr.write(
+                f"ERROR: host has only {len(phys_cores)} physical core ({len(all_cpus)} logical CPUs); "
+                "cannot assign disjoint physical cores to target and cluster without SMT sibling sharing.\n"
+            )
+            sys.exit(1)
+        given_target = str(all_cpus[0])
+        given_other = format_cpu_list(all_cpus[1:])
+        sys.stderr.write(
+            f"[one-shot] WARNING: host has only 1 physical core; smoke mode using SMT split "
+            f"target={given_target}, other={given_other}\n"
+        )
+    else:
+        if not smoke:
+            sys.stderr.write("ERROR: host has only 1 CPU; cannot isolate target and cluster.\n")
+            sys.exit(1)
+        given_target = str(all_cpus[0])
+        given_other = str(all_cpus[0])
+elif bool(given_target) != bool(given_other):
+    sys.stderr.write("ERROR: --target-cpus and --other-cpus must either both be set or both be omitted.\n")
+    sys.exit(1)
+
+t_set = parse_cpu_set(given_target)
+o_set = parse_cpu_set(given_other)
+t_cores = {cpu_to_core[c] for c in t_set if c in cpu_to_core}
+o_cores = {cpu_to_core[c] for c in o_set if c in cpu_to_core}
+shared = sorted(t_cores & o_cores)
+if shared:
+    msg = (
+        f"target_cpus ({given_target}) and other_cpus ({given_other}) share physical core(s) "
+        f"{shared} (SMT siblings would contend across target and cluster)."
+    )
+    if not smoke:
+        sys.stderr.write(f"ERROR: {msg}\n")
+        sys.exit(1)
+    sys.stderr.write(f"[one-shot] WARNING: {msg}\n")
+
+print(f"{given_target}|{given_other}|{len(t_cores)}|{len(o_cores)}|{len(phys_cores)}")
+PY
+)
+  IFS='|' read -r target_cpus other_cpus target_phys_cores other_phys_cores total_phys_cores <<< "$res"
+}
+
+existing_ancestor() {
+  local p="$1"
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do
+    p=$(dirname "$p")
+  done
+  printf '%s' "$p"
+}
+
+# ---------------------------------------------------------------------------
 # Step 1: Host Preflight
 # ---------------------------------------------------------------------------
 preflight() {
-  local ncpu mem_kb mem_gib swap_kb swap_gib cgroup_rel cgroup_mem_max cgroup_gib
-  local check_path fs_type avail_kb avail_gib soft_nofile hard_nofile
+  local ncpu mem_kb mem_gib swap_kb swap_gib active_swaps cgroup_rel cgroup_mem_max cgroup_gib
+  local out_check out_fs out_avail_kb out_avail_gib
+  local data_check data_fs data_avail_kb data_avail_gib
+  local soft_nofile hard_nofile
 
   ncpu=$(nproc)
   mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
   mem_gib=$(awk -v k="$mem_kb" 'BEGIN {printf "%.2f", k / 1048576}')
   swap_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
   swap_gib=$(awk -v k="$swap_kb" 'BEGIN {printf "%.2f", k / 1048576}')
+  active_swaps=$(awk 'NR>1 {c++} END {print c+0}' /proc/swaps 2>/dev/null || echo 0)
 
   cgroup_mem_max="unknown"
   cgroup_rel=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup 2>/dev/null || true)
@@ -161,13 +300,17 @@ preflight() {
     cgroup_mem_max=$(cat /sys/fs/cgroup/memory.max)
   fi
 
-  check_path="$out"
-  while [ ! -e "$check_path" ] && [ "$check_path" != "/" ]; do
-    check_path=$(dirname "$check_path")
-  done
-  fs_type=$(df -T "$check_path" | awk 'NR==2 {print $2}')
-  avail_kb=$(df -Pk "$check_path" | awk 'NR==2 {print $4}')
-  avail_gib=$(awk -v k="$avail_kb" 'BEGIN {printf "%.2f", k / 1048576}')
+  out_check=$(existing_ancestor "$out")
+  out_fs=$(df -T "$out_check" | awk 'NR==2 {print $2}')
+  out_avail_kb=$(df -Pk "$out_check" | awk 'NR==2 {print $4}')
+  out_avail_gib=$(awk -v k="$out_avail_kb" 'BEGIN {printf "%.2f", k / 1048576}')
+
+  data_check=$(existing_ancestor "$data_dir")
+  data_fs=$(df -T "$data_check" | awk 'NR==2 {print $2}')
+  data_avail_kb=$(df -Pk "$data_check" | awk 'NR==2 {print $4}')
+  data_avail_gib=$(awk -v k="$data_avail_kb" 'BEGIN {printf "%.2f", k / 1048576}')
+
+  resolve_cpu_pinning
 
   # Raise open-file limit if permitted by hard limit.
   hard_nofile=$(ulimit -Hn 2>/dev/null || echo 0)
@@ -183,11 +326,12 @@ preflight() {
 Host: $(hostname)
 OS: $(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-unknown}" || uname -srm)
 Kernel: $(uname -r) ($uname_m)
-CPUs: $ncpu
-Memory: ${mem_gib} GiB (Swap: ${swap_gib} GiB)
+CPUs: $ncpu logical ($total_phys_cores physical cores)
+CPU pinning: target=$target_cpus ($target_phys_cores physical cores), other=$other_cpus ($other_phys_cores physical cores)
+Memory: ${mem_gib} GiB (Swap: ${swap_gib} GiB, active swap entries: ${active_swaps})
 Cgroup memory.max: $cgroup_mem_max
-Output dir: $out (fs=$fs_type, free=${avail_gib} GiB)
-Cluster data dir: $data_dir
+Output dir: $out (fs=$out_fs, free=${out_avail_gib} GiB)
+Cluster data dir: $data_dir (fs=$data_fs, free=${data_avail_gib} GiB)
 Open files (ulimit -Sn/-Hn): $soft_nofile / $hard_nofile
 tidb-rs HEAD: $(git -C "$root" rev-parse --short=12 HEAD) ($(git -C "$root" rev-parse --abbrev-ref HEAD))
 Go reference lock: $tidb_tag ($tidb_commit)
@@ -200,8 +344,25 @@ EOF
     printf '%s\n' "$env_summary" >"$out/env.txt"
   fi
 
-  if [ "$fs_type" = "tmpfs" ] && [ "$smoke" = 0 ]; then
-    log "WARNING: output/data path ($check_path) is on tmpfs; 700k cluster data (~3 GiB) will consume RAM. Prefer --out / --data-dir on disk."
+  if [ "$smoke" = 0 ]; then
+    if [ "${swap_kb:-0}" -gt 0 ] || [ "${active_swaps:-0}" -gt 0 ]; then
+      echo "ERROR: swap is enabled (SwapTotal=${swap_gib} GiB, active swap entries=${active_swaps}). Full 700k comparison requires swap disabled; run 'sudo swapoff -a' and re-run." >&2
+      exit 1
+    fi
+    if [ "$out_fs" = "tmpfs" ]; then
+      if [ "$allow_low_mem" = 0 ]; then
+        echo "ERROR: --out path ($out_check) is on tmpfs; 700k build/logs/data must live on disk, not tmpfs. Pass --out on a disk-backed filesystem." >&2
+        exit 1
+      fi
+      log "WARNING: --out path ($out_check) is on tmpfs; prefer a disk-backed filesystem."
+    fi
+    if [ "$data_fs" = "tmpfs" ]; then
+      if [ "$allow_low_mem" = 0 ]; then
+        echo "ERROR: --data-dir path ($data_check) is on tmpfs; 700k cluster data (~3 GiB) must live on disk so it does not consume RAM. Pass --data-dir on a disk-backed filesystem." >&2
+        exit 1
+      fi
+      log "WARNING: --data-dir path ($data_check) is on tmpfs; prefer a disk-backed filesystem."
+    fi
   fi
 
   if [ "$smoke" = 0 ] && [ "$allow_low_mem" = 0 ]; then
@@ -214,8 +375,12 @@ EOF
       echo "ERROR: cgroup memory.max is ${cgroup_gib} GiB (< 32 GiB); run outside a restricted memory cgroup or pass --allow-low-mem." >&2
       exit 1
     fi
-    if [ "$avail_kb" -lt $((20 * 1024 * 1024)) ]; then
-      echo "ERROR: free disk on $check_path is ${avail_gib} GiB (< 20 GiB needed for builds + 700k cluster data + logs)." >&2
+    if [ "$out_avail_kb" -lt $((20 * 1024 * 1024)) ]; then
+      echo "ERROR: free disk on --out ($out_check) is ${out_avail_gib} GiB (< 20 GiB needed for builds + logs)." >&2
+      exit 1
+    fi
+    if [ "$data_avail_kb" -lt $((20 * 1024 * 1024)) ]; then
+      echo "ERROR: free disk on --data-dir ($data_check) is ${data_avail_gib} GiB (< 20 GiB needed for 700k cluster data + WAL)." >&2
       exit 1
     fi
   fi
@@ -225,31 +390,35 @@ EOF
   fi
 }
 
-# Compare dotted semver: returns 0 if $1 >= $2.
-version_ge() {
-  python3 - "$1" "$2" <<'PY'
-import sys
-def parse(v):
-    return tuple(int(x) for x in v.strip().lstrip("go").split(".") if x.isdigit())
-sys.exit(0 if parse(sys.argv[1]) >= parse(sys.argv[2]) else 1)
-PY
-}
-
 # ---------------------------------------------------------------------------
 # Step 2: Install Dependencies (Ubuntu 24.04)
 # ---------------------------------------------------------------------------
 install_deps() {
   log "Step 2: Installing system dependencies (apt, rustup, Go, tiup pd/tikv)..."
 
-  # 2a. Ubuntu 24.04 apt packages.
+  # 2a. Ubuntu 24.04 apt packages (bounded timeouts so a slow mirror falls through to
+  # explicit tool/library checks and official protoc/pip fallbacks below).
   if command -v apt-get >/dev/null 2>&1; then
-    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 update
-    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    run_sudo timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
+      || log "WARNING: apt-get update failed or timed out; continuing with explicit tool checks"
+    run_sudo timeout 240 env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
       build-essential cmake pkg-config libssl-dev zlib1g-dev protobuf-compiler \
-      curl git python3 python3-pymysql util-linux ca-certificates unzip
+      curl git python3 python3-pymysql util-linux ca-certificates unzip tmux \
+      || log "WARNING: apt-get install failed or timed out; verifying required tools below"
   else
     log "apt-get not found; assuming system build tools and python3/pymysql are already installed."
   fi
+
+  for req_tool in cc c++ cmake pkg-config curl git python3 taskset lscpu unzip; do
+    if ! command -v "$req_tool" >/dev/null 2>&1; then
+      echo "ERROR: required tool '$req_tool' is missing after dependency setup" >&2
+      exit 1
+    fi
+  done
+  pkg-config --exists openssl zlib || {
+    echo "ERROR: openssl and/or zlib development headers missing (pkg-config check failed)" >&2
+    exit 1
+  }
 
   # Verify PyMySQL (fallback to pip if apt package unavailable).
   if ! python3 -c 'import pymysql' 2>/dev/null; then
@@ -288,24 +457,29 @@ install_deps() {
   TIDB_SRC=$("$root/scripts/tidb-reference.sh")
   export TIDB_SRC
 
-  # 2d. Go toolchain matching $TIDB_SRC/go.mod.
+  # 2d. Go toolchain matching $TIDB_SRC/go.mod EXACTLY (neither older nor newer).
   local req_go
   req_go=$(awk '/^go [0-9]+\.[0-9]+/ {print $2; exit}' "$TIDB_SRC/go.mod")
-  req_go="${req_go:-1.25.12}"
+  if [ -z "$req_go" ]; then
+    echo "ERROR: failed to read Go version from $TIDB_SRC/go.mod" >&2
+    exit 1
+  fi
   export PATH="$HOME/.local/go/bin:/usr/local/go/bin:$PATH"
   local cur_go_bin cur_go_ver need_go=1
   cur_go_bin=$(command -v go || true)
   if [ -n "$cur_go_bin" ]; then
     cur_go_ver=$("$cur_go_bin" env GOVERSION 2>/dev/null | sed 's/^go//')
-    if [ -n "$cur_go_ver" ] && version_ge "$cur_go_ver" "$req_go"; then
+    if [ "$cur_go_ver" = "$req_go" ]; then
       need_go=0
       GO_BIN="$cur_go_bin"
-      log "Using existing Go $cur_go_ver ($GO_BIN) >= required $req_go"
+      log "Using existing Go $cur_go_ver ($GO_BIN) matching $TIDB_SRC/go.mod exactly"
+    else
+      log "Existing Go $cur_go_ver ($cur_go_bin) != required exact version $req_go; installing exact $req_go..."
     fi
   fi
   if [ "$need_go" = 1 ]; then
     local go_tgz="/tmp/go${req_go}.linux-${go_arch}.tar.gz"
-    log "Installing Go ${req_go} (linux-${go_arch}) into $HOME/.local/go..."
+    log "Installing exact Go ${req_go} (linux-${go_arch}) into $HOME/.local/go..."
     curl -fsSL --retry 5 -o "$go_tgz" "https://go.dev/dl/go${req_go}.linux-${go_arch}.tar.gz"
     mkdir -p "$HOME/.local"
     rm -rf "$HOME/.local/go"
@@ -393,6 +567,13 @@ for l in sys.stdin:
 
   # 3b. Build Go TiDB v8.5.8 from pinned $TIDB_SRC (never modifies read-only $TIDB_SRC).
   if [ -z "$go_tidb_bin" ]; then
+    local req_go actual_go
+    req_go=$(awk '/^go [0-9]+\.[0-9]+/ {print $2; exit}' "$TIDB_SRC/go.mod")
+    actual_go=$("$GO_BIN" env GOVERSION 2>/dev/null | sed 's/^go//')
+    if [ -n "$req_go" ] && [ "$actual_go" != "$req_go" ]; then
+      echo "ERROR: Go toolchain version '$actual_go' ($GO_BIN) != exact required '$req_go' from $TIDB_SRC/go.mod" >&2
+      exit 1
+    fi
     go_tidb_bin="$out/bin/go-tidb-server"
     log "Step 3b: Building Go TiDB $tidb_tag ($tidb_commit) from $TIDB_SRC -> $go_tidb_bin..."
     local build_ts go_ldflags
@@ -455,10 +636,12 @@ verify_binaries() {
   } | tee "$out/versions.txt" >&2
 
   if ! printf '%s\n' "$rust_ver" | grep -q "$want_rust_sha"; then
-    log "WARNING: rust tidb-server -V did not contain HEAD short SHA $want_rust_sha (stale binary or --skip-build?)"
+    echo "ERROR: rust tidb-server -V did not contain HEAD short SHA $want_rust_sha (binary=$rust_bin). Rebuild or point --rust-bin at a matching build." >&2
+    exit 1
   fi
   if ! printf '%s\n' "$go_ver" | grep -q "${tidb_commit:0:12}"; then
-    log "WARNING: go tidb-server -V did not contain locked commit ${tidb_commit:0:12}"
+    echo "ERROR: go tidb-server -V did not contain locked commit ${tidb_commit:0:12} (binary=$go_tidb_bin). Rebuild from $tidb_tag or pass a matching --go-tidb-bin." >&2
+    exit 1
   fi
 }
 
