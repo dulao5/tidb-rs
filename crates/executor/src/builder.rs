@@ -1160,7 +1160,7 @@ impl ExecutorBuilder {
         let head = Arc::clone(&v.children()[0]);
         let stubs: Vec<PhysicalShuffleReceiverStub> = {
             let parts = sctx.get_plan_ctx();
-            let plan_ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+            let plan_ctx = parts.into_plan_ctx(sctx.get_session_vars_mut());
             v.data_sources
                 .iter()
                 .map(|ds| {
@@ -2647,7 +2647,7 @@ impl ExecutorBuilder {
             let params = params.lock().clone();
             std::mem::replace(&mut *vars.state.plan_cache_params.lock(), params)
         });
-        let plan_ctx = parts.plan_ctx(vars);
+        let plan_ctx = parts.into_plan_ctx(vars);
         let mut v = v.clone();
         let built =
             v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs);
@@ -4551,7 +4551,7 @@ pub(crate) fn partition_pruning_exec(
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
-        let plan_ctx = parts.plan_ctx(vars);
+        let plan_ctx = parts.into_plan_ctx(vars);
         tidb_planner::core::partition_prune::partition_pruning(
             &plan_ctx,
             tbl,
@@ -4610,7 +4610,7 @@ pub(crate) fn get_partition_ids_after_pruning(
     let idx_arr = {
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
-        let plan_ctx = parts.plan_ctx(vars);
+        let plan_ctx = parts.into_plan_ctx(vars);
         tidb_planner::core::partition_prune::partition_pruning(
             &plan_ctx,
             tbl,

@@ -922,8 +922,13 @@ pub fn load_stmt_tables_into(
     } else {
         sctx.domain
             .as_ref()
-            .and_then(|d| d.info_schema_uncounted())
-            .filter(|live| live.schema_meta_version() != is.schema_meta_version())
+            .and_then(|d| {
+                d.with_info_schema_uncounted(|live| {
+                    (live.schema_meta_version() != is.schema_meta_version())
+                        .then(|| Arc::clone(live))
+                })
+            })
+            .flatten()
     };
 
     // Synchronous fast path for non-stale, same-version single-table (or zero-table) statements:
@@ -1717,7 +1722,7 @@ async fn handle_sieve_miss_retry(
                     .sctx
                     .domain
                     .as_ref()
-                    .and_then(|d| d.info_schema_uncounted())
+                    .and_then(|d| d.with_info_schema_uncounted(|_| ()))
                     .is_some();
                 if !has_live_is || !core.sctx.nonexistent_domain_tables.insert(tid) {
                     tidb_base::log_warn!(
@@ -2820,7 +2825,7 @@ impl SessionCtx for SessCtx {
     // advances `Domain` mid-statement, while recording the Go-parity `InfoCache.GetLatest` count.
     fn get_domain_info_schema(&self) -> InfoSchemaRef {
         if let Some(d) = &self.domain {
-            let _ = d.info_schema();
+            d.count_info_schema_read();
         }
         SessCtx::get_domain_info_schema(self)
     }
@@ -3892,6 +3897,45 @@ impl SessionCore {
         Err(blocked("X", "the session's write-path table context"))
     }
 
+    /// `domain.GetDomain(sctx)` as the planner's accessor: over the pinned historical snapshot
+    /// when one is active, else over the domain with the tables pinned for this statement.
+    // glue: N0 DomainAccessor of the statement
+    fn domain_accessor(&self) -> Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>> {
+        let domain = self.get_domain()?;
+        if self.sctx.external_read.used_cached_snapshot_schema
+            && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
+        {
+            let pinned = self
+                .sctx
+                .stmt_pinned
+                .lock()
+                .for_domain_version(snap_is.schema_meta_version());
+            return Some(Arc::new(SnapshotDomainAccessor {
+                snapshot_is: Arc::clone(snap_is),
+                pinned,
+                inner: domain,
+            }));
+        }
+        let pinned = {
+            let pinned_guard = self.sctx.stmt_pinned.lock();
+            if pinned_guard.is_empty() {
+                None
+            } else {
+                domain
+                    .with_info_schema_uncounted(|is| is.schema_meta_version())
+                    .and_then(|ver| pinned_guard.for_domain_version(ver).map(|p| (ver, p)))
+            }
+        };
+        if self.sctx.nonexistent_domain_tables.is_empty() && pinned.is_none() {
+            return Some(domain);
+        }
+        Some(Arc::new(CheckedDomainAccessor {
+            inner: domain,
+            nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
+            pinned,
+        }))
+    }
+
     /// `GetDomain()`.
     // go: session.GetDomain L1
     pub fn get_domain(&self) -> Option<Arc<tidb_domain::Domain>> {
@@ -4185,6 +4229,15 @@ impl SessionContext for SessionCore {
     fn get_ranger_ctx(&self) -> Arc<tidb_sessionctx::ranger::context::RangerContext> {
         SessionCore::get_ranger_ctx(self)
     }
+    // glue: the part of GetPlanCtx Preprocess needs
+    fn preprocess_services(
+        &self,
+    ) -> (
+        Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
+        Option<tidb_privilege::PrivilegeManagerRef>,
+    ) {
+        (self.domain_accessor(), self.sctx.privilege_manager.clone())
+    }
     // glue: interface method planctx.PlanContext.GetInfoSchema
     fn get_info_schema(&self) -> Option<InfoSchemaRef> {
         Some(self.sctx.get_info_schema())
@@ -4204,54 +4257,8 @@ impl SessionContext for SessionCore {
     // go: session.GetPlanCtx L2 (N2)
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
         let has_dirty_content = self.has_dirty_content();
-        let (domain_info_schema, domain_accessor) =
-            if self.sctx.external_read.used_cached_snapshot_schema
-                && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
-            {
-                let snap_pinned = self
-                    .sctx
-                    .stmt_pinned
-                    .lock()
-                    .for_domain_version(snap_is.schema_meta_version());
-                (
-                    self.get_domain_info_schema_lookup(),
-                    self.get_domain().map(|d| {
-                        Arc::new(SnapshotDomainAccessor {
-                            snapshot_is: Arc::clone(snap_is),
-                            pinned: snap_pinned,
-                            inner: d,
-                        })
-                            as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                    }),
-                )
-            } else {
-                (
-                    self.get_domain_info_schema_lookup(),
-                    self.get_domain().map(|d| {
-                        let dom_pinned = {
-                            let pinned_guard = self.sctx.stmt_pinned.lock();
-                            if pinned_guard.is_empty() {
-                                None
-                            } else {
-                                d.info_schema_uncounted().and_then(|is| {
-                                    let ver = is.schema_meta_version();
-                                    pinned_guard.for_domain_version(ver).map(|p| (ver, p))
-                                })
-                            }
-                        };
-                        if self.sctx.nonexistent_domain_tables.is_empty() && dom_pinned.is_none() {
-                            Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                        } else {
-                            Arc::new(CheckedDomainAccessor {
-                                inner: d,
-                                nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
-                                pinned: dom_pinned,
-                            })
-                                as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                        }
-                    }),
-                )
-            };
+        let domain_info_schema = self.get_domain_info_schema_lookup();
+        let domain_accessor = self.domain_accessor();
         let info_schema = self.sctx.get_info_schema();
         let dom_is = self.sctx.get_domain_info_schema();
         let refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn =
@@ -6538,6 +6545,22 @@ impl Session {
     // glue: stand-in for the domain's InfoSchema (D06.5, VS1-17)
     pub fn set_domain_info_schema(&mut self, is: InfoSchemaRef) {
         self.core.sctx.domain_is = is;
+    }
+
+    /// Takes over the domain's newest InfoSchema when it changed. The session keeps its own copy
+    /// (`InfoSchemaV2` is a handful of handles): a statement passes the InfoSchema around some
+    /// thirty times, and all sessions would otherwise write the same reference count.
+    // glue: per-session copy of the domain's InfoSchema (rs-native-opt)
+    pub fn refresh_domain_info_schema(&mut self, domain: &tidb_domain::Domain) {
+        let sctx = &mut self.core.sctx;
+        let newer = domain
+            .with_info_schema_uncounted(|latest| {
+                (!latest.is_same_snapshot(&sctx.domain_is)).then(|| (**latest).clone())
+            })
+            .flatten();
+        if let Some(is) = newer {
+            sctx.domain_is = Arc::new(is);
+        }
     }
 
     /// Installs or clears an optional observer notified whenever a new `Arc<PinnedTables>` is

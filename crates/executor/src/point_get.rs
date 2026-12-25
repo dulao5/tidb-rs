@@ -120,7 +120,7 @@ impl ExecutorBuilder {
             let pruned_res = {
                 let parts = sctx.get_plan_ctx();
                 let vars = sctx.get_session_vars_mut();
-                let plan_ctx = parts.plan_ctx(vars);
+                let plan_ctx = parts.into_plan_ctx(vars);
                 q.prune_partitions(&plan_ctx, pt_override)
             };
             match pruned_res {

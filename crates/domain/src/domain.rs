@@ -1278,7 +1278,7 @@ impl Domain {
     pub async fn wait_admissible(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.is_admissible() && self.info_schema_uncounted().is_some() {
+            if self.is_admissible() && self.with_info_schema_uncounted(|_| ()).is_some() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1671,6 +1671,22 @@ impl Domain {
     // glue: uncounted Domain.InfoSchema accessor for tidb-rs internal plumbing
     pub fn info_schema_uncounted(&self) -> Option<Arc<InfoSchemaV2>> {
         self.info_cache.get_latest_uncounted()
+    }
+
+    /// [`Self::info_schema_uncounted`] read in place, without writing the reference count that
+    /// all sessions share.
+    // glue: borrowed Domain.InfoSchema accessor for tidb-rs internal plumbing
+    pub fn with_info_schema_uncounted<R>(
+        &self,
+        f: impl FnOnce(&Arc<InfoSchemaV2>) -> R,
+    ) -> Option<R> {
+        self.info_cache.with_latest_uncounted(f)
+    }
+
+    /// The counters of [`Self::info_schema`] only (`InfoCache.count_get_latest`).
+    // glue: Domain.InfoSchema metric parity for a session that reads its own copy
+    pub fn count_info_schema_read(&self) {
+        self.info_cache.count_get_latest();
     }
 
     /// Store gets KV store from domain.
@@ -5357,8 +5373,7 @@ impl Drop for RestoreMdlRx<'_> {
 impl DomainAccessor for Domain {
     // glue: N0 DomainAccessor.latest_schema_version
     fn latest_schema_version(&self) -> Option<i64> {
-        self.info_schema_uncounted()
-            .map(|is| is.schema_meta_version())
+        self.with_info_schema_uncounted(|is| is.schema_meta_version())
     }
 
     // glue: N0 DomainAccessor.latest_table_by_id_resident
@@ -5415,8 +5430,8 @@ impl DomainAccessor for Domain {
 
     // glue: D06.5 Part 2d DomainAccessor.incompatible_table_error_by_id
     fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
-        self.info_schema_uncounted()
-            .and_then(|is| is.data().incompatible_error_by_id(table_id))
+        self.with_info_schema_uncounted(|is| is.data().incompatible_error_by_id(table_id))
+            .flatten()
     }
 
     // glue: D13.2 binding-fallback fast-path empty check (CacheNotLoaded skips silently in planner per Decision 6B)

@@ -139,7 +139,7 @@ impl PrepareExec {
         let mut plan_ctx = sctx.get_plan_ctx();
         plan_ctx.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&plan_ctx);
         let (stmt, p, param_cnt) = generate_plan_cache_stmt_with_ast_bytes(
-            &mut plan_ctx.plan_ctx(sctx.get_session_vars_mut()),
+            &mut plan_ctx.into_plan_ctx(sctx.get_session_vars_mut()),
             true,
             &self.sql_bytes,
             &decoded_text,
