@@ -500,31 +500,6 @@ pub trait PocEngine: Send {
     fn set_show_warnings(&mut self) {}
 }
 
-/// The scope of `ADMIN FLUSH <scope> PLAN_CACHE` (`AdminStmt#28` of the grammar; still untyped
-/// in `Stmt::Admin`), `None` for any other statement. The label is positional (a grammar
-/// regeneration can renumber it); `crates/parser/tests/placeholder_labels.rs` pins it and the
-/// `StatementScope` child read here.
-// glue: untyped AdminStmt#28 alternative and its StatementScope child
-fn admin_flush_plan_cache_scope(stmt: &ast::Stmt) -> Option<tidb_executor::simple::StatementScope> {
-    use tidb_executor::simple::StatementScope;
-    let ast::Stmt::Unported(node) = stmt else {
-        return None;
-    };
-    if node.kind != "AdminStmt#28" {
-        return None;
-    }
-    let scope = node
-        .children
-        .first()?
-        .downcast_ref::<tidb_parser::gen_types::StatementScope>()?;
-    Some(match scope.0.as_ref().map(|n| n.kind) {
-        Some("StatementScope#1") => StatementScope::Global,
-        Some("StatementScope#2") => StatementScope::Instance,
-        // StatementScope#0 (no keyword) and #3 (SESSION): ast.StatementScopeSession
-        _ => StatementScope::Session,
-    })
-}
-
 /// Who owns a prepared statement (§4.7, the four combinations).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Owner {
@@ -1594,7 +1569,7 @@ impl Router {
         // `set_var_hint_restore` already drained (so the restore never runs twice and
         // `old.num_error_warnings()` still includes the restore warnings).
         self.flush_set_var_hint_restore().await;
-        if let Some(scope) = admin_flush_plan_cache_scope(&stmt) {
+        if let Some(scope) = tidb_session::session::admin_flush_plan_cache_scope(&stmt) {
             // The plan cache lives in the new stack (the plan-cache exception A3, decision 8):
             // the new session runs the statement in every mode (the prototype has no plan
             // cache and fences ADMIN statements).

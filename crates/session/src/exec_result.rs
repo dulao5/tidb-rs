@@ -28,6 +28,7 @@ use tidb_executor::glue::ResultField;
 use tidb_executor::internal::exec::executor::Executor;
 
 use crate::session::Session;
+use crate::start_ts_guards::ClearGuards;
 use crate::tidb::finish_stmt;
 
 /// The slot of a statement's record set, shared by its result and the session. The lock is
@@ -103,6 +104,9 @@ pub struct ExecStmtResult {
     slot: RecordSetSlot,
     closed: bool,
     seq: u64,
+    /// Ends the registration of the statement's start timestamp when the result is closed or
+    /// dropped.
+    start_ts: Option<ClearGuards>,
 }
 
 /// Outcome of [`ExecStmtResult::try_detach`], preserving Go's `(RecordSet, ok, err)` contract.
@@ -122,7 +126,14 @@ impl ExecStmtResult {
             slot,
             closed: false,
             seq,
+            start_ts: None,
         }
+    }
+
+    /// Keeps the statement's start timestamp registered until the result is closed or dropped.
+    // glue: holds the statement's MinStartTsTracker registration
+    pub(crate) fn hold_start_ts(&mut self, start_ts: ClearGuards) {
+        self.start_ts = Some(start_ts);
     }
 
     /// Whether the session's running statement is this result's.
@@ -328,6 +339,8 @@ impl ExecStmtResult {
             let mut suspend = crate::session::TraceSpanSuspendGuard::suspend(&mut se.core);
             finish_stmt(suspend.core_mut(), None, &run.stmt).await
         };
+        se.start_ts.sync(&se.core.sctx.vars);
+        self.start_ts = None;
         if let Err(err) = finish_res {
             if let Err(err2) = crs.close().await {
                 tidb_base::log_error!(
@@ -389,6 +402,7 @@ pub(crate) async fn close_running(se: &mut Session, rs: &mut RecordSet) -> Resul
     core.sctx.prefetched_sql_digests.clear();
     core.sctx.vars.stmt_ctx().detach_without_resetting_killer();
     se.running = None;
+    se.start_ts.sync(&se.core.sctx.vars);
     err1?;
     err2
 }

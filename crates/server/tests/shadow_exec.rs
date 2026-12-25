@@ -1757,6 +1757,58 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
     );
 }
 
+/// A shadow read must not run inside a transaction of several statements: the envelope pins a
+/// timestamp of its own. The same envelope matches again once the session is back to one
+/// transaction per statement.
+#[tokio::test]
+async fn shadow_exec_is_refused_inside_a_transaction() {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let sql = "SELECT 1 AS a";
+    let com_query = |sql: &str| {
+        let mut q = vec![mysql::ComQuery];
+        q.extend_from_slice(sql.as_bytes());
+        q
+    };
+
+    let (mut cc_norm, mut client_norm) = make_tidb_conn(cap, None).await;
+    cc_norm.dispatch(&com_query(sql)).await.unwrap();
+    drop(cc_norm);
+    let mut norm_wire = Vec::new();
+    client_norm.read_to_end(&mut norm_wire).await.unwrap();
+
+    let (mut cc, mut client) = make_tidb_conn(
+        cap,
+        Some(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        }),
+    )
+    .await;
+    let envelope = ShadowEnvelopeHeader {
+        spec_version: SHADOW_ENVELOPE_VERSION,
+        flags: 0,
+        read_ts: 0,
+        external_read_ts: ExternalReadTs::ZeroNonKv,
+        ts_source: ShadowTsSource::LastQueryInfo,
+        expected: raw_wire_stream_digest(&norm_wire, SHADOW_PROTO_MODE_TEXT, true),
+        inner_cmd: mysql::ComQuery,
+    }
+    .encode_packet(sql.as_bytes());
+
+    for (before, want) in [
+        ("SET autocommit = 0", "shadow:unsupported"),
+        ("SET autocommit = 1", "shadow:match"),
+        ("BEGIN", "shadow:unsupported"),
+        ("ROLLBACK", "shadow:match"),
+    ] {
+        cc.dispatch(&com_query(before)).await.unwrap();
+        read_one_mysql_packet(&mut client).await;
+        cc.dispatch(&envelope).await.unwrap();
+        let ok_pkt = read_one_mysql_packet(&mut client).await;
+        assert_eq!(read_ok_info_message(&ok_pkt).await, want, "after {before}");
+    }
+}
+
 #[tokio::test]
 async fn shadow_exec_rejects_non_read_session_state_statements() {
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;

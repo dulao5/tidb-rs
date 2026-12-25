@@ -1143,7 +1143,7 @@ impl Domain {
     /// Returns `true` when active cluster sessions are intentionally revoked (either due to
     /// L2/L4 node refusal or stall self-deregistration).
     // glue: unified check for intentional session revocation across Domain loops
-    fn sessions_intentionally_revoked(&self) -> bool {
+    pub fn sessions_intentionally_revoked(&self) -> bool {
         self.sessions_revoked_by_refusal.load(Ordering::Acquire)
             || self.stalled_deregistered.load(Ordering::Acquire)
     }

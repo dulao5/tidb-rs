@@ -115,15 +115,15 @@ impl Drop for ClearGuards {
 }
 
 /// An oracle whose start timestamps are registered in a connection's [`StartTsGuards`].
-pub struct TrackedOracle<O> {
-    inner: O,
+pub struct TrackedOracle {
+    inner: Arc<dyn Oracle>,
     guards: StartTsGuards,
 }
 
-impl<O: Oracle> TrackedOracle<O> {
+impl TrackedOracle {
     /// `inner`, registering in `guards`.
     // glue: oracle wrapper registering start timestamps
-    pub fn new(inner: O, guards: StartTsGuards) -> TrackedOracle<O> {
+    pub fn new(inner: Arc<dyn Oracle>, guards: StartTsGuards) -> TrackedOracle {
         TrackedOracle { inner, guards }
     }
 
@@ -138,7 +138,7 @@ impl<O: Oracle> TrackedOracle<O> {
     }
 }
 
-impl<O: Oracle> Oracle for TrackedOracle<O> {
+impl Oracle for TrackedOracle {
     fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
         self.track_ts_future(self.inner.get_timestamp_async(txn_scope))
     }
@@ -205,8 +205,11 @@ mod tests {
     }
 
     fn get(guards: &StartTsGuards, ts: u64) -> u64 {
-        block_on(TrackedOracle::new(FixedOracle(ts), guards.clone()).get_timestamp_async("global"))
-            .unwrap()
+        block_on(
+            TrackedOracle::new(Arc::new(FixedOracle(ts)), guards.clone())
+                .get_timestamp_async("global"),
+        )
+        .unwrap()
     }
 
     /// The session's oracle forwards `GetStaleTimestamp` (the stale TSO of `AS OF`
@@ -215,7 +218,7 @@ mod tests {
     #[test]
     fn tracked_oracle_forwards_the_stale_timestamp() {
         let ts = 1_700_000_000_000_u64 << 18;
-        let oracle = TrackedOracle::new(FixedOracle(ts), StartTsGuards::default());
+        let oracle = TrackedOracle::new(Arc::new(FixedOracle(ts)), StartTsGuards::default());
         assert_eq!(oracle.get_stale_timestamp("global", 0).unwrap(), ts);
         assert_eq!(
             oracle.get_stale_timestamp("global", 5).unwrap(),
