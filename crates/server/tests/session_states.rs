@@ -1178,15 +1178,22 @@ async fn d132_s2_session_bindings_roundtrip_old_style_atomicity_and_privileges()
 }
 
 async fn make_binding_review_ctx() -> tidb_server::driver_tidb::TiDBContext {
-    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
     let is = test_info_schema().await;
+    binding_review_ctx(|driver| driver.with_info_schema(is))
+}
+
+fn binding_review_ctx(
+    with_schema: impl FnOnce(TiDBDriver) -> TiDBDriver,
+) -> tidb_server::driver_tidb::TiDBContext {
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
     let mut snap = MySQLPrivilege::new();
     snap.add_user(UserRecord::new("%", "root", mysql::AllPrivMask));
     let priv_handle = Arc::new(PrivHandle::new(snap));
 
-    let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
-        .with_info_schema(is)
-        .with_privilege_handle(Arc::clone(&priv_handle));
+    let driver = with_schema(
+        TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
+            .with_privilege_handle(Arc::clone(&priv_handle)),
+    );
     let mut ctx = driver
         .open_tidb_ctx(
             205,
@@ -1223,6 +1230,30 @@ async fn exec_review_stmt(
         rs.close(ctx.session_mut()).await?;
     }
     Ok(())
+}
+
+/// A migrated connection sends `SET SESSION_STATES` first. The session has no schema of its own
+/// yet; validating the bindings needs the domain's.
+#[tokio::test]
+async fn set_session_states_as_first_command_plans_bindings_with_the_domain_schema() {
+    let store: Arc<dyn Storage> = Arc::new(MockStore);
+    let domain = Arc::new(tidb_domain::domain::new_domain(store));
+    domain.info_cache().insert(test_info_schema().await, 100);
+    let mut ctx = binding_review_ctx(|driver| driver.with_domain(domain));
+    let sql = r#"SET SESSION_STATES '{"bindings":"[{\\"OriginalSQL\\":\\"select * from `test` . `t`\\",\\"Db\\":\\"test\\",\\"BindSQL\\":\\"SELECT /*+ use_index(`t`) */ * FROM `test`.`t`\\",\\"Status\\":\\"enabled\\"}]"}'"#;
+    exec_review_stmt(&mut ctx, sql).await.unwrap();
+
+    let (stmts, _) = ctx.parse("SHOW SESSION BINDINGS").unwrap();
+    let mut rs = ctx
+        .execute_stmt(stmts.into_iter().next().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut req = rs.new_chunk().unwrap();
+    rs.next(ctx.session_mut(), &mut req).await.unwrap();
+    assert_eq!(req.num_rows(), 1);
+    assert_eq!(req.get_row(0).get_string(0), b"select * from `test` . `t`");
+    rs.close(ctx.session_mut()).await.unwrap();
 }
 
 // Must-fix 1: Invalid hint must preserve MySQL error code 1064 (Go `binding.go:177-179`).

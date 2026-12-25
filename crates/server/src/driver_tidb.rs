@@ -1065,6 +1065,9 @@ impl TiDBContext {
         stmt: QueryStmt,
         source_bytes: Option<&[u8]>,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        // First, because `SET SESSION_STATES` may be the first command of a connection and plans
+        // the session bindings it restores.
+        self.session.follow_domain_info_schema();
         if let tidb_parser::ast::Stmt::SetSessionStates(ref s) = *stmt.node {
             let mut last_explain_sc = None;
             let res: Result<(), Error> = async {
@@ -1143,7 +1146,6 @@ impl TiDBContext {
         let span_bytes = source_bytes
             .or(self.last_parsed_sql_bytes.as_deref())
             .unwrap_or(stmt_orig);
-        self.session.follow_domain_info_schema();
         let exec_res = self
             .session
             .execute_stmt_with_raw_span(*node, &raw_sql, span_bytes, client_enc)
