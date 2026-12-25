@@ -57,7 +57,7 @@ use crate::core::plan_cacheable_checker::{
 };
 use crate::core::planbuilder::{PlanBuilder, get_db_table_info, new_plan_builder};
 use crate::core::point_get_plan::try_fast_plan;
-use crate::core::preprocess::{InfoSchemaHandle, try_add_extra_limit};
+use crate::core::preprocess::{InfoSchemaHandle, extra_limit_slot, try_add_extra_limit};
 use crate::core::resolve::NodeW;
 use crate::hint::hint::parse_stmt_hints;
 use crate::hint::hint_processor::extract_table_hints_from_stmt_node;
@@ -584,6 +584,7 @@ fn optimize_stmt_body(
         }
         tiflash_removed = Some(has_tiflash_access);
     }
+    let no_own_limit = matches!(extra_limit_slot(node.node), Some(None));
     let res = optimize_stmt_plan(
         ctx,
         node,
@@ -593,6 +594,10 @@ fn optimize_stmt_body(
         has_table_hints,
         allow_sql_binding,
     );
+    // TryAddExtraLimit limits a copy of the statement in Go: the caller's statement stays as it was.
+    if no_own_limit && let Some(limit) = extra_limit_slot(node.node) {
+        *limit = None;
+    }
     if let Some(has_tiflash_access) = tiflash_removed {
         // the deferred restore of the TiFlash engine
         ctx.vars

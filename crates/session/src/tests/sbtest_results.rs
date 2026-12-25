@@ -1633,6 +1633,95 @@ fn prepared_sort_and_top_n_over_dual_and_point_get() {
     s.clean_closed_prepared_stmts();
 }
 
+/// `sql_select_limit` adds its LIMIT to a copy of the statement in Go (`TryAddExtraLimit`,
+/// `pkg/planner/core/preprocess.go:85`): a prepared statement run under one limit must follow the
+/// session's limit at the next EXECUTE, and a LIMIT of its own always stays.
+#[test]
+fn prepared_statement_follows_later_sql_select_limit() {
+    // The UNION executor spawns its children.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let ids = |n: i64| -> Vec<Vec<String>> { (1..=n).map(|i| vec![i.to_string()]).collect() };
+
+    for (sql, all) in [
+        ("SELECT id FROM sbtest1 WHERE id <= 5 ORDER BY id", 5),
+        (
+            "SELECT id FROM sbtest1 WHERE id <= 2 UNION ALL SELECT id FROM sbtest1 WHERE id = 3 ORDER BY id",
+            3,
+        ),
+        (
+            "SELECT id FROM sbtest1 WHERE id <= 9 ORDER BY id LIMIT 4",
+            4,
+        ),
+    ] {
+        let own_limit = sql.contains("LIMIT");
+        let id = block_on(s.prepare_stmt(sql)).unwrap().stmt_id;
+        for limit in [1, u64::MAX, 2, 1, u64::MAX, 2] {
+            s.vars_mut().select_limit = limit;
+            let (_, rows) = run_prepared(&mut s, id, vec![]).unwrap();
+            let want = if own_limit {
+                all
+            } else {
+                all.min(i64::try_from(limit).unwrap_or(i64::MAX))
+            };
+            assert_eq!(rows, ids(want), "{sql} with sql_select_limit = {limit}");
+        }
+        s.vars_mut().select_limit = u64::MAX;
+    }
+
+    // Go stores the limited copy in the EXPLAIN (`preprocess.go:90`), so a prepared EXPLAIN keeps
+    // the limit of its first EXECUTE. PREPARE plans the statement too, but changes nothing.
+    s.vars_mut().select_limit = 2;
+    let id = block_on(s.prepare_stmt("EXPLAIN FORMAT = 'brief' SELECT id FROM sbtest1"))
+        .unwrap()
+        .stmt_id;
+    for limit in [1, u64::MAX, 2] {
+        s.vars_mut().select_limit = limit;
+        let (_, rows) = run_prepared(&mut s, id, vec![]).unwrap();
+        assert_eq!(rows[0][0], "Limit", "sql_select_limit = {limit}: {rows:?}");
+        assert_eq!(
+            rows[0][4], "offset:0, count:1",
+            "sql_select_limit = {limit}: {rows:?}"
+        );
+    }
+}
+
+/// An aggregate with DISTINCT runs in the unparallel HashAgg, and a scalar subquery over an outer
+/// aggregate is an Apply on top of it. Go sets `IsChildReturnEmpty` only in `initForParallelExec`
+/// (`pkg/executor/aggregate/agg_hash_executor.go:381`), so the Apply always runs its inner side
+/// over an unparallel HashAgg, also when the aggregate's input is empty.
+#[test]
+fn scalar_subquery_over_outer_distinct_hash_agg() {
+    let (_store, mut s) = sysbench_session();
+    for (sql, want) in [
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(DISTINCT k), (SELECT COUNT(DISTINCT k)) FROM sbtest1",
+            ["100", "100"],
+        ),
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(DISTINCT k), (SELECT COUNT(DISTINCT k)) FROM sbtest1 WHERE id < 0",
+            ["0", "0"],
+        ),
+        // The parallel HashAgg does report its empty input: the inner side does not run.
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(id), (SELECT COUNT(id)) FROM sbtest1",
+            ["100", "100"],
+        ),
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(id), (SELECT COUNT(id)) FROM sbtest1 WHERE id < 0",
+            ["0", "NULL"],
+        ),
+    ] {
+        let (_, rows) = run_text(&mut s, sql).unwrap();
+        assert_eq!(rows, texts(&[&want]), "{sql}");
+    }
+}
+
 /// Regression for #370 (`tools/ab/workloads/prepared.sql:92`): `SELECT c FROM sbtest1 WHERE
 /// id = ? LIMIT ?` with `LIMIT 0` misses the `LIMIT 1` cache entry, builds `TableDual`, emits
 /// Go's `Warning 1105 skip prepared plan-cache: get a TableDual plan`, and does not cache the

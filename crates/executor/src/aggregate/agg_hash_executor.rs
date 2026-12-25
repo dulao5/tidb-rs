@@ -700,7 +700,9 @@ impl HashAggExec {
         self.inline_fast_path = false;
         self.parallel_exec_valid = false;
         self.is_child_drained = false;
-        self.is_child_return_empty = true;
+        // Go sets it in initForParallelExec only: an unparallel HashAgg never reports an empty
+        // input (the Apply above it then runs its inner side).
+        self.is_child_return_empty = !self.is_unparallel_exec;
         self.eval_state = ctx.eval_state.clone();
         self.runtime_stats_coll = ctx.stmt.runtime_stats_coll.clone();
 
