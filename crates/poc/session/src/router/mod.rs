@@ -46,13 +46,14 @@ pub mod newstack;
 pub mod sync;
 #[cfg(test)]
 mod tests;
-pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub use tidb_server::route_trace as trace;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;

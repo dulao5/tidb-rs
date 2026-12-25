@@ -2,10 +2,9 @@
 //! routed statement, for the coverage census of the test harness (`tools/ab`, #260).
 //!
 //! `tidbrs_route_total` counts routes per engine and reason for the whole server; the census
-//! needs them per statement. With the trace on, every routing decision of a connection
-//! ([`crate::router::Router`], or the PoC itself with `--new-stack=off`) bumps that
-//! connection's sequence number and records the engine and reason; the status port serves it
-//! as `GET /debug/route?conn=<id>` (`<seq>\t<engine>\t<reason>`). The client reads it after
+//! needs them per statement. With the trace on, every routing decision of a connection bumps
+//! that connection's sequence number and records the engine and reason; the status port serves
+//! it as `GET /debug/route?conn=<id>` (`<seq>\t<engine>\t<reason>`). The client reads it after
 //! each statement on its own connection, so other connections cannot be mistaken for it, and
 //! a statement that was never routed (a parse error, `COM_STMT_PREPARE`) leaves the sequence
 //! number unchanged. Off, recording is one relaxed atomic load; on, one process-wide lock per
