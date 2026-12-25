@@ -1457,8 +1457,8 @@ fn split_date_time(format: &[u8]) -> SplitDateTime<'_> {
 
 /// `fmt.Sscanf(s, "%Nd%Md...", ...)` for the digit-only strings `parseDatetime` scans:
 /// each verb reads at most its width of ASCII digits (after an optional sign). Returns
-/// Go's error when the input runs out at a verb (`io.EOF`, "EOF") or a verb finds no
-/// digits ("expected integer"); the destinations of the verbs not reached keep their values.
+/// Go's error when the input or the verb's width runs out before a digit (`io.EOF`, "EOF") or
+/// a verb finds no digits ("expected integer"); the destinations of the verbs not reached keep their values.
 /// `trailing_space` is a space after the last verb (`"%2d "`).
 // go-std: fmt.Sscanf L2 (only %Nd verbs, an optional trailing space verb, on [0-9]* input)
 fn sscanf_digits(
@@ -1483,7 +1483,13 @@ fn sscanf_digits(
             end += 1;
         }
         if end == digits_start {
-            return Err(Error::plain("expected integer"));
+            // Go's `scanNumber` calls `notEOF` before it looks for a digit, and the verb's width
+            // ends the input too: a sign that uses it up is "EOF", not "expected integer".
+            return Err(Error::plain(if end >= limit {
+                "EOF"
+            } else {
+                "expected integer"
+            }));
         }
         let (v, _) = atoi(&s[pos..end]);
         **dst = v;

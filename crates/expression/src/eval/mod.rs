@@ -1589,6 +1589,19 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
                 as_type,
             },
         }),
+        // Go: Constant.VecEvalXxx hands a deferred constant (plan cache) to its expression. For
+        // a decimal this shows: only the row version pads the value to the constant's declared
+        // scale. The other types give the same value, so they are still evaluated once per chunk.
+        Expr::Constant(c)
+            if as_type == ETDecimal
+                && c.param_marker.is_none()
+                && c.deferred_expr
+                    .as_ref()
+                    .is_some_and(|de| static_eval_type(de) == ETDecimal) =>
+        {
+            let deferred = c.deferred_expr.as_ref().expect("checked by the guard");
+            compile_into(deferred, as_type, nodes);
+        }
         Expr::Constant(_) | Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
             nodes.push(RpnNode::Constant {
                 expr: Arc::clone(e),
