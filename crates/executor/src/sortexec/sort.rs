@@ -1554,14 +1554,14 @@ fn new_result_chunk(fields: &[Arc<FieldType>], rows: usize) -> Chunk {
 // glue: the unit of the result channel (see ResultSender)
 const ResultChunkBytes: usize = 1 << 20;
 
-/// Whether `rows` reached [`ResultChunkBytes`]; looks only every 8 rows.
+/// Whether the rows of `rows` take [`ResultChunkBytes`]. Asked after each row: that is little next
+/// to copying the row, which goes through the same columns.
 // glue: the unit of the result channel (see ResultSender)
 fn result_chunk_is_large(rows: &Chunk) -> bool {
-    rows.num_rows().is_multiple_of(8)
-        && (0..rows.num_cols())
-            .map(|i| rows.column(i).data_bytes().len())
-            .sum::<usize>()
-            >= ResultChunkBytes
+    let bytes = (0..rows.num_cols())
+        .map(|i| rows.column(i).data_bytes().len())
+        .sum::<usize>();
+    bytes >= ResultChunkBytes
 }
 
 /// The state of the chunk fetcher's task (Go's goroutine reads `e.Children(0)` and
@@ -2072,7 +2072,7 @@ mod generator_tests {
         while let Ok(r) = result_rx.try_recv() {
             let rows = r.row.unwrap();
             let bytes = rows.column(1).data_bytes().len();
-            assert!(bytes < ResultChunkBytes + 8 * WIDTH, "{bytes}");
+            assert!(bytes < ResultChunkBytes + WIDTH, "{bytes}");
             for i in 0..rows.num_rows() {
                 assert_eq!(rows.get_row(i).get_int64(0), n);
                 assert_eq!(rows.get_row(i).get_bytes(1), vec![n as u8; WIDTH]);
