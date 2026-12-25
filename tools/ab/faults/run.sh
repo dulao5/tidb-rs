@@ -14,6 +14,8 @@
 # was skipped or failed to inject its fault; 0 otherwise.
 # Requires: tiup, mysql client, python3-pymysql; passwordless sudo for slow_tikv / net_cut.
 set -euo pipefail
+# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+unset TIDB_RS_NEW_STACK
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 bin=""
