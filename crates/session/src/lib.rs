@@ -26,6 +26,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod checkpoint;
+pub mod cluster_globals;
 pub mod exec_result;
 pub mod expensive_query;
 pub mod external_read_ts;
@@ -34,6 +35,7 @@ pub mod metrics;
 pub mod server_memory_limit;
 pub mod session;
 pub mod sessionexpr;
+pub mod start_ts_guards;
 pub mod tidb;
 pub mod txn;
 pub mod txnmanager;

@@ -42,6 +42,7 @@ pub mod parse;
 pub mod proxy_protocol;
 pub mod result_encoder;
 pub mod resultset;
+pub mod route_trace;
 pub mod server;
 pub mod session_mgr;
 pub mod shadow;
