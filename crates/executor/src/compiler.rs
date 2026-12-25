@@ -151,8 +151,27 @@ pub(crate) fn stmt_may_eval_subquery(node_w: &NodeW<'_>) -> bool {
     stmt_has_subquery(node_w.node)
 }
 
+fn order_by_has_subquery(order_by: Option<&ast::OrderByClause>) -> bool {
+    order_by.is_some_and(|o| o.items.iter().any(|i| expr_has_subquery(&i.expr)))
+}
+
+fn limit_has_subquery(limit: Option<&ast::Limit>) -> bool {
+    limit.is_some_and(|l| {
+        expr_has_subquery(&l.count) || l.offset.as_ref().is_some_and(expr_has_subquery)
+    })
+}
+
+fn set_opr_has_subquery(set: &ast::SetOprStmt) -> bool {
+    set.with.is_some()
+        || set_opr_list_has_subquery(&set.select_list)
+        || order_by_has_subquery(set.order_by.as_deref())
+        || limit_has_subquery(set.limit.as_deref())
+}
+
 fn set_opr_list_has_subquery(list: &ast::SetOprSelectList) -> bool {
     list.with.is_some()
+        || order_by_has_subquery(list.order_by.as_deref())
+        || limit_has_subquery(list.limit.as_deref())
         || list.selects.iter().any(|s| match s {
             ast::SetOprNode::Select(sel) => select_has_subquery(sel),
             ast::SetOprNode::List(inner) => set_opr_list_has_subquery(inner),
@@ -166,7 +185,7 @@ fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
         ast::Stmt::Explain(ex) => stmt_has_subquery(&ex.stmt),
         ast::Stmt::Trace(tr) => stmt_has_subquery(&tr.stmt),
         ast::Stmt::Execute(_) => true,
-        ast::Stmt::SetOpr(set) => set_opr_list_has_subquery(&set.select_list),
+        ast::Stmt::SetOpr(set) => set_opr_has_subquery(set),
         ast::Stmt::Show(show) => {
             show.pattern.as_ref().is_some_and(expr_has_subquery)
                 || show.where_.as_ref().is_some_and(expr_has_subquery)
@@ -209,17 +228,21 @@ fn select_has_subquery(sel: &ast::SelectStmt) -> bool {
     {
         return true;
     }
-    if let Some(o) = &sel.order_by
-        && o.items.iter().any(|i| expr_has_subquery(&i.expr))
-    {
-        return true;
-    }
-    if let Some(l) = &sel.limit
-        && (expr_has_subquery(&l.count) || l.offset.as_ref().is_some_and(expr_has_subquery))
-    {
-        return true;
-    }
-    false
+    sel.window_specs.iter().any(window_spec_has_subquery)
+        || order_by_has_subquery(sel.order_by.as_deref())
+        || limit_has_subquery(sel.limit.as_deref())
+}
+
+fn window_spec_has_subquery(spec: &ast::WindowSpec) -> bool {
+    let bound = |b: &ast::FrameBound| b.expr.as_ref().is_some_and(expr_has_subquery);
+    spec.partition_by
+        .as_ref()
+        .is_some_and(|p| p.items.iter().any(|i| expr_has_subquery(&i.expr)))
+        || order_by_has_subquery(spec.order_by.as_deref())
+        || spec
+            .frame
+            .as_ref()
+            .is_some_and(|f| bound(&f.extent.start) || bound(&f.extent.end))
 }
 
 fn join_has_subquery(j: &ast::Join) -> bool {
@@ -233,7 +256,7 @@ fn rsn_has_subquery(n: &ast::ResultSetNode) -> bool {
         ast::ResultSetNode::TableSource(ts) => rsn_has_subquery(&ts.source),
         ast::ResultSetNode::Join(inner) => join_has_subquery(inner),
         ast::ResultSetNode::Select(sel) => select_has_subquery(sel),
-        ast::ResultSetNode::SetOpr(set) => set_opr_list_has_subquery(&set.select_list),
+        ast::ResultSetNode::SetOpr(set) => set_opr_has_subquery(set),
         ast::ResultSetNode::TableName(_) | ast::ResultSetNode::Unported(_) => false,
     }
 }
@@ -242,10 +265,7 @@ fn expr_has_subquery(e: &ast::Expr) -> bool {
     match e {
         ast::Expr::Subquery(_) | ast::Expr::Exists(_) | ast::Expr::CompareSubquery(_) => true,
         ast::Expr::Aggregate(a) => {
-            a.args.iter().any(expr_has_subquery)
-                || a.order
-                    .as_ref()
-                    .is_some_and(|o| o.items.iter().any(|i| expr_has_subquery(&i.expr)))
+            a.args.iter().any(expr_has_subquery) || order_by_has_subquery(a.order.as_deref())
         }
         ast::Expr::FuncCall(f) => f.args.iter().any(expr_has_subquery),
         ast::Expr::PatternIn(p) => {
@@ -275,8 +295,10 @@ fn expr_has_subquery(e: &ast::Expr) -> bool {
         ast::Expr::SetCollation(s) => expr_has_subquery(&s.expr),
         ast::Expr::MatchAgainst(m) => expr_has_subquery(&m.against),
         ast::Expr::Variable(v) => v.value.as_ref().is_some_and(expr_has_subquery),
-        ast::Expr::Window(_)
-        | ast::Expr::Column(_)
+        ast::Expr::Window(w) => {
+            w.args.iter().any(expr_has_subquery) || window_spec_has_subquery(&w.spec)
+        }
+        ast::Expr::Column(_)
         | ast::Expr::Value(_)
         | ast::Expr::ParamMarker(_)
         | ast::Expr::Default(_)
