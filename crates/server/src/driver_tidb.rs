@@ -1104,7 +1104,11 @@ impl TiDBContext {
         let tidb_parser::ast::Stmt::Unported(node) = stmt else {
             return None;
         };
-        if node.kind == "ShutdownStmt#0" {
+        // Without its hook a statement would report success and do nothing: it is left to the
+        // session, which refuses it.
+        if node.kind == "ShutdownStmt#0"
+            && let Some(hook) = self.shutdown_hook.as_ref()
+        {
             if let Some(pm) = self.session.privilege_manager()
                 && !pm.request_verification(
                     &self.session.vars().active_roles,
@@ -1123,9 +1127,7 @@ impl TiDBContext {
                 "execute shutdown statement",
                 "conn" => self.session.vars().connection_id,
             );
-            if let Some(hook) = self.shutdown_hook.as_ref() {
-                hook();
-            }
+            hook();
             return Some(Ok(()));
         }
         if node.kind == "FlushStmt#0"
@@ -1134,6 +1136,7 @@ impl TiDBContext {
                 .get(1)
                 .and_then(|c| c.downcast_ref::<Box<tidb_parser::gen_types::FlushStmt>>())
             && opt.0.as_deref().map(|n| n.kind) == Some("FlushOption#0")
+            && let Some(hook) = self.reload_privileges_hook.as_ref()
         {
             if let Some(pm) = self.session.privilege_manager()
                 && !pm.request_verification(
@@ -1149,10 +1152,7 @@ impl TiDBContext {
                         .gen_with_stack_by_args(tidb_base::go_args!("RELOAD")),
                 ));
             }
-            if let Some(hook) = self.reload_privileges_hook.as_ref() {
-                return Some(hook());
-            }
-            return Some(Ok(()));
+            return Some(hook());
         }
         None
     }

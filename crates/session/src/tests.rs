@@ -10408,22 +10408,84 @@ fn session_system_variable_set() {
     exec(&mut s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").unwrap();
     assert_eq!(sys(&s, "tx_isolation_one_shot"), "READ-COMMITTED");
 
-    // Not run on the new stack yet: refused before the executor opens, nothing changes.
-    for (sql, want_block) in [
-        ("SET GLOBAL div_precision_increment = 9", "X"),
-        ("SET @@global.sql_mode = ''", "X"),
-        ("SET div_precision_increment = 7, GLOBAL sql_mode = ''", "X"),
+    // A SET GLOBAL that would write is refused, after Go's own checks (code, message: compared
+    // with Go v8.5.8 for all but the 1235 rows).
+    let not_supported =
+        "This version of TiDB doesn't yet support 'SET GLOBAL on tidb-rs; run it on Go TiDB'";
+    for (sql, code, msg) in [
+        (
+            "SET GLOBAL no_such_var = 1",
+            1193,
+            "Unknown system variable 'no_such_var'",
+        ),
+        (
+            "SET GLOBAL port = 4001",
+            1238,
+            "Variable 'port' is a read only variable",
+        ),
+        (
+            "SET GLOBAL tidb_config = 'x'",
+            1238,
+            "Variable 'tidb_config' is a read only variable",
+        ),
+        (
+            "SET GLOBAL timestamp = 1",
+            1228,
+            "Variable 'timestamp' is a SESSION variable and can't be used with SET GLOBAL",
+        ),
+        (
+            "SET tidb_gc_life_time = '20m'",
+            1229,
+            "Variable 'tidb_gc_life_time' is a GLOBAL variable and should be set with SET GLOBAL",
+        ),
+        (
+            "SET GLOBAL max_execution_time = 'bad'",
+            1232,
+            "Incorrect argument type to variable 'max_execution_time'",
+        ),
+        (
+            "SET GLOBAL max_execution_time = (SELECT 'bad')",
+            1232,
+            "Incorrect argument type to variable 'max_execution_time'",
+        ),
+        (
+            "SET GLOBAL tidb_enable_ddl = 'x'",
+            1231,
+            "Variable 'tidb_enable_ddl' can't be set to the value of 'x'",
+        ),
+        (
+            "SET GLOBAL div_precision_increment = 9",
+            1235,
+            not_supported,
+        ),
+        (
+            "SET GLOBAL div_precision_increment = DEFAULT",
+            1235,
+            not_supported,
+        ),
+        ("SET @@global.sql_mode = ''", 1235, not_supported),
+        (
+            "SET GLOBAL tidb_service_scope = 'background'",
+            1235,
+            "This version of TiDB doesn't yet support 'SET GLOBAL tidb_service_scope on tidb-rs'",
+        ),
     ] {
-        let executed = s.executed_stmts();
         let err = exec(&mut s, sql).unwrap_err();
-        assert_eq!(
-            tidb_base::blocked::blocked_by(&err),
-            Some(want_block),
-            "{sql}: {err}"
-        );
-        assert_eq!(s.executed_stmts(), executed, "{sql} opened an executor");
+        assert_eq!(err.code(), code, "{sql}: {err}");
+        assert_eq!(String::from_utf8_lossy(&err.get_msg()), msg, "{sql}");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), None, "{sql}");
         assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
     }
+    // As in Go, the assignments before the failing one are kept.
+    let err = exec(
+        &mut s,
+        "SET div_precision_increment = 7, GLOBAL sql_mode = ''",
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 1235, "{err}");
+    assert_eq!(sys(&s, "div_precision_increment"), "7");
+    // A removed variable is parsed and ignored with GLOBAL too.
+    exec(&mut s, "SET GLOBAL tidb_enable_streaming = 1").unwrap();
 
     // D05.4 stale/historical read SET statements now run on the new stack.
     exec(&mut s, "SET tidb_snapshot = ''").unwrap();
@@ -15757,7 +15819,7 @@ async fn d053_c1_set_global_instance_scope_and_privileges() {
         4324
     );
 
-    // 6. Non-instance SET GLOBAL and excluded ScopeInstance vars remain refused as `blocked-by:X`,
+    // 6. Non-instance SET GLOBAL and excluded ScopeInstance vars are refused with 1235,
     // while read-only ScopeInstance returns 1238 and unknown global sysvar returns Go's 1193.
     for sql in [
         "SET GLOBAL max_allowed_packet = 67108864",
@@ -15769,11 +15831,8 @@ async fn d053_c1_set_global_instance_scope_and_privileges() {
             .await
             .err()
             .expect("non-instance / excluded SET GLOBAL must fail");
-        assert_eq!(
-            tidb_base::blocked::blocked_by(&err),
-            Some("X"),
-            "{sql} must remain blocked-by:X, got {err}"
-        );
+        assert_eq!(err.code(), 1235, "{sql}: {err}");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), None, "{sql}: {err}");
     }
     let err = s
         .execute_stmt(

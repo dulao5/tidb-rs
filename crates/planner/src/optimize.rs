@@ -123,9 +123,9 @@ pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
         // Go `ast.IsReadOnly` (`pkg/parser/ast/util.go:24-71`) returns `false` for `*ast.TraceStmt`
         // (controls strict-mode TiFlash filtering and read-only mode rejection).
         Stmt::Trace(_) => Ok(false),
-        Stmt::Unported(_) => Err(blocked(
+        Stmt::Unported(n) => Err(blocked(
             "D09.15",
-            "IsReadOnly of an unported statement (primarily DML/DDL write path)",
+            &tidb_sessionctx::stmtctx::unported_stmt_name(n.kind),
         )),
         _ => Ok(false),
     }

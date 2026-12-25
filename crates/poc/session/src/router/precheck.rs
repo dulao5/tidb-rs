@@ -4,8 +4,8 @@
 //! still come back from the planner as `Blocked`.
 
 use tidb_parser::ast::{
-    Expr, ResultSetNode, SelectLockType, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList,
-    SetOprStmt, Stmt, WithClause,
+    Expr, ResultSetNode, SelectStmt, SelectStmtKind, SetOprNode, SetOprSelectList, SetOprStmt,
+    Stmt, WithClause,
 };
 
 /// A query statement candidate for the new stack: `SELECT` or a set operation (`UNION` /
@@ -193,12 +193,6 @@ fn ast_precheck_inner(
     for spec in &sel.window_specs {
         window_spec(spec, v)?;
     }
-    if !v.allow_params
-        && let Some(lock) = &sel.lock_info
-        && (lock.lock_type != SelectLockType::None || lock.unported.is_some())
-    {
-        return v.reject("locking clause");
-    }
     if sel.select_into_opt.is_some() {
         return v.reject("SELECT INTO");
     }
@@ -298,30 +292,14 @@ pub(super) fn admin_precheck(
 }
 
 /// Step 1–2 for `SET` statements (`specs/D12.12-prepare/spec.md` §1.6, `specs/D12.12-set`
-/// §3.2 & §3.4):
-/// - An assignment `set_stmt_unported` refuses (GLOBAL, legacy instance scope, stale-read
-///   variables) keeps the statement on the PoC+sync path (`Reason::Kind`).
-/// - All other statements (user variables, all session-scope system variables, `SET NAMES` /
-///   `SET CHARACTER SET`, `SET TRANSACTION`) route to the new stack after checking each RHS
-///   expression with [`Walker`] (keeping `@a := ...` blocked inside any subquery body).
+/// §3.2 & §3.4): every assignment goes to the new stack, which refuses a `SET GLOBAL` it cannot
+/// run after Go's own checks. Only the right-hand sides are looked at here ([`Walker`] keeps
+/// `@a := ...` inside a subquery body blocked). The router copies PoC-visible changes back
+/// (`Router::sync_set_back`).
 pub(super) fn set_precheck(
     set: &tidb_parser::ast::SetStmt,
     _allow_params: bool,
 ) -> Result<(), Reject> {
-    // System-variable SET (D12.12 SET2, `specs/D12.12-set` §3.2 & §3.4): an assignment the
-    // planner refuses (`set_stmt_unported`: GLOBAL, instance scope, stale-read variables) keeps
-    // the whole statement on the PoC. All session-scope system variables, `SET NAMES` / `SET
-    // CHARACTER SET`, removed variables (ignored) and unknown names (1193) run on the new stack;
-    // the router copies PoC-visible changes back (`Router::sync_set_back`) and guards PoC
-    // fallback whenever any unsynced session variable differs from its compile-time default.
-    if set.variables.is_empty()
-        || set
-            .variables
-            .iter()
-            .any(|v| tidb_planner::core::planbuilder::set_stmt_unported(v).is_some())
-    {
-        return Err(Reject::reason(super::Reason::Kind));
-    }
     // Admit `?` on the new stack for pure user-variable `SET`: the PoC rejects user variables
     // with 1235 before checking parameter markers, whereas the new stack's ported preprocessor
     // returns Go's exact 1149 (`syntax error, unexpected '?'`) in COM_QUERY and binds `?` in

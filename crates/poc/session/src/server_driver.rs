@@ -3688,13 +3688,16 @@ mod tests {
         // re-parses ONLY stmt 1's own Go-exact `stmt.Text()` instead of the entire batch, and
         // every statement in the batch sees the same COM_QUERY `DurationParse`.
         let (stmts, warns) = ctx
-            .parse("SELECT 1; SELECT 2; SET @@global.tidb_opt_agg_push_down = 1")
+            .parse("SELECT 1; SELECT 2; SET tidb_opt_agg_push_down = nextval(seq)")
             .unwrap();
         assert!(warns.is_empty());
         assert_eq!(stmts.len(), 3);
         assert_eq!(stmts[0].raw_sql, "SELECT 1;");
         assert_eq!(stmts[1].raw_sql, " SELECT 2;");
-        assert_eq!(stmts[2].raw_sql, " SET @@global.tidb_opt_agg_push_down = 1");
+        assert_eq!(
+            stmts[2].raw_sql,
+            " SET tidb_opt_agg_push_down = nextval(seq)"
+        );
 
         let mut iter = stmts.into_iter();
         let mut rs0 = ctx
@@ -3913,11 +3916,11 @@ mod tests {
             0
         );
 
-        // 2. Prepare a PoC-owned statement (`SET @@global.tidb_opt_agg_push_down = 1`, which stays
-        //    on PoC after #1648 and #1652) -> Owner::Poc -> streams via MaterializedResultSet +
+        // 2. Prepare a PoC-owned statement (`SET tidb_opt_agg_push_down = nextval(seq)`, an
+        //    unported function) -> Owner::Poc -> streams via MaterializedResultSet +
         //    multi-batch cursor!
         let mut prep_poc = vec![mysql::ComStmtPrepare];
-        prep_poc.extend_from_slice(b"SET @@global.tidb_opt_agg_push_down = 1");
+        prep_poc.extend_from_slice(b"SET tidb_opt_agg_push_down = nextval(seq)");
         send(&mut client_io, &prep_poc).await;
         let (_, hdr2) = read_packet(&mut client_io).await;
         assert_eq!(hdr2[0], 0);
@@ -6966,7 +6969,7 @@ mod tests {
                     parity_query(
                         &mut cc,
                         &mut client,
-                        "SET @@global.tidb_opt_agg_push_down = 1",
+                        "SET tidb_opt_agg_push_down = nextval(seq)",
                     )
                     .await
                     .map_err(|e| e.0),
@@ -6981,7 +6984,7 @@ mod tests {
                     parity_query(
                         &mut cc,
                         &mut client,
-                        "SET @@global.tidb_opt_agg_push_down = 1",
+                        "SET tidb_opt_agg_push_down = nextval(seq)",
                     )
                     .await
                     .map_err(|e| e.0),
@@ -7196,7 +7199,7 @@ mod tests {
                 let err = parity_query(
                     &mut cc,
                     &mut client,
-                    "SET @@global.tidb_opt_agg_push_down = 1",
+                    "SET tidb_opt_agg_push_down = nextval(seq)",
                 )
                 .await
                 .unwrap_err();
@@ -8332,7 +8335,11 @@ mod tests {
                 ),
                 (
                     "SELECT user() FROM t FOR UPDATE",
-                    "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'",
+                    if mode == NewStackMode::Strict {
+                        "This version of TiDB doesn't yet support 'exhaustPhysicalPlans4LogicalLock (SELECT ... FOR UPDATE / FOR SHARE, write path) (blocked-by:X)'"
+                    } else {
+                        "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'"
+                    },
                 ),
             ] {
                 let err = parity_query(&mut cc, &mut client, sql).await.unwrap_err();

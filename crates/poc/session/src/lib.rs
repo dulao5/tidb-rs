@@ -10218,7 +10218,10 @@ mod kill_and_guard_tests {
                 let err = router.query(&mut poc, &sql).await.unwrap_err();
                 assert_eq!(err.code, 1235, "{sql} must stay 1235: {err:?}");
                 assert_eq!(
-                    err.message, "This version of TiDB doesn't yet support 'SET GLOBAL'",
+                    err.message,
+                    format!(
+                        "This version of TiDB doesn't yet support 'SET GLOBAL {var} on tidb-rs'"
+                    ),
                     "{sql}"
                 );
             }
