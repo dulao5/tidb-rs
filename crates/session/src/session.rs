@@ -5731,7 +5731,7 @@ impl Session {
                     active_trace_span: None,
                     command_trace_info: Arc::new(parking_lot::Mutex::new(None)),
                     prefetched_sql_digests: Arc::new(
-                        tidb_sessionctx::expropt::PrefetchedSqlDigests::new(),
+                        tidb_sessionctx::expropt::PrefetchedSqlDigests::new_compile_only(),
                     ),
                     #[cfg(test)]
                     test_restricted_sql_executor_override: None,

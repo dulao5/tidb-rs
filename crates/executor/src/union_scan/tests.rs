@@ -952,6 +952,7 @@ async fn cached_table_union_scan_lifecycle_table_index_lookup_and_order() {
             dctx: s.get_dist_sql_ctx(),
             select_result_hook: panic_hook.clone(),
             index_join_inner: Some(Arc::new(parking_lot::Mutex::new(prepared))),
+            sql_digest_prefetch: None,
         };
         let mut outer_chk = tidb_chunk::chunk::new(&[Arc::new(new_field_type(TypeLonglong))], 2, 2);
         outer_chk.append_int64(0, 3);
@@ -2080,6 +2081,7 @@ async fn cached_table_union_scan_unique_index_and_selection_child() {
             dctx: s.get_dist_sql_ctx(),
             select_result_hook: make_panic_hook(),
             index_join_inner: Some(Arc::new(parking_lot::Mutex::new(prepared))),
+            sql_digest_prefetch: None,
         };
         let mut outer_chk = tidb_chunk::chunk::new(&[Arc::new(new_field_type(TypeLonglong))], 2, 2);
         outer_chk.append_int64(0, 20);

@@ -3955,11 +3955,16 @@ fn session_eval_context_privileges_and_optional_props() {
         .get_privilege_checker(dyn_ctx)
         .unwrap();
     assert!(checker.request_verification("db", "t", "c", tidb_base::mysql::CreatePriv));
-    let e = SQLExecutorPropReader
+    let sql_exec = SQLExecutorPropReader
         .get_sql_executor(dyn_ctx)
-        .err()
-        .unwrap();
-    assert_eq!(blocked(&e), Some("D00.3"));
+        .expect("SQLExecutorPropReader returns non-blocking PrefetchedOnlySqlExecutor");
+    // Outside compile-time folding or an operator's ArmedSqlDigestEvalContext, calling the base
+    // synchronous executor fails loudly rather than silently returning empty results.
+    let unarmed_err = sql_exec.exec_restricted_sql("", &[]).unwrap_err();
+    assert!(
+        unarmed_err.to_string().contains("async prefetch"),
+        "expected unarmed async-prefetch error, got {unarmed_err:?}"
+    );
     let e = SequenceOperatorPropReader
         .get_sequence_operator(dyn_ctx, "test", "seq")
         .err()

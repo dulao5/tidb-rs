@@ -81,9 +81,26 @@ pub struct UnionScanExec {
     /// (`#658` Item 3, `rs-native-opt`), validated against logical `TableInfo` identity/revision
     /// before reuse in `MemTableReader` / `MemIndexLookUpReader`.
     pub row_decoder_meta: Option<Arc<ChunkDecoderMeta>>,
+    /// Optional per-operator lazy full-snapshot async prefetch for `TIDB_DECODE_SQL_DIGESTS` in
+    /// cached-table `conditions` / `conditions_with_vir_col` (`#1526` PR-2).
+    pub sql_digest_prefetch: Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>>,
 }
 
 impl UnionScanExec {
+    /// Returns the lazy SQL-digest prefetcher when this `UnionScanExec` reads from a non-empty
+    /// cached table snapshot (`#1526` PR-2). Extracting the `Arc` synchronously keeps `open()`
+    /// futures `Send` (`UnionScanExec` itself is `Send` but not `Sync`).
+    // glue: lazy cached-table TIDB_DECODE_SQL_DIGESTS prefetch extractor for UnionScanExec (#1526)
+    pub fn cached_sql_digest_prefetch(
+        &self,
+    ) -> Option<Arc<crate::decode_sql_digests::LazyFullSnapshotPrefetch>> {
+        if self.cache_table.as_ref().is_some_and(|c| !c.is_empty()) {
+            self.sql_digest_prefetch.clone()
+        } else {
+            None
+        }
+    }
+
     /// Open implements the Executor Open interface (`union_scan.go:75`).
     // go: UnionScanExec.Open L1 [M-GOCTX]
     pub async fn open_impl(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
@@ -99,6 +116,10 @@ impl UnionScanExec {
             ctx
         };
         self.base.base.open(ctx).await?;
+        if let Some(prefetch) = self.cached_sql_digest_prefetch() {
+            prefetch.on_non_empty_chunk(0).await?;
+            self.base.base.killer.handle_sql_killer_signal()?;
+        }
         self.open_self(ctx)
     }
 

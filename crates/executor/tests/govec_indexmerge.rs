@@ -818,6 +818,7 @@ async fn replay_index_merge_exec(spec: &ExecSpec) -> Vec<i64> {
         dctx: sctx.get_dist_sql_ctx(),
         select_result_hook: hook.clone(),
         index_join_inner: None,
+        sql_digest_prefetch: None,
     };
 
     let mut exec = IndexMergeReaderExecutor::new(

@@ -23,8 +23,9 @@ use tidb_types::datum::Datum;
 use super::optional::{RequireOptionalEvalProps, get_prop_provider};
 use crate::errctx;
 use crate::exprctx::{
-    EvalContext, EvalContextRef, OptPropSQLExecutor, OptionalEvalPropDesc, OptionalEvalPropKey,
-    OptionalEvalPropKeySet, OptionalEvalPropProvider, OptionalEvalPropProviderRef, ParamValues,
+    BuildContext, EvalContext, EvalContextRef, ExprContext, ExprContextRef, MysqlRngRef,
+    OptPropSQLExecutor, OptionalEvalPropDesc, OptionalEvalPropKey, OptionalEvalPropKeySet,
+    OptionalEvalPropProvider, OptionalEvalPropProviderRef, ParamValues,
 };
 use crate::variable::uservars::UserVarsReaderRef;
 
@@ -310,6 +311,11 @@ pub fn is_sql_digests_need_fetch(err: &Error) -> bool {
 
 #[derive(Default)]
 struct PrefetchedSqlDigestsInner {
+    /// True ONLY on the base session compile-time cache (`new_compile_only`): outside
+    /// `compile_fold`, synchronous lookups fail loudly instead of silently returning empty results
+    /// (`#1526` PR-2). Per-operator caches created via `PrefetchedSqlDigests::new()` set this to
+    /// `false` and serve only their own [`ArmedSqlDigestEvalContext`].
+    require_compile_fold: bool,
     /// True ONLY while `Compiler::compile` runs constant folding (single-threaded, before any
     /// executor exists). Never used for executor arming — each arming operator wraps its own
     /// [`ArmedSqlDigestEvalContext`] around a private [`PrefetchedSqlDigests`] instance.
@@ -398,10 +404,24 @@ impl Drop for PrefetchedSqlDigests {
 }
 
 impl PrefetchedSqlDigests {
-    /// Creates an empty digest cache.
+    /// Creates an empty per-operator digest cache.
     // glue: constructor for PrefetchedSqlDigests (#1526)
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a compile-time-only digest cache for the base `SessionEvalContext`: lookups outside
+    /// `enter_compile_fold` fail loudly (`TIDB_DECODE_SQL_DIGESTS evaluated without async prefetch`)
+    /// so any operator that forgets to wrap its own [`ArmedSqlDigestEvalContext`] fails explicitly
+    /// instead of silently returning empty results (`#1526` PR-2).
+    // glue: compile-only base session cache constructor for PrefetchedSqlDigests (#1526)
+    pub fn new_compile_only() -> Self {
+        Self {
+            inner: RwLock::new(PrefetchedSqlDigestsInner {
+                require_compile_fold: true,
+                ..PrefetchedSqlDigestsInner::default()
+            }),
+        }
     }
 
     /// Attaches (or swaps) the statement memory tracker, transferring any currently accounted bytes.
@@ -574,6 +594,11 @@ impl PrefetchedSqlDigests {
     ) -> Result<(), Error> {
         {
             let inner = self.inner.read();
+            if inner.require_compile_fold && !inner.compile_fold {
+                return Err(Error::plain(
+                    "TIDB_DECODE_SQL_DIGESTS evaluated without async prefetch",
+                ));
+            }
             if let Some(err) = &inner.last_error {
                 return Err(err.clone());
             }
@@ -680,6 +705,11 @@ impl PrefetchedSqlDigests {
 
         // Write path: compile_fold cache miss only.
         let mut inner = self.inner.write();
+        if inner.require_compile_fold && !inner.compile_fold {
+            return Err(Error::plain(
+                "TIDB_DECODE_SQL_DIGESTS evaluated without async prefetch",
+            ));
+        }
         if let Some(err) = &inner.last_error {
             return Err(err.clone());
         }
@@ -706,6 +736,11 @@ impl PrefetchedSqlDigests {
         // Fast path under read lock.
         {
             let inner = self.inner.read();
+            if inner.require_compile_fold && !inner.compile_fold {
+                return Err(Error::plain(
+                    "TIDB_DECODE_SQL_DIGESTS evaluated without async prefetch",
+                ));
+            }
             if let Some(err) = &inner.last_error {
                 return Err(err.clone());
             }
@@ -747,6 +782,11 @@ impl PrefetchedSqlDigests {
 
         // Write path: compile_fold cache miss only.
         let mut inner = self.inner.write();
+        if inner.require_compile_fold && !inner.compile_fold {
+            return Err(Error::plain(
+                "TIDB_DECODE_SQL_DIGESTS evaluated without async prefetch",
+            ));
+        }
         if let Some(err) = &inner.last_error {
             return Err(err.clone());
         }
@@ -957,6 +997,83 @@ impl EvalContext for ArmedSqlDigestEvalContext {
             return Some(Arc::clone(&self.provider));
         }
         self.inner.get_optional_prop_provider(key)
+    }
+}
+
+/// Per-operator [`ExprContext`] wrapper whose [`BuildContext::get_eval_ctx`] returns an
+/// [`ArmedSqlDigestEvalContext`] bound strictly to that operator's private [`PrefetchedSqlDigests`]
+/// cache (`#1526` PR-2). Used by builders that take `ExprContextRef` (`AggBuildEnv`, `SortExec`,
+/// `WindowExec`, `UnionScanExec`).
+// glue: per-operator ExprContext wrapper returning ArmedSqlDigestEvalContext (#1526)
+pub struct ArmedSqlDigestExprContext {
+    inner: ExprContextRef,
+    armed_eval_ctx: EvalContextRef,
+}
+
+impl ArmedSqlDigestExprContext {
+    /// Wraps `inner` so `get_eval_ctx()` yields an [`ArmedSqlDigestEvalContext`] backed by `cache`.
+    // glue: constructor for ArmedSqlDigestExprContext (#1526)
+    pub fn new(inner: ExprContextRef, cache: Arc<PrefetchedSqlDigests>) -> Self {
+        let armed_eval_ctx: EvalContextRef =
+            Arc::new(ArmedSqlDigestEvalContext::new(inner.get_eval_ctx(), cache));
+        Self {
+            inner,
+            armed_eval_ctx,
+        }
+    }
+}
+
+impl BuildContext for ArmedSqlDigestExprContext {
+    fn get_eval_ctx(&self) -> EvalContextRef {
+        Arc::clone(&self.armed_eval_ctx)
+    }
+    fn get_charset_info(&self) -> (String, String) {
+        self.inner.get_charset_info()
+    }
+    fn get_default_collation_for_utf8mb4(&self) -> String {
+        self.inner.get_default_collation_for_utf8mb4()
+    }
+    fn get_block_encryption_mode(&self) -> String {
+        self.inner.get_block_encryption_mode()
+    }
+    fn get_sysdate_is_now(&self) -> bool {
+        self.inner.get_sysdate_is_now()
+    }
+    fn get_noop_funcs_mode(&self) -> i64 {
+        self.inner.get_noop_funcs_mode()
+    }
+    fn rng(&self) -> MysqlRngRef {
+        self.inner.rng()
+    }
+    fn is_use_cache(&self) -> bool {
+        self.inner.is_use_cache()
+    }
+    fn set_skip_plan_cache(&self, reason: &str) {
+        self.inner.set_skip_plan_cache(reason);
+    }
+    fn alloc_plan_column_id(&self) -> i64 {
+        self.inner.alloc_plan_column_id()
+    }
+    fn is_in_null_reject_check(&self) -> bool {
+        self.inner.is_in_null_reject_check()
+    }
+    fn is_constant_propagate_check(&self) -> bool {
+        self.inner.is_constant_propagate_check()
+    }
+    fn connection_id(&self) -> u64 {
+        self.inner.connection_id()
+    }
+    fn is_readonly_user_var(&self, name: &str) -> bool {
+        self.inner.is_readonly_user_var(name)
+    }
+}
+
+impl ExprContext for ArmedSqlDigestExprContext {
+    fn get_windowing_use_high_precision(&self) -> bool {
+        self.inner.get_windowing_use_high_precision()
+    }
+    fn get_group_concat_max_len(&self) -> u64 {
+        self.inner.get_group_concat_max_len()
     }
 }
 
