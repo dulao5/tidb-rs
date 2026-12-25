@@ -1883,6 +1883,35 @@ impl ShowStmt {
                 like_or_where(out)?;
             }
             T::Profiles => out.push_str("PROFILES"),
+            T::Profile => {
+                out.push_str("PROFILE");
+                for (i, &tp) in self.show_profile_types.iter().enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    out.push(' ');
+                    match tp {
+                        PROFILE_TYPE_CPU => out.push_str("CPU"),
+                        PROFILE_TYPE_MEMORY => out.push_str("MEMORY"),
+                        PROFILE_TYPE_BLOCK_IO => out.push_str("BLOCK IO"),
+                        PROFILE_TYPE_CONTEXT_SWITCH => out.push_str("CONTEXT SWITCHES"),
+                        PROFILE_TYPE_IPC => out.push_str("IPC"),
+                        PROFILE_TYPE_PAGE_FAULTS => out.push_str("PAGE FAULTS"),
+                        PROFILE_TYPE_SOURCE => out.push_str("SOURCE"),
+                        PROFILE_TYPE_SWAPS => out.push_str("SWAPS"),
+                        PROFILE_TYPE_ALL => out.push_str("ALL"),
+                        _ => {}
+                    }
+                }
+                if let Some(arg) = self.show_profile_args {
+                    out.push_str(" FOR QUERY ");
+                    out.push_str(&arg.to_string());
+                }
+                if let Some(l) = &self.show_profile_limit {
+                    out.push(' ');
+                    l.restore(out)?;
+                }
+            }
             T::Privileges => out.push_str("PRIVILEGES"),
             T::Builtins => out.push_str("BUILTINS"),
             T::ImportJobs => {
@@ -4391,5 +4420,74 @@ mod raw_restore_tests {
             reparsed.stmts[0].restore(&mut got2).unwrap();
             assert_eq!(got2, expected);
         }
+    }
+
+    #[test]
+    fn show_profile_parse_and_restore_matches_go() {
+        for (sql, expected) in [
+            ("SHOW PROFILE", "SHOW PROFILE"),
+            ("SHOW PROFILE FOR QUERY 1", "SHOW PROFILE FOR QUERY 1"),
+            (
+                "SHOW PROFILE CPU FOR QUERY 2",
+                "SHOW PROFILE CPU FOR QUERY 2",
+            ),
+            (
+                "SHOW PROFILE CPU FOR QUERY 2 LIMIT 1,1",
+                "SHOW PROFILE CPU FOR QUERY 2 LIMIT 1,1",
+            ),
+            (
+                "SHOW PROFILE CPU, MEMORY, BLOCK IO, CONTEXT SWITCHES, PAGE FAULTS, IPC, SWAPS, SOURCE FOR QUERY 1 limit 100",
+                "SHOW PROFILE CPU, MEMORY, BLOCK IO, CONTEXT SWITCHES, PAGE FAULTS, IPC, SWAPS, SOURCE FOR QUERY 1 LIMIT 100",
+            ),
+            ("SHOW PROFILE ALL", "SHOW PROFILE ALL"),
+            (
+                "SHOW PROFILE MEMORY LIMIT 5 OFFSET 2",
+                "SHOW PROFILE MEMORY LIMIT 2,5",
+            ),
+        ] {
+            let out = parse(sql, &ParseOptions::default()).unwrap();
+            assert_eq!(out.stmts.len(), 1, "sql={sql}");
+            assert_eq!(
+                ast::get_stmt_label(&out.stmts[0]),
+                Some("Show"),
+                "sql={sql}"
+            );
+            assert!(
+                matches!(
+                    &out.stmts[0],
+                    ast::Stmt::Show(s) if s.tp == ast::ShowStmtType::Profile && s.unported.is_none()
+                ),
+                "expected typed ShowStmtType::Profile for {sql}, got {:?}",
+                out.stmts[0]
+            );
+            let mut got = String::new();
+            out.stmts[0].restore(&mut got).unwrap();
+            assert_eq!(got, expected, "sql={sql}");
+
+            let reparsed = parse(&got, &ParseOptions::default()).unwrap();
+            let mut got2 = String::new();
+            reparsed.stmts[0].restore(&mut got2).unwrap();
+            assert_eq!(got2, expected, "round-trip sql={sql}");
+        }
+
+        // Verify AST fields on a full SHOW PROFILE query.
+        let out = parse(
+            "SHOW PROFILE CPU, BLOCK IO, ALL FOR QUERY 42 LIMIT 3, 7",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let ast::Stmt::Show(s) = &out.stmts[0] else {
+            panic!("expected ShowStmt");
+        };
+        assert_eq!(
+            s.show_profile_types,
+            vec![
+                ast::PROFILE_TYPE_CPU,
+                ast::PROFILE_TYPE_BLOCK_IO,
+                ast::PROFILE_TYPE_ALL,
+            ]
+        );
+        assert_eq!(s.show_profile_args, Some(42));
+        assert!(s.show_profile_limit.is_some());
     }
 }

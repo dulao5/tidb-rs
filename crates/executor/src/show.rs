@@ -662,7 +662,12 @@ impl ShowExec {
             ShowStmtType::SessionStates => self.fetch_show_session_states(),
             ShowStmtType::Triggers => self.fetch_show_triggers(),
             ShowStmtType::ProcedureStatus => self.fetch_show_procedure_status(),
-            ShowStmtType::FunctionStatus | ShowStmtType::Events | ShowStmtType::Profiles => Ok(()),
+            // Go `ShowExec.fetchAll` has no `case ast.ShowProfile:` — `SHOW PROFILE` is parsed
+            // and executes as a 0-column, 0-row no-op returning OK.
+            ShowStmtType::FunctionStatus
+            | ShowStmtType::Events
+            | ShowStmtType::Profiles
+            | ShowStmtType::Profile => Ok(()),
             ShowStmtType::Plugins => self.fetch_show_plugins(),
             ShowStmtType::HistogramsInFlight => {
                 self.fetch_show_histograms_in_flight();
@@ -1808,6 +1813,11 @@ impl Executor for ShowExec {
     // glue: M-SELF
     fn base_mut(&mut self) -> &mut BaseExecutorV2 {
         &mut self.base
+    }
+
+    // glue: M-IFACE (type assertion to *ShowExec)
+    fn is_show(&self) -> bool {
+        true
     }
 
     /// Next implements the Executor Next interface.

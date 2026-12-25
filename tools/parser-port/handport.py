@@ -48,6 +48,8 @@ TYPES = {
     "LinesTerminated": "Option<Vec<u8>>",
     # Go: ast.StmtNode; Rust also carries the inner statement's start byte offset for TRACE.
     "TraceableStmt": "(Stmt, usize)",
+    # Go: *int64 (FOR QUERY <id>), nil when absent.
+    "ShowProfileArgsOpt": "Option<i64>",
 }
 
 A = {}
@@ -1139,6 +1141,23 @@ show_stmt("show binaryType log status", show("BinlogStatus"))
 show_stmt("show Replica status", show("ReplicaStatus"))
 show_stmt("show OptFull processlist", show("ProcessList", "full: $2, "))
 show_stmt("show profiles", show("Profiles"))
+show_stmt(
+    "show profile ShowProfileTypesOpt ShowProfileArgsOpt SelectStmtLimitOpt",
+    show("Profile", "show_profile_types: $3, show_profile_args: $4, show_profile_limit: $5, "),
+)
+act("ShowProfileTypes", "ShowProfileType", "vec![$1]")
+act("ShowProfileTypes", "ShowProfileTypes ',' ShowProfileType", "{ let mut v = $1; v.push($3); v }")
+act("ShowProfileType", "cpu", "PROFILE_TYPE_CPU")
+act("ShowProfileType", "memory", "PROFILE_TYPE_MEMORY")
+act("ShowProfileType", "block io", "PROFILE_TYPE_BLOCK_IO")
+act("ShowProfileType", "context switchesSym", "PROFILE_TYPE_CONTEXT_SWITCH")
+act("ShowProfileType", "pageSym faultsSym", "PROFILE_TYPE_PAGE_FAULTS")
+act("ShowProfileType", "ipc", "PROFILE_TYPE_IPC")
+act("ShowProfileType", "swaps", "PROFILE_TYPE_SWAPS")
+act("ShowProfileType", "source", "PROFILE_TYPE_SOURCE")
+act("ShowProfileType", "all", "PROFILE_TYPE_ALL")
+act("ShowProfileArgsOpt", "", "None")
+act("ShowProfileArgsOpt", "forKwd query Int64Num", "Some($3)")
 show_stmt("show privileges", show("Privileges"))
 show_stmt("show builtins", show("Builtins"))
 act("ShowStmt", "show placement forKwd ShowPlacementTarget", "Stmt::Show($4)")
