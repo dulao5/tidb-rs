@@ -1535,16 +1535,17 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
             return Err(blocked("D09.17", "preparing non-hypothetical DDL"));
         }
         // Unported statements: primarily DML/DDL write-path statements, plus a small set of
-        // unported non-DML statements (e.g. SHOW PROFILE). Temporary stub until those
+        // unported non-DML statements (e.g. FLUSH TABLES). Temporary stub until those
         // statements enter the Rust AST.
         Stmt::Unported(_) => return Err(blocked("D09.15", "preparing unported statements")),
     }
 
     // Not in Go: the walk must have reached every marker the parser built, or a marker it
     // missed keeps order 0 and reads the first parameter (#352, #356). Checked before the
-    // count is first used. Exempt the two AST forms whose Go `Accept` intentionally does not
-    // visit a sub-expression that may contain `?`: `KillStmt.Expr` (misc.go:1051-1058) and
-    // `CreateIndexStmt.IndexOption.Condition` (ddl.go:841-848).
+    // count is first used. Exempt the AST forms whose Go `Accept` intentionally does not
+    // visit a sub-expression that may contain `?`: `KillStmt.Expr` (misc.go:1051-1058),
+    // `CreateIndexStmt.IndexOption.Condition` (ddl.go:841-848), and
+    // `ShowStmt.ShowProfileLimit` (dml.go:3528-3571).
     let allow_unwalked_markers = matches!(&param_stmt, Stmt::Kill(_))
         || matches!(
             &param_stmt,
@@ -1554,7 +1555,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                     .as_ref()
                     .and_then(|o| o.condition.as_ref())
                     .is_some()
-        );
+        )
+        || matches!(&param_stmt, Stmt::Show(s) if s.show_profile_limit.is_some());
     if !allow_unwalked_markers && extractor.markers.len() != parsed_param_markers {
         return Err(Error::plain(
             "internal: parameter marker walk count mismatch",
