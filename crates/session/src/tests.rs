@@ -11740,10 +11740,18 @@ async fn d132_s3_admin_reload_bindings_reloads_cache_without_super_priv_and_in_p
         state: StatePublic,
         ..Default::default()
     });
+    let sb_col_c = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("c"),
+        offset: 1,
+        field_type: new_field_type(tidb_base::mysql::TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
     let sb_tbl = Arc::new(TableInfo {
         id: 200,
         name: CIStr::new("t_bind"),
-        columns: Some(vec![sb_col]),
+        columns: Some(vec![sb_col, sb_col_c]),
         state: StatePublic,
         ..Default::default()
     });
@@ -13360,10 +13368,7 @@ async fn d132_s7_plan_cache_binding_quirks_go_bug_kept() {
 async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() {
     use tidb_base::mysql;
     use tidb_domain::BindInfoRow;
-    use tidb_domain::bind_info_write::{
-        BindInfoWriteSchema, encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
-        utc_timestamp3_from_system_time,
-    };
+    use tidb_domain::bind_info_write::utc_timestamp3_from_system_time;
     use tidb_infoschema::autoid::Requirement;
     use tidb_infoschema::infoschema_v2::{IncompatibleTableEntry, TableItem, new_data};
     use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
@@ -13692,10 +13697,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
     ));
     domain.info_cache().insert(Arc::clone(&is), 0);
 
-    let bind_schema = BindInfoWriteSchema::resolve(1, Arc::clone(&bind_tbl)).unwrap();
-    let seed_single_binding = |row_id: i64, tbl: &str| {
-        let mut map = store.rows.lock();
-        map.clear();
+    let seed_single_binding = |tbl: &str| {
         let ts = utc_timestamp3_from_system_time(std::time::SystemTime::now());
         let row = BindInfoRow {
             original_sql: format!("select * from `secret_db` . `{tbl}` where `id` = ?"),
@@ -13712,12 +13714,12 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
             sql_digest: format!("digest_{tbl}"),
             plan_digest: String::new(),
         };
-        let (rk, rv) = encode_bind_info_record(&bind_schema, &row, row_id).unwrap();
-        let (sik, siv) = encode_sql_index_kv(&bind_schema, &row, row_id).unwrap();
-        let (tik, tiv) = encode_time_index_kv(&bind_schema, &row, row_id).unwrap();
-        map.insert(rk, rv);
-        map.insert(sik, siv);
-        map.insert(tik, tiv);
+        // Seed BindInfoCache directly (simulating a binding already cached before DROP TABLE or
+        // metadata upgrade) so this test exercises VisibleChecker independently of #1329 load
+        // validation.
+        domain
+            .bind_info_cache()
+            .store_full(tidb_domain::BindInfoSnapshot::from_rows(vec![row]));
     };
 
     // Privileges: `low_priv` has NO privileges on `secret_db`; `root` has `SelectPriv`.
@@ -13768,8 +13770,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
     };
 
     // Control 1: compatible table `secret_ok` — hidden from `low_priv`, visible to `root`.
-    seed_single_binding(1, "secret_ok");
-    domain.reload_bind_info().await.unwrap();
+    seed_single_binding("secret_ok");
     let rows_low = run_show_global_bindings("low_priv").await.unwrap();
     assert!(
         rows_low.is_empty(),
@@ -13783,8 +13784,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
     );
 
     // Control 2: genuinely dropped/nonexistent table — VisibleChecker allows absent tables.
-    seed_single_binding(2, "dropped_tbl");
-    domain.reload_bind_info().await.unwrap();
+    seed_single_binding("dropped_tbl");
     let rows_dropped = run_show_global_bindings("low_priv").await.unwrap();
     assert_eq!(
         rows_dropped.len(),
@@ -13794,8 +13794,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
 
     // Trigger 1a: full-load isolated incompatible table (`version = 6`): falls through to
     // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
-    seed_single_binding(3, "secret_v6");
-    domain.reload_bind_info().await.unwrap();
+    seed_single_binding("secret_v6");
     let rows_v6_low = run_show_global_bindings("low_priv").await.unwrap();
     assert!(
         rows_v6_low.is_empty(),
@@ -13810,8 +13809,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
 
     // Trigger 1b: cold table with `version = 5` + unknown non-zero JSON field: falls through to
     // SelectPriv check -> `low_priv` gets 0 rows (no error leaking table name), `root` gets 1 row.
-    seed_single_binding(4, "secret_unknown_field");
-    domain.reload_bind_info().await.unwrap();
+    seed_single_binding("secret_unknown_field");
     let rows_unknown_low = run_show_global_bindings("low_priv").await.unwrap();
     assert!(
         rows_unknown_low.is_empty(),
@@ -13826,8 +13824,7 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
 
     // Trigger 2: transient storage read error on cold compatible table: falls through to
     // SelectPriv check -> `low_priv` gets 0 rows, `root` still sees its binding.
-    seed_single_binding(5, "secret_transient");
-    domain.reload_bind_info().await.unwrap();
+    seed_single_binding("secret_transient");
     *meta_store.fail_err.lock() = Some("injected tikv transient rpc timeout".to_owned());
     let rows_transient_low = run_show_global_bindings("low_priv").await.unwrap();
     assert!(
@@ -13850,6 +13847,491 @@ async fn show_global_bindings_visible_checker_fails_closed_on_metadata_errors() 
     );
     let rows_recovered_root = run_show_global_bindings("root").await.unwrap();
     assert_eq!(rows_recovered_root.len(), 1);
+}
+
+#[tokio::test]
+async fn d1329_planner_load_validation_dropped_table_subquery_and_1000_bindings_timing() {
+    use tidb_base::mysql;
+    use tidb_domain::BindInfoRow;
+    use tidb_domain::bind_info_write::{
+        BindInfoWriteSchema, encode_bind_info_record, encode_sql_index_kv, encode_time_index_kv,
+    };
+    use tidb_infoschema::infoschema_v2::new_data;
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_types::field_type::new_field_type;
+    use tidb_types::time::{Time, from_date_checked, new_time};
+
+    tidb_planner::bindinfo::register_binding_hint_preparer();
+    assert!(
+        tidb_domain::is_binding_hint_preparer_registered(),
+        "planner binding validator hook must be registered before first reload"
+    );
+
+    let make_ts = |sec: isize| -> Time {
+        let (ct, _) = from_date_checked(2026, 4, 1, 10, 0, sec, 0);
+        new_time(ct, mysql::TypeTimestamp, 3)
+    };
+    let make_col = |id: i64, offset: isize, name: &str, tp: u8| -> Arc<ColumnInfo> {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: new_field_type(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let make_table = |id: i64, dbid: i64, name: &str| -> Arc<TableInfo> {
+        let mut id_col = (*make_col(1, 0, "id", mysql::TypeLonglong)).clone();
+        id_col
+            .field_type
+            .add_flag(mysql::PriKeyFlag | mysql::NotNullFlag);
+        let a_col = make_col(2, 1, "a", mysql::TypeLonglong);
+        let idx_a = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_a"),
+            table: CIStr::new(name),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("a"),
+                offset: 1,
+                length: -1,
+                use_changing_type: false,
+            }]),
+            state: StatePublic,
+            ..Default::default()
+        });
+        Arc::new(TableInfo {
+            id,
+            dbid,
+            name: CIStr::new(name),
+            columns: Some(vec![Arc::new(id_col), a_col]),
+            indices: Some(vec![idx_a]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 5,
+            max_column_id: 2,
+            ..Default::default()
+        })
+    };
+
+    let bind_cols = vec![
+        make_col(1, 0, "original_sql", mysql::TypeBlob),
+        make_col(2, 1, "bind_sql", mysql::TypeBlob),
+        make_col(3, 2, "default_db", mysql::TypeBlob),
+        make_col(4, 3, "status", mysql::TypeBlob),
+        make_col(5, 4, "create_time", mysql::TypeTimestamp),
+        make_col(6, 5, "update_time", mysql::TypeTimestamp),
+        make_col(7, 6, "charset", mysql::TypeBlob),
+        make_col(8, 7, "collation", mysql::TypeBlob),
+        make_col(9, 8, "source", mysql::TypeVarchar),
+        make_col(10, 9, "sql_digest", mysql::TypeVarchar),
+        make_col(11, 10, "plan_digest", mysql::TypeVarchar),
+    ];
+    let sql_index = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("sql_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![
+            IndexColumn {
+                name: CIStr::new("original_sql"),
+                offset: 0,
+                length: 700,
+                use_changing_type: false,
+            },
+            IndexColumn {
+                name: CIStr::new("default_db"),
+                offset: 2,
+                length: 68,
+                use_changing_type: false,
+            },
+        ]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let time_index = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("time_index"),
+        table: CIStr::new("bind_info"),
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("update_time"),
+            offset: 5,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let bind_tbl = Arc::new(TableInfo {
+        id: 42,
+        dbid: 1,
+        name: CIStr::new("bind_info"),
+        columns: Some(bind_cols),
+        indices: Some(vec![sql_index, time_index]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 11,
+        ..Default::default()
+    });
+
+    let build_is = |tables: Vec<Arc<TableInfo>>, schema_ver: i64| {
+        let bind_tbl = Arc::clone(&bind_tbl);
+        async move {
+            let mut mysql_db = DBInfo {
+                id: 1,
+                name: CIStr::new("mysql"),
+                state: StatePublic,
+                ..Default::default()
+            };
+            mysql_db.deprecated.tables = Some(vec![bind_tbl]);
+            let mut app_db = DBInfo {
+                id: 2,
+                name: CIStr::new("db1"),
+                state: StatePublic,
+                ..Default::default()
+            };
+            app_db.deprecated.tables = Some(tables);
+            let mut b = tidb_infoschema::new_builder(None, None, new_data());
+            b.init_with_db_infos(vec![mysql_db, app_db], vec![], vec![], schema_ver)
+                .await
+                .unwrap();
+            Arc::new(b.build(u64::MAX).await)
+        }
+    };
+
+    let t_keep = make_table(201, 2, "t_keep");
+    let t_drop = make_table(202, 2, "t_drop");
+    let t_sub = make_table(203, 2, "t_sub");
+
+    let store = MockStore::new(10);
+    let bind_schema = BindInfoWriteSchema::resolve(1, Arc::clone(&bind_tbl)).unwrap();
+    let seed_rows = |rows: &[BindInfoRow]| {
+        let mut map = store.rows.lock();
+        map.clear();
+        for (idx, row) in rows.iter().enumerate() {
+            let rid = (idx + 1) as i64;
+            let (rk, rv) = encode_bind_info_record(&bind_schema, row, rid).unwrap();
+            let (sik, siv) = encode_sql_index_kv(&bind_schema, row, rid).unwrap();
+            let (tik, tiv) = encode_time_index_kv(&bind_schema, row, rid).unwrap();
+            map.insert(rk, rv);
+            map.insert(sik, siv);
+            map.insert(tik, tiv);
+        }
+    };
+    let make_row = |bind_sql: &str, default_db: &str, sec: isize| -> BindInfoRow {
+        let (orig, dig) = tidb_parser::normalize_digest_for_binding(bind_sql);
+        let ts = make_ts(sec);
+        BindInfoRow {
+            original_sql: orig,
+            bind_sql: bind_sql.to_owned(),
+            default_db: default_db.to_owned(),
+            status: "enabled".to_owned(),
+            create_time: ts,
+            update_time: ts,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: dig.string().to_owned(),
+            plan_digest: String::new(),
+        }
+    };
+
+    // --- Scenario 1: Fresh startup / initial load with dropped table, bad syntax, bad hint,
+    //     valid table, universal binding, parameterized binding, and scalar subquery binding ---
+    let is_initial = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_sub)], 1).await;
+    let domain = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn Storage>
+    ));
+    domain.set_require_binding_validator(true);
+    domain.info_cache().insert(Arc::clone(&is_initial), 0);
+    // Pin the bind_info time zone to UTC so the assertions do not depend on the host time zone.
+    domain
+        .sys_var_cache()
+        .rebuild(None, &mut || {
+            Ok(HashMap::from([("time_zone".to_owned(), "UTC".to_owned())]))
+        })
+        .unwrap();
+
+    let row_keep = make_row(
+        "SELECT /*+ USE_INDEX(t_keep, idx_a) */ * FROM `db1`.`t_keep` WHERE `a` = 1",
+        "db1",
+        1,
+    );
+    let row_dropped = make_row(
+        "SELECT /*+ USE_INDEX(t_missing, idx_a) */ * FROM `db1`.`t_missing` WHERE `a` = 1",
+        "db1",
+        2,
+    );
+    let mut row_bad_syntax = make_row("SELECT `id` FROM `db1`.`t_keep` WHERE `id` = 2", "db1", 3);
+    row_bad_syntax.bind_sql = "SELECT FROM ??? BROKEN".to_owned();
+    let row_bad_hint = make_row(
+        "SELECT /*+ non_exist_hint() */ `a` FROM `db1`.`t_keep` WHERE `id` = 3",
+        "db1",
+        4,
+    );
+    let row_universal = make_row(
+        "SELECT /*+ USE_INDEX(t_missing, idx_a) */ * FROM `*`.`t_missing` WHERE `a` = 1",
+        "*",
+        5,
+    );
+    let row_param = make_row(
+        "SELECT /*+ USE_INDEX(t_missing, idx_a) */ * FROM `db1`.`t_missing` WHERE `a` = ?",
+        "db1",
+        6,
+    );
+    let row_subquery = make_row(
+        "SELECT /*+ USE_INDEX(t_keep, idx_a) */ (SELECT `a` FROM `db1`.`t_sub` LIMIT 1) FROM `db1`.`t_keep` WHERE `a` = 9",
+        "db1",
+        7,
+    );
+    // Newest row is an invalid dropped-table binding at sec=8 -> must still advance last_update_time.
+    let row_dropped_newest = make_row(
+        "SELECT /*+ USE_INDEX(t_missing2, idx_a) */ * FROM `db1`.`t_missing2` WHERE `a` = 1",
+        "db1",
+        8,
+    );
+
+    seed_rows(&[
+        row_keep.clone(),
+        row_dropped,
+        row_bad_syntax,
+        row_bad_hint,
+        row_universal.clone(),
+        row_param.clone(),
+        row_subquery.clone(),
+        row_dropped_newest,
+    ]);
+    domain.reload_bind_info().await.unwrap();
+
+    let loaded = domain.list_global_bindings();
+    assert_eq!(
+        loaded.len(),
+        4,
+        "expected valid t_keep + universal + parameterized + subquery bindings; got {loaded:?}"
+    );
+    assert!(loaded.iter().any(|b| b.bind_sql == row_keep.bind_sql));
+    assert!(loaded.iter().any(|b| b.bind_sql == row_universal.bind_sql));
+    assert!(loaded.iter().any(|b| b.bind_sql == row_param.bind_sql));
+    assert!(loaded.iter().any(|b| b.bind_sql == row_subquery.bind_sql));
+    assert_eq!(
+        domain
+            .bind_info_cache()
+            .get_last_update_time()
+            .compare(&make_ts(8)),
+        0,
+        "last_plan_binding_update_time must advance to newest skipped invalid row (sec=8)"
+    );
+    assert_eq!(domain.bind_info_cache().load().raw_enabled_table_count(), 8);
+    assert_eq!(domain.bind_info_cache().enabled_count(), 4);
+
+    // Verify SHOW BINDING_CACHE STATUS reports Bindings_in_cache=4 vs Bindings_in_table=8.
+    {
+        let mut s = session(&store);
+        s.set_domain(Some(Arc::clone(&domain)));
+        s.set_domain_info_schema(Arc::clone(&is_initial));
+        let stmt = parse("SHOW BINDING_CACHE STATUS");
+        let mut rs = s
+            .execute_stmt(stmt, "SHOW BINDING_CACHE STATUS")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut chk = rs.new_chunk().unwrap();
+        rs.next(&mut s, &mut chk).await.unwrap();
+        let _ = rs.close(&mut s).await;
+        assert_eq!(chk.num_rows(), 1);
+        assert_eq!(chk.get_row(0).get_int64(0), 4, "Bindings_in_cache");
+        assert_eq!(chk.get_row(0).get_int64(1), 8, "Bindings_in_table");
+    }
+
+    // --- Scenario 2: Table exists at load time -> DROP TABLE -> periodic reload keeps cached ->
+    //     ADMIN RELOAD BINDINGS drops t_drop & subquery-on-t_drop while keeping t_keep ---
+    let is_with_drop = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_drop)], 2).await;
+    domain.info_cache().insert(Arc::clone(&is_with_drop), 0);
+    let row_t_drop = make_row(
+        "SELECT /*+ USE_INDEX(t_drop, idx_a) */ * FROM `db1`.`t_drop` WHERE `a` = 1",
+        "db1",
+        10,
+    );
+    let row_sub_drop = make_row(
+        "SELECT /*+ USE_INDEX(t_keep, idx_a) */ (SELECT `a` FROM `db1`.`t_drop` LIMIT 1) FROM `db1`.`t_keep` WHERE `a` = 11",
+        "db1",
+        11,
+    );
+    seed_rows(&[row_keep.clone(), row_t_drop.clone(), row_sub_drop.clone()]);
+    domain.reload_bind_info_full().await.unwrap();
+    assert_eq!(domain.list_global_bindings().len(), 3);
+
+    // Drop `db1.t_drop` from InfoSchema.
+    let is_after_drop = build_is(vec![Arc::clone(&t_keep)], 3).await;
+    domain.info_cache().insert(Arc::clone(&is_after_drop), 0);
+
+    // Periodic incremental reload: cached bindings stay (matching Go LoadFromStorageToCache(false)).
+    domain.reload_bind_info().await.unwrap();
+    assert_eq!(
+        domain.list_global_bindings().len(),
+        3,
+        "periodic reload must retain already-cached bindings after DROP TABLE"
+    );
+
+    // ADMIN RELOAD BINDINGS (full reload): dropped table & subquery referencing it disappear,
+    // while `db1.t_keep` in the same DB stays unaffected.
+    domain.reload_bind_info_full().await.unwrap();
+    let after_full = domain.list_global_bindings();
+    assert_eq!(after_full.len(), 1);
+    assert_eq!(after_full[0].bind_sql, row_keep.bind_sql);
+
+    // --- Scenario 2b (M2): Evicted binding -> DROP TABLE -> query sets schema-versioned negative
+    //     marker (no storage re-read while schema version unchanged) -> CREATE TABLE advances
+    //     schema version -> very next query reloads and applies the binding ---
+    {
+        let is_both = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_drop)], 4).await;
+        domain.info_cache().insert(Arc::clone(&is_both), 0);
+        let row_evict_drop = make_row(
+            "SELECT /*+ USE_INDEX(t_drop, idx_a) */ * FROM `db1`.`t_drop` WHERE `a` = 1",
+            "db1",
+            12,
+        );
+        let row_stay_keep = make_row(
+            "SELECT /*+ USE_INDEX(t_keep, idx_a) */ * FROM `db1`.`t_keep` WHERE `a` = 1",
+            "db1",
+            13,
+        );
+        seed_rows(&[row_evict_drop.clone(), row_stay_keep.clone()]);
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(64 * 1024 * 1024);
+        domain.reload_bind_info_full().await.unwrap();
+        let all2 = domain.list_global_bindings();
+        assert_eq!(all2.len(), 2);
+        let one_mem = tidb_domain::calc_bind_cache_kv_mem(
+            &row_stay_keep.sql_digest,
+            &[Arc::clone(
+                all2.iter()
+                    .find(|b| b.sql_digest == row_stay_keep.sql_digest)
+                    .unwrap(),
+            )],
+        );
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(one_mem + 16);
+        domain.reload_bind_info_full().await.unwrap();
+        assert!(domain.bind_info_cache().has_evicted());
+        assert_eq!(domain.list_global_bindings().len(), 1);
+        assert_eq!(
+            domain.list_global_bindings()[0].sql_digest,
+            row_stay_keep.sql_digest
+        );
+
+        let stmt_drop = parse("SELECT * FROM `db1`.`t_drop` WHERE `a` = 99");
+        let (_, drop_fuzzy) =
+            tidb_parser::normalize_stmt_for_binding(&stmt_drop, "", true).unwrap();
+
+        // Drop `db1.t_drop` (schema version 5).
+        let is_dropped = build_is(vec![Arc::clone(&t_keep)], 5).await;
+        domain.info_cache().insert(Arc::clone(&is_dropped), 0);
+
+        let mut s = session(&store);
+        s.set_domain(Some(Arc::clone(&domain)));
+        s.set_domain_info_schema(Arc::clone(&is_dropped));
+        // Query 1 after drop: triggers on-demand preload, fails validation, records negative
+        // marker at schema_ver=5 (keeping fuzzy2sql_digests intact).
+        let _ = s
+            .execute_stmt(
+                parse("EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99"),
+                "EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99",
+            )
+            .await;
+        // Same schema version 5: must NOT re-scan mysql.bind_info.
+        assert!(
+            domain
+                .bind_info_cache()
+                .fuzzy_cache()
+                .missing_sql_digests_at_schema_version(&drop_fuzzy, Some(5))
+                .is_empty(),
+            "negative marker must suppress repeat scans at unchanged schema version 5"
+        );
+        assert!(
+            domain
+                .preload_evicted_bindings(&drop_fuzzy, 5_000)
+                .await
+                .is_none(),
+            "preload_evicted_bindings must be a no-op while schema version is still 5"
+        );
+
+        // Recreate `db1.t_drop` (schema version 6): very next query reloads & applies binding!
+        let is_recreated = build_is(vec![Arc::clone(&t_keep), Arc::clone(&t_drop)], 6).await;
+        domain.info_cache().insert(Arc::clone(&is_recreated), 0);
+        s.set_domain_info_schema(Arc::clone(&is_recreated));
+        let mut rs = s
+            .execute_stmt(
+                parse("EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99"),
+                "EXPLAIN SELECT * FROM `db1`.`t_drop` WHERE `a` = 99",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut chk = rs.new_chunk().unwrap();
+        let mut plan_text = String::new();
+        loop {
+            rs.next(&mut s, &mut chk).await.unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for r in 0..chk.num_rows() {
+                let row = chk.get_row(r);
+                for c in 0..chk.num_cols() {
+                    plan_text.push_str(&String::from_utf8_lossy(row.get_string(c)));
+                    plan_text.push(' ');
+                }
+                plan_text.push('\n');
+            }
+        }
+        let _ = rs.close(&mut s).await;
+        assert!(
+            plan_text.contains("idx_a"),
+            "next query after recreating dropped table must reload and apply the binding; plan:\n{plan_text}"
+        );
+        assert!(
+            domain
+                .list_global_bindings()
+                .iter()
+                .any(|b| b.sql_digest == row_evict_drop.sql_digest),
+            "reloaded binding must be back in LRU cache"
+        );
+        // Restore default 64 MiB binding cache capacity for Scenario 3.
+        domain
+            .bind_info_cache()
+            .set_binding_cache_capacity(64 * 1024 * 1024);
+    }
+
+    // --- Scenario 3: Measure first-load overhead for 1,000 distinct bindings ---
+    let thousand_rows: Vec<BindInfoRow> = (0..1000)
+        .map(|i| {
+            let bind_sql = format!(
+                "SELECT /*+ USE_INDEX(t_keep, idx_a) */ `id` AS `c_{i:04}` FROM `db1`.`t_keep` WHERE `a` = 1"
+            );
+            make_row(&bind_sql, "db1", 20)
+        })
+        .collect();
+    seed_rows(&thousand_rows);
+
+    let t_val_start = std::time::Instant::now();
+    domain.reload_bind_info_full().await.unwrap();
+    let validated_ms = t_val_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(domain.list_global_bindings().len(), 1000);
+
+    domain.set_require_binding_validator(false);
+    domain.set_binding_validator_override(Some(None));
+    let t_noval_start = std::time::Instant::now();
+    domain.reload_bind_info_full().await.unwrap();
+    let unvalidated_ms = t_noval_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(domain.list_global_bindings().len(), 1000);
+    domain.set_binding_validator_override(None);
+
+    eprintln!(
+        "d1329_1000_bindings_first_load: validated={validated_ms:.1}ms unvalidated={unvalidated_ms:.1}ms extra={:.1}ms",
+        validated_ms - unvalidated_ms
+    );
 }
 
 #[tokio::test]
