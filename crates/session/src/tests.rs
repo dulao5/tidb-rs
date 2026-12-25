@@ -2090,6 +2090,187 @@ fn point_get_executor_is_reused_with_the_current_plan() {
     s.drop_prepared_stmt(p.stmt_id).unwrap();
 }
 
+/// What a statement leaves in the session for later statements, the slow log, the statement
+/// summary and the metrics, while its rows are still open.
+fn compile_effects(s: &Session) -> String {
+    let vars = s.vars();
+    let sc = vars.stmt_ctx();
+    let plan = sc.get_plan().expect("a plan");
+    let execute = plan
+        .downcast_ref::<tidb_planner::core::common_plans::Execute>()
+        .expect("the Execute plan");
+    let run = s.running.as_ref().expect("a running statement");
+    let related: std::collections::BTreeSet<i64> = sc.related_table_ids.iter().copied().collect();
+    format!(
+        "path {:?} name {:?} text {:?} params {:?} names {} plan {:?} own plan {:?} text {:?} lower {} \
+         tables {:?} related {related:?} read only {} stale {} type {:?} digest {:?} use cache {} \
+         slot {} hit {} binding {} preloaded {} warnings {:?} extra {} counted {} compiled {} \
+         duration {} plan id {} column id {} last plan {:?} current {} node {:?} schema {:?}",
+        execute_path(s),
+        execute.name,
+        execute.stmt_text,
+        params_of(s),
+        execute.output_names.len(),
+        execute.plan,
+        run.stmt.plan,
+        run.stmt.origin_text(),
+        run.stmt.lower_priority,
+        sc.tables,
+        sc.is_read_only,
+        sc.is_staleness,
+        sc.stmt_type(),
+        sc.get_plan_digest(),
+        sc.plan_cache_tracker.use_cache(),
+        sc.plan_cache_col_slot().is_some(),
+        vars.found_in_plan_cache,
+        vars.found_in_binding,
+        vars.binding_preloaded_from_storage,
+        sc.get_warnings(),
+        sc.extra_warn_handler.warning_count(),
+        vars.last_stmt_node_counted,
+        vars.last_compile_duration_recorded,
+        vars.duration_compile > 0,
+        vars.state.plan_id.0.load(SeqCst),
+        vars.state.plan_column_id.0.load(SeqCst),
+        s.core.sctx.last_executed_plan,
+        s.core.sctx.current_plan.is_some(),
+        run.stmt.stmt_node.is_some(),
+        s.core.sctx.external_read.compiled_schema_version,
+    )
+}
+
+/// The short compile path of a cached point get leaves the session exactly as the general one,
+/// for the cached parameter, another one and a missing row.
+#[test]
+fn cached_point_get_compiles_with_the_same_effects_on_both_paths() {
+    use tidb_types::datum::new_int_datum as int;
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    put_row(&store, 110, 2, 2, "two");
+    let run = |general: bool| {
+        let cache = new_test_cache();
+        let mut s = cached_session(&store, sbtest_info_schema(), &cache);
+        s.general_compile_only = general;
+        let p = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
+        let mut out = Vec::new();
+        for param in [int(1), int(1), int(2), int(3), int(2)] {
+            let short_before = s.short_compiles;
+            let mut rs = block_on(s.execute_prepared_stmt(p.stmt_id, vec![param]))
+                .unwrap()
+                .expect("a result set");
+            let effects = compile_effects(&s);
+            let mut chk = rs.new_chunk().unwrap();
+            block_on(rs.next(&mut s, &mut chk)).unwrap();
+            let rows: Vec<_> = (0..chk.num_rows())
+                .map(|i| String::from_utf8_lossy(chk.get_row(i).get_string(0)).into_owned())
+                .collect();
+            block_on(rs.close(&mut s)).unwrap();
+            assert!(s.is_idle(), "{}", s.state_snapshot());
+            out.push((effects, rows, s.short_compiles - short_before));
+        }
+        out
+    };
+    let (short, general) = (run(false), run(true));
+    let took: Vec<u64> = short.iter().map(|r| r.2).collect();
+    assert_eq!(took, [0, 1, 1, 1, 1], "the first EXECUTE plans");
+    assert!(general.iter().all(|r| r.2 == 0));
+    for (i, (a, b)) in short.iter().zip(&general).enumerate() {
+        assert_eq!(a.0, b.0, "effects of EXECUTE {i}");
+        assert_eq!(a.1, b.1, "rows of EXECUTE {i}");
+    }
+    assert_eq!(short[2].1, ["two"]);
+}
+
+/// Each condition the short compile path does not handle sends the statement to the general
+/// path, and the next plain statement takes the short one again.
+#[test]
+fn cached_point_get_takes_the_general_compile_path_when_something_asks_for_it() {
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    let cache = new_test_cache();
+    let mut s = cached_session(&store, sbtest_info_schema(), &cache);
+    let int = tidb_types::datum::new_int_datum;
+    let one = || vec!["one".to_owned()];
+    let p = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
+    execute_rows(&mut s, p.stmt_id, int(1));
+    let took = |s: &mut Session, hit: bool| {
+        let before = s.short_compiles;
+        assert_eq!(execute_rows(s, p.stmt_id, int(1)), (one(), hit));
+        s.short_compiles - before
+    };
+    assert_eq!(took(&mut s, true), 1);
+
+    // The plan cache is off in the session.
+    s.vars_mut().enable_prepared_plan_cache = false;
+    assert_eq!(took(&mut s, false), 0);
+    s.vars_mut().enable_prepared_plan_cache = true;
+    assert_eq!(took(&mut s, true), 1);
+
+    // The cache was flushed: the general path plans and caches again.
+    cache.delete_all();
+    assert_eq!(took(&mut s, false), 0);
+    assert_eq!(took(&mut s, true), 1);
+
+    // A variable of the cache key changed.
+    let sql_mode = s.vars().sql_mode;
+    s.vars_mut().sql_mode = 0;
+    assert_eq!(took(&mut s, false), 0);
+    assert_eq!(took(&mut s, true), 1);
+    s.vars_mut().sql_mode = sql_mode;
+    assert_eq!(took(&mut s, true), 1);
+
+    // Reads of a closest replica may warn about a missing zone label.
+    s.vars_mut()
+        .set_replica_read(tidb_kv::option::ReplicaReadClosest);
+    assert_eq!(took(&mut s, true), 0);
+    s.vars_mut()
+        .set_replica_read(tidb_kv::option::ReplicaReadLeader);
+    assert_eq!(took(&mut s, true), 1);
+
+    // A wrong number of parameters is the general path's error.
+    let before = s.short_compiles;
+    let err = block_on(s.execute_prepared_stmt(p.stmt_id, vec![]))
+        .map(drop)
+        .unwrap_err();
+    assert!(tidb_base::dbterror::plannererrors::ErrWrongParamCount.equal(&err));
+    assert_eq!(s.short_compiles, before);
+    assert_eq!(took(&mut s, true), 1);
+
+    // A new schema version drops the kept executor and preprocesses the statement again.
+    s.set_domain_info_schema(sbtest_info_schema_at(99));
+    assert_eq!(took(&mut s, false), 0);
+    assert_eq!(took(&mut s, true), 1);
+}
+
+/// A parameter whose conversion to the key's type fails ends the short path after it has
+/// started; the general path then reports the same warnings, once.
+#[test]
+fn cached_point_get_that_cannot_be_rebuilt_reports_its_warnings_once() {
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    let run = |general: bool| {
+        let cache = new_test_cache();
+        let mut s = cached_session(&store, sbtest_info_schema(), &cache);
+        s.general_compile_only = general;
+        let p = block_on(s.prepare_stmt(SBTEST_POINT)).unwrap();
+        use tidb_types::datum::{Datum, new_string_datum as str};
+        let mut out = Vec::new();
+        let texts = ["1", "1", "abc", "1x", "1.5", "99999999999999999999", "1"];
+        for param in texts
+            .map(str)
+            .into_iter()
+            .chain([Datum::default(), str("1")])
+        {
+            let shown = format!("{param:?}");
+            let rows = execute_rows(&mut s, p.stmt_id, param);
+            let warnings = format!("{:?}", s.vars().stmt_ctx().get_warnings());
+            out.push((shown, rows, warnings));
+        }
+        out
+    };
+    assert_eq!(run(false), run(true));
+}
+
 /// A point get by a secondary unique index reads at a TSO (not MaxTS), so its executor is
 /// neither kept nor reused (Go's `useMaxTS`); every EXECUTE builds a new one, reads its own
 /// row through the index, and the cached plan's index values are not written (A3 §2.3 9a).

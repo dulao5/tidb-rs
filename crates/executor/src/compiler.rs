@@ -547,6 +547,122 @@ impl Compiler {
             let resolve_ctx = node_w.get_resolve_context();
             (is, is_lookup, prepared_obj, final_plan, names, resolve_ctx)
         };
+        Self::finish_compile(
+            sctx,
+            stmt_node,
+            text,
+            is,
+            is_lookup.as_deref(),
+            prepared_obj,
+            (final_plan, names),
+            Some(resolve_ctx),
+        )
+        .map_err(|e| (None, e))
+    }
+
+    /// Compiles an autocommit `EXECUTE` of the binary protocol whose prepared statement has
+    /// already run as a point get, when its plan is in the plan cache: only what
+    /// [`Compiler::compile`] does for such a statement that something can see. Gives the
+    /// statement back when it needs the general path; then nothing but the warnings the caller
+    /// takes back has changed.
+    ///
+    /// The caller has checked that nothing outside the statement asks for the general path (a
+    /// stale read, a trace, an evicted SQL binding, the read-only switches).
+    // glue: short compile path of a cached point get (rs-native-opt)
+    #[allow(
+        clippy::result_large_err,
+        reason = "the statement goes back to the caller, as in compile_retryable"
+    )]
+    pub fn compile_cached_point_get(
+        &self,
+        sctx: &mut dyn SessionContext,
+        stmt_node: ast::Stmt,
+        text: &str,
+        is: crate::glue::InfoSchemaRef,
+        domain_is: &dyn InfoSchemaLookup,
+        parts: &tidb_planner::planctx::SessionPlanCtx,
+    ) -> Result<Result<ExecStmt, Error>, ast::Stmt> {
+        let ast::Stmt::Execute(exec_ast) = &stmt_node else {
+            return Err(stmt_node);
+        };
+        let Ok(prepared_obj) = tidb_planner::core::plan_cache_utils::get_prepared_stmt(
+            exec_ast,
+            sctx.get_session_vars(),
+        ) else {
+            return Err(stmt_node);
+        };
+        // Most statements that are not point gets stop here.
+        if prepared_obj.lock().point_get.executor.is_none() {
+            return Err(stmt_node);
+        }
+        let Some(args) = &exec_ast.binary_args else {
+            return Err(stmt_node);
+        };
+        let params: Vec<tidb_expression::ExprRef> =
+            if let Some(exprs) = args.downcast_ref::<Vec<tidb_expression::ExprRef>>() {
+                exprs.clone()
+            } else if let Some(datums) = args.downcast_ref::<Vec<tidb_types::datum::Datum>>() {
+                tidb_planner::core::plan_cache::datums_to_const_exprs(datums)
+            } else {
+                return Err(stmt_node);
+            };
+        let planned = {
+            let mut prepared = prepared_obj.lock();
+            if let Ok(is_read_only) =
+                tidb_planner::optimize::ast_is_read_only(&prepared.prepared_ast.stmt)
+            {
+                let vars = sctx.get_session_vars_mut();
+                vars.stmt_ctx_mut().is_read_only = is_read_only;
+                tidb_planner::core::plan_cache::optimize_cached_point_get(
+                    parts,
+                    vars,
+                    is.as_ref(),
+                    Some(domain_is),
+                    &mut prepared,
+                    &params,
+                )
+            } else {
+                None
+            }
+        };
+        let Some((plan, names)) = planned else {
+            return Err(stmt_node);
+        };
+        let execute = Execute {
+            name: String::new(),
+            params,
+            prep_stmt: Arc::clone(&prepared_obj),
+            plan: Some(plan),
+            output_names: names.clone(),
+            stmt_text: String::new(),
+        };
+        let is_lookup = Arc::clone(&is);
+        Ok(Self::finish_compile(
+            sctx,
+            stmt_node,
+            text,
+            Some(is),
+            Some(is_lookup.as_ref()),
+            Some(prepared_obj),
+            (OptimizedPlan::Execute(Box::new(execute)), names),
+            None,
+        ))
+    }
+
+    /// `Compile` after `Optimize`: builds the `ExecStmt`. `resolve_ctx` is the statement's own
+    /// (an `EXECUTE` is counted by its prepared statement's).
+    // go-part: Compiler.Compile
+    #[allow(clippy::too_many_arguments)]
+    fn finish_compile(
+        sctx: &mut dyn SessionContext,
+        stmt_node: ast::Stmt,
+        text: &str,
+        is: Option<crate::glue::InfoSchemaRef>,
+        is_lookup: Option<&dyn InfoSchemaLookup>,
+        prepared_obj: Option<PlanCacheStmtRef>,
+        (final_plan, names): (OptimizedPlan, NameSlice),
+        resolve_ctx: Option<tidb_planner::core::resolve::ContextRef>,
+    ) -> Result<ExecStmt, Error> {
         // The planner is done writing: from here on the statement is shared (ExecStmt, the
         // transaction manager), D05.3 spec §9.2.
         let stmt_node = Arc::new(stmt_node);
@@ -567,7 +683,7 @@ impl Compiler {
                 in_restricted_sql,
                 &resource_group,
             );
-        } else {
+        } else if let Some(resolve_ctx) = resolve_ctx {
             let rctx = resolve_ctx.lock();
             count_stmt_node(&stmt_node, &rctx, in_restricted_sql, &resource_group);
         }
@@ -604,10 +720,10 @@ impl Compiler {
         // The point plan short path (D05.3 spec §10.1): the session sees `PsStmt` and calls
         // `ExecStmt.PointGet`, which reuses the point get executor kept in the prepared
         // statement (MaxTS).
-        if let (Some(prepared_obj), Some(is_lookup)) = (&prepared_obj, &is_lookup) {
+        if let (Some(prepared_obj), Some(is_lookup)) = (&prepared_obj, is_lookup) {
             let safe = is_safe_to_reuse_point_get_executor(
                 sctx.get_session_vars(),
-                is_lookup.as_ref(),
+                is_lookup,
                 &prepared_obj.lock(),
             );
             if safe
@@ -632,10 +748,8 @@ impl Compiler {
             (None, Some(e)) => e.plan.as_ref(),
             (None, None) => None,
         };
-        if let Some(p) = advised
-            && let Err(e) = sctx.advise_optimize_with_plan_and_then_warm_up(p)
-        {
-            return Err((None, e));
+        if let Some(p) = advised {
+            sctx.advise_optimize_with_plan_and_then_warm_up(p)?;
         }
 
         Ok(stmt)

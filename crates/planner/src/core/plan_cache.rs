@@ -454,6 +454,49 @@ pub fn get_plan_from_plan_cache_with_privs(
     params: &[tidb_expression::ExprRef],
     optimize_ast_node: OptimizeAstNodeWithPrivsFn<'_>,
 ) -> Result<(PhysicalPlanRef, NameSlice), Error> {
+    let (cached, param_types) = get_cached_plan(
+        parts,
+        vars,
+        is_non_prepared,
+        is,
+        domain_is,
+        stmt,
+        params,
+        |_| true,
+    )?;
+    if let Some(res) = cached {
+        return Ok(res);
+    }
+
+    generate_new_plan_with_privs(
+        parts,
+        vars,
+        is_non_prepared,
+        is,
+        stmt,
+        &param_types,
+        optimize_ast_node,
+    )
+}
+
+/// The parameters' types of one execution.
+pub(crate) type ParamTypes = smallvec::SmallVec<[FieldType; 8]>;
+
+/// `GetPlanFromPlanCache` up to the point where a new plan has to be generated: the plan of a
+/// cache hit adjusted to this execution (`None`: a miss), and the parameters' types. A cached
+/// value that `accept` refuses is a miss that leaves no trace of the hit.
+// go-part: GetPlanFromPlanCache
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn get_cached_plan(
+    parts: &SessionPlanCtx,
+    vars: &mut SessionVars,
+    is_non_prepared: bool,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+    stmt: &mut PlanCacheStmt,
+    params: &[tidb_expression::ExprRef],
+    accept: impl FnOnce(&PlanCacheValue) -> bool,
+) -> Result<(Option<(PhysicalPlanRef, NameSlice)>, ParamTypes), Error> {
     let eval_ctx = parts.expr_ctx.get_eval_ctx();
     plan_cache_preprocess(
         vars,
@@ -505,8 +548,7 @@ pub fn get_plan_from_plan_cache_with_privs(
         }
     }
 
-    let mut param_types: smallvec::SmallVec<[FieldType; 8]> =
-        smallvec::SmallVec::with_capacity(params.len());
+    let mut param_types = ParamTypes::with_capacity(params.len());
     parse_param_types_into(vars, eval_ctx.as_ref(), params, &mut param_types);
     // glue: a TiKV-only re-plan of a statement Go plans on TiFlash always misses in Go (its
     // TiFlash plan is never cached), even when this session cached the same key earlier under
@@ -521,22 +563,16 @@ pub fn get_plan_from_plan_cache_with_privs(
     {
         let cache_key = stmt.cache_key.clone();
         if let Some(adjusted) = cache.with_cached_value(&cache_key, &param_types, |cached_val| {
+            if !accept(cached_val) {
+                return Ok(None);
+            }
             adjust_cached_plan(parts, vars, is, cached_val, is_non_prepared, &binding, stmt)
         }) && let Some(res) = adjusted?
         {
-            return Ok(res);
+            return Ok((Some(res), param_types));
         }
     }
-
-    generate_new_plan_with_privs(
-        parts,
-        vars,
-        is_non_prepared,
-        is,
-        stmt,
-        &param_types,
-        optimize_ast_node,
-    )
+    Ok((None, param_types))
 }
 
 /// instancePlanCacheEnabled: `tidb_enable_instance_plan_cache` (default ON in tidb-rs, A3
@@ -734,6 +770,68 @@ fn generate_new_plan_with_privs(
     }
     vars.found_in_plan_cache = false;
     Ok((p, names))
+}
+
+/// The plan of an autocommit `EXECUTE` whose prepared statement has already run as a point get
+/// under this schema version, from the instance plan cache. `None` when anything asks for the
+/// general path ([`crate::optimize::optimize_stmt`]), which then plans the statement from the
+/// start: the caller only takes back the warnings added here.
+///
+/// This is `OptimizeExecStmt` for a cache hit, without the planning context that only a miss
+/// needs. The parameter check, the cache key, the lookup, the privilege check and the rebuild
+/// for the parameters are the general path's own functions ([`get_cached_plan`]).
+///
+/// `is_read_only` of the statement context must be set. `is` is the transaction's InfoSchema
+/// without the overlays of a transaction, which an autocommit read does not have.
+// glue: short planning path of a cached point get (rs-native-opt; Go's OptimizeExecStmt builds little enough per statement not to need one)
+pub fn optimize_cached_point_get(
+    parts: &SessionPlanCtx,
+    vars: &mut SessionVars,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+    stmt: &mut PlanCacheStmt,
+    params: &[tidb_expression::ExprRef],
+) -> Option<(PhysicalPlanRef, NameSlice)> {
+    // The point get executor is kept by the first run at the maximum timestamp, and dropped by
+    // `plan_cache_preprocess` when the schema version changed.
+    if stmt.point_get.executor.is_none()
+        || stmt.schema_version != is.schema_meta_version()
+        || !stmt.stmt_cacheable
+        || !stmt.uncacheable_reason.is_empty()
+        || stmt.snapshot_ts_evaluator.is_some()
+        || stmt.for_update_read
+        || stmt.has_subquery
+        || stmt.params.len() != params.len()
+    {
+        return None;
+    }
+    if !vars.enable_prepared_plan_cache
+        || !crate::core::common_plans::is_auto_commit_txn(vars)
+        || !vars.stmt_ctx().is_read_only
+        || vars.stmt_ctx().is_staleness
+        || vars.stmt_ctx().enable_optimizer_debug_trace
+        || vars.state.snapshot_infoschema.is_some()
+    {
+        return None;
+    }
+    crate::optimize::reset_for_build(vars);
+    vars.stmt_ctx_mut().tables = crate::core::planbuilder::get_db_table_info(&stmt.visit_infos);
+    // An error is reported by the general path, which meets it again.
+    let (hit, _) = get_cached_plan(parts, vars, false, is, domain_is, stmt, params, |cached| {
+        // Hints that change the session are applied by the general path (`Optimize`'s deferred
+        // function).
+        cached.stmt_hints.set_vars.is_empty()
+            && !cached.stmt_hints.has_resource_group
+            && cached
+                .plan
+                .as_any()
+                .downcast_ref::<crate::core::point_get_plan::PointGetPlan>()
+                .is_some_and(|p| !p.lock)
+    })
+    .ok()?;
+    let (plan, names) = hit?;
+    crate::core::plan_cache_heap_size::seal_exec_meta_tree(plan.as_ref());
+    Some((plan, names))
 }
 
 /// GetParamSQLFromAST returns the parameterized SQL bytes and extracted parameter datums

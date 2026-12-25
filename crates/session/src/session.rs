@@ -399,6 +399,12 @@ pub struct Session {
     dialect: Dialect,
     /// The start timestamps the connection's reads are using (`/tidb/server/minstartts`).
     pub(crate) start_ts: StartTsGuards,
+    /// Statements that took [`Session::compile_cached_point_get`].
+    #[cfg(test)]
+    pub(crate) short_compiles: u64,
+    /// Makes every statement take [`Session::compile_stmt`].
+    #[cfg(test)]
+    pub(crate) general_compile_only: bool,
 }
 
 impl Drop for Session {
@@ -5888,6 +5894,10 @@ impl Session {
             executed_stmts: 0,
             dialect,
             start_ts: StartTsGuards::default(),
+            #[cfg(test)]
+            short_compiles: 0,
+            #[cfg(test)]
+            general_compile_only: false,
         }
     }
 
@@ -7125,47 +7135,124 @@ impl Session {
         self.executed_stmts
     }
 
-    /// The part of `ExecuteStmt` after the deferred `OnStmtEnd`s are registered.
-    // go-part: session.ExecuteStmt
-    async fn execute_stmt_started(
+    /// The compile of an autocommit `EXECUTE` whose cached plan is a point get, without the state
+    /// that only a compile that may stop and start again needs ([`Self::compile_stmt`]). Gives
+    /// the statement back, with the session as it was, when it needs that one.
+    // glue: short compile path of a cached point get (rs-native-opt)
+    #[allow(
+        clippy::result_large_err,
+        reason = "the statement goes back to the caller, as in compile_retryable"
+    )]
+    fn compile_cached_point_get(
         &mut self,
         stmt_node: ast::Stmt,
+        text: &str,
+    ) -> Result<Result<ExecStmt, Error>, ast::Stmt> {
+        use tidb_sessionctx::variable::tidb_vars::{RestrictedReadOnly, VarTiDBSuperReadOnly};
+        if !matches!(&stmt_node, ast::Stmt::Execute(e) if e.binary_args.is_some()) {
+            return Err(stmt_node);
+        }
+        let sctx = &self.core.sctx;
+        let vars = &sctx.vars;
+        // What the general path does for these is not done here.
+        let general = sctx.active_trace_span.is_some()
+            || sctx.external_read.config.is_some()
+            || sctx.external_read.cached_info_schema.is_some()
+            // A stale read (`staleReadProcessor.OnExecutePreparedStmt`).
+            || vars.read_staleness != 0
+            || vars.enable_external_ts_read
+            || vars
+                .state
+                .txn_read_ts
+                .as_ref()
+                .is_some_and(|t| t.peak_txn_read_ts() != 0)
+            // `warn_missing_closest_zone_label`. The setting itself: `get_replica_read` says
+            // "leader" until the statement is known to be read-only.
+            || tidb_kv::option::ReplicaReadType(vars.replica_read).is_closest_read()
+            // `allowInReadOnlyMode`.
+            || RestrictedReadOnly.load(std::sync::atomic::Ordering::SeqCst)
+            || VarTiDBSuperReadOnly.load(std::sync::atomic::Ordering::SeqCst)
+            // Tables of a transaction (`SessionExtendedLookup`).
+            || self.core.txn_manager.mdl_tables().read().is_some();
+        #[cfg(test)]
+        let general = general || self.general_compile_only;
+        let domain = sctx.domain.as_ref();
+        if general
+            || domain.is_some_and(|d| {
+                d.sessions_intentionally_revoked()
+                    // `preload_evicted_sql_bindings`.
+                    || (vars.use_plan_baselines && d.bind_info_cache().has_evicted())
+            })
+        {
+            return Err(stmt_node);
+        }
+        let parts = tidb_planner::planctx::SessionPlanCtx {
+            expr_ctx: sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
+            refresh_expr_ctx: None,
+            client: None,
+            has_dirty_content: None,
+            advise_txn_warmup: None,
+            domain_info_schema: None,
+            instance_plan_cache: sctx.instance_plan_cache.clone(),
+            privilege_manager: sctx.privilege_manager.clone(),
+            session_manager: None,
+            domain_accessor: domain
+                .map(|d| Arc::clone(d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>),
+            stats_handle: domain
+                .filter(|_| vars.plan_cache_invalidation_on_fresh_stats)
+                .and_then(|d| d.stats_handle()),
+            eval_subquery_first_row: None,
+            plan_cache_stale_read: None,
+        };
+        let domain_is = sctx.get_domain_info_schema();
+        let Some(is) = self
+            .core
+            .txn_manager
+            .get_txn_info_schema(&mut self.core.sctx)
+        else {
+            return Err(stmt_node);
+        };
+        let schema_version = is.schema_meta_version();
+        let (warn_count, extra_warn_count) = stmt_warn_counts(&self.core.sctx);
+        let compiled = Compiler.compile_cached_point_get(
+            &mut self.core,
+            stmt_node,
+            text,
+            is,
+            domain_is.as_ref(),
+            &parts,
+        );
+        if compiled.is_err() {
+            let sc = self.core.sctx.vars.stmt_ctx();
+            let _ = sc.truncate_warnings(warn_count);
+            let _ = sc.extra_warn_handler.truncate_warnings(extra_warn_count);
+            return compiled;
+        }
+        let sctx = &mut self.core.sctx;
+        // `UseTxnReadTS` marks the (unset) `tx_read_ts` as used.
+        tidb_sessionctx::variable::session_state::TxnReadTS::use_txn_read_ts(
+            sctx.vars.state.txn_read_ts.as_mut(),
+        );
+        sctx.vars.binding_preloaded_from_storage = false;
+        sctx.external_read.compiled_schema_version = Some(schema_version);
+        #[cfg(test)]
+        {
+            self.short_compiles += 1;
+        }
+        compiled
+    }
+
+    /// `Compile`, started again after what the planner needs and cannot wait for (evicted
+    /// tables, statistics, subqueries, stale read timestamps) has been fetched. The outer error
+    /// comes from the steps before the first compile.
+    // go-part: session.ExecuteStmt
+    async fn compile_stmt(
+        &mut self,
+        stmt_node: ast::Stmt,
+        text: &str,
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
-    ) -> Result<Option<ExecStmtResult>, Error> {
-        // A re-plan whose planning panicked did not restore the engines (ruling R62).
-        restore_tiflash_replan_engines(&mut self.core.sctx);
-        self.core.sctx.vars.last_stmt_node_counted = false;
-        self.core.sctx.vars.last_compile_duration_recorded = false;
-        self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
-
-        // failpoint mockStmtSlow: not ported.
-
-        let mut stmt_label = String::new();
-        if let ast::Stmt::Execute(exec_stmt) = &stmt_node
-            && let Ok(prepare_stmt) = get_prepared_stmt(exec_stmt, &self.core.sctx.vars)
-        {
-            let ps = prepare_stmt.lock();
-            stmt_label = if !ps.prepared_ast.stmt_type.is_empty() {
-                ps.prepared_ast.stmt_type.clone()
-            } else {
-                crate::glue::get_stmt_label(&ps.prepared_ast.stmt)?
-            };
-        }
-        if stmt_label.is_empty() {
-            stmt_label = crate::glue::get_stmt_label(&stmt_node)?;
-        }
-        let text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
-        self.core.set_request_source(&stmt_label, &text);
-
-        if matches!(stmt_node, ast::Stmt::SetSessionStates(_)) {
-            return Err(
-                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
-                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
-                ),
-            );
-        }
-
+    ) -> Result<Result<ExecStmt, Error>, Error> {
         // Pin statement tables for the duration of this compile frame only; ClearPinnedOnDrop
         // guarantees release on return, error, panic, or future cancellation (D06.3 §2.3).
         let _clear_pinned = ClearPinnedOnDrop(Arc::clone(&self.core.sctx.stmt_pinned));
@@ -7251,7 +7338,7 @@ impl Session {
                 let r = compiler.compile_retryable_with_raw_span(
                     &mut self.core,
                     cur_stmt,
-                    &text,
+                    text,
                     raw_span_bytes,
                     client_enc,
                 );
@@ -7570,6 +7657,57 @@ impl Session {
         self.core.sctx.subquery_eval_state = None;
         self.core.sctx.vars.state.prefetched_history_bindings = None;
         restore_tiflash_replan_engines(&mut self.core.sctx);
+        Ok(stmt)
+    }
+
+    /// The part of `ExecuteStmt` after the deferred `OnStmtEnd`s are registered.
+    // go-part: session.ExecuteStmt
+    async fn execute_stmt_started(
+        &mut self,
+        stmt_node: ast::Stmt,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        // A re-plan whose planning panicked did not restore the engines (ruling R62).
+        restore_tiflash_replan_engines(&mut self.core.sctx);
+        self.core.sctx.vars.last_stmt_node_counted = false;
+        self.core.sctx.vars.last_compile_duration_recorded = false;
+        self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
+
+        // failpoint mockStmtSlow: not ported.
+
+        let mut stmt_label = String::new();
+        if let ast::Stmt::Execute(exec_stmt) = &stmt_node
+            && let Ok(prepare_stmt) = get_prepared_stmt(exec_stmt, &self.core.sctx.vars)
+        {
+            let ps = prepare_stmt.lock();
+            stmt_label = if !ps.prepared_ast.stmt_type.is_empty() {
+                ps.prepared_ast.stmt_type.clone()
+            } else {
+                crate::glue::get_stmt_label(&ps.prepared_ast.stmt)?
+            };
+        }
+        if stmt_label.is_empty() {
+            stmt_label = crate::glue::get_stmt_label(&stmt_node)?;
+        }
+        let text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
+        self.core.set_request_source(&stmt_label, &text);
+
+        if matches!(stmt_node, ast::Stmt::SetSessionStates(_)) {
+            return Err(
+                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
+                ),
+            );
+        }
+
+        let stmt = match self.compile_cached_point_get(stmt_node, &text) {
+            Ok(stmt) => stmt,
+            Err(stmt_node) => {
+                self.compile_stmt(stmt_node, &text, raw_span_bytes, client_enc)
+                    .await?
+            }
+        };
         // Check if resource group hint is valid (`pkg/session/session.go:2115-2124`):
         // if target resource group doesn't exist, log warning and fallback to session group.
         let stmt_rg = self.core.sctx.vars.stmt_ctx().resource_group_name.clone();

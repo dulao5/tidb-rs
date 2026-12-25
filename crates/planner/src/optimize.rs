@@ -1461,7 +1461,7 @@ pub fn optimize_exec_stmt(
 /// The resets of `buildLogicalPlan` before `Build`: the plan and column ids,
 /// `MapScalarSubQ`, `MapHashCode2UniqueID4ExtendedCol` and the rewrite phase information.
 // go-part: buildLogicalPlan (the resets before Build) L1
-fn reset_for_build(vars: &mut SessionVars) {
+pub(crate) fn reset_for_build(vars: &mut SessionVars) {
     vars.state.plan_id.0.store(0, Ordering::SeqCst);
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     vars.state.map_scalar_sub_q = Vec::new();
