@@ -13,7 +13,8 @@
             [--expected tiflash-expected.json] [--write-expected FILE] [--without-tiflash ab-tpch]
         Per query: Go's engine, and for tidb-rs (--new-stack=strict) what ran it (tidb-ab's
         coverage census, census.tsv): `new stack`, or the blocker: a block name (DEF.MPP: the
-        deferred TiFlash / MPP block; D10.1, D10.7, ...), `prototype-rejected`, `pre-routing failure`; and whether the rows equal Go's (tidb-ab's verdict). The progress
+        deferred TiFlash / MPP block; D10.1, D10.7, ...), `prototype-rejected`,
+        `pre-routing failure`; and whether the rows equal Go's (tidb-ab's verdict). The progress
         number is how many statements do not run on the new stack (`not_new_stack`, with the
         breakdown `by_blocker`; `mpp_fallbacks` is its DEF.MPP line);
         it goes to 0 when the slice is done. With --expected, exit 1 when a statement got worse
