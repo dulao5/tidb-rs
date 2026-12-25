@@ -391,6 +391,26 @@ pub fn warn_missing_closest_zone_label(sctx: &dyn SessionContext) -> bool {
     false
 }
 
+/// The "compile SQL panic" log of `Compile`'s deferred recover: Go panics with a kill or OOM error
+/// there, tidb-rs returns it.
+// go-part: Compiler.Compile
+fn log_compile_panic(sctx: &dyn SessionContext, text: &str, err: &Error) {
+    if !tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err) {
+        return;
+    }
+    let vars = sctx.get_session_vars();
+    let stack =
+        tidb_base::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture());
+    tidb_base::log_error!(
+        "compile SQL panic",
+        "conn" => vars.connection_id,
+        "session_alias" => vars.session_alias.as_str(),
+        "SQL" => text,
+        "stack" => stack.as_str(),
+        "recover" => err,
+    );
+}
+
 impl Compiler {
     /// Compile compiles an ast.StmtNode to a physical plan.
     ///
@@ -468,21 +488,8 @@ impl Compiler {
                 client_enc,
             )
         };
-        if let Err((_, err)) = &res
-            && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
-        {
-            let vars = sctx.get_session_vars();
-            let stack = tidb_base::errors::format_backtrace_string(
-                &std::backtrace::Backtrace::force_capture(),
-            );
-            tidb_base::log_error!(
-                "compile SQL panic",
-                "conn" => vars.connection_id,
-                "session_alias" => vars.session_alias.as_str(),
-                "SQL" => text,
-                "stack" => stack.as_str(),
-                "recover" => err,
-            );
+        if let Err((_, err)) = &res {
+            log_compile_panic(sctx, text, err);
         }
         res
     }
@@ -629,7 +636,7 @@ impl Compiler {
             return Err(stmt_node);
         };
         let execute = Execute {
-            name: String::new(),
+            name: exec_ast.name.clone(),
             params,
             prep_stmt: Arc::clone(&prepared_obj),
             plan: Some(plan),
@@ -637,7 +644,7 @@ impl Compiler {
             stmt_text: String::new(),
         };
         let is_lookup = Arc::clone(&is);
-        Ok(Self::finish_compile(
+        let compiled = Self::finish_compile(
             sctx,
             stmt_node,
             text,
@@ -646,7 +653,11 @@ impl Compiler {
             Some(prepared_obj),
             (OptimizedPlan::Execute(Box::new(execute)), names),
             None,
-        ))
+        );
+        if let Err(err) = &compiled {
+            log_compile_panic(sctx, text, err);
+        }
+        Ok(compiled)
     }
 
     /// `Compile` after `Optimize`: builds the `ExecStmt`. `resolve_ctx` is the statement's own

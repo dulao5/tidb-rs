@@ -815,6 +815,7 @@ pub fn optimize_cached_point_get(
         return None;
     }
     crate::optimize::reset_for_build(vars);
+    let before_visit_infos = Arc::clone(&stmt.visit_infos);
     vars.stmt_ctx_mut().tables = crate::core::planbuilder::get_db_table_info(&stmt.visit_infos);
     // An error is reported by the general path, which meets it again.
     let (hit, _) = get_cached_plan(parts, vars, false, is, domain_is, stmt, params, |cached| {
@@ -830,6 +831,10 @@ pub fn optimize_cached_point_get(
     })
     .ok()?;
     let (plan, names) = hit?;
+    // The hit was another session's plan.
+    if !Arc::ptr_eq(&before_visit_infos, &stmt.visit_infos) {
+        vars.stmt_ctx_mut().tables = crate::core::planbuilder::get_db_table_info(&stmt.visit_infos);
+    }
     crate::core::plan_cache_heap_size::seal_exec_meta_tree(plan.as_ref());
     Some((plan, names))
 }
