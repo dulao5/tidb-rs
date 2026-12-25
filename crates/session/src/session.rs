@@ -7050,11 +7050,7 @@ impl Session {
                     self.core.sctx.vars.state.snapshot_infoschema =
                         Some(TxnInfoSchema(Arc::clone(is) as _));
                 }
-                let _digest_fold_guard = self
-                    .core
-                    .sctx
-                    .prefetched_sql_digests
-                    .enter_mode(tidb_sessionctx::expropt::SqlDigestPrefetchMode::CompileFold);
+                let _digest_fold_guard = self.core.sctx.prefetched_sql_digests.enter_compile_fold();
                 let r = compiler.compile_retryable_with_raw_span(
                     &mut self.core,
                     cur_stmt,
@@ -7068,16 +7064,14 @@ impl Session {
             };
             match compile_res {
                 Ok(mut exec_stmt) => {
-                    let (pending_digests, need_full) =
+                    let (pending_rows, need_full) =
                         self.core.sctx.prefetched_sql_digests.take_pending();
-                    if !sql_digests_compile_prefetched && (!pending_digests.is_empty() || need_full)
-                    {
+                    if !sql_digests_compile_prefetched && (!pending_rows.is_empty() || need_full) {
                         sql_digests_compile_prefetched = true;
                         let eval_ctx = self.core.get_expr_ctx().get_eval_ctx();
                         let timeout = tidb_executor::decode_sql_digests::decode_sql_digests_timeout(
                             &*eval_ctx,
                         );
-                        let cancel = self.core.kill_cancel();
                         let exec = self
                             .core
                             .get_restricted_sql_executor()
@@ -7086,13 +7080,15 @@ impl Session {
                             tidb_executor::decode_sql_digests::fetch_sql_digests_into_cache(
                                 &self.core.sctx.prefetched_sql_digests,
                                 &exec,
-                                &pending_digests,
+                                &pending_rows,
                                 need_full,
                                 timeout,
-                                &cancel,
                             )
                             .await
                         {
+                            break Err(err);
+                        }
+                        if let Err(err) = self.core.sctx.killer.handle_signal() {
                             break Err(err);
                         }
                         if self.core.sctx.prefetched_sql_digests.has_timeout_error() {

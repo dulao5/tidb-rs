@@ -69,7 +69,7 @@ use tidb_sessionctx::expropt::{
     InfoSchemaPropProvider, KVStorePropProvider, MetaOnlyInfoSchemaRef, PrefetchedOnlySqlExecutor,
     PrefetchedSqlDigests, PrivilegeChecker, PrivilegeCheckerProvider, SQLExecutorPropProvider,
     SQLExecutorRef, SequenceOperator, SequenceOperatorProvider, SequenceOperatorRef,
-    SqlDigestPrefetchMode, new_advisory_lock_prop_provider, new_session_vars_provider,
+    new_advisory_lock_prop_provider, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
 use tidb_sessionctx::stmtctx::{
@@ -1263,25 +1263,22 @@ fn info_schema_prop(sctx: Arc<SessionView>) -> InfoSchemaPropProvider {
     }))
 }
 
-/// `sqlExecutorProp`: returns a non-blocking [`PrefetchedOnlySqlExecutor`] when armed by
-/// compile-time constant folding or `ProjectionExec`/`SelectionExec`/`SetExecutor` async
-/// prefetch (`#1526` PR-1), and `blocked("D00.3", ...)` when unarmed (aggregation, sort, join,
-/// window, etc., tracked for `#1526` PR-2) so unsupported operators fail explicitly rather than
-/// silently returning empty results.
-// go: sqlExecutorProp L2 (non-blocking PrefetchedOnlySqlExecutor when armed; remaining operators blocked-by:D00.3 in dulao5/tidb-rs#1526 PR-2)
-fn sql_executor_prop(cache: Arc<PrefetchedSqlDigests>) -> SQLExecutorPropProvider {
+/// `sqlExecutorProp`: returns a non-blocking [`PrefetchedOnlySqlExecutor`] ONLY during
+/// compile-time constant folding (`#1526` PR-1). During execution, the base `SessionEvalContext`
+/// ALWAYS returns `blocked("D00.3", ...)` so unsupported operators fail deterministically; each
+/// supported operator (`ProjectionExec`/`SelectionExec`/`SetExecutor`) wraps its own
+/// [`ArmedSqlDigestEvalContext`] around a private cache without mutating shared statement state.
+// go: sqlExecutorProp L2 (compile-time PrefetchedOnlySqlExecutor only; runtime operators wrap ArmedSqlDigestEvalContext; remaining operators blocked-by:D00.3 in dulao5/tidb-rs#1526 PR-2)
+fn sql_executor_prop(compile_cache: Arc<PrefetchedSqlDigests>) -> SQLExecutorPropProvider {
     SQLExecutorPropProvider(Arc::new(move || -> Result<SQLExecutorRef, Error> {
-        match cache.mode() {
-            SqlDigestPrefetchMode::Unarmed => {
-                // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
-                Err(blocked(
-                    "D00.3",
-                    "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",
-                ))
-            }
-            SqlDigestPrefetchMode::CompileFold | SqlDigestPrefetchMode::Armed => {
-                Ok(Arc::new(PrefetchedOnlySqlExecutor(Arc::clone(&cache))) as SQLExecutorRef)
-            }
+        if compile_cache.is_compile_fold_active() {
+            Ok(Arc::new(PrefetchedOnlySqlExecutor(Arc::clone(&compile_cache))) as SQLExecutorRef)
+        } else {
+            // glue: blocked-by:D00.3 (the restricted SQL executor of the session, util/sqlexec; tracked in dulao5/tidb-rs#1526)
+            Err(blocked(
+                "D00.3",
+                "the restricted SQL executor of the session (GetRestrictedSQLExecutor)",
+            ))
         }
     }))
 }

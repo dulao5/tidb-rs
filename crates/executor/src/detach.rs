@@ -146,6 +146,7 @@ pub fn selection_executor_context_detach(
     s_ctx: &SelectionExecutorContext,
 ) -> SelectionExecutorContext {
     let mut new_ctx = s_ctx.clone();
+    new_ctx.armed_eval_ctx = None;
     if let Some(static_ctx) = s_ctx.eval_ctx.detach_into_static() {
         new_ctx.eval_ctx = static_ctx;
     }
@@ -593,6 +594,7 @@ mod tests {
                     enable_vectorized_expression: true,
                     restricted_sql_executor: None,
                     prefetched_sql_digests: None,
+                    armed_eval_ctx: None,
                 },
                 base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 2, vec![leaf]),
                 batched: false,
@@ -715,6 +717,7 @@ mod tests {
                 enable_vectorized_expression: true,
                 restricted_sql_executor: None,
                 prefetched_sql_digests: None,
+                armed_eval_ctx: None,
             },
             base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 11, vec![leaf2]),
             batched: false,

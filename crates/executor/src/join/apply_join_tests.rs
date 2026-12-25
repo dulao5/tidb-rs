@@ -268,6 +268,7 @@ fn wrap_selection(
             stmt_mem_tracker: s.vars.stmt_ctx().mem_tracker.clone(),
             restricted_sql_executor: None,
             prefetched_sql_digests: None,
+            armed_eval_ctx: None,
         },
         base: make_base(s, id, ncols, vec![child]),
         batched: true,

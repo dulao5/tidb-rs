@@ -433,6 +433,9 @@ pub struct SelectionExecutorContext {
     pub(crate) enable_vectorized_expression: bool,
     pub(crate) restricted_sql_executor: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
     pub(crate) prefetched_sql_digests: Option<Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>>,
+    /// Per-chunk armed [`EvalContextRef`] used by `un_batched_next` while iterating a prefetched
+    /// chunk (`#1526`). Never shared with any other operator.
+    pub(crate) armed_eval_ctx: Option<EvalContextRef>,
 }
 
 // go: newSelectionExecutorContext L1 [M-CTX]
@@ -443,6 +446,7 @@ pub fn new_selection_executor_context(sctx: &dyn SessionContext) -> SelectionExe
         enable_vectorized_expression: sctx.get_session_vars().enable_vectorized_expression,
         restricted_sql_executor: sctx.get_restricted_sql_executor(),
         prefetched_sql_digests: sctx.prefetched_sql_digests(),
+        armed_eval_ctx: None,
     }
 }
 
@@ -505,6 +509,7 @@ impl Executor for SelectionExec {
     /// Close implements plannercore.Plan Close interface.
     // go: SelectionExec.Close L1
     async fn close(&mut self) -> Result<(), Error> {
+        self.ctx.armed_eval_ctx = None;
         if let Some(child_result) = self.child_result.take()
             && let Some(t) = &self.mem_tracker
         {
@@ -547,8 +552,8 @@ impl Executor for SelectionExec {
             if child_result.num_rows() == 0 {
                 return Ok(());
             }
-            let _digest_guard = if self.has_decode_sql_digests {
-                crate::decode_sql_digests::prefetch_for_chunk(
+            let eval_ctx = if self.has_decode_sql_digests {
+                let armed = crate::decode_sql_digests::prefetch_for_chunk(
                     &self.ctx.eval_ctx,
                     &self.eval_state,
                     self.ctx.prefetched_sql_digests.as_ref(),
@@ -556,14 +561,15 @@ impl Executor for SelectionExec {
                     self.ctx.stmt_mem_tracker.as_ref(),
                     &self.filters,
                     child_result,
-                    &ctx.cancel,
                 )
-                .await?
+                .await?;
+                self.base.killer.handle_sql_killer_signal()?;
+                armed
             } else {
-                None
+                Arc::clone(&self.ctx.eval_ctx)
             };
             if self.has_sleep {
-                let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                let eval_ctx_c = Arc::clone(&eval_ctx);
                 let eval_state_c = self.eval_state.clone();
                 let vec_enabled = self.ctx.enable_vectorized_expression;
                 let filters_c = self.filters.clone();
@@ -588,7 +594,7 @@ impl Executor for SelectionExec {
                 self.selected = res?;
             } else {
                 self.selected = vectorized_filter(
-                    &*self.ctx.eval_ctx,
+                    &*eval_ctx,
                     &self.eval_state,
                     &mut self.rpn,
                     self.ctx.enable_vectorized_expression,
@@ -669,15 +675,13 @@ impl SelectionExec {
             .expect("SelectionExec.Next before Open or after Close (Go: nil chunk)");
         loop {
             while let Some(i) = self.input_row {
-                let _digest_guard = if has_decode_sql_digests {
-                    self.ctx.prefetched_sql_digests.as_ref().map(|c| {
-                        c.enter_mode(tidb_sessionctx::expropt::SqlDigestPrefetchMode::Armed)
-                    })
-                } else {
-                    None
-                };
+                let eval_ctx = self
+                    .ctx
+                    .armed_eval_ctx
+                    .as_ref()
+                    .unwrap_or(&self.ctx.eval_ctx);
                 let selected = if has_sleep {
-                    let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                    let eval_ctx_c = Arc::clone(eval_ctx);
                     let eval_state_c = self.eval_state.clone();
                     let filters_c = self.filters.clone();
                     let child_owned = std::mem::take(child_result);
@@ -695,14 +699,13 @@ impl SelectionExec {
                     res?.0
                 } else {
                     eval_bool(
-                        &*self.ctx.eval_ctx,
+                        &**eval_ctx,
                         &self.eval_state,
                         &self.filters,
                         child_result.get_row(i),
                     )?
                     .0
                 };
-                drop(_digest_guard);
                 if selected {
                     chk.append_row(child_result.get_row(i));
                     self.input_row = iter_next(i, child_result);
@@ -710,6 +713,7 @@ impl SelectionExec {
                 }
                 self.input_row = iter_next(i, child_result);
             }
+            self.ctx.armed_eval_ctx = None;
             let m_size = child_result.memory_usage();
             let r = exec::next(ctx, self.base.meta.children(0).as_mut(), child_result).await;
             consume(&self.mem_tracker, child_result.memory_usage() - m_size)?;
@@ -720,9 +724,7 @@ impl SelectionExec {
                 return Ok(());
             }
             if has_decode_sql_digests {
-                // Prefetch the freshly arrived chunk once; immediately drop the guard so
-                // `mode` stays `Unarmed` across any future child `exec::next`.
-                let _ = crate::decode_sql_digests::prefetch_for_chunk(
+                let armed = crate::decode_sql_digests::prefetch_for_chunk(
                     &self.ctx.eval_ctx,
                     &self.eval_state,
                     self.ctx.prefetched_sql_digests.as_ref(),
@@ -730,9 +732,10 @@ impl SelectionExec {
                     self.ctx.stmt_mem_tracker.as_ref(),
                     &self.filters,
                     child_result,
-                    &ctx.cancel,
                 )
                 .await?;
+                self.base.killer.handle_sql_killer_signal()?;
+                self.ctx.armed_eval_ctx = Some(armed);
             }
         }
     }

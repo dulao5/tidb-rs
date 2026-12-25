@@ -47,6 +47,7 @@ struct SetDigestPrefetch {
     cache: Option<std::sync::Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>>,
     exec: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
     tracker: Option<std::sync::Arc<tidb_memory::tracker::Tracker>>,
+    killer: std::sync::Arc<tidb_memory::sqlkiller::SqlKiller>,
 }
 
 impl SetExecutor {
@@ -85,18 +86,19 @@ impl SetExecutor {
         digest_prefetch: Option<SetDigestPrefetch>,
         expr: &tidb_expression::expression::ExprRef,
     ) -> Result<tidb_types::datum::Datum, Error> {
-        let _digest_guard = if let Some(dp) = digest_prefetch {
-            crate::decode_sql_digests::prefetch_for_scalar_expr(
+        let eval_ctx = if let Some(dp) = digest_prefetch {
+            let armed = crate::decode_sql_digests::prefetch_for_scalar_expr(
                 &eval_ctx,
                 dp.cache.as_ref(),
                 dp.exec.as_ref(),
                 dp.tracker.as_ref(),
                 expr,
-                &cancel,
             )
-            .await?
+            .await?;
+            dp.killer.handle_signal()?;
+            armed
         } else {
-            None
+            eval_ctx
         };
         if let Some(arg) = tidb_expression::util::sleep_arg(expr)
             && !tidb_expression::util::expr_has_sleep(arg)
@@ -123,6 +125,7 @@ impl SetExecutor {
                 cache: sctx.prefetched_sql_digests(),
                 exec: sctx.get_restricted_sql_executor(),
                 tracker: sctx.get_session_vars().stmt_ctx().mem_tracker.clone(),
+                killer: sctx.sql_killer(),
             })
         } else {
             None

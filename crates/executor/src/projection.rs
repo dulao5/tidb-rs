@@ -550,13 +550,13 @@ impl ProjectionExec {
         if child_result.num_rows() == 0 {
             return Ok(());
         }
-        let _digest_guard = if self.evaluator_suit.has_decode_sql_digests() {
+        let eval_ctx = if self.evaluator_suit.has_decode_sql_digests() {
             let exprs = self
                 .evaluator_suit
                 .default_eval_items()
                 .map(|(_, e, _)| e)
                 .unwrap_or(&[]);
-            crate::decode_sql_digests::prefetch_for_chunk(
+            let armed = crate::decode_sql_digests::prefetch_for_chunk(
                 &self.ctx.eval_ctx,
                 &self.eval_state,
                 self.ctx.prefetched_sql_digests.as_ref(),
@@ -564,16 +564,18 @@ impl ProjectionExec {
                 self.ctx.stmt_mem_tracker.as_ref(),
                 exprs,
                 child_result,
-                &ctx.cancel,
             )
-            .await?
+            .await?;
+            self.base.killer.handle_sql_killer_signal()?;
+            armed
         } else {
-            None
+            Arc::clone(&self.ctx.eval_ctx)
         };
         if self.evaluator_suit.has_sleep() {
             return run_evaluator_suite_with_async_sleep(
                 &self.evaluator_suit,
-                &self.ctx,
+                &eval_ctx,
+                self.ctx.enable_vectorized_expression,
                 &self.eval_state,
                 &mut self.rpn,
                 child_result,
@@ -583,7 +585,7 @@ impl ProjectionExec {
             .await;
         }
         self.evaluator_suit.run(
-            &*self.ctx.eval_ctx,
+            &*eval_ctx,
             &self.eval_state,
             &mut self.rpn,
             self.ctx.enable_vectorized_expression,
@@ -767,9 +769,11 @@ impl ProjectionExec {
 /// top-level `SLEEP(arg)` runs on a pure-async Tokio timer + [`KillCancel`], while nested
 /// `SLEEP(...)` expressions offload to `tokio::task::spawn_blocking` (`#1270`).
 // glue: async SLEEP execution path for ProjectionExec (#1270)
+#[allow(clippy::too_many_arguments)]
 async fn run_evaluator_suite_with_async_sleep(
     suite: &Arc<EvaluatorSuite>,
-    proj_ctx: &ProjectionExecutorContext,
+    eval_ctx: &EvalContextRef,
+    enable_vectorized_expression: bool,
     eval_state: &EvalState,
     rpn: &mut RpnState,
     input: &mut Chunk,
@@ -786,10 +790,10 @@ async fn run_evaluator_suite_with_async_sleep(
                 let expr = &exprs[i];
                 if let Some(arg) = sleep_arg(expr) {
                     crate::sleep::eval_async_sleep_column(
-                        &proj_ctx.eval_ctx,
+                        eval_ctx,
                         eval_state,
                         rpn,
-                        proj_ctx.enable_vectorized_expression,
+                        enable_vectorized_expression,
                         arg,
                         input,
                         output,
@@ -799,9 +803,9 @@ async fn run_evaluator_suite_with_async_sleep(
                     .await?;
                 } else if expr_has_sleep(expr) {
                     let suite_c = Arc::clone(suite);
-                    let eval_ctx_c = Arc::clone(&proj_ctx.eval_ctx);
+                    let eval_ctx_c = Arc::clone(eval_ctx);
                     let eval_state_c = eval_state.clone();
-                    let vec_enabled = proj_ctx.enable_vectorized_expression;
+                    let vec_enabled = enable_vectorized_expression;
                     let mut rpn_owned = std::mem::take(rpn);
                     let input_owned = std::mem::take(input);
                     let mut output_owned = std::mem::take(output);
@@ -838,9 +842,9 @@ async fn run_evaluator_suite_with_async_sleep(
                     *input = input_back;
                     *output = output_back;
                     res?;
-                } else if proj_ctx.enable_vectorized_expression && expr.vectorized() {
+                } else if enable_vectorized_expression && expr.vectorized() {
                     eval_one_vec(
-                        &*proj_ctx.eval_ctx,
+                        &**eval_ctx,
                         eval_state,
                         rpn,
                         &progs[i],
@@ -850,14 +854,7 @@ async fn run_evaluator_suite_with_async_sleep(
                         out_idx,
                     )?;
                 } else {
-                    eval_one_column(
-                        &*proj_ctx.eval_ctx,
-                        eval_state,
-                        expr,
-                        input,
-                        output,
-                        out_idx,
-                    )?;
+                    eval_one_column(&**eval_ctx, eval_state, expr, input, output, out_idx)?;
                 }
             }
         } else {
@@ -869,7 +866,7 @@ async fn run_evaluator_suite_with_async_sleep(
                         && !expr_has_sleep(arg)
                     {
                         crate::sleep::eval_async_sleep_cell(
-                            &proj_ctx.eval_ctx,
+                            eval_ctx,
                             eval_state,
                             arg,
                             input,
@@ -881,7 +878,7 @@ async fn run_evaluator_suite_with_async_sleep(
                         .await?;
                     } else if expr_has_sleep(expr) {
                         let suite_c = Arc::clone(suite);
-                        let eval_ctx_c = Arc::clone(&proj_ctx.eval_ctx);
+                        let eval_ctx_c = Arc::clone(eval_ctx);
                         let eval_state_c = eval_state.clone();
                         let input_owned = std::mem::take(input);
                         let mut output_owned = std::mem::take(output);
@@ -907,7 +904,7 @@ async fn run_evaluator_suite_with_async_sleep(
                         res?;
                     } else {
                         let row = input.get_row(r);
-                        eval_one_cell(&*proj_ctx.eval_ctx, eval_state, expr, row, output, out_idx)?;
+                        eval_one_cell(&**eval_ctx, eval_state, expr, row, output, out_idx)?;
                     }
                 }
             }

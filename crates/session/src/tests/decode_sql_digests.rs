@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{PrivilegeType, ProcessPriv};
-use tidb_memory::sqlkiller::QueryInterrupted;
+use tidb_memory::sqlkiller::{MaxExecTimeExceeded, QueryInterrupted};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 use tidb_privilege::PrivilegeManager;
 use tidb_sessionctx::expropt::{
@@ -139,10 +139,14 @@ fn exec_rows(s: &mut Session, sql: &str) -> Result<Vec<Vec<Option<String>>>, Err
 
 struct SpySqlExecutor {
     calls: Mutex<Vec<String>>,
-    local: HashMap<String, String>,
-    cluster: HashMap<String, String>,
-    /// Optional unrelated extra row injected into local results to test Go's equal-length bug fix.
-    local_extra_row: Option<(String, String)>,
+    /// Branch 1 (`statements_summary`): always returned unfiltered, matching Go.
+    local_summary: HashMap<String, String>,
+    /// Branch 2 (`statements_summary_history`): filtered by `WHERE digest IN (...)`.
+    local_history: HashMap<String, String>,
+    /// Branch 1 (`cluster_statements_summary`): always returned unfiltered, matching Go.
+    cluster_summary: HashMap<String, String>,
+    /// Branch 2 (`cluster_statements_summary_history`): filtered by `WHERE digest IN (...)`.
+    cluster_history: HashMap<String, String>,
     fail_with: Option<String>,
     delay: Option<Duration>,
     gate_started: Option<Arc<tokio::sync::Notify>>,
@@ -153,15 +157,16 @@ impl SpySqlExecutor {
     fn new(local: &[(&str, &str)], cluster: &[(&str, &str)]) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            local: local
+            local_summary: HashMap::new(),
+            local_history: local
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            cluster: cluster
+            cluster_summary: HashMap::new(),
+            cluster_history: cluster
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
-            local_extra_row: None,
             fail_with: None,
             delay: None,
             gate_started: None,
@@ -201,37 +206,46 @@ impl SQLExecutor for SpySqlExecutor {
                 return Err(Error::plain(msg.clone()));
             }
             let is_cluster = sql.contains("cluster_statements_summary");
-            let src = if is_cluster {
-                &self.cluster
+            let (summary_src, history_src) = if is_cluster {
+                (&self.cluster_summary, &self.cluster_history)
             } else {
-                &self.local
+                (&self.local_summary, &self.local_history)
             };
             let mut rows = Vec::new();
+            // Branch 1 (`summary`): always unfiltered, src = 0.
+            for (d, text) in summary_src {
+                rows.push(vec![
+                    new_string_datum(d.clone()),
+                    new_string_datum(text.clone()),
+                    new_int_datum(0),
+                ]);
+            }
+            // Branch 2 (`history`): filtered by `WHERE digest IN (...)` when args present, src = 1.
             if let Some(RestrictedSqlArg::StrSlice(wanted)) = args.first() {
                 for d in *wanted {
-                    if let Some(text) = src.get(d) {
+                    if let Some(text) = history_src.get(d) {
                         rows.push(vec![
                             new_string_datum(d.clone()),
                             new_string_datum(text.clone()),
+                            new_int_datum(1),
                         ]);
                     }
                 }
             } else {
-                for (d, text) in src {
+                for (d, text) in history_src {
                     rows.push(vec![
                         new_string_datum(d.clone()),
                         new_string_datum(text.clone()),
+                        new_int_datum(1),
                     ]);
                 }
             }
-            if !is_cluster && let Some((k, v)) = &self.local_extra_row {
-                rows.push(vec![
-                    new_string_datum(k.clone()),
-                    new_string_datum(v.clone()),
-                ]);
-            }
             Ok(RestrictedSqlResult {
-                columns: vec!["digest".to_owned(), "digest_text".to_owned()],
+                columns: vec![
+                    "digest".to_owned(),
+                    "digest_text".to_owned(),
+                    "src".to_owned(),
+                ],
                 rows,
                 warnings: Vec::new(),
             })
@@ -381,18 +395,10 @@ fn decode_sql_digests_side_effects_if_warnings_priv_empty_two_branch_and_unsuppo
         ],
         false,
     );
-    let spy = Arc::new(SpySqlExecutor {
-        calls: Mutex::new(Vec::new()),
-        local: [("d1".to_owned(), "select 'local' < 1 & 2 > 0".to_owned())].into(),
-        cluster: [("d_cluster".to_owned(), "select 'cluster'".to_owned())].into(),
-        // Return 1 unrelated local row on every local query to verify cluster fallback is NOT
-        // skipped when returned row count happens to match requested digest count.
-        local_extra_row: Some(("d_unrelated".to_owned(), "select 999".to_owned())),
-        fail_with: None,
-        delay: None,
-        gate_started: None,
-        gate_release: None,
-    });
+    let spy = SpySqlExecutor::new(
+        &[("d1", "select 'local' < 1 & 2 > 0")],
+        &[("d_cluster", "select 'cluster'")],
+    );
     s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
 
     // 1. Same projection with `@a := @a + 1` executes side effect EXACTLY ONCE per row.
@@ -421,7 +427,8 @@ fn decode_sql_digests_side_effects_if_warnings_priv_empty_two_branch_and_unsuppo
         exec_rows(&mut s, "SELECT @a").unwrap(),
         vec![vec![Some("2".to_owned())]]
     );
-    // Verify two-branch WHERE digest IN (...) and cluster fallback despite local_extra_row!
+    // Verify Go-exact UNION shape: branch 1 (`statements_summary`) unfiltered, branch 2
+    // (`statements_summary_history`) filtered by `WHERE digest IN (...)`.
     let calls = spy.take_calls();
     assert_eq!(
         calls.len(),
@@ -429,17 +436,17 @@ fn decode_sql_digests_side_effects_if_warnings_priv_empty_two_branch_and_unsuppo
         "expected 1 batched local + 1 batched cluster query, got {calls:?}"
     );
     assert!(
-        calls[0].contains("information_schema.statements_summary where digest in (")
+        !calls[0].contains("information_schema.statements_summary where")
             && calls[0].contains("information_schema.statements_summary_history where digest in ("),
-        "both local UNION branches must filter by WHERE digest IN: {}",
+        "local UNION must leave branch 1 unfiltered and filter only branch 2: {}",
         calls[0]
     );
     assert!(
-        calls[1].contains("information_schema.cluster_statements_summary where digest in (")
+        !calls[1].contains("information_schema.cluster_statements_summary where")
             && calls[1].contains(
                 "information_schema.cluster_statements_summary_history where digest in ("
             ),
-        "both cluster UNION branches must filter by WHERE digest IN: {}",
+        "cluster UNION must leave branch 1 unfiltered and filter only branch 2: {}",
         calls[1]
     );
 
@@ -704,9 +711,10 @@ fn decode_sql_digests_timeout_vs_internal_error_vs_kill() {
     let (_store, mut s) = custom_rows_session(&[(1, r#"["d1"]"#)], false);
     let slow_spy = Arc::new(SpySqlExecutor {
         calls: Mutex::new(Vec::new()),
-        local: HashMap::new(),
-        cluster: HashMap::new(),
-        local_extra_row: None,
+        local_summary: HashMap::new(),
+        local_history: HashMap::new(),
+        cluster_summary: HashMap::new(),
+        cluster_history: HashMap::new(),
         fail_with: None,
         delay: Some(Duration::from_secs(5)),
         gate_started: None,
@@ -731,9 +739,10 @@ fn decode_sql_digests_timeout_vs_internal_error_vs_kill() {
     // 2. Non-timeout internal SQL error -> warning + SQL NULL (single warning, no duplicate).
     let fail_spy = Arc::new(SpySqlExecutor {
         calls: Mutex::new(Vec::new()),
-        local: HashMap::new(),
-        cluster: HashMap::new(),
-        local_extra_row: None,
+        local_summary: HashMap::new(),
+        local_history: HashMap::new(),
+        cluster_summary: HashMap::new(),
+        cluster_history: HashMap::new(),
         fail_with: Some("injected summary failure".to_owned()),
         delay: None,
         gate_started: None,
@@ -812,9 +821,10 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
                     let release = Arc::new(tokio::sync::Notify::new());
                     let spy = Arc::new(SpySqlExecutor {
                         calls: Mutex::new(Vec::new()),
-                        local: [("d_slow".to_owned(), "select 'slow'".to_owned())].into(),
-                        cluster: HashMap::new(),
-                        local_extra_row: None,
+                        local_summary: HashMap::new(),
+                        local_history: [("d_slow".to_owned(), "select 'slow'".to_owned())].into(),
+                        cluster_summary: HashMap::new(),
+                        cluster_history: HashMap::new(),
                         fail_with: None,
                         delay: None,
                         gate_started: Some(Arc::clone(&started)),
@@ -859,46 +869,62 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
                     }
                 }
 
-                // KILL QUERY while suspended inside `exec_restricted_sql_async` must return
-                // MySQL 1317 (`Query execution was interrupted`), NOT `Retrieving cancelled internally`.
-                let started = Arc::new(tokio::sync::Notify::new());
-                let never_release = Arc::new(tokio::sync::Notify::new());
-                let kill_spy = Arc::new(SpySqlExecutor {
-                    calls: Mutex::new(Vec::new()),
-                    local: HashMap::new(),
-                    cluster: HashMap::new(),
-                    local_extra_row: None,
-                    fail_with: None,
-                    delay: None,
-                    gate_started: Some(Arc::clone(&started)),
-                    gate_release: Some(Arc::clone(&never_release)),
-                });
-                s_dec.core.sctx.test_restricted_sql_executor_override =
-                    Some(Arc::clone(&kill_spy) as SQLExecutorRef);
+                // Go parity (`builtin_info.go:1309`): prefetch does NOT listen to kill signals;
+                // once the internal query returns, the executor's `handle_sql_killer_signal`
+                // checkpoint reports the real kill reason (`1317` for `KILL QUERY`, `3024` for
+                // `max_execution_time`), never hijacking `max_execution_time` into `1317`.
+                for (sig_name, sig, expect_code) in [
+                    ("kill_query", QueryInterrupted, "1317"),
+                    ("max_exec_time", MaxExecTimeExceeded, "3024"),
+                ] {
+                    let started = Arc::new(tokio::sync::Notify::new());
+                    let release = Arc::new(tokio::sync::Notify::new());
+                    let kill_spy = Arc::new(SpySqlExecutor {
+                        calls: Mutex::new(Vec::new()),
+                        local_summary: HashMap::new(),
+                        local_history: [("d_slow".to_owned(), "select 'slow'".to_owned())].into(),
+                        cluster_summary: HashMap::new(),
+                        cluster_history: HashMap::new(),
+                        fail_with: None,
+                        delay: None,
+                        gate_started: Some(Arc::clone(&started)),
+                        gate_release: Some(Arc::clone(&release)),
+                    });
+                    s_dec.core.sctx.test_restricted_sql_executor_override =
+                        Some(Arc::clone(&kill_spy) as SQLExecutorRef);
 
-                let kill_fut = exec_rows_async(
-                    &mut s_dec,
-                    "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 1",
-                );
-                let killer_c = Arc::clone(&killer);
-                let trigger_fut = async move {
-                    tokio::time::timeout(Duration::from_secs(5), started.notified())
-                        .await
-                        .map_err(|_| format!("{topology:?} kill: prefetch never started"))?;
-                    killer_c.send_kill_signal(QueryInterrupted);
-                    Ok::<(), String>(())
-                };
-                let (kill_res, trig_res) = tokio::join!(kill_fut, trigger_fut);
-                trig_res?;
-                let err = kill_res.expect_err("killed query must return Err");
-                let msg = err.to_string();
-                if !msg.contains("1317") || !msg.contains("Query execution was interrupted") {
-                    return Err(format!("{topology:?} kill: expected 1317 interrupted, got: {msg}"));
-                }
-                if msg.contains("Retrieving cancelled internally") {
-                    return Err(format!(
-                        "{topology:?} kill: must NOT wrap KILL as Retrieving cancelled internally: {msg}"
-                    ));
+                    let kill_fut = exec_rows_async(
+                        &mut s_dec,
+                        "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 1",
+                    );
+                    let killer_c = Arc::clone(&killer);
+                    let release_c = Arc::clone(&release);
+                    let trigger_fut = async move {
+                        tokio::time::timeout(Duration::from_secs(5), started.notified())
+                            .await
+                            .map_err(|_| format!("{topology:?} {sig_name}: prefetch never started"))?;
+                        killer_c.send_kill_signal(sig);
+                        // Give the runtime a chance to prove prefetch ignores kill while suspended,
+                        // then release the internal query so the post-prefetch checkpoint reports
+                        // the exact kill reason.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        release_c.notify_one();
+                        Ok::<(), String>(())
+                    };
+                    let (kill_res, trig_res) = tokio::join!(kill_fut, trigger_fut);
+                    trig_res?;
+                    let err = kill_res.expect_err("killed query must return Err");
+                    let msg = err.to_string();
+                    if !msg.contains(expect_code) {
+                        return Err(format!(
+                            "{topology:?} {sig_name}: expected error code {expect_code}, got: {msg}"
+                        ));
+                    }
+                    if msg.contains("Retrieving cancelled internally") {
+                        return Err(format!(
+                            "{topology:?} {sig_name}: must NOT wrap kill as Retrieving cancelled internally: {msg}"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -914,8 +940,113 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
     }
 }
 
+/// Regression test for `#1623` Must-fix 1: two concurrent `ProjectionExec` children inside
+/// `UnionExec` (with interleaved `SLEEP`) must NEVER leak armed state onto an enclosing
+/// unsupported `HashJoin` `left_conditions` — every run must deterministically return
+/// `blocked("D00.3")` instead of silently returning `[null]`.
+#[test]
+fn decode_sql_digests_union_all_concurrent_projections_never_arm_join() {
+    let (_store, mut s) = custom_rows_session(
+        &[
+            (1, r#"["nope"]"#),
+            (2, r#"["nope"]"#),
+            (3, r#"["nope"]"#),
+            (4, r#"["nope"]"#),
+        ],
+        false,
+    );
+    let spy = SpySqlExecutor::new(&[("d_known", "select ?")], &[]);
+    s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    let sql = "SELECT COUNT(*), COUNT(t.id), SUM(LENGTH(u.x)) FROM \
+        (SELECT id, TIDB_DECODE_SQL_DIGESTS(c) x, SLEEP(0.02) s FROM sbtest1 WHERE id <= 2 \
+         UNION ALL \
+         SELECT id, TIDB_DECODE_SQL_DIGESTS(c) x, SLEEP(0.04) s FROM sbtest1 WHERE id BETWEEN 3 AND 4) u \
+        LEFT JOIN sbtest1 t ON u.id = t.id \
+         AND TIDB_DECODE_SQL_DIGESTS(IF(u.id > 0, '[\"d_known\"]', NULL)) = '[\"select ?\"]'";
+
+    for iter in 0..10 {
+        let err = exec_rows(&mut s, sql).unwrap_err();
+        assert_eq!(
+            blocked_by(&err),
+            Some("D00.3"),
+            "iteration {iter}: concurrent UnionExec projections must never leak armed state to HashJoin, got {err:?}"
+        );
+    }
+}
+
+/// Regression test for `#1623` Must-fix 3 (`#1630`): matches Go v8.5.8 `RetrieveLocal` /
+/// `RetrieveGlobal` per-row cluster fallback rule (`pkg/expression/util.go:1819-1886`):
+/// - Branch 1 (`statements_summary`) is unfiltered; branch 2 (`statements_summary_history`) has
+///   `WHERE digest IN (...)`.
+/// - When `len(row_digests) <= 512` and `len(local_query_result) == len(row_digests)`, Go skips
+///   cluster fallback for THAT row (returning `[null]` for a cluster-only digest).
+/// - In a multi-row chunk, this check is applied per row (not per chunk): a 1-digest row skips
+///   cluster fallback while a 2-digest row in the same chunk falls back to `cluster_statements_summary`.
+#[test]
+fn decode_sql_digests_go_exact_retrieve_local_per_row_cluster_fallback() {
+    let (_store, mut s) = custom_rows_session(
+        &[
+            (1, r#"["d_cluster"]"#),
+            (2, r#"["d_cluster", "d_missing"]"#),
+        ],
+        false,
+    );
+    let spy = Arc::new(SpySqlExecutor {
+        calls: Mutex::new(Vec::new()),
+        // 1 unrelated row in unfiltered `statements_summary` (branch 1).
+        local_summary: [("d_unrelated".to_owned(), "select 999".to_owned())].into(),
+        local_history: HashMap::new(),
+        cluster_summary: [("d_cluster".to_owned(), "select 'cluster'".to_owned())].into(),
+        cluster_history: HashMap::new(),
+        fail_with: None,
+        delay: None,
+        gate_started: None,
+        gate_release: None,
+    });
+    s.core.sctx.test_restricted_sql_executor_override = Some(Arc::clone(&spy) as SQLExecutorRef);
+
+    // 1. Single-row 1-digest query: local returns 1 unrelated row -> len(qr) == 1 == len(D_r)
+    //    -> skips cluster table completely (1 local call, 0 cluster calls) and returns `[null]`.
+    let single = exec_rows(
+        &mut s,
+        "SELECT TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap();
+    assert_eq!(single, vec![vec![Some("[null]".to_owned())]]);
+    assert_eq!(
+        spy.take_calls().len(),
+        1,
+        "1-digest row with 1 unrelated local summary row must skip cluster table (Go parity #1630)"
+    );
+
+    // 2. Multi-row chunk containing BOTH row 1 (1 digest) and row 2 (2 digests):
+    //    - Row 1 has len(D_1) == 1 == len(qr_1) -> Go skips cluster -> `[null]`
+    //    - Row 2 has len(D_2) == 2 != len(qr_2) -> Go queries cluster -> `["select 'cluster'",null]`
+    let multi = exec_rows(
+        &mut s,
+        "SELECT id, TIDB_DECODE_SQL_DIGESTS(c) FROM sbtest1 ORDER BY id",
+    )
+    .unwrap();
+    assert_eq!(
+        multi,
+        vec![
+            vec![Some("1".to_owned()), Some("[null]".to_owned())],
+            vec![
+                Some("2".to_owned()),
+                Some(r#"["select 'cluster'",null]"#.to_owned()),
+            ],
+        ]
+    );
+    assert_eq!(
+        spy.take_calls().len(),
+        2,
+        "multi-row chunk must run 1 local + 1 cluster query when row 2 needs cluster fallback"
+    );
+}
+
 /// Verifies Maya's Rule 4: `PrefetchedSqlDigests` accounts cached snapshot bytes to the
-/// statement memory tracker (`bytes_consumed()` grows on `record_full_snapshot` and returns to 0
+/// statement memory tracker (`bytes_consumed()` grows on `record_snapshot` and returns to 0
 /// on `clear()` and `Drop`).
 #[test]
 fn decode_sql_digests_cache_accounts_memory_to_stmt_tracker() {
@@ -928,7 +1059,7 @@ fn decode_sql_digests_cache_accounts_memory_to_stmt_tracker() {
         cache.set_mem_tracker(Some(Arc::clone(&tracker)));
         let mut found = HashMap::new();
         found.insert("d_big".to_owned(), "x".repeat(4096));
-        cache.record_full_snapshot(found).unwrap();
+        cache.record_snapshot(found, HashMap::new(), None).unwrap();
         assert!(
             tracker.bytes_consumed() >= 4096,
             "full-snapshot prefetch must charge cached bytes to statement tracker, got {}",
@@ -942,7 +1073,7 @@ fn decode_sql_digests_cache_accounts_memory_to_stmt_tracker() {
         );
         let mut found2 = HashMap::new();
         found2.insert("d_drop".to_owned(), "y".repeat(2048));
-        cache.record_full_snapshot(found2).unwrap();
+        cache.record_snapshot(found2, HashMap::new(), None).unwrap();
         assert!(tracker.bytes_consumed() >= 2048);
     }
     assert_eq!(
