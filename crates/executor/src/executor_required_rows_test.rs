@@ -438,6 +438,7 @@ pub(crate) fn build_selection_exec(
         ),
         batched: false,
         has_sleep: false,
+        has_decode_sql_digests: false,
         filters: filters.into(),
         selected: Vec::new(),
         input_row: None,

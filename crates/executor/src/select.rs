@@ -431,6 +431,11 @@ pub struct SelectionExecutorContext {
     pub(crate) stmt_mem_tracker: Option<Arc<Tracker>>,
     pub(crate) eval_ctx: EvalContextRef,
     pub(crate) enable_vectorized_expression: bool,
+    pub(crate) restricted_sql_executor: Option<tidb_sessionctx::expropt::SQLExecutorRef>,
+    pub(crate) prefetched_sql_digests: Option<Arc<tidb_sessionctx::expropt::PrefetchedSqlDigests>>,
+    /// Per-chunk armed [`EvalContextRef`] used by `un_batched_next` while iterating a prefetched
+    /// chunk (`#1526`). Never shared with any other operator.
+    pub(crate) armed_eval_ctx: Option<EvalContextRef>,
 }
 
 // go: newSelectionExecutorContext L1 [M-CTX]
@@ -439,6 +444,9 @@ pub fn new_selection_executor_context(sctx: &dyn SessionContext) -> SelectionExe
         stmt_mem_tracker: sctx.get_session_vars().stmt_ctx().mem_tracker.clone(),
         eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
         enable_vectorized_expression: sctx.get_session_vars().enable_vectorized_expression,
+        restricted_sql_executor: sctx.get_restricted_sql_executor(),
+        prefetched_sql_digests: sctx.prefetched_sql_digests(),
+        armed_eval_ctx: None,
     }
 }
 
@@ -455,6 +463,7 @@ pub struct SelectionExec {
 
     pub(crate) batched: bool,
     pub(crate) has_sleep: bool,
+    pub(crate) has_decode_sql_digests: bool,
     pub(crate) filters: tidb_types::CowVec<ExprRef>,
     pub(crate) selected: Vec<bool>,
     pub(crate) input_row: Option<usize>,
@@ -500,6 +509,7 @@ impl Executor for SelectionExec {
     /// Close implements plannercore.Plan Close interface.
     // go: SelectionExec.Close L1
     async fn close(&mut self) -> Result<(), Error> {
+        self.ctx.armed_eval_ctx = None;
         if let Some(child_result) = self.child_result.take()
             && let Some(t) = &self.mem_tracker
         {
@@ -542,8 +552,24 @@ impl Executor for SelectionExec {
             if child_result.num_rows() == 0 {
                 return Ok(());
             }
+            let eval_ctx = if self.has_decode_sql_digests {
+                let armed = crate::decode_sql_digests::prefetch_for_chunk(
+                    &self.ctx.eval_ctx,
+                    &self.eval_state,
+                    self.ctx.prefetched_sql_digests.as_ref(),
+                    self.ctx.restricted_sql_executor.as_ref(),
+                    self.ctx.stmt_mem_tracker.as_ref(),
+                    &self.filters,
+                    child_result,
+                )
+                .await?;
+                self.base.killer.handle_sql_killer_signal()?;
+                armed
+            } else {
+                Arc::clone(&self.ctx.eval_ctx)
+            };
             if self.has_sleep {
-                let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                let eval_ctx_c = Arc::clone(&eval_ctx);
                 let eval_state_c = self.eval_state.clone();
                 let vec_enabled = self.ctx.enable_vectorized_expression;
                 let filters_c = self.filters.clone();
@@ -568,7 +594,7 @@ impl Executor for SelectionExec {
                 self.selected = res?;
             } else {
                 self.selected = vectorized_filter(
-                    &*self.ctx.eval_ctx,
+                    &*eval_ctx,
                     &self.eval_state,
                     &mut self.rpn,
                     self.ctx.enable_vectorized_expression,
@@ -624,6 +650,10 @@ impl SelectionExec {
             .filters
             .iter()
             .any(|f| tidb_expression::util::expr_has_sleep(f));
+        self.has_decode_sql_digests = self
+            .filters
+            .iter()
+            .any(|f| tidb_expression::util::expr_has_decode_sql_digests(f));
         if self.batched {
             self.selected = Vec::with_capacity(chunk::InitialCapacity);
         }
@@ -638,14 +668,20 @@ impl SelectionExec {
     // go: SelectionExec.unBatchedNext L1 [M-ROW]
     async fn un_batched_next(&mut self, ctx: &ExecCtx, chk: &mut Chunk) -> Result<(), Error> {
         let has_sleep = self.has_sleep;
+        let has_decode_sql_digests = self.has_decode_sql_digests;
         let child_result = self
             .child_result
             .as_mut()
             .expect("SelectionExec.Next before Open or after Close (Go: nil chunk)");
         loop {
             while let Some(i) = self.input_row {
+                let eval_ctx = self
+                    .ctx
+                    .armed_eval_ctx
+                    .as_ref()
+                    .unwrap_or(&self.ctx.eval_ctx);
                 let selected = if has_sleep {
-                    let eval_ctx_c = Arc::clone(&self.ctx.eval_ctx);
+                    let eval_ctx_c = Arc::clone(eval_ctx);
                     let eval_state_c = self.eval_state.clone();
                     let filters_c = self.filters.clone();
                     let child_owned = std::mem::take(child_result);
@@ -663,7 +699,7 @@ impl SelectionExec {
                     res?.0
                 } else {
                     eval_bool(
-                        &*self.ctx.eval_ctx,
+                        &**eval_ctx,
                         &self.eval_state,
                         &self.filters,
                         child_result.get_row(i),
@@ -677,6 +713,7 @@ impl SelectionExec {
                 }
                 self.input_row = iter_next(i, child_result);
             }
+            self.ctx.armed_eval_ctx = None;
             let m_size = child_result.memory_usage();
             let r = exec::next(ctx, self.base.meta.children(0).as_mut(), child_result).await;
             consume(&self.mem_tracker, child_result.memory_usage() - m_size)?;
@@ -685,6 +722,20 @@ impl SelectionExec {
             // no more data.
             if child_result.num_rows() == 0 {
                 return Ok(());
+            }
+            if has_decode_sql_digests {
+                let armed = crate::decode_sql_digests::prefetch_for_chunk(
+                    &self.ctx.eval_ctx,
+                    &self.eval_state,
+                    self.ctx.prefetched_sql_digests.as_ref(),
+                    self.ctx.restricted_sql_executor.as_ref(),
+                    self.ctx.stmt_mem_tracker.as_ref(),
+                    &self.filters,
+                    child_result,
+                )
+                .await?;
+                self.base.killer.handle_sql_killer_signal()?;
+                self.ctx.armed_eval_ctx = Some(armed);
             }
         }
     }

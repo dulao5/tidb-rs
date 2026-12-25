@@ -326,6 +326,8 @@ mod tests {
             stmt_runtime_stats_coll: None,
             eval_ctx: tidb_sessionctx::exprstatic::new_expr_context(Vec::new()).get_eval_ctx(),
             enable_vectorized_expression: true,
+            restricted_sql_executor: None,
+            prefetched_sql_digests: None,
         };
         let mut exe = ExpandExec::new(
             proj_ctx,

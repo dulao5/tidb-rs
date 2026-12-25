@@ -146,6 +146,7 @@ pub fn selection_executor_context_detach(
     s_ctx: &SelectionExecutorContext,
 ) -> SelectionExecutorContext {
     let mut new_ctx = s_ctx.clone();
+    new_ctx.armed_eval_ctx = None;
     if let Some(static_ctx) = s_ctx.eval_ctx.detach_into_static() {
         new_ctx.eval_ctx = static_ctx;
     }
@@ -402,6 +403,7 @@ fn selection_exec_detach_struct(e: &SelectionExec) -> SelectionExec {
         base: e.base.clone_without_children(),
         batched: e.batched,
         has_sleep: e.has_sleep,
+        has_decode_sql_digests: e.has_decode_sql_digests,
         filters: e.filters.clone(),
         selected: Vec::new(),
         input_row: None,
@@ -590,10 +592,14 @@ mod tests {
                     stmt_mem_tracker: None,
                     eval_ctx: Arc::clone(&eval_ctx),
                     enable_vectorized_expression: true,
+                    restricted_sql_executor: None,
+                    prefetched_sql_digests: None,
+                    armed_eval_ctx: None,
                 },
                 base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 2, vec![leaf]),
                 batched: false,
                 has_sleep: false,
+                has_decode_sql_digests: false,
                 filters: vec![Arc::clone(&gt_expr)].into(),
                 selected: Vec::new(),
                 input_row: None,
@@ -607,6 +613,8 @@ mod tests {
                 stmt_runtime_stats_coll: None,
                 eval_ctx: Arc::clone(&eval_ctx),
                 enable_vectorized_expression: true,
+                restricted_sql_executor: None,
+                prefetched_sql_digests: None,
             };
             let suite = new_evaluator_suite(&[Arc::clone(&plus_expr)], false);
             Box::new(ProjectionExec::new(
@@ -689,6 +697,8 @@ mod tests {
                 stmt_runtime_stats_coll: None,
                 eval_ctx: Arc::clone(&eval_ctx),
                 enable_vectorized_expression: true,
+                restricted_sql_executor: None,
+                prefetched_sql_digests: None,
             },
             new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 10, vec![leaf]),
             0,
@@ -705,10 +715,14 @@ mod tests {
                 stmt_mem_tracker: None,
                 eval_ctx: Arc::clone(&eval_ctx),
                 enable_vectorized_expression: true,
+                restricted_sql_executor: None,
+                prefetched_sql_digests: None,
+                armed_eval_ctx: None,
             },
             base: new_base_executor_v2(&vars, &killer, Some(make_int_schema()), 11, vec![leaf2]),
             batched: false,
             has_sleep: false,
+            has_decode_sql_digests: false,
             filters: vec![conn_id_expr].into(),
             selected: Vec::new(),
             input_row: None,
