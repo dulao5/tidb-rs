@@ -4368,6 +4368,10 @@ async fn hash_agg_inline_fast_path_boundaries_1_chunk_cross_chunk_spill_and_stat
             stats_str.contains("partial_worker:{") && stats_str.contains("concurrency:4"),
             "EXPLAIN ANALYZE stats missing on empty inline fast path: {stats_str}"
         );
+        assert!(
+            stmt_tracker.max_consumed() > 0,
+            "the probe chunk of an empty input must count in the statement's peak memory"
+        );
         assert_eq!(stmt_tracker.bytes_consumed(), 0);
         assert_eq!(sess_tracker.bytes_consumed(), 0);
     }

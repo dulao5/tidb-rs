@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Summarize JSONL output from e2e_driver.py into a Go v8.5.8 vs tidb-rs Markdown report."""
 
+import argparse
 import json
 import statistics
 import sys
 from collections import defaultdict
+
+DEFAULT_SWAP_HOST_THRESHOLD_PAGES = 256
+DEFAULT_PAGE_SIZE_BYTES = 4096
 
 
 def med(vals):
@@ -111,12 +115,107 @@ def cold_uniform_sanity_status(rg, rows, probe_bpt, max_diff_pp=5.0):
     return True, f"sanity OK (est. {expected_pct:.2f}%, {diff_pp:+.2f} pp)"
 
 
-def main():
-    if len(sys.argv) < 2:
-        print("usage: e2e_summarize.py <results.jsonl>", file=sys.stderr)
-        sys.exit(2)
+def _row_host_swap_io_pages(x):
+    io_p = x.get("host_swap_io_pages")
+    if io_p is not None:
+        return int(io_p)
+    pin = x.get("host_pswpin_delta")
+    pout = x.get("host_pswpout_delta")
+    if pin is not None and pout is not None:
+        return int(pin) + int(pout)
+    return None
 
-    verifies, regimes = load_records(sys.argv[1])
+
+def row_swap_status(rows, host_threshold_pages=DEFAULT_SWAP_HOST_THRESHOLD_PAGES):
+    """Returns (swap_ok: bool, note: str) flagging SWAP_ACTIVITY if target VmSwap grew (>0)
+    or host cumulative `/proc/vmstat` `pswpin + pswpout` exceeded `host_threshold_pages`
+    during any round in `rows`.
+    """
+    bad_rounds = []
+    for x in rows:
+        t_delta = x.get("target_vmswap_delta_mb")
+        h_io_pages = _row_host_swap_io_pages(x)
+        page_sz = int(x.get("page_size_bytes") or DEFAULT_PAGE_SIZE_BYTES)
+        target_bad = t_delta is not None and t_delta > 0.0
+        host_bad = h_io_pages is not None and h_io_pages > host_threshold_pages
+        flagged = target_bad or host_bad
+        if not flagged and t_delta is None and h_io_pages is None:
+            flagged = bool(x.get("swap_activity_detected") or x.get("swap_growth_detected"))
+        if flagged:
+            parts = []
+            if target_bad:
+                parts.append(f"target VmSwap +{t_delta:.1f} MiB")
+            if host_bad:
+                io_mb = (h_io_pages * page_sz) / (1024.0 * 1024.0)
+                pin = x.get("host_pswpin_delta")
+                pout = x.get("host_pswpout_delta")
+                if pin is not None and pout is not None:
+                    parts.append(
+                        f"host pswpin+pswpout {h_io_pages}p ({io_mb:.2f} MiB; in={int(pin)}, out={int(pout)})"
+                    )
+                else:
+                    parts.append(f"host pswpin+pswpout {h_io_pages}p ({io_mb:.2f} MiB)")
+            detail = ", ".join(parts) if parts else "swap activity exceeded threshold"
+            bad_rounds.append(f"r{x.get('round', '?')}: {detail}")
+    if bad_rounds:
+        return False, f"INVALID (SWAP_ACTIVITY: {'; '.join(bad_rounds)})"
+    return True, ""
+
+
+def row_poc_full_load_status(rows):
+    """Returns (state: str, note: str) checking Rust `tidbrs_poc_schema_full_load_total` deltas.
+    `state` is `"ok"`, `"unknown"` (at least one round missed a scrape; never falls back to
+    absolute end value and never invalidates), or `"invalid"` (a round observed delta > 0).
+    """
+    bad = []
+    has_unknown = False
+    for x in rows:
+        if x.get("engine") != "rust":
+            continue
+        delta = x.get("poc_schema_full_load_delta")
+        if delta is None:
+            has_unknown = True
+        elif delta > 0:
+            bad.append(f"r{x.get('round', '?')}: +{int(round(delta))}")
+    if bad:
+        return "invalid", f"INVALID (POC_FULL_LOAD: {', '.join(bad)})"
+    if has_unknown:
+        return "unknown", "poc_full_load unknown (?)"
+    return "ok", ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Summarize InfoSchema 700k E2E JSONL results.")
+    ap.add_argument("results_jsonl", help="Path to JSONL output from e2e_driver.py")
+    ap.add_argument(
+        "--swap-host-threshold-pages",
+        type=int,
+        default=None,
+        help=(
+            "Max allowed host /proc/vmstat (pswpin + pswpout) page delta treated as noise "
+            f"(defaults to JSONL setting or {DEFAULT_SWAP_HOST_THRESHOLD_PAGES} pages)."
+        ),
+    )
+    cli_args = ap.parse_args()
+
+    verifies, regimes = load_records(cli_args.results_jsonl)
+
+    page_size_bytes = next(
+        (int(r["page_size_bytes"]) for r in regimes if r.get("page_size_bytes")),
+        DEFAULT_PAGE_SIZE_BYTES,
+    )
+    if cli_args.swap_host_threshold_pages is not None:
+        swap_host_threshold_pages = cli_args.swap_host_threshold_pages
+    else:
+        swap_host_threshold_pages = next(
+            (
+                int(r["swap_host_threshold_pages"])
+                for r in regimes
+                if r.get("swap_host_threshold_pages") is not None
+            ),
+            DEFAULT_SWAP_HOST_THRESHOLD_PAGES,
+        )
+    swap_host_threshold_mb = (swap_host_threshold_pages * page_size_bytes) / (1024.0 * 1024.0)
 
     # 1. Startup, CPU Pinning & Cgroup Verification
     v_by_eng = defaultdict(list)
@@ -211,6 +310,30 @@ def main():
         for ok, reason in [regime_cache_limit_status(rg)]
         if not ok
     ]
+    swap_status_by_key = {}
+    for rg in regime_order:
+        for eng in ("go", "rust"):
+            rows = grouped.get((rg, eng), [])
+            if rows:
+                swap_status_by_key[(rg, eng)] = row_swap_status(rows, swap_host_threshold_pages)
+
+    swap_invalid_regimes = [
+        (rg, eng, note)
+        for rg in regime_order
+        for eng in ("go", "rust")
+        if (rg, eng) in swap_status_by_key
+        for ok, note in [swap_status_by_key[(rg, eng)]]
+        if not ok
+    ]
+    swap_invalid_regime_set = {rg for rg, _, _ in swap_invalid_regimes}
+    poc_load_invalid_regimes = [
+        (rg, note)
+        for rg in regime_order
+        for rows in [grouped.get((rg, "rust"), [])]
+        if rows
+        for state, note in [row_poc_full_load_status(rows)]
+        if state == "invalid"
+    ]
     asym_regimes = [
         (rg, pair)
         for rg in regime_order
@@ -221,6 +344,14 @@ def main():
     # 2. Main Side-by-Side Latency, Throughput & Global Stall Table (Median + min..max Spread)
     print("## 2. SQL Throughput, Client Latency, Global Stall & Server Latency (Median & Spread Across Rounds)")
     print()
+    print(
+        f"> **Swap guard**: host `/proc/vmstat` `pswpin + pswpout` threshold = "
+        f"`{swap_host_threshold_pages} pages` (`{swap_host_threshold_mb:.2f} MiB` at `{page_size_bytes} B/page`, "
+        "configurable via `--swap-host-threshold-pages`). Target `VmSwap` growth `> 0` always invalidates; "
+        "host swap I/O at or below the threshold is treated as noise from other processes, and activity "
+        "above it invalidates both engines' rows for that regime."
+    )
+    print()
     if invalid_regimes:
         print(
             "> **WARNING — INVALID COMPARISON**: One or more regimes have mismatched `tidb_domain_infoschema_v2_cache_limit` "
@@ -228,6 +359,23 @@ def main():
             + ", ".join(f"`{rg}`: {rsn}" for rg, rsn in invalid_regimes[:3])
             + (f", ... +{len(invalid_regimes) - 3} more" if len(invalid_regimes) > 3 else "")
             + "). Affected comparison rows are marked **INVALID** below."
+        )
+        print()
+    if swap_invalid_regimes:
+        print(
+            "> **WARNING — INVALID (SWAP_ACTIVITY)**: Swap activity exceeded threshold during one or more regimes ("
+            + ", ".join(f"`{rg}`/{eng}: {note}" for rg, eng, note in swap_invalid_regimes[:3])
+            + (f", ... +{len(swap_invalid_regimes) - 3} more" if len(swap_invalid_regimes) > 3 else "")
+            + "). Both engines' rows and comparisons for affected regimes are marked **INVALID (SWAP_ACTIVITY)** below."
+        )
+        print()
+    if poc_load_invalid_regimes:
+        print(
+            "> **WARNING — INVALID (POC_FULL_LOAD)**: Legacy PoC full-catalog schema loads (`tidbrs_poc_schema_full_load_total`) "
+            "were non-zero during one or more Rust regimes ("
+            + ", ".join(f"`{rg}`: {note}" for rg, note in poc_load_invalid_regimes[:3])
+            + (f", ... +{len(poc_load_invalid_regimes) - 3} more" if len(poc_load_invalid_regimes) > 3 else "")
+            + "). Affected rows are marked **INVALID (POC_FULL_LOAD)** below."
         )
         print()
     if asym_regimes:
@@ -284,16 +432,28 @@ def main():
                 }
                 s_srv = f"{fmt(med(savg_v), 3)} / {fmt(med(smax_v))}"
                 st_ok, st_note = row_steady_status(rows)
+                sw_ok, sw_note = swap_status_by_key.get((rg, eng), (True, ""))
+                rg_sw_ok = rg not in swap_invalid_regime_set
+                poc_state, poc_note = row_poc_full_load_status(rows)
+                poc_ok = poc_state != "invalid"
                 sane_ok, sane_note = (
                     cold_uniform_sanity_status(rg, rows, probe_bpt_by_eng.get(eng))
                     if st_ok
                     else (True, "")
                 )
                 stats_eng[eng]["steady_ok"] = st_ok
+                stats_eng[eng]["swap_ok"] = sw_ok and rg_sw_ok
+                stats_eng[eng]["poc_ok"] = poc_ok
                 stats_eng[eng]["sane_ok"] = sane_ok
                 stats_eng[eng]["sane_note"] = sane_note
                 if not rg_valid:
                     eng_label = f"`{eng}` (**INVALID**)"
+                elif not sw_ok:
+                    eng_label = f"`{eng}` (**{sw_note}**)"
+                elif not rg_sw_ok:
+                    eng_label = f"`{eng}` (**INVALID (SWAP_ACTIVITY: regime invalidated)**)"
+                elif not poc_ok:
+                    eng_label = f"`{eng}` (**{poc_note}**)"
                 elif not st_ok:
                     eng_label = f"`{eng}` (**{st_note}**)"
                 elif not sane_ok:
@@ -317,6 +477,16 @@ def main():
                     print(
                         f"| `{rg}` | `{qt}` | **INVALID** | **INVALID** ({rg_invalid_reason}) | "
                         "INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | INVALID | — |"
+                    )
+                elif not (stats_eng["go"]["swap_ok"] and stats_eng["rust"]["swap_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **INVALID (SWAP_ACTIVITY)** | **INVALID (SWAP_ACTIVITY)** | "
+                        "— | — | — | — | — | — | — | — | — |"
+                    )
+                elif not (stats_eng["go"]["poc_ok"] and stats_eng["rust"]["poc_ok"]):
+                    print(
+                        f"| `{rg}` | `{qt}` | **INVALID (POC_FULL_LOAD)** | **INVALID (POC_FULL_LOAD)** | "
+                        "— | — | — | — | — | — | — | — | — |"
                     )
                 elif not (stats_eng["go"]["steady_ok"] and stats_eng["rust"]["steady_ok"]):
                     print(
@@ -406,6 +576,9 @@ def main():
             lim_med = med([x.get("cache_limit_mb") for x in rows])
             lim_s = fmt(lim_med, 1)
             st_ok, st_note = row_steady_status(rows)
+            sw_ok, sw_note = swap_status_by_key.get((rg, eng), (True, ""))
+            rg_sw_ok = rg not in swap_invalid_regime_set
+            poc_state, poc_note = row_poc_full_load_status(rows)
             sane_ok, sane_note = (
                 cold_uniform_sanity_status(rg, rows, probe_bpt) if st_ok else (True, "")
             )
@@ -415,6 +588,14 @@ def main():
             else:
                 if rg_invalid_reason != "OK":
                     parts.append(rg_invalid_reason)
+                if not sw_ok:
+                    parts.append(f"**{sw_note}**")
+                elif not rg_sw_ok:
+                    parts.append("**INVALID (SWAP_ACTIVITY: regime invalidated)**")
+                if poc_state == "invalid":
+                    parts.append(f"**{poc_note}**")
+                elif poc_state == "unknown":
+                    parts.append(poc_note)
                 if not st_ok:
                     parts.append(f"**{st_note}**")
                 elif st_note:
@@ -443,9 +624,9 @@ def main():
     print("## 4. Per-Process CPU Accounting & Verified Allowed CPUs (Median CPU s & % of Pinned Cores)")
     print()
     print(
-        "| Regime | Engine | Target `tidb-server` | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
+        "| Regime | Engine | Target `tidb-server` | Go GC CPU% (cumulative since process start, not this regime) | Go GC STW% (this regime, STW only) | PoC Full Loads | Swap (Target VmSwap start->end MiB / majflt / Host pswpin+pswpout) | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
     )
-    print("|---|---|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---:|---|---|---|---|---|---|")
 
     def fmt_cpu(rows, key):
         s_vals = [((x.get("proc_cpu") or {}).get(key) or {}).get("cpu_s") for x in rows]
@@ -467,11 +648,60 @@ def main():
             rows = grouped.get((rg, eng), [])
             if not rows:
                 continue
+            gc_frac = med([x.get("go_gc_cpu_fraction_end") for x in rows])
+            gc_s = f"{gc_frac * 100.0:.2f}%" if gc_frac is not None else "—"
+            stw_pcts = []
+            for x in rows:
+                gs = x.get("go_gc_sum_s")
+                dur = x.get("duration_s")
+                if gs is not None and dur and dur > 0:
+                    stw_pcts.append(100.0 * gs / dur)
+            stw_med = med(stw_pcts)
+            stw_s = f"{stw_med:.3f}%" if stw_med is not None else "—"
+            if eng != "rust":
+                poc_s = "—"
+            else:
+                poc_vals = [x.get("poc_schema_full_load_delta") for x in rows]
+                known = [v for v in poc_vals if v is not None]
+                has_unknown = any(v is None for v in poc_vals)
+                if has_unknown:
+                    pos_sum = int(round(sum(v for v in known if v > 0)))
+                    poc_s = f"+{pos_sum}, ?" if pos_sum > 0 else "?"
+                else:
+                    poc_s = f"{int(round(sum(known)))}"
+            t_sw0 = med([x.get("target_vmswap_start_mb") for x in rows])
+            t_sw1 = med([x.get("target_vmswap_end_mb") for x in rows])
+            t_maj = med([x.get("target_majflt_delta") for x in rows])
+            h_io = med([_row_host_swap_io_pages(x) for x in rows])
+            if t_sw0 is not None or t_sw1 is not None or t_maj is not None or h_io is not None:
+                vm_s = (
+                    f"{t_sw0:.1f}->{t_sw1:.1f} MiB"
+                    if (t_sw0 is not None and t_sw1 is not None)
+                    else "—"
+                )
+                maj_s = f"{int(round(t_maj))}" if t_maj is not None else "—"
+                if h_io is not None:
+                    h_io_mb = (h_io * page_size_bytes) / (1024.0 * 1024.0)
+                    io_s = f"{int(round(h_io))}p ({h_io_mb:.2f} MiB)"
+                else:
+                    io_s = "—"
+                sw_s = f"{vm_s} / {maj_s} / {io_s}"
+            else:
+                sw_s = "—"
             print(
-                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {fmt_cpu(rows, 'load_client')} | "
-                f"{fmt_cpu(rows, 'tikv')} | {fmt_cpu(rows, 'pd')} | "
+                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {gc_s} | {stw_s} | {poc_s} | {sw_s} | "
+                f"{fmt_cpu(rows, 'load_client')} | {fmt_cpu(rows, 'tikv')} | {fmt_cpu(rows, 'pd')} | "
                 f"{fmt_cpu(rows, 'ddl_helper')} | {fmt_cpu(rows, 'reload_daemon')} |"
             )
+    print()
+    print(
+        "> **Notes**: **Go GC CPU%** comes from `go_memstats_gc_cpu_fraction`, which is a cumulative average "
+        "since process start (mixing startup / cold-load GC) rather than a per-regime rate. "
+        "**Go GC STW%** is computed per regime as `Δgo_gc_duration_seconds_sum / duration_s` "
+        "(STW stops all cores, so wall-clock fraction is not divided by core count; excludes concurrent mark CPU). "
+        "**PoC Full Loads** is the per-regime delta of `tidbrs_poc_schema_full_load_total` for Rust "
+        "(`?` = unknown when one or both scrapes missed the metric; unknown is never treated as invalid)."
+    )
     print()
 
     # 5. Reload Parity & 100ms Throughput Timelines

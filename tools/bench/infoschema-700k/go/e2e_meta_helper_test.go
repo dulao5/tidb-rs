@@ -654,6 +654,16 @@ func readSelfCPUsAllowed() string {
 	return ""
 }
 
+// writeFileAtomic writes data to a temporary sibling file and atomically renames it into place
+// so readers polling for path existence never observe an empty or half-written file.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func runLoadClient(t *testing.T) {
 	t.Helper()
 	host := envStr("IS_E2E_HOST", "127.0.0.1")
@@ -890,7 +900,9 @@ func runLoadClient(t *testing.T) {
 
 		startWG.Wait()
 		if record && readySignalFile != "" {
-			_ = os.WriteFile(readySignalFile, []byte("ready\n"), 0o644)
+			if err := writeFileAtomic(readySignalFile, []byte("ready\n")); err != nil {
+				t.Fatalf("write ready signal file %s: %v", readySignalFile, err)
+			}
 			if goSignalFile != "" {
 				for {
 					if _, err := os.Stat(goSignalFile); err == nil {
@@ -903,7 +915,9 @@ func runLoadClient(t *testing.T) {
 		cpu0 = rusageCPUSecs()
 		t0 = time.Now()
 		if record && startSignalFile != "" {
-			_ = os.WriteFile(startSignalFile, []byte(fmt.Sprintf("%d\n", t0.UnixNano())), 0o644)
+			if err := writeFileAtomic(startSignalFile, []byte(fmt.Sprintf("%d\n", t0.UnixNano()))); err != nil {
+				t.Fatalf("write start signal file %s: %v", startSignalFile, err)
+			}
 		}
 		close(startCh)
 		time.Sleep(dur)
@@ -1017,7 +1031,7 @@ func runLoadClient(t *testing.T) {
 	}
 	b, _ := json.Marshal(out)
 	if resultFile != "" {
-		if err := os.WriteFile(resultFile, b, 0o644); err != nil {
+		if err := writeFileAtomic(resultFile, b); err != nil {
 			t.Fatalf("write result file %s: %v", resultFile, err)
 		}
 	} else {

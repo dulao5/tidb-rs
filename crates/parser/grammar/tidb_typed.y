@@ -4668,11 +4668,11 @@ CreateBindingStmt -> Stmt:
   ;
 StringLitOrUserVariableList -> Vec<StringOrUserVar>:
     StringLitOrUserVariable { vec![*$1] }
-  | StringLitOrUserVariableList ',' StringLitOrUserVariable { let mut v = $1; v.push(*$3); v }
+  | StringLitOrUserVariableList ',' StringLitOrUserVariable { { let mut v = $1; v.push(*$3); v } }
   ;
 StringLitOrUserVariable -> Box<StringOrUserVar>:
     stringLit { Box::new(StringOrUserVar { string_lit: tok_text($lexer, &$1), user_var: None }) }
-  | UserVariable { match $1 { Expr::Variable(v) => Box::new(StringOrUserVar { string_lit: String::new(), user_var: Some(v) }), _ => Box::new(StringOrUserVar::default()) } }
+  | UserVariable { { match $1 { Expr::Variable(v) => Box::new(StringOrUserVar { string_lit: String::new(), user_var: Some(v) }), _ => Box::new(StringOrUserVar::default()) } } }
   ;
 DropBindingStmt -> Stmt:
     drop GlobalScope binding forKwd BindableStmt { Stmt::DropBinding(Box::new(DropBindingStmt { global_scope: $2, origin_node: Some(Box::new($5)), origin_text: crate::go_utf8_replace_per_byte($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end()))).trim().to_owned(), hinted_node: None, hinted_text: String::new(), sql_digests: Vec::new() })) }

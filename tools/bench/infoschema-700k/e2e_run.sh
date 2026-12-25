@@ -512,6 +512,7 @@ for eng in "${order_arr[@]}"; do
       --reload-interval-s "$reload_interval_s" \
       --cold-warmup-tables "$cold_warmup_tables" \
       --zipf-s "$zipf_s" \
+      --swap-host-threshold-pages "${SWAP_HOST_THRESHOLD_PAGES:-256}" \
       "${two_phase_args[@]}" \
       $restarted_flag \
       --out "$results_jsonl"
@@ -544,7 +545,9 @@ done
   fi
   echo "- Config: \`tables=$tables\`, \`dbs=$dbs\`, \`cache_mb=$cache_mb\`${rust_cache_mb:+, \`rust_cache_mb=$rust_cache_mb\`}, \`hot_tables=$hot_tables\`, \`rows_per_table=$rows_per_table\`, \`range_width=$range_width\`, \`readers=$readers\`, \`warmup_s=$warmup_s\`, \`duration_s=$duration_s\`, \`two_phase_cold=$two_phase_cold\`${two_phase_cfg}, \`ddl_interval_ms=$ddl_interval_ms\`, \`reload_interval_s=$reload_interval_s\`, \`cold_warmup_tables=$cold_warmup_tables\`, \`restart_between_regimes=$restart_between_regimes\`, \`order=$order\`"
   echo
-  python3 "$here/e2e_summarize.py" "$results_jsonl"
+  python3 "$here/e2e_summarize.py" \
+    --swap-host-threshold-pages "${SWAP_HOST_THRESHOLD_PAGES:-256}" \
+    "$results_jsonl"
 } >"$out/summary.md"
 
 cat "$out/summary.md"
