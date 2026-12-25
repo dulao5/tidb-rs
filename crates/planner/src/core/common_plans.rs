@@ -2049,7 +2049,7 @@ impl Explain {
                 }
             }
             ExplainFormatDOT => {
-                if !self.execute_params.is_some() && is_physical_plan(target_plan.as_ref()) {
+                if self.execute_params.is_none() && is_physical_plan(target_plan.as_ref()) {
                     self.prepare_dot_info(ctx, target_plan.as_ref(), &mut out.rows);
                 }
             }
