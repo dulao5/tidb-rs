@@ -416,6 +416,25 @@ impl TxnManager {
         Ok(())
     }
 
+    /// `TxnContextProvider::warmup_ts_scope` of the current provider.
+    // glue: AdviseWarmup split in two
+    pub(crate) fn warmup_ts_scope(&self, sctx: &SessCtx) -> Option<String> {
+        self.ctx_provider.as_ref()?.warmup_ts_scope(sctx)
+    }
+
+    /// `TxnContextProvider::advise_warmup_with` of the current provider.
+    // glue: AdviseWarmup split in two
+    pub(crate) fn advise_warmup_with(
+        &mut self,
+        sctx: &mut SessCtx,
+        started: tidb_kv::kv::TsFuture,
+    ) -> Result<(), Error> {
+        match self.ctx_provider.as_mut() {
+            Some(p) => p.advise_warmup_with(sctx, started),
+            None => Ok(()),
+        }
+    }
+
     /// AdviseOptimizeWithPlan providers optimization according to the plan
     // go: txnManager.AdviseOptimizeWithPlan L1
     pub fn advise_optimize_with_plan(

@@ -123,6 +123,24 @@ pub trait TxnContextProvider: Send {
     /// AdviseWarmup provides warmup for inner state
     // glue: interface method TxnAdvisable.AdviseWarmup
     fn advise_warmup(&mut self, sctx: &mut dyn SessionCtx) -> Result<(), Error>;
+    /// The scope of the timestamp [`Self::advise_warmup`] would request from the oracle now, or
+    /// `None` when it would request none (one is already prepared, or the statement reads at a
+    /// fixed timestamp).
+    // glue: AdviseWarmup split in two, because the planner holds the session variables while it
+    // advises the warm-up: the request starts without the provider and is handed over after it
+    fn warmup_ts_scope(&self, _sctx: &dyn SessionCtx) -> Option<String> {
+        None
+    }
+    /// [`Self::advise_warmup`] with the timestamp request the planner already started. The
+    /// request is dropped when the provider needs none any more.
+    // glue: AdviseWarmup split in two (see `warmup_ts_scope`)
+    fn advise_warmup_with(
+        &mut self,
+        _sctx: &mut dyn SessionCtx,
+        _started: sctx::TsFuture,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     /// AdviseOptimizeWithPlan providers optimization according to the plan (`plan any`:
     /// `None` is a value that is not a `base.Plan`).
     // glue: interface method TxnAdvisable.AdviseOptimizeWithPlan

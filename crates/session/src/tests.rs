@@ -1164,9 +1164,11 @@ fn every_fallback_point_restores_the_session() {
         assert_eq!(s.state_snapshot(), before, "{name}");
         assert!(s.is_idle(), "{name}");
         assert_eq!(s.vars().stmt_ctx().warning_count(), 1, "{name}");
+        // Planning sends the timestamp request, activation waits for it (the last two points
+        // use a mock plan instead of the planner).
         assert_eq!(
             store.waits.load(SeqCst),
-            usize::from(name.starts_with("after activation")),
+            usize::from(name.starts_with("after Compile") || name.starts_with("after activation")),
             "{name}"
         );
     }
