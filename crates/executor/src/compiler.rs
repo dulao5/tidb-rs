@@ -875,7 +875,6 @@ mod tests {
 
         // 1. Stats-less non-physical plan (Simple) must not panic and returns false.
         let simple: Plan = Arc::new(Simple::from_stmt(
-            &ctx,
             SimpleStmt::Kill(SimpleKillStmt {
                 query: true,
                 connection_id: 1,

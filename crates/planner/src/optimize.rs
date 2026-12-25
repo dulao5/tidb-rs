@@ -1140,7 +1140,7 @@ fn build_and_optimize_with_builder<'ast>(
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
-        let dealloc_plan = builder.build_deallocate(ctx, raw);
+        let dealloc_plan = builder.build_deallocate(raw);
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
@@ -1151,7 +1151,7 @@ fn build_and_optimize_with_builder<'ast>(
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
-        let simple = builder.build_set_session_states(ctx, raw);
+        let simple = builder.build_set_session_states(raw);
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
@@ -1224,7 +1224,7 @@ fn build_and_optimize_with_builder<'ast>(
             let Stmt::Trace(ref mut trace) = *node.node else {
                 unreachable!()
             };
-            builder.build_trace(ctx, trace)?
+            builder.build_trace(trace)?
         };
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());

@@ -238,6 +238,13 @@ pub trait Executor: Send {
     fn is_show(&self) -> bool {
         false
     }
+    /// Returns `true` for [`crate::explain::ExplainExec`]: `EXPLAIN FOR CONNECTION` of a
+    /// connection that has no plan yet has no result column, and `ExecStmt::handle_no_delay`
+    /// must run it inside pessimistic transactions.
+    // glue: M-IFACE (type assertion to *ExplainExec)
+    fn is_explain(&self) -> bool {
+        false
+    }
     /// Go's type assertion `e.(*SQLBindExec)` (`M-IFACE`): `SQLBindExec` returns itself so
     /// `ExecStmt::handle_no_delay_executor` passes `&mut dyn SessionContext`.
     // glue: M-IFACE (type assertion to *SQLBindExec)
