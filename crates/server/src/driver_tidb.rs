@@ -17,6 +17,7 @@ use tidb_base::go_args;
 use tidb_base::mysql;
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_domain::Domain;
 use tidb_expression::param::BinaryParam;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
@@ -26,6 +27,8 @@ use tidb_parser::types::FieldType;
 use tidb_planner::core::plan_cache_utils::{PlanCacheStmt, session_plan_cache_key};
 use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
+use tidb_runtime::pool::ExecPool;
+use tidb_session::start_ts_guards::{StartTsGuards, TrackedOracle};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
 use tidb_sessionctx::sessionstates::{PreparedStmtInfo, SessionStates, TombstonePreparedStmt};
@@ -55,8 +58,25 @@ pub struct TiDBDriver {
     global_vars: GlobalVarsFactory,
     priv_handle: Option<Arc<PrivHandle>>,
     info_schema: Option<tidb_sessiontxn::sctx::InfoSchemaRef>,
+    domain: Option<Arc<Domain>>,
+    exec_pool: Option<ExecPool>,
     shutdown_hook: Option<ShutdownHook>,
     reload_privileges_hook: Option<ReloadPrivilegesHook>,
+}
+
+/// Counts a statement in `tidbrs_route_total` and the route trace, which the coverage census and
+/// the weekly comparison read: it ran (`new`), or it met a feature that is not ported (`none`,
+/// with the block as the reason).
+// glue: coverage counters of tidb-rs (no Go counterpart)
+fn note_route(conn_id: u64, err: Option<&Error>) {
+    let blocked = err.and_then(blocked_by);
+    let (engine, reason) = match (err, blocked) {
+        (None, _) => ("new", "ok"),
+        (Some(_), None) => ("new", "error"),
+        (Some(_), Some(block)) => ("none", block),
+    };
+    tidb_metrics::route(engine, reason);
+    crate::route_trace::record(conn_id, engine, reason);
 }
 
 impl TiDBDriver {
@@ -73,6 +93,8 @@ impl TiDBDriver {
             global_vars,
             priv_handle: None,
             info_schema: None,
+            domain: None,
+            exec_pool: None,
             shutdown_hook: None,
             reload_privileges_hook: None,
         }
@@ -90,6 +112,26 @@ impl TiDBDriver {
     // glue: domain infoschema builder for COM_FIELD_LIST / query execution
     pub fn with_info_schema(mut self, is: tidb_sessiontxn::sctx::InfoSchemaRef) -> Self {
         self.info_schema = Some(is);
+        self
+    }
+
+    /// Opens sessions of `domain`: they follow its InfoSchema, share its instance plan cache and
+    /// report their start timestamps to its `/tidb/server/minstartts` key.
+    // glue: domain.BindDomain of createSessionWithDomain
+    pub fn with_domain(mut self, domain: Arc<Domain>) -> Self {
+        // Go's `init` of planner/core (`domain.NewInstancePlanCache`) and the domain's
+        // `InitInstancePlanCache` at start; both idempotent.
+        tidb_planner::core::plan_cache_instance::register_instance_plan_cache_factory();
+        domain.init_instance_plan_cache();
+        self.domain = Some(domain);
+        self
+    }
+
+    /// The executors of the opened sessions start their tasks on `pool`, the pool the
+    /// connections run on (N3, the runtime layout).
+    // glue: N3 ExecPool of the connections
+    pub fn with_exec_pool(mut self, pool: ExecPool) -> Self {
+        self.exec_pool = Some(pool);
         self
     }
 
@@ -422,12 +464,13 @@ impl TiDBStatement {
                 "TiDBStatement requires a QueryCtx backed by tidb_session::Session",
             )
         })?;
-        let tidb_record_set = match se.execute_prepared_stmt_binary(self.core.id(), args).await {
+        se.follow_domain_info_schema();
+        let res = se.execute_prepared_stmt_binary(self.core.id(), args).await;
+        note_route(se.vars().connection_id, res.as_ref().err());
+        let tidb_record_set = match res {
             Ok(rs) => rs,
             Err(err) => {
-                if tidb_base::blocked::blocked_by(&err).is_none() {
-                    se.vars().stmt_ctx().append_error(err.clone());
-                }
+                se.vars().stmt_ctx().append_error(err.clone());
                 return Err(err);
             }
         };
@@ -865,12 +908,22 @@ impl TiDBDriver {
         tls_state: Option<Arc<TlsConnectionState>>,
     ) -> Result<TiDBContext, Error> {
         let accessor = (self.global_vars)();
+        let start_ts = StartTsGuards::default();
+        let oracle = TrackedOracle::new(Arc::clone(&self.oracle), start_ts.clone());
         let mut se = Session::with_store(
             Dialect::MySQL,
             accessor,
             Arc::clone(&self.store),
-            Arc::clone(&self.oracle),
+            Arc::new(oracle),
         );
+        if let Some(domain) = self.domain.as_ref() {
+            start_ts.set_tracker(Arc::clone(domain.min_start_ts_tracker()));
+            se.set_instance_plan_cache(domain.get_instance_plan_cache());
+            se.set_ddl_owner_fn(domain.info_syncer().map(|i| i.ddl_owner_fn()));
+            se.set_domain(Some(Arc::clone(domain)));
+        }
+        se.set_start_ts_guards(start_ts);
+        se.set_exec_pool(self.exec_pool.clone());
         if let Some(is) = self.info_schema.as_ref() {
             se.set_domain_info_schema(Arc::clone(is));
         }
@@ -995,12 +1048,26 @@ impl TiDBContext {
         self.execute_stmt_inner(stmt, Some(source_bytes)).await
     }
 
-    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source_bytes
+    // glue: records the route of TiDBContext.ExecuteStmt for the coverage census
     async fn execute_stmt_inner(
         &mut self,
         stmt: QueryStmt,
         source_bytes: Option<&[u8]>,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        let res = self.run_stmt(stmt, source_bytes).await;
+        note_route(self.session.vars().connection_id, res.as_ref().err());
+        res
+    }
+
+    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source_bytes
+    async fn run_stmt(
+        &mut self,
+        stmt: QueryStmt,
+        source_bytes: Option<&[u8]>,
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        // First, because `SET SESSION_STATES` may be the first command of a connection and plans
+        // the session bindings it restores.
+        self.session.follow_domain_info_schema();
         if let tidb_parser::ast::Stmt::SetSessionStates(ref s) = *stmt.node {
             let mut last_explain_sc = None;
             let res: Result<(), Error> = async {
@@ -1163,6 +1230,7 @@ impl TiDBContext {
         // Drop all statement handles first so bound long data and cursor row containers
         // release their trackers and temporary spill files before Session::close().
         self.stmts.clear();
+        crate::route_trace::forget(self.session.vars().connection_id);
         self.session.close();
         Ok(())
     }
@@ -1170,6 +1238,7 @@ impl TiDBContext {
     /// Returns protocol column metadata (including default values) for `COM_FIELD_LIST`.
     // go: TiDBContext.FieldList L1
     pub async fn field_list(&mut self, table: &str) -> Result<Vec<Info>, Error> {
+        self.session.follow_domain_info_schema();
         let fields = self.session.field_list(table).await?;
         Ok(fields
             .iter()
@@ -1217,6 +1286,7 @@ impl TiDBContext {
         &mut self,
         sql: &[u8],
     ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        self.session.follow_domain_info_schema();
         let info = self.session.prepare_stmt_bytes(sql).await?;
         let stmt_id = info.stmt_id;
         let param_count = info.param_count;

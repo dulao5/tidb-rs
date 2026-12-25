@@ -115,7 +115,7 @@ impl NewSession {
         let mut session = match store {
             Some(store) => {
                 let oracle = Arc::new(TrackedOracle::new(
-                    tidb_session::glue::StoreOracle(store.get_oracle()),
+                    Arc::new(tidb_session::glue::StoreOracle(store.get_oracle())),
                     start_ts.clone(),
                 ));
                 Session::with_store(Dialect::MySQL, accessor, store, oracle)
@@ -541,7 +541,7 @@ fn new_empty_wired_test_session(
         next_ts: AtomicU64::new(100),
     });
     let oracle = Arc::new(TrackedOracle::new(
-        ArcOracle(Arc::clone(&store)),
+        Arc::new(ArcOracle(Arc::clone(&store))),
         start_ts.clone(),
     ));
     let mut s = Session::with_store(

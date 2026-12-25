@@ -463,6 +463,44 @@ async fn session_get_domain_and_snapshot_stub() {
     assert_eq!(err.to_string(), "[planner:1815]the session has no domain");
 }
 
+/// The driver calls `follow_domain_info_schema` at the start of each command: the command sees
+/// the domain's newest schema. Without the call the session stays on the version it has.
+#[tokio::test]
+async fn a_command_follows_the_newest_schema_of_the_domain() {
+    let store = Arc::new(MvccStore::default());
+    let t1 = table_with_unique_index(110, "t1", 1);
+    let t2 = table_with_unique_index(111, "t2", 2);
+    let d1 = create_diff(1, 110);
+    let d2 = create_diff(2, 111);
+    store.states.write().push((
+        10,
+        Arc::new(build_meta_state(1, &[&t1], std::slice::from_ref(&d1))),
+    ));
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(10).await.unwrap();
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&domain)));
+    session.vars_mut().current_db = "test".to_owned();
+    session.follow_domain_info_schema();
+    assert_eq!(session.field_list("t1").await.unwrap().len(), 2);
+
+    store
+        .states
+        .write()
+        .push((20, Arc::new(build_meta_state(2, &[&t1, &t2], &[d1, d2]))));
+    domain.reload_at(20).await.unwrap();
+    let err = session.field_list("t2").await.unwrap_err();
+    assert_eq!(err.code(), errno::ErrNoSuchTable as isize);
+    session.follow_domain_info_schema();
+    assert_eq!(session.field_list("t2").await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn sieve_miss_warms_domain_table_and_retries_execute_and_prepare() {
     let store = Arc::new(MvccStore::default());
