@@ -36,13 +36,12 @@ use tidb_types::field_name::NameSlice;
 
 use crate::PhysicalPlanRef;
 use crate::arena::PlanId;
-use crate::core::common_plans::{Execute, Explain, Simple};
+use crate::core::common_plans::{Execute, Explain, Simple, uninitialized_base_plan};
 use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
 use crate::core::preprocess::InfoSchemaHandle;
 use crate::core::resolve::new_node_w_with_ctx;
 use crate::core::rule::logical_rules::FlagPruneColumns;
 use crate::hint::{HintedTable, PlanHints, QBHintBuildState, QBHintHandler};
-use crate::physicalop::new_base_physical_plan;
 use crate::planctx::PlanCtx;
 use crate::util::path::{INDEX_LOOK_UP_PUSH_DOWN_BY_HINT, INDEX_LOOK_UP_PUSH_DOWN_BY_SYS_VAR};
 use crate::util::{AccessPath, HandleCols};
@@ -845,7 +844,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
             var_assigns.push(assign);
         }
-        Ok(crate::core::common_plans::Set::new(ctx, var_assigns))
+        Ok(crate::core::common_plans::Set::new(var_assigns))
     }
 
     /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
@@ -911,20 +910,15 @@ impl<'ast> PlanBuilder<'ast> {
                 } else {
                     0
                 };
-                Ok(Simple::from_begin(
-                    ctx,
-                    raw,
-                    stale_txn_start_ts,
-                    resolve_ctx,
-                ))
+                Ok(Simple::from_begin(raw, stale_txn_start_ts, resolve_ctx))
             }
-            Stmt::Commit(raw) => Ok(Simple::from_commit(ctx, raw, resolve_ctx)),
-            Stmt::Rollback(raw) => Ok(Simple::from_rollback(ctx, raw, resolve_ctx)),
+            Stmt::Commit(raw) => Ok(Simple::from_commit(raw, resolve_ctx)),
+            Stmt::Rollback(raw) => Ok(Simple::from_rollback(raw, resolve_ctx)),
             Stmt::Use(raw) => {
                 if raw.db_name.is_empty() {
                     return Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone());
                 }
-                Ok(Simple::from_use(ctx, raw, resolve_ctx))
+                Ok(Simple::from_use(raw, resolve_ctx))
             }
             Stmt::SetResourceGroup(raw) => {
                 if tidb_sessionctx::variable::tidb_vars::EnableResourceControlStrictMode
@@ -944,7 +938,7 @@ impl<'ast> PlanBuilder<'ast> {
                         Some(err),
                     );
                 }
-                Ok(Simple::from_set_resource_group(ctx, raw, resolve_ctx))
+                Ok(Simple::from_set_resource_group(raw, resolve_ctx))
             }
             Stmt::DropQueryWatch(raw) => {
                 let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
@@ -955,9 +949,9 @@ impl<'ast> PlanBuilder<'ast> {
                     false,
                     Some(err),
                 );
-                Ok(Simple::from_drop_query_watch(ctx, raw, resolve_ctx))
+                Ok(Simple::from_drop_query_watch(raw, resolve_ctx))
             }
-            Stmt::SetRole(raw) => Ok(Simple::from_set_role(ctx, raw, resolve_ctx)),
+            Stmt::SetRole(raw) => Ok(Simple::from_set_role(raw, resolve_ctx)),
             _ => Err(blocked("X", "unported write/ACL/DDL Simple statement")),
         }
     }
@@ -971,19 +965,15 @@ impl<'ast> PlanBuilder<'ast> {
             raw.connection_id,
             raw.expr.is_some(),
         ));
-        let mut simple = Simple::from_kill(ctx, raw);
+        let mut simple = Simple::from_kill(raw);
         simple.resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         simple
     }
 
     /// Builds a [`Simple`] plan for `SET SESSION_STATES` (Go `PlanBuilder.Build` `*ast.SetSessionStatesStmt` arm).
     // go-part: PlanBuilder.Build (SetSessionStatesStmt)
-    pub fn build_set_session_states(
-        &mut self,
-        ctx: &PlanCtx<'_>,
-        raw: &SetSessionStatesStmt,
-    ) -> Simple {
-        let mut simple = Simple::from_set_session_states(ctx, raw);
+    pub fn build_set_session_states(&mut self, raw: &SetSessionStatesStmt) -> Simple {
+        let mut simple = Simple::from_set_session_states(raw);
         simple.resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         simple
     }
@@ -996,11 +986,8 @@ impl<'ast> PlanBuilder<'ast> {
     // go: PlanBuilder.buildTrace L1
     pub fn build_trace(
         &mut self,
-        ctx: &PlanCtx<'_>,
         trace: &mut tidb_parser::ast::TraceStmt,
     ) -> Result<crate::core::common_plans::Trace, Error> {
-        use crate::physicalop::new_base_physical_plan;
-
         let (schema, names) = if trace.trace_plan {
             match trace.trace_plan_target.as_str() {
                 "" => {
@@ -1111,7 +1098,7 @@ impl<'ast> PlanBuilder<'ast> {
 
         let inner = trace.take_stmt();
         Ok(crate::core::common_plans::Trace {
-            base: new_base_physical_plan(ctx, "", 0),
+            base: uninitialized_base_plan(),
             schema,
             output_names: names,
             stmt_node: Arc::new(parking_lot::Mutex::new(Some(inner))),
@@ -1193,11 +1180,19 @@ impl<'ast> PlanBuilder<'ast> {
             );
         }
 
-        let target_plan = process_info
+        // Go keeps the Execute plan of a text EXECUTE; its rows are those of the plan inside.
+        let execute = process_info
             .plan
             .as_ref()
-            .and_then(|p| p.downcast_ref::<PhysicalPlanRef>())
-            .cloned();
+            .and_then(|p| p.downcast_ref::<crate::core::common_plans::ProcessExecute>());
+        let target_plan = match execute {
+            Some(execute) => execute.plan.clone(),
+            None => process_info
+                .plan
+                .as_ref()
+                .and_then(|p| p.downcast_ref::<PhysicalPlanRef>())
+                .cloned(),
+        };
         let explain_for_format = explain_for.format.to_lowercase();
         let Some(target_plan) = target_plan else {
             return Ok(Explain {
@@ -1214,14 +1209,16 @@ impl<'ast> PlanBuilder<'ast> {
         } else {
             Vec::new()
         };
-        self.build_explain_plan(
+        let mut explain = self.build_explain_plan(
             Some(target_plan),
             &explain_for_format,
             explain_rows,
             false,
             process_info.runtime_stats_coll.clone(),
             Vec::new(),
-        )
+        )?;
+        explain.execute_params = execute.map(|e| Arc::clone(&e.params));
+        Ok(explain)
     }
 
     /// buildExplain builds an `Explain` plan by optimizing the inner statement.
@@ -1296,17 +1293,16 @@ impl<'ast> PlanBuilder<'ast> {
         } else {
             x.sql_text.clone()
         };
-        crate::core::common_plans::Prepare::new(ctx, x.name.clone(), sql_text)
+        crate::core::common_plans::Prepare::new(x.name.clone(), sql_text)
     }
 
     /// Builds a [`Deallocate`] plan (`pkg/planner/core/planbuilder.go:563`).
     // go-part: PlanBuilder.Build (DeallocateStmt)
     pub fn build_deallocate(
         &mut self,
-        ctx: &PlanCtx<'_>,
         x: &tidb_parser::ast::DeallocateStmt,
     ) -> crate::core::common_plans::Deallocate {
-        crate::core::common_plans::Deallocate::new(ctx, x.name.clone())
+        crate::core::common_plans::Deallocate::new(x.name.clone())
     }
 
     /// `PlanBuilder.buildDDL` (`pkg/planner/core/planbuilder.go:5518`): builds a [`DDL`] plan for
@@ -1339,9 +1335,7 @@ impl<'ast> PlanBuilder<'ast> {
                     "",
                     auth_err,
                 );
-                Ok(crate::core::common_plans::DDL::from_create_hypo_index(
-                    ctx, v,
-                ))
+                Ok(crate::core::common_plans::DDL::from_create_hypo_index(v))
             }
             Stmt::DropIndex(v) if v.is_hypo => {
                 let auth_err = ctx.vars.user.as_ref().map(|u| {
@@ -1362,7 +1356,7 @@ impl<'ast> PlanBuilder<'ast> {
                     "",
                     auth_err,
                 );
-                Ok(crate::core::common_plans::DDL::from_drop_hypo_index(ctx, v))
+                Ok(crate::core::common_plans::DDL::from_drop_hypo_index(v))
             }
             _ => Err(tidb_base::dbterror::ErrNotSupportedYet
                 .gen_with_stack_by_args(tidb_base::go_args!["non-hypothetical DDL statement"])),
@@ -3853,7 +3847,6 @@ impl<'ast> PlanBuilder<'ast> {
             ShowDDLJobQueriesWithRange, ShowSlow,
         };
         use crate::core::logical_plan_builder::append_visit_info;
-        use crate::physicalop::new_base_physical_plan;
         use tidb_parser::ast::AdminStmtType as A;
 
         let alloc_ids = |ctx: &mut PlanCtx<'_>, mut schema: tidb_expression::Schema| {
@@ -3869,7 +3862,7 @@ impl<'ast> PlanBuilder<'ast> {
             A::AdminShowDDL => {
                 let (schema, output_names) = build_show_ddl_fields();
                 Arc::new(ShowDDL {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: alloc_ids(ctx, schema),
                     output_names,
                 })
@@ -3877,7 +3870,7 @@ impl<'ast> PlanBuilder<'ast> {
             A::AdminShowDDLJobQueries => {
                 let (schema, output_names) = build_show_ddl_job_queries_fields();
                 Arc::new(ShowDDLJobQueries {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: alloc_ids(ctx, schema),
                     output_names,
                     job_ids: admin.job_ids.clone(),
@@ -3886,7 +3879,7 @@ impl<'ast> PlanBuilder<'ast> {
             A::AdminShowDDLJobQueriesWithRange => {
                 let (schema, output_names) = build_show_ddl_job_queries_with_range_fields();
                 Arc::new(ShowDDLJobQueriesWithRange {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: alloc_ids(ctx, schema),
                     output_names,
                     limit: admin.limit_simple.count,
@@ -3896,7 +3889,7 @@ impl<'ast> PlanBuilder<'ast> {
             A::AdminShowBDRRole => {
                 let (schema, output_names) = build_admin_show_bdr_role_fields();
                 Arc::new(AdminShowBDRRole {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: alloc_ids(ctx, schema),
                     output_names,
                 })
@@ -3905,7 +3898,7 @@ impl<'ast> PlanBuilder<'ast> {
                 let (schema, output_names) = build_show_slow_schema();
                 let show_slow = admin.show_slow.as_deref().copied().unwrap_or_default();
                 Arc::new(ShowSlow {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: alloc_ids(ctx, schema),
                     output_names,
                     show_slow,
@@ -3915,7 +3908,7 @@ impl<'ast> PlanBuilder<'ast> {
                 // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1717-1718`): returns early
                 // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
                 return Ok(Arc::new(SQLBindPlan {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: tidb_expression::Schema::default(),
                     output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpFlushBindings,
@@ -3926,7 +3919,7 @@ impl<'ast> PlanBuilder<'ast> {
             A::AdminCaptureBindings => {
                 // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1719-1720`): no SuperPriv.
                 return Ok(Arc::new(SQLBindPlan {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: tidb_expression::Schema::default(),
                     output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpCaptureBindings,
@@ -3947,7 +3940,7 @@ impl<'ast> PlanBuilder<'ast> {
                     ));
                 }
                 return Ok(Arc::new(SQLBindPlan {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: tidb_expression::Schema::default(),
                     output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpEvolveBindings,
@@ -3959,7 +3952,7 @@ impl<'ast> PlanBuilder<'ast> {
                 // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1728-1729`): returns early
                 // before `appendVisitInfo(..., mysql.SuperPriv, ...)`, requiring no SuperPriv.
                 return Ok(Arc::new(SQLBindPlan {
-                    base: new_base_physical_plan(ctx, "", 0),
+                    base: uninitialized_base_plan(),
                     schema: tidb_expression::Schema::default(),
                     output_names: NameSlice::new(),
                     sql_bind_op: SQLBindOpType::OpReloadBindings,
@@ -4019,7 +4012,7 @@ impl<'ast> PlanBuilder<'ast> {
         let (normd_orig_sql, sql_digest) = tidb_parser::normalize_digest_for_binding(&restored_sql);
 
         let plan = SQLBindPlan {
-            base: new_base_physical_plan(ctx, "", 0),
+            base: uninitialized_base_plan(),
             schema: tidb_expression::Schema::default(),
             output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
@@ -4171,7 +4164,7 @@ impl<'ast> PlanBuilder<'ast> {
             }
         }
         let plan = SQLBindPlan {
-            base: new_base_physical_plan(ctx, "", 0),
+            base: uninitialized_base_plan(),
             schema: tidb_expression::Schema::default(),
             output_names: NameSlice::new(),
             sql_bind_op: SQLBindOpType::OpSQLBindCreate,
@@ -4222,7 +4215,7 @@ impl<'ast> PlanBuilder<'ast> {
                     .unwrap_or_default();
             }
             SQLBindPlan {
-                base: new_base_physical_plan(ctx, "", 0),
+                base: uninitialized_base_plan(),
                 schema: tidb_expression::Schema::default(),
                 output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDrop,
@@ -4242,7 +4235,7 @@ impl<'ast> PlanBuilder<'ast> {
                 })
                 .collect();
             SQLBindPlan {
-                base: new_base_physical_plan(ctx, "", 0),
+                base: uninitialized_base_plan(),
                 schema: tidb_expression::Schema::default(),
                 output_names: NameSlice::new(),
                 sql_bind_op: SQLBindOpType::OpSQLBindDropByDigest,
@@ -4310,7 +4303,7 @@ impl<'ast> PlanBuilder<'ast> {
                 .unwrap_or_default();
         }
         let plan = SQLBindPlan {
-            base: new_base_physical_plan(ctx, "", 0),
+            base: uninitialized_base_plan(),
             schema: tidb_expression::Schema::default(),
             output_names: NameSlice::new(),
             sql_bind_op,
@@ -4357,7 +4350,6 @@ impl<'ast> PlanBuilder<'ast> {
         show: &tidb_parser::ast::ShowStmt,
     ) -> crate::core::common_plans::ShowNextRowID {
         use crate::core::logical_plan_builder::append_visit_info;
-        use crate::physicalop::new_base_physical_plan;
         use tidb_base::dbterror::plannererrors::ErrPrivilegeCheckFail;
 
         let tbl = show
@@ -4385,7 +4377,7 @@ impl<'ast> PlanBuilder<'ast> {
             Some(ErrPrivilegeCheckFail.clone()),
         );
         crate::core::common_plans::ShowNextRowID {
-            base: new_base_physical_plan(ctx, "", 0),
+            base: uninitialized_base_plan(),
             schema,
             output_names,
             table_schema,

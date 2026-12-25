@@ -2922,7 +2922,6 @@ fn d101_s1_small_helpers_and_cop_task_cow_virtual_expansion() {
 
     // 3. Simple.MemoryUsage includes baseSchemaProducer + interface + bool + uint64.
     let simple = Simple::from_stmt(
-        &ctx,
         SimpleStmt::Kill(SimpleKillStmt {
             query: true,
             connection_id: 42,
@@ -3135,7 +3134,6 @@ fn d109_closeout_simple_wrapper_encode_plan_and_get_stats_info() {
 
     // 1. PhysicalSimpleWrapper.MemoryUsage = BasePhysicalPlan.MemoryUsage + Inner.MemoryUsage.
     let inner = Simple::from_stmt(
-        &ctx,
         SimpleStmt::Kill(SimpleKillStmt {
             query: true,
             connection_id: 99,
@@ -3275,4 +3273,38 @@ fn d109_closeout_simple_wrapper_encode_plan_and_get_stats_info() {
             && decoded.contains("rows:2"),
         "CTE seed/recur plans must be encoded, got:\n{decoded}"
     );
+}
+
+/// `EXPLAIN FOR CONNECTION` whose target is an `Execute` plan: Go's `flattenRecursively` sets
+/// `InExecute`, and `EncodeFlatPlan` then gives no encoded plan (the parameters are gone).
+#[test]
+fn explain_of_an_execute_target_has_no_encoded_plan() {
+    use crate::core::common_plans::Explain;
+    use crate::core::encode::encode_flat_plan;
+    use crate::core::flat_plan::flatten_physical_plan;
+
+    let mut vars = session();
+    let vars_params = vars.state.plan_cache_params.share();
+    let ctx = ctx_of(&mut vars);
+    let mut base = crate::physicalop::new_base_physical_plan(&ctx, "TableDual", 0);
+    base.plan
+        .set_stats(Some(Arc::new(crate::property::StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        })));
+    let dual: PhysicalPlanRef = Arc::new(PhysicalTableDual {
+        sp: crate::core::util::PhysicalSchemaProducer::new(base),
+        ..Default::default()
+    });
+    for in_execute in [false, true] {
+        let explain: PhysicalPlanRef = Arc::new(Explain {
+            target_plan: Some(Arc::clone(&dual)),
+            execute_params: in_execute.then(|| Arc::clone(&vars_params)),
+            ..Default::default()
+        });
+        let flat = flatten_physical_plan(Some(&explain), false).unwrap();
+        assert!(flat.in_explain);
+        assert_eq!(flat.in_execute, in_execute);
+        assert_eq!(encode_flat_plan(&ctx, Some(&flat)).is_empty(), in_execute);
+    }
 }

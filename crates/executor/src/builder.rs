@@ -2640,15 +2640,28 @@ impl ExecutorBuilder {
         }
         let parts = sctx.get_plan_ctx();
         let vars = sctx.get_session_vars_mut();
+        // `EXPLAIN FOR CONNECTION` of an EXECUTE: Go reads the parameters through the plan's own
+        // session, as they are now. The rows are rendered below without waiting, so the values
+        // stand in this session's list for that time.
+        let own_params = v.execute_params.as_ref().map(|params| {
+            let params = params.lock().clone();
+            std::mem::replace(&mut *vars.state.plan_cache_params.lock(), params)
+        });
         let plan_ctx = parts.plan_ctx(vars);
         let mut v = v.clone();
-        if let Err(err) =
-            v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs)
-        {
-            self.err = Some(err);
-            return None;
+        let built =
+            v.apply_target_build_writes_with_shuffle_stubs(&plan_ctx, &self.shuffle_receiver_stubs);
+        let rendered = built.map(|()| v.render_result_deferred(&plan_ctx));
+        if let Some(own) = own_params {
+            *plan_ctx.vars.state.plan_cache_params.lock() = own;
         }
-        let rendered = v.render_result_deferred(&plan_ctx);
+        let rendered = match rendered {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
         // Go returns a rendering error from Next, after the target plan ran. A boundary stub
         // (`blocked`) is returned here instead, before any executor opens, so the statement
         // can still fall back (a `Blocked` after an executor opened is a bug, adapter).

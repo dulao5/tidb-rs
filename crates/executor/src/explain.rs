@@ -156,6 +156,11 @@ impl Executor for ExplainExec {
         &mut self.base.base
     }
 
+    // glue: M-IFACE (type assertion to *ExplainExec)
+    fn is_explain(&self) -> bool {
+        true
+    }
+
     /// Open implements the Executor Open interface.
     // go: ExplainExec.Open L1
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {

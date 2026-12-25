@@ -620,7 +620,7 @@ fn run_no_result(s: &mut Session, sql: &str) {
 /// The slow log record of a `COMMIT` carries the previous statement of the session
 /// (`Prev_stmt`, `SetSlowLogItems` reading `SessionVars.PrevStmt`, which `updatePrevStmt`
 /// sets after each statement's `LogSlowQuery` and `SummaryStmt`): the record is compared
-/// whole. The `COMMIT` itself becomes the previous statement afterwards.
+/// whole. It has no `Plan` line: `COMMIT` has no physical plan (Go v8.5.8 writes none either). The `COMMIT` itself becomes the previous statement afterwards.
 #[test]
 fn commit_slow_log_carries_prev_stmt() {
     let _serial = serial();
@@ -661,7 +661,6 @@ fn commit_slow_log_carries_prev_stmt() {
          # Succ: true\n\
          # IsExplicitTxn: false\n\
          # IsSyncStatsFailed: false\n\
-         # Plan: tidb_decode_plan('JpQwCTBfMQkwCTAJCTAJdGltZTowcywgbG9vcHM6MAlOL0EJTi9BCg==')\n\
          # Resource_group: default\n\
          # Storage_from_kv: false\n\
          # Storage_from_mpp: false\n\

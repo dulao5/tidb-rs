@@ -182,7 +182,7 @@ pub struct SessCtx {
     /// user variables the statement's preprocessor found read-only; `None` is Go's nil map.
     readonly_user_vars: Option<std::collections::HashSet<String>>,
     /// `currentPlan`.
-    pub(crate) current_plan: Option<Plan>,
+    pub(crate) current_plan: Option<CurrentPlan>,
     /// Immutable snapshot of the most recently compiled physical plan, preserved across
     /// binary `COM_STMT_EXECUTE` where `current_plan` is cleared for `SHOW PROCESSLIST`
     /// performance (used by shadow-read plan-aware classification).
@@ -3411,30 +3411,36 @@ impl SessionCore {
             });
         }
 
-        let plan_for_process: Option<Plan> = self.sctx.current_plan.as_ref().map(|plan| {
-            if let Some(ex) = plan
+        let current_plan = self.sctx.current_plan.clone().map(|plan| match plan {
+            CurrentPlan::Physical(plan) => match plan
                 .as_any()
-                .downcast_ref::<tidb_planner::core::common_plans::Explain>()
-                && ex.analyze
-                && let Some(tp) = &ex.target_plan
-            {
-                Arc::clone(tp)
-            } else {
-                Arc::clone(plan)
-            }
+                .downcast_ref::<tidb_planner::core::common_plans::Explain>(
+            ) {
+                Some(ex) if ex.analyze && ex.target_plan.is_some() => {
+                    CurrentPlan::Physical(ex.target_plan.clone().expect("checked above"))
+                }
+                _ => CurrentPlan::Physical(plan),
+            },
+            execute => execute,
         });
-        let plan_explain_rows: Option<Arc<Vec<Vec<String>>>> =
-            plan_for_process.as_ref().map(|plan| {
-                let expr_ctx = self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef;
-                let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.sctx.vars, expr_ctx);
-                Arc::new(tidb_planner::core::common_plans::get_explain_rows_for_plan(
-                    &plan_ctx,
-                    Some(Arc::clone(plan)),
-                ))
+        let plan_explain_rows: Option<Arc<Vec<Vec<String>>>> = current_plan.as_ref().map(|plan| {
+            use tidb_planner::core::common_plans as cp;
+            let expr_ctx = self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef;
+            let plan_ctx = tidb_planner::planctx::PlanCtx::new(&mut self.sctx.vars, expr_ctx);
+            Arc::new(match plan {
+                CurrentPlan::Physical(plan) => {
+                    cp::get_explain_rows_for_plan(&plan_ctx, Some(Arc::clone(plan)))
+                }
+                CurrentPlan::Execute(execute) => {
+                    cp::get_explain_rows_for_execute(&plan_ctx, execute)
+                }
+            })
+        });
+        let plan_any: Option<Arc<dyn std::any::Any + Send + Sync>> =
+            current_plan.map(|plan| match plan {
+                CurrentPlan::Physical(plan) => Arc::new(plan) as _,
+                CurrentPlan::Execute(execute) => execute as _,
             });
-        let plan_any: Option<Arc<dyn std::any::Any + Send + Sync>> = plan_for_process
-            .as_ref()
-            .map(|plan| Arc::new(Arc::clone(plan)) as Arc<dyn std::any::Any + Send + Sync>);
 
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx();
@@ -3461,7 +3467,11 @@ impl SessionCore {
         let affected_rows = sc.affected_rows();
         let (_, digest_obj) = sc.sql_digest();
         let digest_str = digest_obj.string();
-        let current_plan = self.sctx.current_plan.as_ref();
+        // GetStatsInfo: an Execute plan is not a physical plan and gives none.
+        let current_plan = match &self.sctx.current_plan {
+            Some(CurrentPlan::Physical(plan)) => Some(plan),
+            _ => None,
+        };
         let cursor_tracker = &self.sctx.cursor_tracker;
 
         self.sctx.process_info.update_in_place_or_cow(
@@ -3659,6 +3669,14 @@ impl SessionCore {
             self.sctx.current_plan = None;
         }
     }
+}
+
+/// `session.currentPlan`: Go's `base.Plan` is a physical plan or the `Execute` plan of an
+/// `EXECUTE` statement, which is not a physical plan here.
+#[derive(Clone)]
+pub(crate) enum CurrentPlan {
+    Physical(Plan),
+    Execute(Arc<tidb_planner::core::common_plans::ProcessExecute>),
 }
 
 /// Formats `plannercore.GetStatsInfo(plan)` into `dst` (`table:pseudo` when version == 0,
@@ -7442,7 +7460,16 @@ impl Session {
             .plan
             .clone()
             .or_else(|| stmt.execute_plan.as_ref().and_then(|e| e.plan.clone()));
-        self.core.sctx.current_plan = stmt.plan.clone();
+        self.core.sctx.current_plan = match (&stmt.plan, &stmt.execute_plan) {
+            (Some(plan), _) => Some(CurrentPlan::Physical(Arc::clone(plan))),
+            (None, Some(execute)) => Some(CurrentPlan::Execute(Arc::new(
+                tidb_planner::core::common_plans::ProcessExecute {
+                    plan: execute.plan.clone(),
+                    params: self.core.sctx.vars.state.plan_cache_params.share(),
+                },
+            ))),
+            (None, None) => None,
+        };
         if let Some(ast::Stmt::Execute(exec_stmt)) = stmt.stmt_node.as_deref()
             && exec_stmt.name.is_empty()
         {
@@ -8213,16 +8240,11 @@ impl Session {
         // `SummaryStmt`, so both successful and failed inner `EXPLAIN FORMAT='hint'` statements
         // (and plain `SET SESSION_STATES` without bindings) encode cleanly without panicking in
         // `EncodeFlatPlan`.
-        let simple_plan: Plan = {
-            let parts = self.core.get_plan_ctx();
-            let pctx = parts.plan_ctx(&mut self.core.sctx.vars);
-            Arc::new(tidb_planner::core::common_plans::Simple::from_stmt(
-                &pctx,
-                tidb_planner::core::common_plans::SimpleStmt::SetSessionStates(String::new()),
-                0,
-                None,
-            ))
-        };
+        let simple_plan: Plan = Arc::new(tidb_planner::core::common_plans::Simple::from_stmt(
+            tidb_planner::core::common_plans::SimpleStmt::SetSessionStates(String::new()),
+            0,
+            None,
+        ));
         let plan_any: Arc<dyn Any + Send + Sync> = Arc::new(Arc::clone(&simple_plan));
         let mut exec_stmt = ExecStmt::new(
             raw_sql.to_owned(),
@@ -9122,7 +9144,7 @@ struct RuntimeTraceChildGuard<'a> {
     saved_in_restricted_sql: bool,
     saved_internal_request_source: Option<&'static str>,
     saved_active_trace_span: Option<tidb_execdetails::tracing::util::SpanHandle>,
-    saved_current_plan: Option<Plan>,
+    saved_current_plan: Option<CurrentPlan>,
     saved_last_executed_plan: Option<Plan>,
     saved_external_read: Option<ExternalReadState>,
     saved_subquery_eval_state: Option<Arc<parking_lot::Mutex<SubqueryEvalState>>>,

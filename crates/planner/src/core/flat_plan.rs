@@ -569,6 +569,8 @@ impl FlatPhysicalPlan {
                 if let Some(plan) = p.as_any().downcast_ref::<Explain>()
                     && let Some(target_plan) = &plan.target_plan
                 {
+                    // The `*Execute` case below Go's `*Explain` case.
+                    self.in_execute |= plan.execute_params.is_some();
                     let init_info = OperatorCtx {
                         depth: 0,
                         label: OperatorLabel::Empty,

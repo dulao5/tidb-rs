@@ -16090,6 +16090,24 @@ async fn d0916_explain_for_connection_end_to_end_matches_go() {
         .expect("idle connection EXPLAIN FOR CONNECTION");
     assert!(rs.is_none(), "idle Explain has 0-col schema (no RecordSet)");
 
+    // 2b. The same without autocommit (a pessimistic transaction): Go runs it as well.
+    observer
+        .vars_mut()
+        .set_system_var("autocommit", "0")
+        .unwrap();
+    let rs = observer
+        .execute_stmt(
+            parse("EXPLAIN FOR CONNECTION 101"),
+            "EXPLAIN FOR CONNECTION 101",
+        )
+        .await
+        .expect("idle connection EXPLAIN FOR CONNECTION with autocommit = 0");
+    assert!(rs.is_none(), "idle Explain has 0-col schema (no RecordSet)");
+    observer
+        .vars_mut()
+        .set_system_var("autocommit", "1")
+        .unwrap();
+
     // 3. Target runs SELECT 1 + 2, then transitions to ComSleep: ProcessInfo keeps the last plan.
     assert_eq!(query_scalar(&mut target, "SELECT 1 + 2"), "3");
     target.set_process_info(
@@ -16208,6 +16226,114 @@ async fn d0916_explain_for_connection_end_to_end_matches_go() {
         err.to_string().contains("is not supported now"),
         "unexpected error: {err}"
     );
+
+    // 3f. Go keeps the Execute plan of a text EXECUTE: the rows are those of the plan inside, and
+    //     an Execute plan has no dot or binary form. Plans without an operator ID (SET, USE,
+    //     PREPARE, ...) have no row. Every expected value was read from Go v8.5.8.
+    let mut explain_target = |format: &str| {
+        let sql = format!("EXPLAIN FORMAT = '{format}' FOR CONNECTION 101");
+        let mut rs = block_on(observer.execute_stmt(parse(&sql), &sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("record set");
+        let names: Vec<String> = rs
+            .fields(&observer)
+            .unwrap()
+            .iter()
+            .map(|f| f.column_name.o.clone())
+            .collect();
+        let mut rows = drain_text(&mut observer, &mut rs);
+        block_on(rs.close(&mut observer)).unwrap();
+        // The run time of the operator differs from run to run.
+        if let Some(i) = names.iter().position(|n| n == "execution info") {
+            rows.iter_mut().for_each(|r| drop(r.remove(i)));
+        }
+        rows
+    };
+    // As the connection sets it: without it every statement would look finished (ComSleep).
+    target.set_command_value(tidb_base::mysql::ComQuery);
+    // EXECUTE needs an information schema with a version.
+    target.set_domain_info_schema(sbtest_info_schema());
+    let run_target = |target: &mut Session, sql: &str| {
+        if let Some(mut rs) =
+            block_on(target.execute_stmt(parse(sql), sql)).unwrap_or_else(|e| panic!("{sql}: {e}"))
+        {
+            drain_text(target, &mut rs);
+            block_on(rs.close(target)).unwrap();
+        }
+        target.set_process_info(
+            "",
+            std::time::SystemTime::now(),
+            tidb_base::mysql::ComSleep,
+            0,
+        );
+    };
+    run_target(&mut target, "PREPARE s FROM 'SELECT ? + 2'");
+    run_target(&mut target, "SET @p = 1");
+    run_target(&mut target, "EXECUTE s USING @p");
+    for format in ["row", "brief", "plan_cache"] {
+        assert_eq!(
+            explain_target(format),
+            [
+                [
+                    "Projection_3",
+                    "1.00",
+                    "1",
+                    "root",
+                    "",
+                    "plus(1, 2)->Column#1",
+                    "N/A",
+                    "N/A"
+                ],
+                [
+                    "└─TableDual_4",
+                    "1.00",
+                    "1",
+                    "root",
+                    "",
+                    "rows:1",
+                    "N/A",
+                    "N/A"
+                ],
+            ],
+            "{format}"
+        );
+    }
+    assert!(explain_target("dot").is_empty());
+    assert_eq!(explain_target("binary"), vec![vec![String::new()]]);
+    let json = explain_target("tidb_json");
+    assert!(json[0][0].contains("\"id\": \"Projection_3\""), "{json:?}");
+
+    // The plan of the last statement that had one stays after a failed statement, but the
+    // parameters are gone: only the rows kept for the `row` format still show them.
+    let sql = "SELECT * FROM nosuch";
+    assert!(block_on(target.execute_stmt(parse(sql), sql)).is_err());
+    target.set_process_info(
+        "",
+        std::time::SystemTime::now(),
+        tidb_base::mysql::ComSleep,
+        0,
+    );
+    assert_eq!(explain_target("row")[0][5], "plus(1, 2)->Column#1");
+    assert_eq!(explain_target("brief")[0][5], "plus(?, 2)->Column#1");
+
+    for sql in [
+        "SET @p = 2",
+        "PREPARE s2 FROM 'SELECT 1'",
+        "DEALLOCATE PREPARE s2",
+        "BEGIN",
+        "COMMIT",
+    ] {
+        run_target(&mut target, sql);
+        for format in ["row", "brief", "dot"] {
+            let rows = explain_target(format);
+            assert!(rows.is_empty(), "{sql} {format}: {rows:?}");
+        }
+        assert_eq!(
+            explain_target("tidb_json"),
+            vec![vec!["null\n".to_owned()]],
+            "{sql}"
+        );
+    }
 
     // 4. Target runs EXPLAIN ANALYZE SELECT 10 + 20: SetProcessInfo unwraps TargetPlan so
     //    EXPLAIN FOR CONNECTION explains the inner Projection plan.
