@@ -78,16 +78,10 @@ where
     F: Future<Output = io::Result<T>>,
 {
     match shutdown {
-        Some(tok) => {
-            if tok.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
-            }
-            tokio::select! {
-                biased;
-                () = tok.cancelled() => Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
-                res = fut => res,
-            }
-        }
+        Some(tok) => tok
+            .run(fut)
+            .await
+            .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"))),
         None => fut.await,
     }
 }

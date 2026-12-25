@@ -208,13 +208,13 @@ where
     F: Future<Output = Result<T, tikv_client::Error>>,
 {
     match kill_cancel {
-        Some(kc) => {
-            tokio::select! {
-                biased;
-                _ = kc.cancelled() => Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal())),
-                res = scope.run(fut) => res.map_err(to_tidb_err),
-            }
-        }
+        Some(kc) => match kc.run(scope.run(fut)).await {
+            None => Err(crate::driver::error::store_signal_to_error_for_cancel(
+                Some(kc),
+                kc.signal(),
+            )),
+            Some(res) => res.map_err(to_tidb_err),
+        },
         None => scope.run(fut).await.map_err(to_tidb_err),
     }
 }

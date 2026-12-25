@@ -259,8 +259,10 @@ tidb-server = { path = "crates/server" }
 # `Config::with_store_limit`, `TransactionClient::{set_store_limit, store_limit}`,
 # `Error::TokenLimit { store_id }`, and `tidb_tikvclient_get_store_limit_token_error`),
 # point reads of one key without a request plan (`client-rust#160`, 390dd441, tidb-rs#1645), and
-# boxed rarely set fields of the read responses (`client-rust#161`, 9b7d6696, tidb-rs#1645).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "9b7d66967d72c32ae7cce11bdd3a2d2b46f9490d", default-features = false, features = ["client-go-metrics"] }
+# boxed rarely set fields of the read responses (`client-rust#161`, 9b7d6696, tidb-rs#1645);
+# first attempt of a point get sent without the retry plan (`client-rust#162`, 32c58652,
+# tidb-rs#1645).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "32c586525225f95c15c4555b3106c1bfa4f2da2c", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
