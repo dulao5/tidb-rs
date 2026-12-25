@@ -506,44 +506,15 @@ pub fn is_supported_instance_scope_set(sv: &tidb_sessionctx::variable::SysVar) -
         )
 }
 
-/// The `SET` assignments the new stack does not run yet (system-variable SET, D12.12 spec
-/// `specs/D12.12-set` §3.1; D05.3 close-out spec §2.1(3)), shared by `PlanBuilder::build_set`
-/// and the router's precheck:
-/// - non-instance `SET GLOBAL` (`X`, owner #58: Go persists it to `mysql.global_variables`,
-///   `session.SetGlobalSysVar` `session.go:1352`) and the 6 excluded `ScopeInstance` variables
-///   (see [`is_supported_instance_scope_set`]); the 11 live `ScopeInstance` variables and
-///   read-only `ScopeInstance` variables (which return Go's 1238), as well as unknown/removed
-///   variables (1193 / ignored) and all session stale-read variables (`tidb_snapshot`,
-///   `tx_read_ts`, `tidb_read_staleness`, `tidb_enable_external_ts_read`), run on the new stack.
-///
-/// Returns `Some((block, reason))` when refused, or `None` when the assignment is built.
-// glue: boundary of system-variable SET (non-instance / excluded GLOBAL write X)
+/// The `SET` assignment syntax the new stack does not build yet: `(block, reason)`, or `None`.
+/// A `SET GLOBAL` that would write is built and refused by `SetExecutor`, after Go's own checks.
+// glue: boundary of the SET syntax the parser marks unported
 pub fn set_stmt_unported(
     var: &tidb_parser::ast::VariableAssignment,
 ) -> Option<(&'static str, &'static str)> {
-    if var.unported.is_some() {
-        return Some(("X", "this SET assignment syntax"));
-    }
-    if !var.is_system {
-        return None;
-    }
-    let sys_var = tidb_sessionctx::variable::get_sys_var(&var.name);
-    if let Some(sv) = sys_var.as_deref() {
-        if sv.has_instance_scope() {
-            if !sv.read_only && !is_supported_instance_scope_set(sv) {
-                return Some((
-                    "X",
-                    "SET GLOBAL (unsupported/fenced instance-scope variable)",
-                ));
-            }
-        } else if var.is_global {
-            return Some((
-                "X",
-                "SET GLOBAL (non-instance global variable write to mysql.global_variables)",
-            ));
-        }
-    }
-    None
+    var.unported
+        .is_some()
+        .then_some(("X", "this SET assignment syntax"))
 }
 
 /// Shared `KILL` privilege check (allows when `privilege_manager` is `None`, matching the
@@ -628,9 +599,23 @@ impl<'ast> PlanBuilder<'ast> {
             }
             Stmt::Explain(x) => match &x.stmt {
                 Stmt::Show(s) => self.build_show(ctx, s),
+                Stmt::Unported(n) => {
+                    let name = tidb_sessionctx::stmtctx::unported_stmt_name(n.kind);
+                    Err(blocked("X", &format!("EXPLAIN {name}")))
+                }
                 _ => Err(blocked("X", "unported write/DDL Explain statement")),
             },
-            _ => Err(blocked("X", "unported write/DDL/ACL statement")),
+            Stmt::Unported(n) => Err(blocked(
+                "X",
+                &tidb_sessionctx::stmtctx::unported_stmt_name(n.kind),
+            )),
+            x => Err(blocked(
+                "X",
+                &format!(
+                    "a {} statement",
+                    tidb_parser::ast::get_stmt_label(x).unwrap_or("write")
+                ),
+            )),
         }
     }
 
@@ -726,9 +711,8 @@ impl<'ast> PlanBuilder<'ast> {
     /// `EvalSubqueryFirstRow`), session-scope system variables (`SET x = ...`,
     /// `SET @@session.x = ...`, including stale-read variables), instance-scope `SET GLOBAL`
     /// (with `SYSTEM_VARIABLES_ADMIN` / `SUPER` privilege enforcement), and `SET NAMES` /
-    /// `SET CHARSET` are built. Non-instance and excluded `SET GLOBAL` assignments are refused
-    /// before the executor opens ([`set_stmt_unported`]).
-    // go: PlanBuilder.buildSet L2 (non-instance / excluded GLOBAL refused before open; no SEM check: SEM is not enabled on this node)
+    /// `SET CHARSET` are built. A `SET GLOBAL` that would write is refused by `SetExecutor`.
+    // go: PlanBuilder.buildSet L2 (no SEM check: SEM is not enabled on this node)
     pub fn build_set(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -736,7 +720,7 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<crate::core::common_plans::Set, Error> {
         let mut var_assigns = Vec::with_capacity(v.variables.len());
         for var in &v.variables {
-            // glue: stub, blocked-by:X (non-instance / excluded SET GLOBAL write X per #58)
+            // glue: stub, blocked-by:X (SET syntax the parser marks unported)
             if let Some((block, reason)) = set_stmt_unported(var) {
                 return Err(blocked(block, reason));
             }
@@ -913,6 +897,9 @@ impl<'ast> PlanBuilder<'ast> {
                 Ok(Simple::from_begin(raw, stale_txn_start_ts, resolve_ctx))
             }
             Stmt::Commit(raw) => Ok(Simple::from_commit(raw, resolve_ctx)),
+            Stmt::Rollback(raw) if !raw.savepoint_name.is_empty() => {
+                Err(blocked("X", "ROLLBACK TO SAVEPOINT"))
+            }
             Stmt::Rollback(raw) => Ok(Simple::from_rollback(raw, resolve_ctx)),
             Stmt::Use(raw) => {
                 if raw.db_name.is_empty() {

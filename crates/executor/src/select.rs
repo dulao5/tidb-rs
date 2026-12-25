@@ -1230,7 +1230,7 @@ pub fn reset_context_of_stmt(
         ast::Stmt::Unported(n) if !n.kind.starts_with("AdminStmt#") => {
             return Err(blocked(
                 "D09.15",
-                "ResetContextOfStmt of an unported statement",
+                &tidb_sessionctx::stmtctx::unported_stmt_name(n.kind),
             ));
         }
         _ => {

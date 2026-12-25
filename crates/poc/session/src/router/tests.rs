@@ -790,19 +790,28 @@ fn kind_and_ast_precheck() {
         "SET @a = 1, @@sql_mode = ''",
         "SET SESSION time_zone = '+08:00', tidb_mem_quota_query = 1024",
         "SET no_such_variable = 1",
+        // Refused by the new stack itself, after Go's own checks.
+        "SET GLOBAL sql_mode = ''",
+        "SET @@global.sql_mode = '', @a = 1",
+        "SET @@sql_mode = '', @@global.time_zone = '+00:00'",
+        "SET tidb_enable_ddl = OFF",
+        "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
+        "SAVEPOINT s1",
+        "ROLLBACK TO s1",
+        "RELEASE SAVEPOINT s1",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE t9 (a INT)",
+        "CREATE INDEX i ON t (c)",
+        "EXPLAIN DELETE FROM t",
+        "TRACE INSERT INTO t VALUES (1)",
+        "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
+        "SELECT c FROM t WHERE id > ANY (SELECT id FROM u FOR UPDATE)",
+        "SELECT c FROM t FOR UPDATE",
+        "SELECT DISTINCT c FROM t FOR UPDATE",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
     for (sql, want) in [
-        // D12.12 SET2 + D05.4 SR4-SR6: GLOBAL / instance scope stay on the PoC;
-        // all session-scope system variables (including stale-read variables) route to the new stack.
-        ("SET GLOBAL sql_mode = ''", Reason::Kind),
-        ("SET @@global.sql_mode = '', @a = 1", Reason::Kind),
-        (
-            "SET @@sql_mode = '', @@global.time_zone = '+00:00'",
-            Reason::Kind,
-        ),
-        ("SET tidb_enable_ddl = OFF", Reason::Kind),
         (
             "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
             Reason::Ast("function not ported"),
@@ -810,10 +819,6 @@ fn kind_and_ast_precheck() {
         (
             "SELECT c FROM t UNION SELECT nextval(seq) FROM u",
             Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t UNION SELECT c FROM u FOR UPDATE",
-            Reason::Ast("locking clause"),
         ),
         // Unported functions and parameter markers in a join's ON condition stay with the
         // PoC.
@@ -827,10 +832,6 @@ fn kind_and_ast_precheck() {
         ),
         // A derived table's SELECT goes through the same checks as the statement (VSJ-12): what
         // the new stack cannot run inside it stays with the PoC, at any depth.
-        (
-            "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
-            Reason::Ast("locking clause"),
-        ),
         (
             "SELECT c FROM (SELECT nextval(seq) AS c FROM t) x",
             Reason::Ast("function not ported"),
@@ -899,21 +900,12 @@ fn kind_and_ast_precheck() {
             Reason::Ast("function not ported"),
         ),
         (
-            "SELECT c FROM t WHERE id > ANY (SELECT id FROM u FOR UPDATE)",
-            Reason::Ast("locking clause"),
-        ),
-        (
             "SELECT c FROM t WHERE id = (SELECT id FROM u WHERE id = ?)",
             Reason::Ast("parameter marker"),
         ),
         (
             "SELECT SUM(nextval(seq)) FROM t",
             Reason::Ast("function not ported"),
-        ),
-        ("SELECT c FROM t FOR UPDATE", Reason::Ast("locking clause")),
-        (
-            "SELECT DISTINCT c FROM t FOR UPDATE",
-            Reason::Ast("locking clause"),
         ),
         (
             "SELECT SUM(nextval(seq)) OVER () FROM t",
@@ -1148,7 +1140,7 @@ fn as_of_reads_never_fall_back_to_the_poc() {
         script.lock().unwrap().log.clear();
         assert_eq!(r.route(&parse(sql), &p, false), Route::New, "{sql}");
         let res = block_on(r.query(&mut p, sql));
-        let want = sql_error(&blocked("D05.4", "this statement on the new stack"));
+        let want = sql_error(&blocked("D05.4", "something"));
         assert_eq!(res.as_ref().err(), Some(&want), "{sql}");
         assert!(!script.lock().unwrap().log.is_empty(), "{sql}");
         assert!(
@@ -1174,10 +1166,7 @@ fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
         let (mut r, script) = scripted(mode, &p);
         script.lock().unwrap().prepare = Some(Answer::Blocked("D06.3"));
         let res = block_on(r.prepare(&mut p, 1, AS_OF));
-        let want = sql_error(&blocked(
-            "D06.3",
-            "preparing this statement on the new stack",
-        ));
+        let want = sql_error(&blocked("D06.3", "something"));
         assert_eq!(res.err(), Some(want), "{mode:?}");
         assert!(r.owner(1).is_none(), "{mode:?}");
         assert!(
@@ -1185,9 +1174,20 @@ fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
             "{mode:?}: {:?}",
             p.log
         );
-        // The same blocked PREPARE without `AS OF` is still prepared by the PoC.
-        block_on(r.prepare(&mut p, 2, "SELECT c FROM test.t WHERE id = ?")).unwrap();
-        assert!(matches!(r.owner(2), Some(Owner::Poc(_))), "{mode:?}");
+        // The same blocked PREPARE without `AS OF` is prepared by the PoC in `fallback` mode
+        // and refused with the new stack's error in `strict` mode.
+        let res = block_on(r.prepare(&mut p, 2, "SELECT c FROM test.t WHERE id = ?"));
+        if mode == NewStackMode::Strict {
+            assert_eq!(
+                res.err(),
+                Some(sql_error(&blocked("D06.3", "something"))),
+                "{mode:?}"
+            );
+            assert!(r.owner(2).is_none(), "{mode:?}");
+        } else {
+            res.unwrap();
+            assert!(matches!(r.owner(2), Some(Owner::Poc(_))), "{mode:?}");
+        }
 
         // Text PREPARE: its statement text is not parsed before routing.
         script.lock().unwrap().answer = Some(Answer::Blocked("D06.3"));
@@ -1198,7 +1198,7 @@ fn as_of_prepare_blocked_on_the_new_stack_is_a_1235_never_a_poc_read() {
         let e = res.unwrap_err();
         assert_eq!((e.code, e.state), (1235, "42000"), "{mode:?}");
         let want = if mode == NewStackMode::Strict {
-            "This version of TiDB doesn't yet support 'this statement on the new stack (blocked-by:D06.3)'"
+            "This version of TiDB doesn't yet support 'something (blocked-by:D06.3)'"
         } else {
             "This version of TiDB doesn't yet support 'PREPARE statements (read-only prototype)'"
         };
@@ -2003,7 +2003,7 @@ fn failing_set_keeps_the_earlier_assignments_in_the_new_session() {
         "SET NAMES latin1, GLOBAL tidb_txn_mode = 'optimistic', NAMES ascii",
     ));
     assert_eq!(res.unwrap_err().code, 1235);
-    assert_eq!(p.set_applied, 1);
+    assert_eq!(p.set_applied, 0, "the PoC does not run the statement");
     assert_eq!(p.values.charset, "latin1");
     for v in [
         "character_set_client",
@@ -2202,10 +2202,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
 
     // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
     // never starts the statement.
-    for sql in [
-        "SELECT x.c FROM (SELECT (SELECT @a := 1) AS c FROM sbtest1) x",
-        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT id FROM sbtest1 FOR UPDATE)",
-    ] {
+    for sql in ["SELECT x.c FROM (SELECT (SELECT @a := 1) AS c FROM sbtest1) x"] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -2323,7 +2320,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET tidb_enable_ddl = OFF")).unwrap();
+    block_on(r.query(&mut p, "SET timestamp = nextval(seq)")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -3121,12 +3118,12 @@ fn prepared_poc_only() {
         r.owner(2),
         Some(&Owner::Poc(Reason::Ast("function not ported")))
     );
-    // strict: a statement blocked at PREPARE reports 1235 at EXECUTE.
+    // strict: a statement blocked at PREPARE is refused there with the new stack's error.
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
     sscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
-    block_on(s.prepare(&mut p, 3, POINT)).unwrap();
-    let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
-    assert!(e.code == 1235 && e.message.contains("blocked-by:EXC.A3"));
+    let e = block_on(s.prepare(&mut p, 3, POINT)).unwrap_err();
+    assert_eq!(e, sql_error(&blocked("EXC.A3", "something")));
+    assert!(s.owner(3).is_none());
     // ... but not one that was never a candidate.
     block_on(s.prepare(&mut p, 4, "SELECT `nextval`() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
@@ -3637,10 +3634,10 @@ fn ported_domain_only_with_the_new_stack_on() {
 }
 
 /// `EXPLAIN [ANALYZE] <SELECT>`, `DESC <table>`, and `EXPLAIN FOR CONNECTION <id>` route to the
-/// new stack when the inner `SELECT` passes `ast_precheck`, while `EXPLAIN ANALYZE` of DML stays
-/// off the new stack (`Reason::Kind`).
+/// new stack when the inner `SELECT` passes `ast_precheck`. `EXPLAIN ANALYZE` of DML also goes there,
+/// and the new stack refuses it.
 #[test]
-fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
+fn explain_routing_unlocks_select_and_refuses_dml_analyze() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
         // EXPLAIN [ANALYZE] (and DESC <SELECT>) of a candidate SELECT, table DESC / EXPLAIN
         // (`ExplainStmt` wrapping `ShowStmt`), and EXPLAIN FOR CONNECTION route to the new stack.
@@ -3671,7 +3668,7 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
             );
         }
 
-        // EXPLAIN ANALYZE of DML stays off the new stack.
+        // The new stack also refuses EXPLAIN ANALYZE of DML; nothing executes.
         for sql in [
             "EXPLAIN ANALYZE UPDATE sbtest1 SET k = k + 1 WHERE id = 1".to_owned(),
             "EXPLAIN ANALYZE DELETE FROM sbtest1 WHERE id = 1".to_owned(),
@@ -3679,13 +3676,9 @@ fn explain_routing_unlocks_select_and_keeps_dml_analyze_off() {
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
-            script.lock().unwrap().answer = Some(Answer::Rows);
+            script.lock().unwrap().answer = Some(Answer::Blocked("X"));
             let _ = block_on(r.query(&mut p, &sql));
-            assert!(
-                script.lock().unwrap().log.is_empty(),
-                "{mode:?} {sql}: {:?}",
-                script.lock().unwrap().log
-            );
+            assert_eq!(script.lock().unwrap().log.len(), 1, "{mode:?} {sql}");
             assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
         }
     }
@@ -3985,11 +3978,9 @@ fn router_error_clears_the_poc_warnings() {
     let mut p = poc();
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
     sscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
-    block_on(s.prepare(&mut p, 1, POINT)).unwrap();
     assert_eq!(p.warnings_cleared, 0);
-    block_on(s.execute(&mut p, 1, vec![])).unwrap_err();
+    block_on(s.prepare(&mut p, 1, POINT)).unwrap_err();
     assert_eq!(p.warnings_cleared, 1);
-    assert_eq!(s.last.engine, Engine::Poc);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
     // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
     block_on(s.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
@@ -4182,15 +4173,14 @@ fn tx_isolation_one_shot_syncs_between_poc_and_new_stack() {
         OneShotState::OneShotDef
     );
 
-    // `SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED` stays fenced with 1235 on PoC
-    // and routes to PoC (`Route::Poc(Reason::Kind)`).
+    // The new stack refuses `SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED` itself.
     assert_eq!(
         r.route(
             &parse("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
             &p,
             false
         ),
-        Route::Poc(Reason::Kind)
+        Route::New
     );
 
     // Real NewSession roundtrip: an autocommit `SELECT 1` runs on NewSession, calls real
@@ -9307,7 +9297,7 @@ fn nested_unported_function_1235_names_inner_function() {
             assert!(err.source_err.is_some());
         }
 
-        // 4. Non-function AST precheck rejections keep PoC's original 1235 message.
+        // 4. A locking read goes to the new stack, which checks the table first.
         {
             let mut p = poc();
             p.values.current_db = Some("test".into());
@@ -9315,11 +9305,7 @@ fn nested_unported_function_1235_names_inner_function() {
             let err = rt
                 .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))
                 .unwrap_err();
-            assert_eq!(err.code, 1235);
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'locking reads (FOR UPDATE/SHARE)'"
-            );
+            assert_eq!(err.code, 1146);
         }
 
         // 5. Binary COM_STMT_PREPARE and COM_STMT_EXECUTE paths.
@@ -9735,8 +9721,8 @@ fn set1_a_value_the_poc_cannot_honour_guards_the_poc() {
     p.values.current_db = Some("test".into());
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
-    // Prepare a PoC-only statement (`SET GLOBAL` -> Owner::Poc).
-    block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1")).unwrap();
+    // Prepare a PoC-only statement (Owner::Poc).
+    block_on(prepare_poc_owned(&mut r, &mut p, 78));
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(get(&mut r, "character_set_client"), "gbk");
     // 1. New-stack Blocked (POINT on stand-in store): fail closed with try_new's real Blocked
@@ -9896,9 +9882,16 @@ fn set1_partial_ordered_index_for_topn_is_a_session_set() {
     assert_eq!(r.session_condition(&p), None);
 }
 
+/// Prepares a statement only the PoC owns. An unported function keeps it off the new stack;
+/// its name is dropped so that the PoC path's own error text is seen, not the function's.
+async fn prepare_poc_owned(r: &mut Router, p: &mut FakePoc, id: u32) {
+    r.prepare(p, id, "SELECT `nextval`() FROM t").await.unwrap();
+    assert!(matches!(r.owner(id), Some(Owner::Poc(_))));
+    r.unported_fn_stmts.remove(&id);
+}
+
 /// A value beyond the PoC stops guarding once the PoC writes the variable itself: its own
-/// `SET` (here the first assignment of a SET that fails later, which stays applied) holds a
-/// value it honours, and the forward sync drops the guard entry.
+/// `SET` holds a value it honours, and the forward sync drops the guard entry.
 #[test]
 fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
     let mut p = poc();
@@ -9906,13 +9899,8 @@ fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
     let mut r = real(NewStackMode::Fallback, &p);
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(block_on(r.query(&mut p, POINT)).unwrap_err().code, 1235);
-    // `GLOBAL tidb_txn_mode` keeps the statement on the PoC, which applies NAMES and then fails.
-    let e = block_on(r.query(
-        &mut p,
-        "SET NAMES utf8mb4, GLOBAL tidb_txn_mode = 'optimistic'",
-    ))
-    .unwrap_err();
-    assert_eq!(e.code, 1235);
+    // The unported function keeps the statement on the PoC, which applies NAMES.
+    block_on(r.query(&mut p, "SET NAMES utf8mb4, sql_mode = nextval(seq)")).unwrap();
     assert!(p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
     assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
     assert!(r.poc_unfit.is_empty(), "{:?}", r.poc_unfit);
@@ -10005,13 +9993,12 @@ fn set2_unsynced_session_vars_run_on_new_stack_and_guard_poc_fallback() {
     p.show_warnings_enabled = true;
     let mut r = real(NewStackMode::Fallback, &p);
 
-    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement (`SET GLOBAL`).
+    // Prepare both an `Owner::Both` statement (`POINT`) and a PoC-owned statement.
     rt.block_on(r.prepare(&mut p, 77, POINT)).unwrap();
     if let Some(Owner::Both { columns, .. }) = r.owner(77).cloned() {
         p.columns = columns;
     }
-    rt.block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1"))
-        .unwrap();
+    rt.block_on(prepare_poc_owned(&mut r, &mut p, 78));
 
     // Unsynced session variables execute on the new stack (not PoC).
     rt.block_on(r.query(&mut p, "SET tidb_max_chunk_size = 64"))
@@ -10101,8 +10088,7 @@ fn set2_non_default_global_value_guards_poc_fallback() {
         .set_domain_info_schema(sbtest_info_schema());
     let mut r = Router::new(NewStackMode::Fallback, Box::new(new), &p.values());
     assert_eq!(get(&mut r, "tidb_cost_model_version"), "1");
-    rt.block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1"))
-        .unwrap();
+    rt.block_on(prepare_poc_owned(&mut r, &mut p, 78));
 
     // SHOW [GLOBAL|SESSION] VARIABLES runs on the new stack and reflects global `1` even under
     // `tidb_cost_model_version = 1` (pure metadata SHOW plan does not depend on cost model v1).
@@ -10190,7 +10176,7 @@ fn set2_tikv_bootstrap_defaults_and_use_db_collation_do_not_trip_guard() {
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
 
     // Explicit `SET collation_database` diverging from PoC DOES trip the guard.
-    block_on(r.prepare(&mut p, 78, "SET @@global.tidb_opt_agg_push_down = 1")).unwrap();
+    block_on(prepare_poc_owned(&mut r, &mut p, 78));
     block_on(r.query(&mut p, "SET collation_database = 'utf8_bin'")).unwrap();
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!(e.code, 1235);

@@ -1544,7 +1544,12 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         // Unported statements: primarily DML/DDL write-path statements, plus a small set of
         // unported non-DML statements (e.g. FLUSH TABLES). Temporary stub until those
         // statements enter the Rust AST.
-        Stmt::Unported(_) => return Err(blocked("D09.15", "preparing unported statements")),
+        Stmt::Unported(n) => {
+            return Err(blocked(
+                "D09.15",
+                &tidb_sessionctx::stmtctx::unported_stmt_name(n.kind),
+            ));
+        }
     }
 
     // Not in Go: the walk must have reached every marker the parser built, or a marker it

@@ -1177,51 +1177,23 @@ impl Router {
             return precheck::ast_precheck(q, allow_params);
         }
         match stmt {
-            ast::Stmt::Begin(_) => Ok(()),
-            ast::Stmt::Commit(_) => Ok(()),
-            ast::Stmt::Rollback(r) => {
-                if !r.savepoint_name.is_empty() {
-                    Err(precheck::Reject::reason(Reason::Ast("SAVEPOINT")))
-                } else {
-                    Ok(())
-                }
-            }
-            ast::Stmt::Use(_) => Ok(()),
-            ast::Stmt::SetResourceGroup(_) => Ok(()),
-            ast::Stmt::DropQueryWatch(_) => Ok(()),
-            ast::Stmt::SetRole(_) => Ok(()),
             ast::Stmt::Set(set) => precheck::set_precheck(set, allow_params),
             ast::Stmt::Prepare(prep) => precheck::prepare_precheck(prep),
             ast::Stmt::Execute(exec) => precheck::execute_precheck(exec),
-            ast::Stmt::Deallocate(_) => Ok(()),
-            ast::Stmt::CreateIndex(c) if c.is_hypo() && !allow_params => Ok(()),
-            ast::Stmt::DropIndex(d) if d.is_hypo && !allow_params => Ok(()),
             ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
             ast::Stmt::Admin(admin) => precheck::admin_precheck(admin, allow_params),
             ast::Stmt::Do(do_stmt) => precheck::do_precheck(do_stmt, allow_params),
-            ast::Stmt::ExplainFor(_) if !allow_params => Ok(()),
-            ast::Stmt::CreateBinding(_)
-            | ast::Stmt::DropBinding(_)
-            | ast::Stmt::SetBinding(_)
-            | ast::Stmt::Kill(_)
-                if !allow_params =>
-            {
-                Ok(())
-            }
             ast::Stmt::Explain(explain) => match &explain.stmt {
                 ast::Stmt::Show(show) => precheck::show_precheck(show, allow_params),
-                _ => Err(precheck::Reject::reason(Reason::Kind)),
+                _ => Ok(()),
             },
             ast::Stmt::Trace(trace) if !allow_params => match &trace.stmt {
                 ast::Stmt::Set(set) => precheck::set_precheck(set, false),
-                _ => Err(precheck::Reject::reason(Reason::Kind)),
+                _ => Ok(()),
             },
-            stmt if allow_params
-                && tidb_planner::core::plan_cache_utils::is_prepare_only_dml(stmt) =>
-            {
-                Ok(())
-            }
-            _ => Err(precheck::Reject::reason(Reason::Kind)),
+            // Everything else runs or is refused there: writes, DDL and the statements that are
+            // not ported (savepoints, ...) end with the new stack's own error.
+            _ => Ok(()),
         }
     }
 
@@ -1986,7 +1958,7 @@ impl Router {
                             };
                         }
                     }
-                    Err(NotRun::Blocked(block, orig_err)) => {
+                    Err(NotRun::Blocked(_, orig_err)) => {
                         if poc_unfit_for_stmt {
                             poc.start_new_stack_statement(stmt_type, parse);
                             let sqle = sql_error(&orig_err);
@@ -1999,14 +1971,10 @@ impl Router {
                         }
                         if !fallback {
                             poc.start_new_stack_statement(stmt_type, parse);
-                            let err = tidb_base::blocked::blocked(
-                                &block,
-                                "this statement on the new stack",
-                            );
-                            let sqle = sql_error(&err);
+                            let sqle = sql_error(&orig_err);
                             let _ = self.fail(poc, sqle.clone());
                             return if streaming {
-                                QueryCoreOutcome::StreamingError(err)
+                                QueryCoreOutcome::StreamingError(orig_err)
                             } else {
                                 QueryCoreOutcome::Buffered(Err(sqle))
                             };
@@ -2866,11 +2834,15 @@ impl Router {
                     }
                 });
         let mut unported_fn = None;
+        let mut blocked_err = None;
         let new = match candidate {
             Ok(()) => match self.try_prepare_new_bytes(sql).await {
                 Ok(r) => Ok(r),
                 Err(NotRun::NotIdle) => Err(Reason::NotIdle),
-                Err(NotRun::Blocked(block, _)) => Err(Reason::Blocked(block)),
+                Err(NotRun::Blocked(block, e)) => {
+                    blocked_err = Some(e);
+                    Err(Reason::Blocked(block))
+                }
                 Err(NotRun::Unrestorable(e)) => return Err(sql_error(&e)),
             },
             Err(reject) => {
@@ -2886,27 +2858,21 @@ impl Router {
             if let Some(e) = self.new_stack_txn_write_error(poc, &stmt) {
                 return Err(e);
             }
-            let err = match reason {
-                Reason::Blocked(block) => {
-                    tidb_base::blocked::blocked(block, "preparing this statement on the new stack")
-                }
-                other => {
-                    let detail = Self::in_new_txn_detail(other, unported_fn.as_ref());
-                    Self::unsupported_in_new_txn_err(&detail)
-                }
-            };
+            let err = blocked_err.unwrap_or_else(|| {
+                Self::unsupported_in_new_txn_err(&Self::in_new_txn_detail(
+                    reason,
+                    unported_fn.as_ref(),
+                ))
+            });
             return Err(sql_error(&err));
         }
-        // A statement-level stale read (`AS OF`, spec §4 SR3) the new stack could not
-        // prepare: the PoC refuses `AS OF` when it lowers the statement, so the client gets
-        // the new stack's boundary error (as in the query path, which never falls back for
-        // it), not the PoC's refusal.
-        if let Err(Reason::Blocked(block)) = &new
-            && self.stale_read_as_of(&stmt)
+        // The new stack's own refusal goes to the client in `strict` mode, and in every mode
+        // for a statement-level stale read (`AS OF`, spec §4 SR3), which the PoC would refuse
+        // with its own text (the query path never falls back for it either).
+        if let Some(err) = blocked_err
+            && (self.mode == NewStackMode::Strict || self.stale_read_as_of(&stmt))
         {
             self.clear_warnings_on_prepare_reject(poc);
-            let err =
-                tidb_base::blocked::blocked(block, "preparing this statement on the new stack");
             return Err(sql_error(&err));
         }
         // A Go-ported error from the new stack is returned as it is (§4.3 step 3); when the
@@ -3464,7 +3430,7 @@ impl Router {
                                 QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                             };
                         }
-                        Err(NotRun::Blocked(block, orig_err))
+                        Err(NotRun::Blocked(_, orig_err))
                             if self.mode == NewStackMode::Strict
                                 || external_shadow
                                 || in_new_txn
@@ -3473,22 +3439,10 @@ impl Router {
                         {
                             poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
-                            let err = if self.mode == NewStackMode::Strict
-                                || external_shadow
-                                || in_new_txn
-                                || in_stale_read
-                            {
-                                tidb_base::blocked::blocked(
-                                    &block,
-                                    "this prepared statement on the new stack",
-                                )
-                            } else {
-                                orig_err
-                            };
-                            let sqle = sql_error(&err);
+                            let sqle = sql_error(&orig_err);
                             let _ = self.fail(poc, sqle.clone());
                             return if streaming {
-                                QueryCoreOutcome::StreamingError(err)
+                                QueryCoreOutcome::StreamingError(orig_err)
                             } else {
                                 QueryCoreOutcome::Buffered(Err(sqle))
                             };
@@ -3600,12 +3554,9 @@ impl Router {
                                     poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                                     QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                                 }
-                                Err(NotRun::Blocked(block, _)) => {
+                                Err(NotRun::Blocked(_, e)) => {
                                     poc.start_new_stack_statement(stmt_type, Duration::ZERO);
-                                    QueryCoreOutcome::Buffered(self.fail(
-                                        poc,
-                                        nothing_to_fall_back(&format!("blocked-by:{block}")),
-                                    ))
+                                    QueryCoreOutcome::Buffered(self.fail(poc, sql_error(&e)))
                                 }
                                 Err(NotRun::NotIdle) => {
                                     poc.start_new_stack_statement(stmt_type, Duration::ZERO);
@@ -3640,7 +3591,7 @@ impl Router {
                         poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                         QueryCoreOutcome::StreamingError(e)
                     }
-                    Err(NotRun::Blocked(block, _)) => {
+                    Err(NotRun::Blocked(block, e)) => {
                         poc.start_new_stack_statement(stmt_type, Duration::ZERO);
                         if external_shadow {
                             let err = tidb_server::shadow::shadow_unsupported_error(&format!(
@@ -3649,12 +3600,7 @@ impl Router {
                             let _ = self.fail(poc, sql_error(&err));
                             QueryCoreOutcome::StreamingError(err)
                         } else {
-                            QueryCoreOutcome::Buffered(
-                                self.fail(
-                                    poc,
-                                    nothing_to_fall_back(&format!("blocked-by:{block}")),
-                                ),
-                            )
+                            QueryCoreOutcome::Buffered(self.fail(poc, sql_error(&e)))
                         }
                     }
                     Err(NotRun::NotIdle) => {

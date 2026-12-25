@@ -2751,6 +2751,28 @@ fn new_err_ctx(
     errctx::new_context_with_levels(other_levels, handler)
 }
 
+/// The name of an unported statement in a refusal, from its grammar rule: `CreateTableStmt#0`
+/// gives `CREATE TABLE`.
+// glue: statement name for the refusals of the read-only node
+pub fn unported_stmt_name(kind: &str) -> String {
+    let rule = kind.split('#').next().unwrap_or("");
+    let rule = match rule {
+        "BRIEStmt" => return "BACKUP / RESTORE".to_owned(),
+        "UpdateStmtNoWith" => "UpdateStmt",
+        "DeleteFromStmt" | "DeleteWithoutUsingStmt" | "DeleteWithUsingStmt" => "DeleteStmt",
+        "NonTransactionalDMLStmt" => "BatchStmt",
+        r => r,
+    };
+    let mut name = String::new();
+    for c in rule.strip_suffix("Stmt").unwrap_or(rule).chars() {
+        if c.is_ascii_uppercase() && !name.is_empty() {
+            name.push(' ');
+        }
+        name.push(c.to_ascii_uppercase());
+    }
+    name
+}
+
 /// GetStmtLabel generates a label for a statement. Go first takes a label put in the context
 /// (`stmtLabelKey`), which no caller on the new stack sets. Unported statements (primarily
 /// DML/DDL write path, plus a small set of unported non-DML statements) hit this temporary stub.
@@ -2761,7 +2783,10 @@ pub fn get_stmt_label(node: &tidb_parser::ast::Stmt) -> Result<String, Error> {
         // glue: blocked-by:D09.15 (the label of an unported statement, primarily DML/DDL write path)
         None => Err(tidb_base::blocked::blocked(
             "D09.15",
-            "the statement label of an unported statement (GetStmtLabel)",
+            &match node {
+                tidb_parser::ast::Stmt::Unported(n) => unported_stmt_name(n.kind),
+                _ => "an unported statement".to_owned(),
+            },
         )),
     }
 }

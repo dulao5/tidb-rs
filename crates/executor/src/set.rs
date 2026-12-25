@@ -5,9 +5,9 @@
 //! `SET @@session.x = ...`, including `tidb_snapshot`, `tx_read_ts`, `tidb_read_staleness`,
 //! `tidb_enable_external_ts_read`), instance-scope `SET GLOBAL`
 //! (`specs/D05.3-session/closeout-spec.md` §2.1(3)), and `SET NAMES` / `SET CHARSET`
-//! (`specs/D12.12-set`, `specs/D05.4-sessiontxn/staleread-spec.md`). Non-instance and excluded
-//! `SET GLOBAL` assignments are refused by `PlanBuilder::build_set` before the executor opens
-//! (`tidb_planner::core::planbuilder::set_stmt_unported`).
+//! (`specs/D12.12-set`, `specs/D05.4-sessiontxn/staleread-spec.md`). A `SET GLOBAL` this
+//! read-only node does not run fails here with 1235, after the checks Go makes first (unknown
+//! variable 1193, scope 1228 / 1238, invalid value 1231).
 
 use async_trait::async_trait;
 use tidb_base::{Arg, Error};
@@ -29,15 +29,6 @@ pub struct SetExecutor {
     base: BaseExecutor,
     vars: Vec<VarAssignment>,
     done: bool,
-}
-
-/// The error of an assignment `PlanBuilder::build_set` refuses before the executor opens
-/// (`set_stmt_unported`): reaching it here is a bug of the planner boundary.
-// glue: guard of the planner boundary of system-variable SET
-fn refused_by_planner(what: &str) -> Error {
-    tidb_base::errors::new(format!(
-        "{what} reached SetExecutor: PlanBuilder::build_set refuses it before open"
-    ))
 }
 
 /// Captured `Send` handles for async `TIDB_DECODE_SQL_DIGESTS` prefetch inside `SetExecutor`
@@ -197,7 +188,7 @@ impl SetExecutor {
         Ok(())
     }
 
-    // go: SetExecutor.setSysVariable L2 (non-instance and excluded GLOBAL writes are refused by PlanBuilder::build_set before open; INSTANCE-scope SET GLOBAL delegates to session.SetGlobalSysVar without Audit plugin or DXF TiDBServiceScope InitMetaSession; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register; on tidb_snapshot/tx_read_ts validation or InfoSchema load failure, full rollback restores snapshot_ts, txn_read_ts, and snapshot_infoschema per Constitution Art. 9.3, ruling R113, #1547)
+    // go: SetExecutor.setSysVariable L2 (GLOBAL writes to mysql.global_variables and of excluded instance variables are refused with 1235 after validation; INSTANCE-scope SET GLOBAL delegates to session.SetGlobalSysVar without Audit plugin or DXF TiDBServiceScope InitMetaSession; RequireDynamicPrivileges is set only by extension sysvars, which tidb-rs does not register; on tidb_snapshot/tx_read_ts validation or InfoSchema load failure, full rollback restores snapshot_ts, txn_read_ts, and snapshot_infoschema per Constitution Art. 9.3, ruling R113, #1547)
     async fn set_sys_variable(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -236,13 +227,25 @@ impl SetExecutor {
         }
 
         if is_global {
-            if !sys_var.has_instance_scope()
-                || (!sys_var.read_only
-                    && !tidb_planner::core::planbuilder::is_supported_instance_scope_set(&sys_var))
-            {
-                return Err(refused_by_planner("SET GLOBAL"));
-            }
             let val_str = self.get_var_value(sctx, v, Some(&sys_var)).await?;
+            if sys_var.has_instance_scope()
+                && !tidb_planner::core::planbuilder::is_supported_instance_scope_set(&sys_var)
+            {
+                // An instance variable whose subsystem is not on this node: its hook would
+                // change nothing, so it is refused, after the validation of SetGlobalSysVar.
+                // The variables without instance scope are refused there.
+                let (_, validated) = sys_var.validate(
+                    sctx.get_session_vars_mut(),
+                    &val_str,
+                    tidb_sessionctx::variable::ScopeGlobal,
+                );
+                validated?;
+                return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedYet
+                    .gen_with_stack_by_args(vec![Arg::from(format!(
+                        "SET GLOBAL {} on tidb-rs",
+                        sys_var.name
+                    ))]));
+            }
             sctx.set_global_sys_var(name, &val_str)?;
             // Audit plugin hooks and DXF `TiDBServiceScope` `InitMetaSession` are omitted on the
             // read-only node (`TiDBCloudStorageURI` is ScopeGlobal, not ScopeInstance).
