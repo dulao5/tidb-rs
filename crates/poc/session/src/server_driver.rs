@@ -3915,9 +3915,11 @@ mod tests {
             0
         );
 
-        // 2. Prepare `SHOW VARIABLES` -> Owner::Poc -> streams via MaterializedResultSet + multi-batch cursor!
+        // 2. Prepare a PoC-owned statement (`SET @@global.tidb_opt_agg_push_down = 1`, which stays
+        //    on PoC after #1648 and #1652) -> Owner::Poc -> streams via MaterializedResultSet +
+        //    multi-batch cursor!
         let mut prep_poc = vec![mysql::ComStmtPrepare];
-        prep_poc.extend_from_slice(b"SHOW VARIABLES");
+        prep_poc.extend_from_slice(b"SET @@global.tidb_opt_agg_push_down = 1");
         send(&mut client_io, &prep_poc).await;
         let (_, hdr2) = read_packet(&mut client_io).await;
         assert_eq!(hdr2[0], 0);

@@ -30,13 +30,13 @@ const SBTEST1_TABLE_INFO: &str = include_str!("sbtest1_table_info.json");
 /// a weak-ref closure tied to the test's temporary store, and `SHOW VARIABLES`, which invokes it).
 static EXTERNAL_TS_HOOK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-struct ExternalTsHookGuard {
+pub(super) struct ExternalTsHookGuard {
     prev: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
     _lock: parking_lot::MutexGuard<'static, ()>,
 }
 
 impl ExternalTsHookGuard {
-    fn lock_and_install(
+    pub(super) fn lock_and_install(
         override_fn: Option<Arc<dyn Fn() -> Result<u64, tidb_base::Error> + Send + Sync>>,
     ) -> Self {
         let lock = EXTERNAL_TS_HOOK_LOCK.lock();
@@ -257,6 +257,11 @@ pub(super) fn run_text(s: &mut Session, sql: &str) -> Result<Ran, Error> {
     block_on(rs.close(s)).unwrap();
     assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
     Ok((cols, rows))
+}
+
+/// Reads every row of `rs` as strings (`NULL` as `"NULL"`).
+pub(super) fn rows_of_public(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<Vec<String>> {
+    rows_of(s, rs)
 }
 
 /// Runs an EXECUTE of a prepared statement to the end.
