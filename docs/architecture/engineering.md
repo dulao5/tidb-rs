@@ -133,7 +133,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 ### 7.2 结构性负债
 
-- **服务进程仍在 PoC 里**：`tidb-server` 的入口、连接适配器（`PocSessionCtx`）、路由器都在 `crates/poc`；`--new-stack` 默认是 `off`。PoC 约 6.1 万行（poc-session 3.5 万、poc-domain 1.4 万）；`tidb-distsql` 和 `tidb-meta` 还依赖 `poc-kv`。退役路线：D06.5 Phase 3（删 poc-domain，剩 34 个函数归 `VS-PocDomain-Retire`；门槛是 70 万张表时 RSS ≤ 1.2× Go、reload 与 p99 不差于 Go，#560），然后把入口和路由移到新栈、默认 strict。
+- **服务进程仍在 PoC 里**：`tidb-server` 的入口、连接适配器（`PocSessionCtx`）、路由器都在 `crates/poc`，但所有语句都由新栈执行（#1627）。PoC 约 6.1 万行（poc-session 3.5 万、poc-domain 1.4 万）；`tidb-distsql` 和 `tidb-meta` 还依赖 `poc-kv`。退役路线：D06.5 Phase 3（删 poc-domain，剩 34 个函数归 `VS-PocDomain-Retire`；门槛是 70 万张表时 RSS ≤ 1.2× Go、reload 与 p99 不差于 Go，#560），然后把入口移出 `crates/poc`。
 - **代码中的边界桩 365 处**（`check_stub_ratchet.py` 统计的 `blocked-by` 调用点；与 tracker `stubs.tsv` 的登记数 266 口径不同）：按块前几名为 D02.2 解析器运行时 43、D01.10 落盘 28、X 27、D06.4 缓存表/临时表 26、D05.4 stale read 23、D13.1 plan cache 22、D09.14 逻辑算子 17、D08.9 杂项函数 14。
 - **README 和部分模块头注释过时**（描述的是 PoC 时代），需要更新。
 - **`go-bug-kept` 标签 issue 55 个未关闭（共 57 个，2026-12-10）**：照抄的 Go bug（TiDB/TiKV 求值差异、窗口类型推导、两个基数估计 bug、运行时统计合并错误等），基线升级或单独决策时处理。

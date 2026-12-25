@@ -119,9 +119,9 @@ struct Args {
     /// Join TiDB's schema sync (ADR 0005): register in PD's etcd as a TiDB server, keep the
     /// schema loaded in the background and follow the metadata-lock protocol, so statements
     /// use the in-memory schema and autocommit point gets read at MaxTS. The DDL owner then
-    /// waits for this node. `--schema-sync=false` keeps the per-statement schema check of
-    /// ADR 0003 and writes nothing to etcd.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// waits for this node. `false` is refused: only the retired prototype could read the
+    /// schema without it.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, value_parser = schema_sync_value)]
     schema_sync: bool,
     /// IP address published in the server info (`ip`); together with --port it must be
     /// unique among all TiDB servers. Default: --host, or the address used to reach PD when
@@ -170,18 +170,14 @@ struct Args {
     /// `no-steal` (one current-thread runtime per worker; a connection stays on its thread).
     #[arg(long, default_value = "steal", value_parser = ["steal", "no-steal"])]
     runtime_topology: String,
-    /// Which statements run on the ported stack (specs/VS1-vertical-slice/plan.md §4.3): `off`
-    /// runs every statement on the prototype (the default); `fallback` sends the SELECTs the
-    /// ported stack supports to it and falls back to the prototype when it reaches code that
-    /// is not ported yet; `strict` returns the
-    /// stub's 1235 error instead (for the weekly build). The environment variable
-    /// TIDB_RS_NEW_STACK, when set, overrides this flag.
-    #[arg(long, default_value = "off", value_parser = ["off", "fallback", "strict"])]
+    /// Deprecated, without effect: every statement runs on the ported stack, which answers it or
+    /// refuses it with error 1235. `off` and `fallback`, which ran statements on the retired
+    /// prototype, are refused. The environment variable TIDB_RS_NEW_STACK is read the same way.
+    #[arg(long, default_value = "strict", value_parser = new_stack_value)]
     new_stack: String,
-    /// MySQL protocol engine: `server` (ported `tidb-server` `BufferedReadConn`, `PacketIO`,
-    /// and `ClientConn` transport, default) or `poc` (temporary emergency rollback to legacy
-    /// `tidb-mysql-protocol`, retired in Part 2g-2).
-    #[arg(long, default_value = "server", value_parser = ["poc", "server"])]
+    /// Deprecated, without effect: the MySQL protocol is served by the ported server. `poc`, the
+    /// retired prototype, is refused.
+    #[arg(long, default_value = "server", value_parser = protocol_engine_value)]
     protocol_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
@@ -313,11 +309,38 @@ fn validate_schema_lease_limits(
     tidb_domain::validate_schema_lease_limits(schema_lease, max_staleness)
 }
 
-/// `--new-stack`, overridden by `TIDB_RS_NEW_STACK` (vertical-slice plan §4.3).
-fn new_stack_mode(flag: &str) -> Result<poc_session::router::NewStackMode, String> {
-    match std::env::var("TIDB_RS_NEW_STACK") {
-        Ok(v) if !v.is_empty() => v.parse(),
-        _ => flag.parse(),
+/// The only accepted value of `--new-stack` and `TIDB_RS_NEW_STACK`.
+fn new_stack_value(value: &str) -> Result<String, String> {
+    match value {
+        "strict" => Ok(value.to_owned()),
+        "off" | "fallback" => Err(
+            "the prototype SQL engine is retired, every statement runs on the ported stack; \
+             remove this setting"
+                .to_owned(),
+        ),
+        _ => Err("the only value is `strict`; remove this setting".to_owned()),
+    }
+}
+
+/// The only accepted value of `--schema-sync`.
+fn schema_sync_value(value: &str) -> Result<bool, String> {
+    match value {
+        "true" => Ok(true),
+        "false" => Err(
+            "the server cannot run without the schema sync, only the retired prototype could; \
+             remove this setting"
+                .to_owned(),
+        ),
+        _ => Err("the only value is `true`; remove this setting".to_owned()),
+    }
+}
+
+/// The only accepted value of `--protocol-engine`.
+fn protocol_engine_value(value: &str) -> Result<String, String> {
+    match value {
+        "server" => Ok(value.to_owned()),
+        "poc" => Err("the prototype protocol engine is retired; remove this setting".to_owned()),
+        _ => Err("the only value is `server`; remove this setting".to_owned()),
     }
 }
 
@@ -608,14 +631,26 @@ fn main() {
             }
         }
     };
-    let new_stack = match new_stack_mode(&args.new_stack) {
-        Ok(m) => m,
-        Err(e) => {
-            tidb_base::log_error!("invalid TIDB_RS_NEW_STACK", "error" => e.as_str());
-            let _ = tidb_log::sync();
-            std::process::exit(2);
+    let new_stack_env = std::env::var("TIDB_RS_NEW_STACK").unwrap_or_default();
+    if !new_stack_env.is_empty()
+        && let Err(e) = new_stack_value(&new_stack_env)
+    {
+        tidb_base::log_error!("invalid TIDB_RS_NEW_STACK", "error" => e.as_str());
+        let _ = tidb_log::sync();
+        std::process::exit(2);
+    }
+    for (setting, given) in [
+        ("--new-stack", is_cli("new_stack")),
+        ("TIDB_RS_NEW_STACK", !new_stack_env.is_empty()),
+        ("--protocol-engine", is_cli("protocol_engine")),
+    ] {
+        if given {
+            tidb_base::log_warn!(
+                "deprecated setting without effect, it will be removed",
+                "setting" => setting,
+            );
         }
-    };
+    }
     if let Err(e) = poc_kv::point_get_store_driver_from_env() {
         tidb_base::log_error!("invalid TIDB_RS_POINT_GET", "error" => e.as_str());
         let _ = tidb_log::sync();
@@ -944,7 +979,7 @@ fn main() {
         let has_status_server = status_listener.is_some();
         // The sessions read the cluster's global variables (`mysql.global_variables`) from
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
-        // (D06.5 spec §8), in every `--new-stack` mode. Started before `SchemaSync` so
+        // (D06.5 spec §8). Started before `SchemaSync` so
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
         let sys_vars = tidb_domain::SysVarSync::start_with_guard(
             std::sync::Arc::clone(&ctrl_store),
@@ -1183,18 +1218,14 @@ fn main() {
             server_version: config.server_version.clone(),
             tls_enabled,
         })
-        .with_new_stack_store(new_stack, std::sync::Arc::clone(&data_store))
+        .with_new_stack_store(
+            poc_session::router::NewStackMode::Strict,
+            std::sync::Arc::clone(&data_store),
+        )
         .with_sys_var_cache(std::sync::Arc::clone(sys_vars.cache()))
         .with_tidb_table(sys_vars.tidb_table())
         .with_session_manager(std::sync::Arc::clone(&session_mgr))
         .with_upgrade_guard(std::sync::Arc::clone(&upgrade_guard));
-        if new_stack != poc_session::router::NewStackMode::Off {
-            let mode_str = format!("{new_stack:?}");
-            tidb_base::log_info!(
-                "VS1 router on: VS1-shaped SELECTs go to the new stack",
-                "mode" => mode_str.as_str(),
-            );
-        }
         if args.route_trace || std::env::var("TIDB_RS_ROUTE_TRACE").is_ok_and(|v| v == "1") {
             poc_session::router::trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
@@ -2243,38 +2274,45 @@ mod tests {
         );
     }
 
+    /// The settings that chose the prototype accept only the value of the ported stack; the
+    /// retired values say why they are refused.
     #[test]
-    fn protocol_engine_cli_parsing_defaults_to_server_with_poc_rollback() {
-        let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
+    fn retired_engine_settings_are_refused() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                ["tidb-server", "--pd", "127.0.0.1:2379"]
+                    .iter()
+                    .chain(extra),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let default_args = parse(&[]).unwrap();
+        assert_eq!(default_args.new_stack, "strict");
         assert_eq!(default_args.protocol_engine, "server");
-
-        let server_args = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--protocol-engine",
-            "server",
+        parse(&[
+            "--new-stack=strict",
+            "--protocol-engine=server",
+            "--schema-sync=true",
         ])
         .unwrap();
-        assert_eq!(server_args.protocol_engine, "server");
-
-        let poc_args = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--protocol-engine=poc",
-        ])
-        .unwrap();
-        assert_eq!(poc_args.protocol_engine, "poc");
-
-        let invalid = Args::try_parse_from([
-            "tidb-server",
-            "--pd",
-            "127.0.0.1:2379",
-            "--protocol-engine",
-            "invalid",
-        ]);
-        assert!(invalid.is_err(), "unknown protocol-engine must be rejected");
+        for (arg, why) in [
+            ("--new-stack=off", "the prototype SQL engine is retired"),
+            (
+                "--new-stack=fallback",
+                "the prototype SQL engine is retired",
+            ),
+            ("--new-stack=other", "the only value is `strict`"),
+            (
+                "--protocol-engine=poc",
+                "the prototype protocol engine is retired",
+            ),
+            ("--protocol-engine=other", "the only value is `server`"),
+            ("--schema-sync=false", "cannot run without the schema sync"),
+        ] {
+            let err = parse(&[arg]).unwrap_err();
+            assert!(err.contains(why), "{arg}: {err}");
+            assert!(err.contains("remove this setting"), "{arg}: {err}");
+        }
     }
 
     #[test]

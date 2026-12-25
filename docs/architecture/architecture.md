@@ -10,15 +10,9 @@
 |---|---|---|
 | crate | `crates/poc/*`、`mysql-protocol`、`sql`（ADR 0004 的 IR）、`meta`、`distsql` | `layers.toml` 中 rank 0–16 的分层 crate |
 | 状态 | 只修崩溃和正确性问题（Rule 13，2026-12-01） | 每个函数带 `// go: <Func> L1/L2` 标记 |
-| 作用 | 新栈还不支持的语句的兜底 | 计入进度的唯一来源：strict 模式下运行且结果与 Go 相同 |
+| 作用 | 已停用，等待删除（#1627） | 计入进度的唯一来源：strict 模式下运行且结果与 Go 相同 |
 
-唯一的服务进程是 `tidb-server`（入口在 `crates/poc/server/src/main.rs`）。每条语句由路由器决定走哪套栈：
-
-```
---new-stack=off       全部走 PoC
---new-stack=fallback  新栈能做就做；在打开执行器之前遇到未移植的边界（blocked）就回滚会话、交给 PoC
---new-stack=strict    新栈做不了就返回 1235，并写明卡在哪个块（压测、对比都用这个模式）
-```
+唯一的服务进程是 `tidb-server`（入口在 `crates/poc/server/src/main.rs`）。所有语句都走新栈；新栈做不了就返回 1235，并写明卡在哪个块。PoC 引擎不再回答任何语句，正在删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
 
 ### 一条 SELECT 的完整路径（新栈）
 

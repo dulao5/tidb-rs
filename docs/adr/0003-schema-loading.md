@@ -10,6 +10,8 @@
   `SafePointCache::check_visibility` expires (~99 s), matching Go. This path remains for
   `--schema-sync=false`, pre-sync startup, self-deregistration while PD/etcd is healthy, and
   non-MaxTS PoC reads when deregistered.
+- Update (2026-12-25, #1627): the prototype no longer answers statements and `--schema-sync=false`
+  is refused at startup, so this path is not reached any more; it is deleted with the prototype.
 - Context: ADR 0001, "Correctness requirements for the read-only node". Code: `crates/meta`
   (`MetaReader`, `InfoSchema`, `SchemaCache`), `crates/kv`.
 
