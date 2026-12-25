@@ -123,8 +123,15 @@ fn planner_optimize(
     };
     let mut parts = sctx.get_plan_ctx();
     let may_eval_subquery = match prepared {
+        // The prepared statement was checked by `PREPARE`.
         Some(prepared) => prepared_may_eval_subquery(&prepared.lock(), is.schema_meta_version()),
-        None => stmt_may_eval_subquery(node_w),
+        None => {
+            let may = stmt_may_eval_subquery(node_w);
+            if may {
+                crate::retry_guard::check_retry_safe_subqueries(node_w.node)?;
+            }
+            may
+        }
     };
     if may_eval_subquery {
         parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
@@ -218,7 +225,9 @@ fn stmt_has_subquery(stmt: &ast::Stmt) -> bool {
         ast::Stmt::Show(show) => {
             show.pattern.as_ref().is_some_and(expr_has_subquery)
                 || show.where_.as_ref().is_some_and(expr_has_subquery)
+                || limit_has_subquery(show.limit.as_deref())
         }
+        ast::Stmt::Admin(admin) => admin.where_.as_ref().is_some_and(expr_has_subquery),
         ast::Stmt::Set(set) => set.variables.iter().any(|v| expr_has_subquery(&v.value)),
         ast::Stmt::Do(do_stmt) => do_stmt.exprs.iter().any(expr_has_subquery),
         _ => false,

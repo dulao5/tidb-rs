@@ -1705,6 +1705,33 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
         "unsupported"
     );
 
+    // The new stack's refusal of a retry-unsafe subquery (#1627 R1-S4), a statement Go runs:
+    // "unsupported", not "mismatch_err".
+    let stmt = tidb_parser::parse(
+        "SELECT @@tidb_current_ts > 0, (SELECT 1)",
+        &Default::default(),
+    )
+    .unwrap()
+    .stmts
+    .remove(0);
+    let guard_err = tidb_executor::retry_guard::check_retry_safe_subqueries(&stmt).unwrap_err();
+    let input_guard = ShadowExecInput {
+        actual: WireDigest {
+            proto_mode: SHADOW_PROTO_MODE_TEXT,
+            result_kind: SHADOW_RESULT_KIND_ERR,
+            err_code: errno::ErrNotSupportedYet,
+            sql_state: *b"42000",
+            err_msg_digest: digest_error_message(&guard_err.get_msg()),
+            ..WireDigest::default()
+        },
+        actual_err: Some(guard_err),
+        ..input_blocked
+    };
+    assert_eq!(
+        default_shadow_digest_verdict(&input_guard).verdict_label,
+        "unsupported"
+    );
+
     let input_missing_report = ShadowExecInput {
         conn_id: 1,
         header: hdr_zero_match,

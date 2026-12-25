@@ -686,10 +686,10 @@ fn mode_parsing() {
 }
 
 #[test]
-fn kind_and_ast_precheck() {
+fn every_statement_routes_to_the_new_stack() {
     let p = poc();
     let r = real(NewStackMode::Fallback, &p);
-    let route = |sql: &str| r.route(&parse(sql), &p, false);
+    let route = |sql: &str| r.route(&parse(sql), &p);
     for ok in [
         POINT,
         "SELECT 1",
@@ -811,128 +811,41 @@ fn kind_and_ast_precheck() {
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
-    for (sql, want) in [
-        (
-            "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t UNION SELECT nextval(seq) FROM u",
-            Reason::Ast("function not ported"),
-        ),
-        // Unported functions and parameter markers in a join's ON condition stay with the
-        // PoC.
-        (
-            "SELECT c FROM t JOIN u ON nextval(seq) = u.id",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t JOIN u ON t.id = ?",
-            Reason::Ast("parameter marker"),
-        ),
-        // A derived table's SELECT goes through the same checks as the statement (VSJ-12): what
-        // the new stack cannot run inside it stays with the PoC, at any depth.
-        (
-            "SELECT c FROM (SELECT nextval(seq) AS c FROM t) x",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
-            Reason::Ast("parameter marker"),
-        ),
-        // `@@tidb_current_ts` combined with any subquery stays on the PoC so lazy read-TS
-        // retry cannot expose an activated transaction TS to expressions planned before the
-        // first KV subquery.
-        (
-            "SELECT @@tidb_current_ts > 0, EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT 1 FROM dual WHERE @@tidb_current_ts > 0), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        (
-            "SELECT @@session.tidb_current_ts, (SELECT 1)",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        (
-            "SELECT TIDB_CURRENT_TSO() > 0, EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        (
-            "SELECT TIDB_CURRENT_TSO(), (SELECT 1)",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        // Side-effecting expressions inside subqueries must remain rejected by the router
-        // precheck so compile-time retry after lazy `GetStmtReadTS` cannot replay side effects.
-        (
-            "SELECT EXISTS (SELECT @a := @a + 1), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("variable"),
-        ),
-        ("SET @v = (SELECT @a := @a + 1)", Reason::Ast("variable")),
-        ("SELECT (SELECT @a := 1)", Reason::Ast("variable")),
-        (
-            "SET @v = (SELECT 1), @t = @@tidb_current_ts",
-            Reason::Ast("tidb_current_ts with subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT sleep(0)), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("side-effecting function in subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT get_lock('k', 0)), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("side-effecting function in subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT release_lock('k')), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("side-effecting function in subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT release_all_locks()), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("side-effecting function in subquery"),
-        ),
-        (
-            "SELECT EXISTS (SELECT nextval(seq)), EXISTS (SELECT 1 FROM t)",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t WHERE id = (SELECT nextval(seq) FROM u)",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t WHERE id = (SELECT id FROM u WHERE id = ?)",
-            Reason::Ast("parameter marker"),
-        ),
-        (
-            "SELECT SUM(nextval(seq)) FROM t",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT SUM(nextval(seq)) OVER () FROM t",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT ROW_NUMBER() OVER (ORDER BY nextval(seq)) FROM t",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT `nextval`() FROM t",
-            Reason::Ast("function not ported"),
-        ),
-        (
-            "SELECT c FROM t WHERE id = ?",
-            Reason::Ast("parameter marker"),
-        ),
-        (
-            "SELECT DISTINCT c FROM t WHERE id = ?",
-            Reason::Ast("parameter marker"),
-        ),
-        (
-            "SELECT k, SUM(id) FROM t GROUP BY k HAVING SUM(id) > ?",
-            Reason::Ast("parameter marker"),
-        ),
+    // #1627 R1-S4: the new stack answers or refuses these itself: an unported function is
+    // its `blocked` 1235, a parameter marker in COM_QUERY is Go's 1149, and the retry-unsafe
+    // subqueries are refused by `tidb_executor::retry_guard`.
+    for sql in [
+        "WITH c AS (SELECT `nextval`() FROM t) SELECT * FROM c",
+        "SELECT c FROM t UNION SELECT nextval(seq) FROM u",
+        "SELECT c FROM t JOIN u ON nextval(seq) = u.id",
+        "SELECT c FROM t JOIN u ON t.id = ?",
+        "SELECT c FROM (SELECT nextval(seq) AS c FROM t) x",
+        "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
+        "SELECT @@tidb_current_ts > 0, EXISTS (SELECT 1 FROM t)",
+        "SELECT EXISTS (SELECT 1 FROM dual WHERE @@tidb_current_ts > 0), EXISTS (SELECT 1 FROM t)",
+        "SELECT @@session.tidb_current_ts, (SELECT 1)",
+        "SELECT TIDB_CURRENT_TSO() > 0, EXISTS (SELECT 1 FROM t)",
+        "SELECT TIDB_CURRENT_TSO(), (SELECT 1)",
+        "SELECT EXISTS (SELECT @a := @a + 1), EXISTS (SELECT 1 FROM t)",
+        "SET @v = (SELECT @a := @a + 1)",
+        "SELECT (SELECT @a := 1)",
+        "SET @v = (SELECT 1), @t = @@tidb_current_ts",
+        "SELECT EXISTS (SELECT sleep(0)), EXISTS (SELECT 1 FROM t)",
+        "SELECT EXISTS (SELECT get_lock('k', 0)), EXISTS (SELECT 1 FROM t)",
+        "SELECT EXISTS (SELECT release_lock('k')), EXISTS (SELECT 1 FROM t)",
+        "SELECT EXISTS (SELECT release_all_locks()), EXISTS (SELECT 1 FROM t)",
+        "SELECT EXISTS (SELECT nextval(seq)), EXISTS (SELECT 1 FROM t)",
+        "SELECT c FROM t WHERE id = (SELECT nextval(seq) FROM u)",
+        "SELECT c FROM t WHERE id = (SELECT id FROM u WHERE id = ?)",
+        "SELECT SUM(nextval(seq)) FROM t",
+        "SELECT SUM(nextval(seq)) OVER () FROM t",
+        "SELECT ROW_NUMBER() OVER (ORDER BY nextval(seq)) FROM t",
+        "SELECT `nextval`() FROM t",
+        "SELECT c FROM t WHERE id = ?",
+        "SELECT DISTINCT c FROM t WHERE id = ?",
+        "SELECT k, SUM(id) FROM t GROUP BY k HAVING SUM(id) > ?",
     ] {
-        assert_eq!(route(sql), Route::Poc(want), "{sql}");
+        assert_eq!(route(sql), Route::New, "{sql}");
     }
     for ok in [
         "SELECT @@max_allowed_packet, @@wait_timeout",
@@ -973,7 +886,7 @@ fn kind_and_ast_precheck() {
         "SELECT COUNT(*), MIN(k), MAX(k), AVG(k) FROM sbtest1 WHERE id BETWEEN ? AND ?",
         "SELECT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > ? ORDER BY k",
     ] {
-        assert_eq!(r.route(&parse(ok), &p, true), Route::New, "{ok}");
+        assert_eq!(r.route(&parse(ok), &p), Route::New, "{ok}");
     }
 }
 
@@ -1012,7 +925,7 @@ fn step0_each_session_condition() {
         script.lock().unwrap().answer = Some(Answer::Rows);
         setup(&mut r, &mut p);
         assert_eq!(
-            r.route(&parse(POINT), &p, false),
+            r.route(&parse(POINT), &p),
             Route::Poc(Reason::Session(want)),
             "{want}"
         );
@@ -1030,7 +943,7 @@ fn step0_each_session_condition() {
         let (mut r, _script) = scripted(NewStackMode::Strict, &p);
         set_stale_read_state(&mut r, state);
         assert_eq!(r.session_condition(&p), None, "{state}");
-        assert_eq!(r.route(&parse(POINT), &p, false), Route::New, "{state}");
+        assert_eq!(r.route(&parse(POINT), &p), Route::New, "{state}");
     }
 }
 
@@ -1138,7 +1051,7 @@ fn as_of_reads_never_fall_back_to_the_poc() {
     ] {
         p.log.clear();
         script.lock().unwrap().log.clear();
-        assert_eq!(r.route(&parse(sql), &p, false), Route::New, "{sql}");
+        assert_eq!(r.route(&parse(sql), &p), Route::New, "{sql}");
         let res = block_on(r.query(&mut p, sql));
         let want = sql_error(&blocked("D05.4", "something"));
         assert_eq!(res.as_ref().err(), Some(&want), "{sql}");
@@ -1288,30 +1201,27 @@ fn step0_schema_check_admits_positive_versions_and_gates_uninitialized_or_lease(
         (Some(2), Route::New),
     ] {
         script.lock().unwrap().version = v;
-        assert_eq!(r.route(&parse(POINT), &p, false), want, "{v:?}");
+        assert_eq!(r.route(&parse(POINT), &p), want, "{v:?}");
     }
     // Domain advanced ahead of the statement's start snapshot (DDL between refresh & check):
     // must stay on Route::New instead of diverting to legacy PoC.
     let mut p_ahead = poc();
     p_ahead.schema_version = Some(2);
     script.lock().unwrap().version = Some(1);
-    assert_eq!(r.route(&parse(POINT), &p_ahead, false), Route::New);
+    assert_eq!(r.route(&parse(POINT), &p_ahead), Route::New);
     // Domain version 0 (uninitialized): Reason::SchemaVersion.
     let mut p_zero = poc();
     p_zero.schema_version = Some(0);
     script.lock().unwrap().version = Some(1);
     assert_eq!(
-        r.route(&parse(POINT), &p_zero, false),
+        r.route(&parse(POINT), &p_zero),
         Route::Poc(Reason::SchemaVersion)
     );
     // No admissible schema lease: the PoC, with its own reason.
     let mut p = poc();
     p.schema_version = None;
     script.lock().unwrap().version = Some(1);
-    assert_eq!(
-        r.route(&parse(POINT), &p, false),
-        Route::Poc(Reason::SchemaLease)
-    );
+    assert_eq!(r.route(&parse(POINT), &p), Route::Poc(Reason::SchemaLease));
 }
 
 /// Step 0: a statement goes to the new stack only while the synced schema is admissible.
@@ -1327,10 +1237,7 @@ fn step0_unadmissible_schema_lease_goes_to_the_poc() {
     p.registry = Some(crate::poc_registry::PocRegistry::new_detached());
     let (mut r, script) = scripted(NewStackMode::Strict, &p);
     script.lock().unwrap().version = Some(1);
-    assert_eq!(
-        r.route(&parse(POINT), &p, false),
-        Route::Poc(Reason::SchemaLease)
-    );
+    assert_eq!(r.route(&parse(POINT), &p), Route::Poc(Reason::SchemaLease));
     // Even in strict mode the statement runs on the PoC.
     let res = block_on(r.query(&mut p, POINT));
     assert_eq!(rows(&res).map(|r| r.0), Some(3));
@@ -1344,7 +1251,7 @@ fn step0_comes_first() {
     p.in_txn = true;
     let r = real(NewStackMode::Fallback, &p);
     assert_eq!(
-        r.route(&parse("SELECT count(*) FROM t"), &p, false),
+        r.route(&parse("SELECT count(*) FROM t"), &p),
         Route::Poc(Reason::Session("explicit transaction"))
     );
 }
@@ -1411,11 +1318,7 @@ fn step0_sql_mode_bits_route_with_session_sql_mode() {
     ] {
         block_on(r.query(&mut p, &format!("SET sql_mode = '{mode}'"))).unwrap();
         assert_eq!(r.session_condition(&p), None, "{mode}");
-        assert_eq!(
-            r.route(&parse_with(POINT, &r), &p, false),
-            Route::New,
-            "{mode}"
-        );
+        assert_eq!(r.route(&parse_with(POINT, &r), &p), Route::New, "{mode}");
     }
 }
 
@@ -1439,7 +1342,7 @@ fn w48_sql_mode_cases_match_go() {
         );
         block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
         let stmt = parse_with("SELECT 'hello' || 'world'", &r);
-        assert_eq!(r.route(&stmt, &p, false), Route::New);
+        assert_eq!(r.route(&stmt, &p), Route::New);
         assert_eq!(
             encoded_cell(&block_on(r.query(&mut p, "SELECT 'hello' || 'world'"))),
             b"helloworld"
@@ -1449,17 +1352,6 @@ fn w48_sql_mode_cases_match_go() {
             encoded_cell(&block_on(r.query(&mut p, "SELECT 'hello' || 'world'"))),
             b"0"
         );
-    }
-
-    // Also verify scripted strict mode still rejects unported functions without touching the new
-    // stack under PIPES_AS_CONCAT (nextval is an unported Go v8.5.8 built-in).
-    {
-        let mut p = poc();
-        let (mut r, script) = scripted(NewStackMode::Strict, &p);
-        block_on(r.query(&mut p, "SET sql_mode = 'PIPES_AS_CONCAT'")).unwrap();
-        let e = block_on(r.query(&mut p, "SELECT nextval(seq), 'hello' || 'world'")).unwrap_err();
-        assert_eq!(e.code, 1235, "{}", e.message);
-        assert_eq!(script.lock().unwrap().log, ["execute set"]);
     }
 
     // Case 2: WHERE NOT id BETWEEN 2 AND 3
@@ -1475,7 +1367,7 @@ fn w48_sql_mode_cases_match_go() {
             Some(ast::Expr::Unary(u))
                 if u.op == ast::Op::Not && matches!(&u.v, ast::Expr::Between(_))
         ));
-        assert_eq!(r.route(&ast::Stmt::Select(def_sel), &p, false), Route::New);
+        assert_eq!(r.route(&ast::Stmt::Select(def_sel), &p), Route::New);
 
         block_on(r.query(&mut p, "SET sql_mode = 'high_not_precedence'")).unwrap();
         let high_stmt = parse_with(sql, &r);
@@ -1488,7 +1380,7 @@ fn w48_sql_mode_cases_match_go() {
                 if !b.not
                     && matches!(&b.expr, ast::Expr::Unary(u) if u.op == ast::Op::Not2)
         ));
-        assert_eq!(r.route(&high_stmt, &p, false), Route::New);
+        assert_eq!(r.route(&high_stmt, &p), Route::New);
     }
 
     // Case 3: SELECT NOT 1 BETWEEN -5 AND 5 executed end-to-end on real NewSession.
@@ -1578,7 +1470,7 @@ fn all_sql_mode_bits_execute_and_fallback_reparse_with_session_mode() {
         let e = block_on(r.query(&mut p, "SELECT CAST (1 AS CHAR)")).unwrap_err();
         assert_eq!(e.code, 1064, "{}", e.message);
         let count_stmt_no_ign = parse_with("SELECT COUNT (id) FROM sbtest1", &r);
-        assert_eq!(r.route(&count_stmt_no_ign, &p, false), Route::New);
+        assert_eq!(r.route(&count_stmt_no_ign, &p), Route::New);
         let e = block_on(r.query(&mut p, "SELECT COUNT (id) FROM sbtest1")).unwrap_err();
         assert_eq!(e.code, 1046, "{}", e.message);
 
@@ -1588,7 +1480,7 @@ fn all_sql_mode_bits_execute_and_fallback_reparse_with_session_mode() {
             b"1"
         );
         let count_stmt_ign = parse_with("SELECT COUNT (id) FROM sbtest1", &r);
-        assert_eq!(r.route(&count_stmt_ign, &p, false), Route::New);
+        assert_eq!(r.route(&count_stmt_ign, &p), Route::New);
         let ast::Stmt::Select(sel) = count_stmt_ign else {
             panic!("expected SELECT");
         };
@@ -2101,10 +1993,15 @@ fn phase0_session_falls_back_or_reports_1235() {
     assert_eq!(e.code, 1235);
     assert!(e.message.contains("blocked-by:X"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
-    // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
-    // ast_precheck and lowered by the PoC).
+    // The new stack refuses an unported function itself in strict mode (#1627 R1-S4).
     assert!(block_on(r.query(&mut p, "SET NAMES utf8mb4")).is_ok());
-    assert!(block_on(r.query(&mut p, "SELECT `nextval`() FROM t")).is_ok());
+    let e = block_on(r.query(&mut p, "SELECT `nextval`()")).unwrap_err();
+    assert!(
+        e.message.contains("the built-in function nextval"),
+        "{}",
+        e.message
+    );
+    assert!(!p.log.iter().any(|l| l.starts_with("run")));
 
     let mut p = poc();
     let mut r = real(NewStackMode::Fallback, &p);
@@ -2119,14 +2016,14 @@ const POC_DERIVED: &str =
     "This version of TiDB doesn't yet support 'derived tables (subqueries in FROM)'";
 const POC_JOIN: &str = "This version of TiDB doesn't yet support 'joins'";
 
-/// Derived tables pass the precheck and go to the real new session (VSJ-12). Where the new
+/// Derived tables go to the real new session (VSJ-12). Where the new
 /// stack stops (here every table read: the router's session has no store client, `blocked-by:X`)
 /// it stops before anything ran, so fallback mode hands the statement to the prototype with
 /// the new session as if the statement never ran there (the prototype has no derived
 /// tables: it answers its own 1235), and strict mode answers the new stack's 1235. A derived
-/// table without a table read runs on the new stack. Shapes the precheck rejects (a derived
-/// set operation, a scalar subquery in WHERE) go to the prototype in both modes without
-/// starting on the new session.
+/// table without a table read runs on the new stack. A user variable assignment in a scalar
+/// subquery is refused by the new stack's retry guard (`tidb_executor::retry_guard`) before
+/// anything runs.
 #[test]
 fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
     // (statement, the prototype's answer)
@@ -2200,20 +2097,24 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
         assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
     }
 
-    // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
-    // never starts the statement.
+    // A scalar subquery inside the derived table assigns a user variable: the new stack refuses
+    // it before planning (`tidb_executor::retry_guard`), in both modes, and the PoC is not asked.
     for sql in ["SELECT x.c FROM (SELECT (SELECT @a := 1) AS c FROM sbtest1) x"] {
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
             let mut r = real(mode, &p);
             let e = block_on(r.query(&mut p, sql)).unwrap_err();
-            assert_eq!(
-                (e.code, e.message.as_str()),
-                (1235, POC_DERIVED),
+            assert_eq!(e.code, 1235, "{mode:?} {sql}");
+            assert!(
+                e.message
+                    .contains("a user variable assignment inside a subquery on tidb-rs"),
+                "{mode:?} {sql}: {e:?}"
+            );
+            assert!(
+                !p.log.iter().any(|l| l.starts_with("run")),
                 "{mode:?} {sql}"
             );
-            assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {sql}");
             assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
         }
     }
@@ -2221,7 +2122,7 @@ fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
 
 /// D09.6: subqueries in expressions enter the new stack; decorrelated and uncorrelated subqueries
 /// execute on it end-to-end, while unsupported combinations (e.g. `@@tidb_current_ts` with a
-/// subquery) route to PoC before opening any executor, restoring the session cleanly.
+/// subquery) are refused by the new stack before planning, leaving the session idle.
 #[test]
 fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2255,23 +2156,23 @@ fn subqueries_reach_the_new_stack_and_fall_back_before_side_effects() {
         assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
     }
 
-    // `@@tidb_current_ts` combined with a subquery is rejected by the router precheck:
-    // both strict and fallback modes route it off the new stack (PoC returns 1235 for
-    // subqueries; new stack never runs it).
+    // `@@tidb_current_ts` combined with a subquery is refused by the new stack itself
+    // (`tidb_executor::retry_guard`, #1627 R1-S4) before planning, in both modes: the PoC is
+    // never asked.
     let ts_subq_sql = "SELECT @@tidb_current_ts > 0, EXISTS (SELECT 1)";
     for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
         let mut p = poc();
         p.values.current_db = Some("test".into());
         let mut r = real(mode, &p);
-        assert_eq!(
-            r.route(&parse(ts_subq_sql), &p, false),
-            Route::Poc(Reason::Ast("tidb_current_ts with subquery")),
-            "{mode:?}"
-        );
+        assert_eq!(r.route(&parse(ts_subq_sql), &p), Route::New, "{mode:?}");
         let e = rt.block_on(r.query(&mut p, ts_subq_sql)).unwrap_err();
         assert_eq!(e.code, 1235, "{mode:?}: {e:?}");
-        assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?}");
-        assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?}");
+        assert!(
+            e.message
+                .contains("@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery"),
+            "{mode:?}: {e:?}"
+        );
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
         assert!(r.new.session().is_idle(), "{mode:?}");
     }
 
@@ -2320,7 +2221,7 @@ fn last_stmt_new_then_poc() {
     assert_eq!(last.query_info.start_ts, 99, "@@tidb_last_query_info");
     assert_eq!(last.txn_info, "{\"start_ts\":99}", "@@tidb_last_txn_info");
     // A PoC statement next: it sees nothing new; a SET keeps FOUND_ROWS and LAST_INSERT_ID.
-    block_on(r.query(&mut p, "SET timestamp = nextval(seq)")).unwrap();
+    block_on(r.query(&mut p, "SET timestamp = `nextval`()")).unwrap();
     let last = r.last_stmt().clone();
     assert_eq!(last.engine, Engine::Poc);
     assert_eq!((last.found_rows, last.last_insert_id), (5, 7));
@@ -2649,7 +2550,7 @@ fn global_variables_are_loaded_when_the_session_opens() {
         Some(0)
     );
     assert_eq!(r.session_condition(&p), None);
-    assert_eq!(r.route(&parse(POINT), &p, false), Route::New);
+    assert_eq!(r.route(&parse(POINT), &p), Route::New);
     r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7));
     assert_eq!(r.session_condition(&p), None);
     assert_eq!(r.stale_read_state(), Some("tx_read_ts"));
@@ -2691,7 +2592,7 @@ fn failed_global_variable_load_pins_the_session_to_the_poc() {
     let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
     assert_eq!(r.session_condition(&p), Some("global variables not loaded"));
     assert_eq!(
-        r.route(&parse(POINT), &p, false),
+        r.route(&parse(POINT), &p),
         Route::Poc(Reason::Session("global variables not loaded"))
     );
     let res = block_on(r.query(&mut p, POINT));
@@ -2750,10 +2651,7 @@ fn cluster_global_values_reach_a_new_session() {
     assert_eq!(get(&mut r, "tidb_skip_isolation_level_check"), "ON");
     assert_eq!(get(&mut r, "tidb_enable_noop_functions"), "ON");
     let quoted_point = r#"SELECT "c" FROM "sbtest1" WHERE "id" = 1"#;
-    assert_eq!(
-        r.route(&parse_with(quoted_point, &r), &p, false),
-        Route::New
-    );
+    assert_eq!(r.route(&parse_with(quoted_point, &r), &p), Route::New);
     let sel_x = parse_with(r#"SELECT "x""#, &r);
     assert!(matches!(
         &sel_x,
@@ -2774,7 +2672,7 @@ fn cluster_global_values_reach_a_new_session() {
     // A session value without the bit: `"x"` parses as a string literal again.
     block_on(r.query(&mut p, "SET sql_mode = ''")).unwrap();
     assert_eq!(get(&mut r, "sql_mode"), "");
-    assert_eq!(r.route(&parse_with(POINT, &r), &p, false), Route::New);
+    assert_eq!(r.route(&parse_with(POINT, &r), &p), Route::New);
     assert!(matches!(
         parse_with(r#"SELECT "x""#, &r),
         ast::Stmt::Select(s) if matches!(
@@ -2809,7 +2707,7 @@ fn unreadable_cluster_global_values_keep_the_session_on_the_poc_until_loaded() {
     script.lock().unwrap().answer = Some(Answer::Rows);
     assert_eq!(r.session_condition(&p), Some("global variables not loaded"));
     assert_eq!(
-        r.route(&parse(POINT), &p, false),
+        r.route(&parse(POINT), &p),
         Route::Poc(Reason::Session("global variables not loaded"))
     );
     let res = block_on(r.query(&mut p, POINT));
@@ -3111,22 +3009,12 @@ fn prepared_poc_only() {
         Some(3)
     );
     assert_eq!(script.lock().unwrap().log, ["prepare"]);
-    // Not a candidate: the new stack is not asked (a 0-arg unported function is rejected by
-    // ast_precheck and lowered by the PoC).
-    block_on(r.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
-    assert_eq!(
-        r.owner(2),
-        Some(&Owner::Poc(Reason::Ast("function not ported")))
-    );
     // strict: a statement blocked at PREPARE is refused there with the new stack's error.
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
     sscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
     let e = block_on(s.prepare(&mut p, 3, POINT)).unwrap_err();
     assert_eq!(e, sql_error(&blocked("EXC.A3", "something")));
     assert!(s.owner(3).is_none());
-    // ... but not one that was never a candidate.
-    block_on(s.prepare(&mut p, 4, "SELECT `nextval`() FROM t")).unwrap();
-    assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
 }
 
 /// The PoC cannot prepare it, the new stack can: nothing to fall back to.
@@ -3634,7 +3522,7 @@ fn ported_domain_only_with_the_new_stack_on() {
 }
 
 /// `EXPLAIN [ANALYZE] <SELECT>`, `DESC <table>`, and `EXPLAIN FOR CONNECTION <id>` route to the
-/// new stack when the inner `SELECT` passes `ast_precheck`. `EXPLAIN ANALYZE` of DML also goes there,
+/// new stack. `EXPLAIN ANALYZE` of DML also goes there,
 /// and the new stack refuses it.
 #[test]
 fn explain_routing_unlocks_select_and_refuses_dml_analyze() {
@@ -3880,15 +3768,10 @@ fn poc_prepare_takes_the_plan_cache_decision() {
     let mut p = poc();
     let (mut r, script) = scripted(NewStackMode::Fallback, &p);
     r.last.engine = Engine::New;
-    // `SELECT DATABASE()` is now ported on the new stack (D08.9 MISC5a); combine with a
-    // permanently unported Go built-in (`nextval`, X) to exercise PoC-prepared
-    // plan-cache warnings.
-    block_on(r.prepare(&mut p, 1, "SELECT DATABASE(), `nextval`()")).unwrap();
-    assert_eq!(
-        r.owner(1),
-        Some(&Owner::Poc(Reason::Ast("function not ported")))
-    );
-    assert!(script.lock().unwrap().log.is_empty());
+    // The new stack refuses it at PREPARE (a boundary stub), so the PoC prepares it.
+    script.lock().unwrap().prepare = Some(Answer::Blocked("X"));
+    block_on(r.prepare(&mut p, 1, "SELECT DATABASE()")).unwrap();
+    assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::Blocked("X".into()))));
     let c = &p.cacheability[&1];
     assert_eq!(c.reason, "query has 'database' is un-cacheable");
     assert_eq!(
@@ -3896,9 +3779,8 @@ fn poc_prepare_takes_the_plan_cache_decision() {
         ["Warning: skip prepared plan-cache: query has 'database' is un-cacheable"]
     );
     assert_eq!(r.last.engine, Engine::Poc);
-    // Cacheable (no InfoSchema here: the table checks are left out). A 0-arg unported function
-    // stays gated by ast_precheck and is lowered by the PoC as cacheable.
-    block_on(r.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
+    // Cacheable (no InfoSchema here: the table checks are left out).
+    block_on(r.prepare(&mut p, 2, "SELECT c FROM t")).unwrap();
     assert_eq!(
         p.cacheability[&2],
         crate::plan_cache::PrepareCacheability::default()
@@ -3910,14 +3792,14 @@ fn poc_prepare_takes_the_plan_cache_decision() {
 #[test]
 fn poc_prepare_uses_the_new_session_variables() {
     let mut p = poc();
-    let (mut r, _script) = scripted(NewStackMode::Fallback, &p);
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
     r.new
         .session_mut()
         .vars_mut()
         .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
         .unwrap();
-    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(r.prepare(&mut p, 1, "SELECT `nextval`() FROM t")).unwrap();
+    script.lock().unwrap().prepare = Some(Answer::Blocked("X"));
+    block_on(r.prepare(&mut p, 1, "SELECT c FROM t")).unwrap();
     assert_eq!(p.cacheability[&1].reason, "plan cache is disabled");
 }
 
@@ -3958,13 +3840,9 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
     r.new
         .session_mut()
         .set_domain_info_schema(sbtest_info_schema());
-    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC while
-    // still exercising the InfoSchema table check on test.sbtest1.
-    block_on(r.prepare(&mut p, 1, "SELECT `nextval`() FROM test.sbtest1")).unwrap();
-    assert_eq!(
-        r.owner(1),
-        Some(&Owner::Poc(Reason::Ast("function not ported")))
-    );
+    script.lock().unwrap().prepare = Some(Answer::Blocked("X"));
+    block_on(r.prepare(&mut p, 1, "SELECT c FROM test.sbtest1")).unwrap();
+    assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::Blocked("X".into()))));
     assert_eq!(
         p.cacheability[&1],
         crate::plan_cache::PrepareCacheability::default()
@@ -3982,9 +3860,10 @@ fn router_error_clears_the_poc_warnings() {
     block_on(s.prepare(&mut p, 1, POINT)).unwrap_err();
     assert_eq!(p.warnings_cleared, 1);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
-    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
-    block_on(s.prepare(&mut p, 2, "SELECT `nextval`() FROM t")).unwrap();
-    block_on(s.execute(&mut p, 2, vec![])).unwrap();
+    let (mut f, fscript) = scripted(NewStackMode::Fallback, &p);
+    fscript.lock().unwrap().prepare = Some(Answer::Blocked("EXC.A3"));
+    block_on(f.prepare(&mut p, 2, POINT)).unwrap();
+    block_on(f.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
 }
 
@@ -4178,7 +4057,6 @@ fn tx_isolation_one_shot_syncs_between_poc_and_new_stack() {
         r.route(
             &parse("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
             &p,
-            false
         ),
         Route::New
     );
@@ -4761,21 +4639,6 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     );
     assert_eq!(rows[0], vec![Some("1".to_owned()), Some("1".to_owned())]);
     assert_eq!(r.new.session().vars().stmt_ctx().prev_affected_rows, 0);
-
-    // 4. After a PoC SELECT statement (affected_rows == -1, e.g. unported function), parse error
-    // preserves -1 across to NewSession. (`ROW_COUNT()` is now ported in D08.9 MISC5a.)
-    let _ = block_on(r.query(&mut p, "SELECT `nextval`()")).unwrap();
-    assert_eq!(r.last.engine, Engine::Poc);
-    assert_eq!(r.last.affected_rows, -1);
-    let _ = block_on(r.query(&mut p, "SELEKT 4")).unwrap_err();
-    assert_eq!(r.last.engine, Engine::Poc);
-    assert_eq!(r.last.affected_rows, -1);
-    assert_eq!((r.last.warning_count, r.last.error_count), (1, 1));
-    let (_, rows) = decode_encoded_rows(
-        block_on(r.query(&mut p, "SELECT @@warning_count, @@error_count")).unwrap(),
-    );
-    assert_eq!(rows[0], vec![Some("1".to_owned()), Some("1".to_owned())]);
-    assert_eq!(r.new.session().vars().stmt_ctx().prev_affected_rows, -1);
 }
 
 #[test]
@@ -5629,9 +5492,10 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         let sel_info = rt
             .block_on(r.prepare(&mut p, 13, "SELECT c FROM sbtest1 WHERE id = ?"))
             .unwrap();
-        let poc_only_info = rt
-            .block_on(r.prepare(&mut p, 14, "SELECT `nextval`() FROM sbtest1"))
-            .unwrap();
+        // An unported function: the new stack refuses it at PREPARE; in fallback mode the PoC
+        // prepares it, in strict mode the client gets the refusal.
+        let poc_only = rt.block_on(r.prepare(&mut p, 14, "SELECT `nextval`() FROM sbtest1"));
+        assert_eq!(poc_only.is_ok(), mode == NewStackMode::Fallback, "{mode:?}");
         assert!(begin_info.columns.is_empty());
         assert!(commit_info.columns.is_empty());
         assert!(rollback_info.columns.is_empty());
@@ -5648,8 +5512,10 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
             r.owner(12),
             Some(Owner::Both { .. } | Owner::New { .. })
         ));
-        assert!(matches!(r.owner(14), Some(Owner::Poc(_))));
-        let _ = poc_only_info;
+        assert_eq!(
+            matches!(r.owner(14), Some(Owner::Poc(_))),
+            mode == NewStackMode::Fallback
+        );
         assert_eq!(tracker.active_count(), 0);
 
         // 2. Execute prepared BEGIN -> new stack activates txn, SERVER_STATUS_IN_TRANS flips 0 -> 1,
@@ -5754,9 +5620,16 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         let e_exec_poc = rt.block_on(r.execute(&mut p, 14, vec![])).unwrap_err();
-        assert_eq!(e_exec_poc.code, 1235, "mode={mode:?}: {e_exec_poc:?}");
+        let want = if mode == NewStackMode::Fallback {
+            1235
+        } else {
+            1243
+        };
+        assert_eq!(e_exec_poc.code, want, "mode={mode:?}: {e_exec_poc:?}");
+        // In strict mode statement 14 was never registered, so only the PoC's unknown-statement
+        // answer (1243) is asked for; nothing executes.
         assert!(
-            !p.log.iter().any(|l| l.starts_with("execute")),
+            mode == NewStackMode::Strict || !p.log.iter().any(|l| l.starts_with("execute")),
             "mode={mode:?}: PoC must not execute Owner::Poc inside new-stack txn: {:?}",
             p.log
         );
@@ -5941,13 +5814,13 @@ fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
         // reports Reason::SchemaVersion.
         script.lock().unwrap().version = Some(0);
         assert_eq!(
-            r.route(&parse(POINT), &p, false),
+            r.route(&parse(POINT), &p),
             Route::Poc(Reason::SchemaVersion),
             "mode={mode:?}: uninitialized v=0 must still report Reason::SchemaVersion"
         );
         script.lock().unwrap().version = Some(2);
         assert_eq!(
-            r.route(&parse(POINT), &p, false),
+            r.route(&parse(POINT), &p),
             Route::New,
             "mode={mode:?}: autocommit with positive v=2 and pv=1 must stay Route::New (#1612)"
         );
@@ -5962,11 +5835,11 @@ fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
         // Inside the active new-stack txn, Domain leading PoC (v=2 vs pv=1) MUST stay Route::New
         // across COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE, and COMMIT — zero fallback/1235!
         assert_eq!(
-            r.route(&parse(POINT), &p, false),
+            r.route(&parse(POINT), &p),
             Route::New,
             "mode={mode:?}: active new-stack txn must not suffer Reason::SchemaVersion"
         );
-        assert_eq!(r.route(&parse("COMMIT"), &p, false), Route::New);
+        assert_eq!(r.route(&parse("COMMIT"), &p), Route::New);
 
         let q = block_on(r.query(&mut p, POINT));
         assert!(q.is_ok(), "mode={mode:?}: text SELECT in txn failed: {q:?}");
@@ -5991,17 +5864,17 @@ fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
         // always release MDL and `StartTsGuard` (`[MUST-2]`).
         p.schema_version = None;
         assert_eq!(
-            r.route(&parse(POINT), &p, false),
+            r.route(&parse(POINT), &p),
             Route::Poc(Reason::SchemaLease),
             "mode={mode:?}: missing admissible lease must still be Reason::SchemaLease for SELECT"
         );
         assert_eq!(
-            r.route(&parse("COMMIT"), &p, false),
+            r.route(&parse("COMMIT"), &p),
             Route::New,
             "mode={mode:?}: COMMIT must bypass Reason::SchemaLease while new-stack txn is active"
         );
         assert_eq!(
-            r.route(&parse("ROLLBACK"), &p, false),
+            r.route(&parse("ROLLBACK"), &p),
             Route::New,
             "mode={mode:?}: ROLLBACK must bypass Reason::SchemaLease while new-stack txn is active"
         );
@@ -6040,8 +5913,8 @@ fn vs2_09_in_txn_commit_rollback_bypass_step0_and_fallback_blocked_never_runs_po
     r.diverged.insert("unknown_var".to_owned());
 
     // Text COMMIT & ROLLBACK bypass step-0 guards when in_txn.
-    assert_eq!(r.route(&parse("COMMIT"), &p, false), Route::New);
-    assert_eq!(r.route(&parse("ROLLBACK"), &p, false), Route::New);
+    assert_eq!(r.route(&parse("COMMIT"), &p), Route::New);
+    assert_eq!(r.route(&parse("ROLLBACK"), &p), Route::New);
     block_on(r.query(&mut p, "COMMIT")).unwrap();
     assert_eq!(r.last.engine, Engine::New);
     block_on(r.query(&mut p, "ROLLBACK")).unwrap();
@@ -8349,8 +8222,10 @@ fn binary_prepare_and_execute_set_user_var() {
 }
 
 #[test]
-fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
+fn prepare2_router_and_unported_inner_stmt_clean_fallback() {
     // 1. Text-protocol PREPARE / EXECUTE / DEALLOCATE route to New.
+    let pp = poc();
+    let pr = real(NewStackMode::Fallback, &pp);
     for ok in [
         "PREPARE s1 FROM 'SELECT 1'",
         "PREPARE s1 FROM 'SELECT ? + ?'",
@@ -8364,7 +8239,7 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
             .unwrap()
             .stmts
             .remove(0);
-        assert_eq!(Router::candidate(&stmt, false, ""), Ok(()), "{ok}");
+        assert_eq!(pr.route(&stmt, &pp), Route::New, "{ok}");
     }
 
     // 2. Unported inner SQL (e.g. DDL CREATE TABLE) stops inside PrepareExec::next before
@@ -8427,25 +8302,23 @@ fn prepare2_router_precheck_and_unported_inner_stmt_clean_fallback() {
         ));
         assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
 
-        // 4. Prepared statement with `@a := @a + 1` inside a subquery body is guarded on
-        //    EXECUTE by `check_prepared_inner_stmt` (routes to Poc -> 1235, never double-inc).
-        assert!(matches!(
-            rt.block_on(r.query(
-                &mut p,
-                "PREPARE s_subq_setvar FROM 'SELECT EXISTS(SELECT @a := @a + 1)'"
-            ))
-            .unwrap(),
-            Response::Ok { .. }
-        ));
+        // 4. A statement with `@a := @a + 1` inside a subquery body is refused at PREPARE by
+        //    the new stack (`tidb_executor::retry_guard`: PREPARE plans it too), so it can never
+        //    increment twice.
         let err_subq = rt
-            .block_on(r.query(&mut p, "EXECUTE s_subq_setvar"))
-            .expect_err("EXECUTE with SetVar in subquery must be guarded");
+            .block_on(r.query(
+                &mut p,
+                "PREPARE s_subq_setvar FROM 'SELECT EXISTS(SELECT @a := @a + 1)'",
+            ))
+            .expect_err("PREPARE with SetVar in subquery must be refused");
         assert_eq!(err_subq.code, 1235, "{mode:?}: {err_subq:?}");
-        assert!(matches!(
-            rt.block_on(r.query(&mut p, "DEALLOCATE PREPARE s_subq_setvar"))
-                .unwrap(),
-            Response::Ok { .. }
-        ));
+        assert!(
+            err_subq
+                .message
+                .contains("a user variable assignment inside a subquery on tidb-rs"),
+            "{mode:?}: {err_subq:?}"
+        );
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
     }
 }
 
@@ -9047,7 +8920,13 @@ fn show_warnings_and_poc_set_flush_set_var_hint_restore() {
                     .is_none(),
                 "{mode:?}: {bad_sql} must clear set_var_hint_restore"
             );
-            assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {bad_sql}");
+            // A raw `?` gets Go's 1149 from the new stack itself (#1627 R1-S4).
+            let want_engine = if *bad_sql == "SELECT ?" {
+                Engine::New
+            } else {
+                Engine::Poc
+            };
+            assert_eq!(r.last_stmt().engine, want_engine, "{mode:?} {bad_sql}");
             let failed_warn_cnt = r.last_stmt().warning_count;
             let failed_err_cnt = r.last_stmt().error_count;
             // `SHOW WARNINGS` runs on the PoC engine and must preserve the failed statement's
@@ -9151,290 +9030,98 @@ fn set_var_hint_warning_counts_of_imported_corpus() {
     }
 }
 
-/// Nested unported functions rejected by `ast_precheck` (issue #983): the 1235 error must name
-/// the actual unported inner function rather than an already-ported outer function or a PoC
-/// lowering gap, while preserving routing (still `Route::Poc(Reason::Ast("function not ported"))`,
-/// no new-stack execution, PoC-supported 0-arg functions still succeed, non-1235 and Go-ported
-/// 1235 errors stay untouched).
+/// `#1627` R1-S4: an unported Go v8.5.8 built-in (`nextval`, `setval`), alone or nested in a
+/// ported function, goes to the new stack, whose boundary stub names it (it replaces the PoC's
+/// attribution of #983). In strict mode the PoC is never asked: COM_QUERY (buffered and
+/// streaming), COM_STMT_PREPARE, and inside an active transaction, which stays intact.
 #[test]
-fn nested_unported_function_1235_names_inner_function() {
+fn unported_function_is_refused_by_the_new_stack() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-
-    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-        // 1. Nested unported functions in COM_QUERY (buffered) across SELECT / EXPLAIN / SET / SHOW.
-        let cases = [
-            ("SELECT coercibility(nextval(seq))", "function nextval"),
-            ("SELECT coercibility(NEXTVAL(seq))", "function nextval"),
-            ("SELECT collation(nextval(seq))", "function nextval"),
-            (
-                "SELECT coercibility(lower(nextval(seq)))",
-                "function nextval",
-            ),
-            ("SELECT coercibility(1 + nextval(seq))", "function nextval"),
-            (
-                "EXPLAIN SELECT coercibility(nextval(seq))",
-                "function nextval",
-            ),
-            ("SET @v = coercibility(nextval(seq))", "function nextval"),
-            (
-                "SHOW TABLES WHERE coercibility(nextval(seq)) = 1",
-                "function nextval",
-            ),
-        ];
-        for (sql, expected_what) in cases {
+    let names_nextval = |e: &SqlError, what: &str| {
+        assert_eq!(e.code, 1235, "{what}: {e:?}");
+        assert!(
+            e.message.contains("the built-in function nextval"),
+            "{what}: {e:?}"
+        );
+    };
+    for sql in [
+        "SELECT coercibility(`nextval`())",
+        "SELECT collation(lower(`nextval`()))",
+        "SELECT nullif(`nextval`(), 1)",
+        "EXPLAIN SELECT coercibility(`nextval`())",
+        "SET @v = coercibility(`nextval`())",
+        "SHOW TABLES WHERE coercibility(`nextval`()) = 1",
+        "SELECT `nextval`()",
+    ] {
+        for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
             let mut p = poc();
             p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-
-            // Routing result is unchanged: precheck still returns Reason::Ast("function not ported").
-            let stmt = parse(sql);
-            assert_eq!(
-                r.route(&stmt, &p, false),
-                Route::Poc(Reason::Ast("function not ported")),
-                "{mode:?}: {sql}"
-            );
-
-            let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: {sql}: {err:?}");
-            assert_eq!(
-                err.message,
-                format!("This version of TiDB doesn't yet support '{expected_what}'"),
-                "{mode:?}: {sql}"
-            );
-            assert_eq!(
-                r.new_stack().executed_stmts(),
-                0,
-                "{mode:?}: must not execute on new stack: {sql}"
-            );
+            let r = real(mode, &p);
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{mode:?}: {sql}");
         }
-
-        // 2. Streaming COM_QUERY path produces the exact same 1235 attribution.
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-            let sql = "SELECT coercibility(nextval(seq))";
-            let stmt = parse(sql);
-            let qstmt = tidb_server::driver::QueryStmt {
-                node: Box::new(stmt),
-                raw_sql: sql.to_owned(),
-                orig_bytes: sql.as_bytes().to_vec(),
-                client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
-            };
-            let outcome = rt.block_on(r.try_query_streaming(
-                &mut p,
-                qstmt,
-                None,
-                Duration::ZERO,
-                Duration::ZERO,
-            ));
-            let StreamingOutcome::Poc(Err(err)) = outcome else {
-                panic!("{mode:?}: expected StreamingOutcome::Poc(Err(..))");
-            };
-            assert_eq!(err.code, 1235, "{mode:?}: {err:?}");
-            assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function nextval'",
-                "{mode:?}: streaming path"
-            );
-            assert_eq!(r.new_stack().executed_stmts(), 0);
-        }
-
-        // 3. Ported 0-arg info functions (e.g. SELECT USER(), DATABASE(), FORMAT_BYTES(1024))
-        //    now execute on the new stack; PoC-rejected unported known functions attribute their
-        //    PoC 1235 to the function name; unknown functions return 1305; non-1235 and Go-ported
-        //    1235 errors stay untouched.
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-            assert!(
-                rt.block_on(r.query(&mut p, "SELECT USER(), CURRENT_USER(), DATABASE(), FORMAT_BYTES(1024), LAST_INSERT_ID()")).is_ok(),
-                "{mode:?}: ported MISC5a info functions must succeed on the new stack"
-            );
-            assert_eq!(
-                r.new_stack().executed_stmts(),
-                1,
-                "{mode:?}: MISC5a info functions must execute on the new stack"
-            );
-
-            // PoC-originated 1235 (`source_err: None`) from `poc.run` is attributed to the function.
-            p.select_err = Some(SqlError::not_supported(
-                "this expression in a SELECT without FROM",
-            ));
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT `nextval`()"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235);
-            assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function nextval'",
-                "{mode:?}: PoC 1235 from poc.run"
-            );
-
-            // Non-1235 error from PoC is preserved untouched.
-            p.select_err = Some(SqlError::new(1146, "Table 'test.t' doesn't exist"));
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT `nextval`() FROM t"))
-                .unwrap_err();
-            assert_eq!(err.code, 1146);
-            assert_eq!(err.message, "Table 'test.t' doesn't exist");
-
-            // Go-ported 1235 (`source_err: Some(..)`) is preserved untouched.
-            let go_1235 = tidb_base::dbterror::plannererrors::ErrNotSupportedYet
-                .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from("go-ported feature")]);
-            p.select_err = Some(sql_error(&go_1235));
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT `nextval`()"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235);
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'go-ported feature'"
-            );
-            assert!(err.source_err.is_some());
-        }
-
-        // 4. A locking read goes to the new stack, which checks the table first.
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT c FROM t FOR UPDATE"))
-                .unwrap_err();
-            assert_eq!(err.code, 1146);
-        }
-
-        // 5. Binary COM_STMT_PREPARE and COM_STMT_EXECUTE paths.
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-
-            let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT coercibility(nextval(seq))"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE");
-            assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function nextval'",
-                "{mode:?}: COM_STMT_PREPARE"
-            );
-
-            // 0-arg unported function prepared on PoC succeeds at PREPARE; PoC 1235 at EXECUTE
-            // attributes the refusal to the unported function.
-            rt.block_on(r.prepare(&mut p, 2, "SELECT `nextval`()"))
-                .unwrap();
-            assert_eq!(
-                r.owner(2),
-                Some(&Owner::Poc(Reason::Ast("function not ported")))
-            );
-            p.select_err = Some(SqlError::not_supported(
-                "this expression in a SELECT without FROM",
-            ));
-            let err = rt.block_on(r.execute(&mut p, 2, vec![])).unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_EXECUTE");
-            assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function nextval'",
-                "{mode:?}: COM_STMT_EXECUTE"
-            );
-        }
-
-        // 6. Binary COM_STMT_PREPARE for an unported inner function (`nextval`) and ported SELECT DATABASE().
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let mut r = real(mode, &p);
-
-            let err = rt
-                .block_on(r.prepare(&mut p, 1, "SELECT collation(nextval(seq))"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: COM_STMT_PREPARE nextval");
-            assert_eq!(
-                err.message, "This version of TiDB doesn't yet support 'function nextval'",
-                "{mode:?}: COM_STMT_PREPARE nextval"
-            );
-
-            // Ported `SELECT DATABASE()` prepares and executes on the new stack cleanly
-            // (`Owner::Both` because both the new stack and PoC can prepare it).
-            rt.block_on(r.prepare(&mut p, 2, "SELECT DATABASE()"))
-                .unwrap();
-            assert!(matches!(
-                r.owner(2),
-                Some(Owner::New { .. } | Owner::Both { .. })
-            ));
-            assert!(rt.block_on(r.execute(&mut p, 2, vec![])).is_ok());
-        }
-
-        // 7. Inside an active new-stack transaction, 1235 on COM_QUERY, COM_STMT_PREPARE, and
-        //    COM_STMT_EXECUTE (Owner::Poc) names the inner unported function and keeps the txn
-        //    intact without falling back to PoC.
-        {
-            let mut p = poc();
-            p.values.current_db = Some("test".into());
-            let new = NewSession::new_with_empty_store(compiled_defaults_cache());
-            let mut r = Router::new(mode, Box::new(new), &p.values());
-
-            // Prepare a PoC-owned 0-arg unported function before BEGIN.
-            rt.block_on(r.prepare(&mut p, 1, "SELECT `nextval`()"))
-                .unwrap();
-            assert_eq!(
-                r.owner(1),
-                Some(&Owner::Poc(Reason::Ast("function not ported")))
-            );
-
-            rt.block_on(r.query(&mut p, "BEGIN")).unwrap();
-            assert!(r.new_stack().session().vars().in_txn());
-
-            let err = rt
-                .block_on(r.query(&mut p, "SELECT coercibility(nextval(seq))"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn query");
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
-                "{mode:?}: in_new_txn query"
-            );
-
-            let err = rt
-                .block_on(r.prepare(&mut p, 2, "SELECT coercibility(nextval(seq))"))
-                .unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn prepare");
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
-                "{mode:?}: in_new_txn prepare"
-            );
-
-            let err = rt.block_on(r.execute(&mut p, 1, vec![])).unwrap_err();
-            assert_eq!(err.code, 1235, "{mode:?}: in_new_txn execute");
-            assert_eq!(
-                err.message,
-                "This version of TiDB doesn't yet support 'function nextval inside an active read-only transaction on the new stack'",
-                "{mode:?}: in_new_txn execute"
-            );
-            assert!(
-                r.new_stack().session().vars().in_txn(),
-                "{mode:?}: active txn must remain intact"
-            );
-        }
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Strict, &p);
+        let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+        names_nextval(&err, sql);
+        assert_eq!(r.new_stack().executed_stmts(), 0, "{sql}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "{sql}: {:?}",
+            p.log
+        );
     }
+
+    // Streaming COM_QUERY, COM_STMT_PREPARE, and an active transaction (strict).
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Strict, &p);
+    let sql = "SELECT coercibility(`nextval`())";
+    let qstmt = tidb_server::driver::QueryStmt {
+        node: Box::new(parse(sql)),
+        raw_sql: sql.to_owned(),
+        orig_bytes: sql.as_bytes().to_vec(),
+        client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+    };
+    match rt.block_on(r.try_query_streaming(&mut p, qstmt, None, Duration::ZERO, Duration::ZERO)) {
+        crate::router::StreamingOutcome::Error(e) => names_nextval(&sql_error(&e), "streaming"),
+        _ => panic!("streaming: expected StreamingOutcome::Error"),
+    }
+    let err = rt.block_on(r.prepare(&mut p, 1, sql)).unwrap_err();
+    names_nextval(&err, "COM_STMT_PREPARE");
+    // A transaction needs a store that answers BEGIN.
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+    new.session_mut()
+        .set_domain_info_schema(sbtest_info_schema());
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    rt.block_on(r.query(&mut p, "BEGIN")).unwrap();
+    let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+    names_nextval(&err, "in a transaction");
+    let err = rt.block_on(r.prepare(&mut p, 2, sql)).unwrap_err();
+    names_nextval(&err, "COM_STMT_PREPARE in a transaction");
+    assert!(
+        r.new_stack().session().vars().in_txn(),
+        "the transaction stays"
+    );
+    assert!(!p.log.iter().any(|l| l.starts_with("run")), "{:?}", p.log);
 }
 
-/// Regression test: `ast_precheck` must only reject a function call as `"function not ported"`
-/// when it is an unported Go v8.5.8 built-in (`builtin_registry::lookup(&name).is_some()` and
-/// `function_class(&name).is_none()` and unqualified).
+/// Regression test: function calls go to the new stack, which answers them as Go does.
 /// - `NULLIF` (already ported in `expression_rewriter`) routes to the new stack and evaluates.
 /// - Non-existent Go v8.5.8 functions (e.g. `uuid_version`, `uuid_timestamp`, `no_such_function`)
 ///   and schema-qualified calls (`test.database()`) route to the new stack and return Go's exact
 ///   1305 (`FUNCTION <db>.<name> does not exist`) or 1046 (`No database selected`) error instead of
 ///   1235.
-/// - Genuinely unported Go v8.5.8 built-ins (e.g. `nextval`, `setval`) still route
-///   to PoC with `Reason::Ast("function not ported")`, including when nested inside `NULLIF(...)`.
+/// - Genuinely unported Go v8.5.8 built-ins (e.g. `nextval`, `setval`) route to the new stack
+///   too, which refuses them ([`unported_function_is_refused_by_the_new_stack`]).
 #[test]
-fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
+fn nullif_and_nonexistent_functions_run_on_the_new_stack() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -9451,11 +9138,7 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
             "SELECT nullif(3.14, 3.15)",
             "SELECT coalesce(nullif(2, 2), 9)",
         ] {
-            assert_eq!(
-                r.route(&parse(sql), &p, false),
-                Route::New,
-                "{mode:?}: {sql}"
-            );
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{mode:?}: {sql}");
         }
         let res_eq = rt
             .block_on(r.query(&mut p, "SELECT nullif(3.14, 3.14)"))
@@ -9492,11 +9175,7 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
             ("SELECT no_such_function()", "test.no_such_function"),
             ("SELECT test.database()", "test.database"),
         ] {
-            assert_eq!(
-                r.route(&parse(sql), &p, false),
-                Route::New,
-                "{mode:?}: {sql}"
-            );
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{mode:?}: {sql}");
             let err = rt.block_on(r.query(&mut p, sql)).unwrap_err();
             assert_eq!(err.code, 1305, "{mode:?}: {sql} -> {}", err.message);
             assert_eq!(
@@ -9516,26 +9195,11 @@ fn precheck_admits_nullif_and_nonexistent_functions_for_new_stack() {
             .unwrap_err();
         assert_eq!(err_nodb.code, 1046, "{mode:?}: {}", err_nodb.message);
 
-        // 4. Genuinely unported Go v8.5.8 built-ins remain Route::Poc("function not ported"),
-        //    including when nested inside NULLIF(...).
+        // 4. Genuinely unported Go v8.5.8 built-ins go to the new stack too (#1627 R1-S4),
+        //    which refuses them with its boundary stub, also when nested inside NULLIF(...).
         for sql in ["SELECT nextval(seq)", "SELECT nullif(nextval(seq), 1)"] {
-            assert_eq!(
-                r.route(&parse(sql), &p, false),
-                Route::Poc(Reason::Ast("function not ported")),
-                "{mode:?}: {sql}"
-            );
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{mode:?}: {sql}");
         }
-        // When PoC rejects `SELECT nullif(nextval(seq), 1)` with `'function nullif'`,
-        // `attribute_unported_fn_err` must overwrite it with `'function nextval'` since
-        // `nullif` is not an unported Go built-in.
-        let err_nested = rt
-            .block_on(r.query(&mut p, "SELECT nullif(nextval(seq), 1)"))
-            .unwrap_err();
-        assert_eq!(err_nested.code, 1235, "{mode:?}: {}", err_nested.message);
-        assert_eq!(
-            err_nested.message, "This version of TiDB doesn't yet support 'function nextval'",
-            "{mode:?}: nested unported inside NULLIF"
-        );
     }
 }
 
@@ -9793,11 +9457,7 @@ fn set1_stale_read_variables_route_to_the_new_stack() {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
             script.lock().unwrap().answer = Some(Answer::Rows);
-            assert_eq!(
-                r.route(&parse(sql), &p, false),
-                Route::New,
-                "{mode:?} {sql}"
-            );
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{mode:?} {sql}");
             let res = block_on(r.query(&mut p, sql));
             if needs_oracle {
                 // `FakeNew` uses a no-oracle dummy store, so reaching `ValidateSnapshotReadTS`
@@ -9882,12 +9542,11 @@ fn set1_partial_ordered_index_for_topn_is_a_session_set() {
     assert_eq!(r.session_condition(&p), None);
 }
 
-/// Prepares a statement only the PoC owns. An unported function keeps it off the new stack;
-/// its name is dropped so that the PoC path's own error text is seen, not the function's.
+/// Prepares a statement only the PoC owns (fallback mode): the new stack's boundary stub for an
+/// unported function refuses it at PREPARE.
 async fn prepare_poc_owned(r: &mut Router, p: &mut FakePoc, id: u32) {
-    r.prepare(p, id, "SELECT `nextval`() FROM t").await.unwrap();
-    assert!(matches!(r.owner(id), Some(Owner::Poc(_))));
-    r.unported_fn_stmts.remove(&id);
+    r.prepare(p, id, "SELECT `nextval`()").await.unwrap();
+    assert!(matches!(r.owner(id), Some(Owner::Poc(Reason::Blocked(_)))));
 }
 
 /// A value beyond the PoC stops guarding once the PoC writes the variable itself: its own
@@ -9900,7 +9559,7 @@ fn set1_a_poc_set_of_the_variable_lifts_the_guard() {
     block_on(r.query(&mut p, "SET NAMES gbk")).unwrap();
     assert_eq!(block_on(r.query(&mut p, POINT)).unwrap_err().code, 1235);
     // The unported function keeps the statement on the PoC, which applies NAMES.
-    block_on(r.query(&mut p, "SET NAMES utf8mb4, sql_mode = nextval(seq)")).unwrap();
+    block_on(r.query(&mut p, "SET NAMES utf8mb4, sql_mode = `nextval`()")).unwrap();
     assert!(p.log.iter().any(|l| l == "run set"), "{:?}", p.log);
     assert_eq!(get(&mut r, "character_set_client"), "utf8mb4");
     assert!(r.poc_unfit.is_empty(), "{:?}", r.poc_unfit);
@@ -9939,7 +9598,7 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
         "ADMIN SHOW BDR ROLE",
     ] {
         // Real `NewSession` with `UnwiredStore`: reaching `unwired test store` proves the
-        // statement passed precheck, planner, and executor construction on `Engine::New`
+        // statement passed planning and executor construction on `Engine::New`
         // (rather than `Blocked` or falling back to PoC) and reached KV snapshot acquisition.
         let err = block_on(r.query(&mut p, sql)).unwrap_err();
         assert_eq!(
@@ -9963,12 +9622,7 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
         let ast::Stmt::Admin(ref admin) = parsed_admin.stmts[0] else {
             panic!("expected Stmt::Admin for `{admin_sql}`");
         };
-        assert_eq!(
-            precheck::admin_precheck(admin, false).is_ok(),
-            !admin_sql.contains('?')
-        );
-        assert!(precheck::admin_precheck(admin, true).is_ok());
-        assert!(precheck::check_prepared_inner_stmt(&parsed_admin.stmts[0]).is_ok());
+        let _ = admin;
     }
 }
 
@@ -9977,7 +9631,7 @@ fn admin_show_routes_to_new_stack_and_non_show_stays_on_poc() {
 /// from its compile-time default prevents silent PoC fallback:
 /// - statements that hit a real new-stack `Blocked(<owner>, <what>)` return that real `1235`
 ///   directly (never `blocked-by:D06.5`);
-/// - statements stopped by precheck or PoC-owned prepared statements return the exact locked
+/// - PoC-owned prepared statements return the exact locked
 ///   non-`D06.5` `1235` message naming the variable;
 /// - `SHOW [GLOBAL|SESSION] VARIABLES`, `KILL`, `SET`, and `SHOW WARNINGS` continue to run;
 /// - setting the variable back to its default (or `DEFAULT`) lifts the guard automatically.
@@ -10300,7 +9954,7 @@ fn strict_binary_prepare_global_temporary_table_runs_on_new_stack_with_plan_cach
 }
 
 /// D13.2 Slice 5: `CREATE/DROP/SET BINDING` and `ADMIN FLUSH/EVOLVE/RELOAD BINDINGS` route to the
-/// new stack (non-prepared only), while `ADMIN CAPTURE BINDINGS` stays off the new stack until S6.
+/// new stack (prepared too since `#1627` R1-S4: `prepared_binding_statements_run_on_the_new_stack`), while `ADMIN CAPTURE BINDINGS` stays off the new stack until S6.
 #[test]
 fn d132_s5_binding_ddl_and_admin_bindings_routing() {
     use tidb_parser::ast;
@@ -10321,31 +9975,6 @@ fn d132_s5_binding_ddl_and_admin_bindings_routing() {
                 ast::Stmt::CreateBinding(_) | ast::Stmt::DropBinding(_) | ast::Stmt::SetBinding(_)
             ),
             "expected typed binding AST for `{sql}`"
-        );
-        assert!(
-            precheck::check_prepared_inner_stmt(stmt).is_err(),
-            "`{sql}` must not be admitted as prepared statement"
-        );
-    }
-
-    for (sql, want_ok) in [
-        ("ADMIN FLUSH BINDINGS", true),
-        ("ADMIN EVOLVE BINDINGS", true),
-        ("ADMIN RELOAD BINDINGS", true),
-        ("ADMIN CAPTURE BINDINGS", true),
-    ] {
-        let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
-        let ast::Stmt::Admin(ref admin) = parsed.stmts[0] else {
-            panic!("expected Stmt::Admin for `{sql}`");
-        };
-        assert_eq!(
-            precheck::admin_precheck(admin, false).is_ok(),
-            want_ok,
-            "admin_precheck(false) mismatch for `{sql}`"
-        );
-        assert!(
-            precheck::admin_precheck(admin, true).is_ok(),
-            "admin_precheck(true) must admit `{sql}` (#1627 R1-S1)"
         );
     }
 
@@ -12130,9 +11759,11 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
         .unwrap();
     let _enter = rt.enter();
 
-    // Precheck checks: allow_params=true admits SHOW/DESC/ADMIN SHOW with `?` while
-    // allow_params=false still rejects raw `?`.
-    for (sql, want_direct, want_prepared) in [
+    // Routing: every form goes to the new stack; a raw `?` in COM_QUERY gets Go's 1149 there
+    // (#1627 R1-S4).
+    let rp = poc();
+    let rr = real(NewStackMode::Fallback, &rp);
+    for (sql, _want_direct, _want_prepared) in [
         ("SHOW VARIABLES", true, true),
         ("SHOW VARIABLES LIKE ?", false, true),
         ("SHOW VARIABLES WHERE Variable_name = ?", false, true),
@@ -12147,21 +11778,7 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
     ] {
         let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
         let stmt = &parsed.stmts[0];
-        assert_eq!(
-            Router::candidate(stmt, false, "test").is_ok(),
-            want_direct,
-            "direct candidate mismatch for `{sql}`"
-        );
-        assert_eq!(
-            Router::candidate(stmt, true, "test").is_ok(),
-            want_prepared,
-            "prepared candidate mismatch for `{sql}`"
-        );
-        assert_eq!(
-            precheck::check_prepared_inner_stmt(stmt).is_ok(),
-            want_prepared,
-            "check_prepared_inner_stmt mismatch for `{sql}`"
-        );
+        assert_eq!(rr.route(stmt, &rp), Route::New, "`{sql}`");
     }
 
     for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
@@ -12299,49 +11916,242 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
     }
 }
 
-/// `#1627` R1-S1: retry-unsafe subqueries inside `ADMIN SHOW` (`@@tidb_current_ts` with a
-/// subquery) and prepared `SHOW` (`sleep(?)` inside a subquery) remain rejected by precheck
-/// rather than admitted to the new stack.
+/// `#1627` R1-S1 / R1-S4: retry-unsafe subqueries inside `ADMIN SHOW` (`@@tidb_current_ts`
+/// with a subquery) and `SHOW` (`sleep()` inside a subquery) go to the new stack, which refuses
+/// them before planning (`tidb_executor::retry_guard`), directly and prepared, and the PoC is
+/// never asked.
 #[test]
 fn r1_s1_prepared_show_and_admin_reject_retry_unsafe_subqueries() {
-    let p = poc();
-    let r = real(NewStackMode::Fallback, &p);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    for (sql, what) in [
+        (
+            "ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT @@tidb_current_ts)",
+            "@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery on tidb-rs",
+        ),
+        (
+            "SHOW TABLES WHERE Tables_in_test IN (SELECT sleep(0))",
+            "SLEEP() inside a subquery on tidb-rs",
+        ),
+    ] {
+        for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+            assert_eq!(r.route(&parse(sql), &p), Route::New, "{sql}");
+            let e = rt.block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!(e.code, 1235, "{mode:?} {sql}: {e:?}");
+            assert!(e.message.contains(what), "{mode:?} {sql}: {e:?}");
+            let e = rt.block_on(r.prepare(&mut p, 1, sql)).unwrap_err();
+            assert!(e.message.contains(what), "{mode:?} prepare {sql}: {e:?}");
+            let e = rt
+                .block_on(r.query(&mut p, &format!("PREPARE s FROM '{sql}'")))
+                .unwrap_err();
+            assert!(e.message.contains(what), "{mode:?} PREPARE {sql}: {e:?}");
+            assert!(
+                !p.log
+                    .iter()
+                    .any(|l| l.starts_with("run ") || l.starts_with("prepare")),
+                "{mode:?} {sql}: {:?}",
+                p.log
+            );
+        }
+    }
+}
 
-    let admin_stmt = parse("ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT @@tidb_current_ts)");
-    let ast::Stmt::Admin(ref admin) = admin_stmt else {
-        panic!("expected Stmt::Admin");
-    };
-    for allow_params in [false, true] {
-        let err = precheck::admin_precheck(admin, allow_params).unwrap_err();
-        assert_eq!(err.reason, Reason::Ast("tidb_current_ts with subquery"));
-        assert_eq!(
-            r.route(&admin_stmt, &p, allow_params),
-            Route::Poc(Reason::Ast("tidb_current_ts with subquery"))
+/// `#1627` R1-S4: `CREATE` / `DROP` / `SET BINDING` prepared over the binary protocol or by
+/// text `PREPARE` run on the new stack (Go `PlanBuilder.Build` plans them at PREPARE), in both
+/// modes; the PoC is never asked.
+#[test]
+fn prepared_binding_statements_run_on_the_new_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    const FOR: &str = "FOR SELECT * FROM sbtest1 WHERE id = 1";
+    let create = format!(
+        "CREATE SESSION BINDING {FOR} USING SELECT /*+ use_index(sbtest1) */ * FROM sbtest1 WHERE id = 1"
+    );
+    for mode in [NewStackMode::Strict, NewStackMode::Fallback] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        let bindings = |r: &mut Router, p: &mut FakePoc| match rt
+            .block_on(r.query(p, "SHOW SESSION BINDINGS"))
+        {
+            Ok(Response::Encoded(rs)) => rs.rows.len(),
+            res => panic!("SHOW SESSION BINDINGS: {res:?}"),
+        };
+
+        // Binary protocol.
+        let info = rt.block_on(r.prepare(&mut p, 1, &create)).unwrap();
+        assert!(info.columns.is_empty(), "{mode:?}");
+        assert!(matches!(r.owner(1), Some(Owner::New { .. })), "{mode:?}");
+        rt.block_on(r.execute(&mut p, 1, vec![])).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(bindings(&mut r, &mut p), 1, "{mode:?}");
+        let drop = format!("DROP SESSION BINDING {FOR}");
+        rt.block_on(r.prepare(&mut p, 2, &drop)).unwrap();
+        rt.block_on(r.execute(&mut p, 2, vec![])).unwrap();
+        assert_eq!(bindings(&mut r, &mut p), 0, "{mode:?}");
+
+        // Text `PREPARE` / `EXECUTE`.
+        for (name, sql) in [
+            ("c", create.as_str()),
+            ("s", &format!("SET BINDING DISABLED {FOR}")),
+            ("d", &drop),
+        ] {
+            rt.block_on(r.query(&mut p, &format!("PREPARE {name} FROM '{sql}'")))
+                .unwrap();
+        }
+        rt.block_on(r.query(&mut p, "EXECUTE c")).unwrap();
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert_eq!(bindings(&mut r, &mut p), 1, "{mode:?}");
+        // `SET BINDING` needs the domain's global binding handle, which this test session
+        // does not have: the new stack's own error shows where it ran.
+        let err = rt.block_on(r.query(&mut p, "EXECUTE s")).unwrap_err();
+        assert!(
+            err.message.contains("SET BINDING STATUS"),
+            "{mode:?}: {err:?}"
+        );
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        rt.block_on(r.query(&mut p, "EXECUTE d")).unwrap();
+        assert_eq!(bindings(&mut r, &mut p), 0, "{mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")
+                || l.starts_with("prepare")
+                || l.starts_with("execute")),
+            "{mode:?}: {:?}",
+            p.log
         );
     }
-    assert_eq!(
-        precheck::check_prepared_inner_stmt(&admin_stmt)
-            .unwrap_err()
-            .reason,
-        Reason::Ast("tidb_current_ts with subquery")
-    );
+}
 
-    let show_stmt = parse("SHOW TABLES WHERE Tables_in_test IN (SELECT sleep(?))");
-    let ast::Stmt::Show(ref show) = show_stmt else {
-        panic!("expected Stmt::Show");
+/// `#1627` R1 exit gate: in strict mode no statement of the cases the router used to send to
+/// the prototype (the table of `#1627`, rows 1–7) reaches it any more, over the text and the
+/// binary protocol, outside and inside a read-only transaction. Each statement is answered or
+/// refused by the new stack; the PoC is never asked to start, run or execute one. (A
+/// `COM_STMT_PREPARE` still prepares the PoC's copy next to the new stack's, owner `Both`; in
+/// strict mode the copy is never executed, and R2 removes it. Rows 8–9, session states and
+/// schema mismatch, are step 0 of the router.)
+#[test]
+fn r1_exit_gate_no_statement_reaches_the_poc_in_strict_mode() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let corpus: &[&str] = &[
+        // 1. prepared SHOW / ADMIN SHOW (binary below).
+        "SHOW TABLES",
+        "SHOW VARIABLES LIKE 'tidb_opt_agg_push_down'",
+        "ADMIN SHOW DDL JOBS",
+        // 2. SHOW WARNINGS / SHOW ERRORS.
+        "SHOW WARNINGS",
+        "SHOW ERRORS",
+        "SHOW WARNINGS LIMIT 1",
+        // 3. SET the planner does not support.
+        "SET @@global.tidb_opt_agg_push_down = 1",
+        "SET GLOBAL tidb_opt_agg_push_down = 0",
+        "SET @@tidb_snapshot = '2026-01-01 00:00:00'",
+        // 4. EXPLAIN / TRACE of unsupported statements.
+        "EXPLAIN INSERT INTO sbtest1 VALUES (1, 1, 'c', 'pad')",
+        "EXPLAIN SELECT * FROM sbtest1 FOR UPDATE",
+        "TRACE INSERT INTO sbtest1 VALUES (1, 1, 'c', 'pad')",
+        // 5. SAVEPOINT / ROLLBACK TO.
+        "SAVEPOINT s",
+        "ROLLBACK TO s",
+        "RELEASE SAVEPOINT s",
+        // 6. syntax the AST precheck refused: unported functions, `?`, `tidb_current_ts` with a
+        //    subquery, retry-unsafe subqueries, TABLE / VALUES.
+        "SELECT `nextval`()",
+        "SELECT coercibility(`setval`())",
+        "SELECT nextval(seq)",
+        "SELECT ?",
+        "SELECT @@tidb_current_ts, (SELECT 1)",
+        "SELECT TIDB_CURRENT_TSO() FROM sbtest1 WHERE id IN (SELECT 1)",
+        "SELECT (SELECT SLEEP(0))",
+        "SELECT (SELECT GET_LOCK('l', 0))",
+        "SELECT * FROM sbtest1 WHERE id = (SELECT @v := 1)",
+        "TABLE sbtest1",
+        "VALUES ROW(1, 2)",
+        // 7. writes, DDL, bindings.
+        "INSERT INTO sbtest1 VALUES (1, 1, 'c', 'pad')",
+        "UPDATE sbtest1 SET k = 1",
+        "DELETE FROM sbtest1",
+        "CREATE TABLE t2 (a INT)",
+        "DROP TABLE sbtest1",
+        "SELECT * FROM sbtest1 FOR UPDATE",
+        "CREATE SESSION BINDING FOR SELECT * FROM sbtest1 USING SELECT * FROM sbtest1",
+        "DROP SESSION BINDING FOR SELECT * FROM sbtest1",
+    ];
+    let poc_touched = |p: &FakePoc| {
+        p.log.iter().any(|l| {
+            l.starts_with("run")
+                || l.starts_with("execute")
+                || l.starts_with("start ")
+                || l.starts_with("start_fallback")
+        })
     };
-    assert_eq!(
-        precheck::show_precheck(show, true).unwrap_err().reason,
-        Reason::Ast("side-effecting function in subquery")
-    );
-    assert_eq!(
-        precheck::check_prepared_inner_stmt(&show_stmt)
-            .unwrap_err()
-            .reason,
-        Reason::Ast("side-effecting function in subquery")
-    );
-    assert_eq!(
-        r.route(&show_stmt, &p, true),
-        Route::Poc(Reason::Ast("side-effecting function in subquery"))
-    );
+    for in_txn in [false, true] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+        if in_txn {
+            rt.block_on(r.query(&mut p, "BEGIN")).unwrap();
+            assert!(r.new_stack().session().vars().in_txn());
+        }
+        for (i, sql) in corpus.iter().enumerate() {
+            // Text protocol.
+            let _ = rt.block_on(r.query(&mut p, sql));
+            assert!(
+                !poc_touched(&p),
+                "in_txn={in_txn} COM_QUERY {sql}: {:?}",
+                p.log
+            );
+            // Text PREPARE / EXECUTE (statements that have no `'`).
+            if !sql.contains('\'') && !sql.contains('?') {
+                if rt
+                    .block_on(r.query(&mut p, &format!("PREPARE g FROM '{sql}'")))
+                    .is_ok()
+                {
+                    let _ = rt.block_on(r.query(&mut p, "EXECUTE g"));
+                }
+                assert!(
+                    !poc_touched(&p),
+                    "in_txn={in_txn} EXECUTE {sql}: {:?}",
+                    p.log
+                );
+            }
+            // Binary protocol.
+            let id = 100 + i as u32;
+            if rt.block_on(r.prepare(&mut p, id, sql)).is_ok() {
+                assert!(
+                    matches!(r.owner(id), Some(Owner::New { .. } | Owner::Both { .. })),
+                    "in_txn={in_txn} COM_STMT_PREPARE {sql}: {:?}",
+                    r.owner(id)
+                );
+                let _ = rt.block_on(r.execute(&mut p, id, vec![]));
+            }
+            assert!(
+                !poc_touched(&p),
+                "in_txn={in_txn} COM_STMT_PREPARE/EXECUTE {sql}: {:?}",
+                p.log
+            );
+            if in_txn && !r.new_stack().session().vars().in_txn() {
+                // A statement that ends the transaction (a refused write does not).
+                panic!("in_txn: `{sql}` ended the transaction");
+            }
+        }
+    }
 }

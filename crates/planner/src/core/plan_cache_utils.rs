@@ -1735,6 +1735,20 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                     output_names: plan.output_names(),
                 })
             }
+            // `PlanBuilder.Build`'s `*ast.CreateBindingStmt` / `*ast.DropBindingStmt` /
+            // `*ast.SetBindingStmt` cases (`pkg/planner/core/planbuilder.go`).
+            Stmt::CreateBinding(_) | Stmt::DropBinding(_) | Stmt::SetBinding(_) => {
+                let plan = match &*prepared.stmt {
+                    Stmt::CreateBinding(cb) => dest_builder.build_create_bind_plan(ctx, cb)?,
+                    Stmt::DropBinding(db) => dest_builder.build_drop_bind_plan(ctx, db)?,
+                    Stmt::SetBinding(sb) => dest_builder.build_set_binding_status_plan(ctx, sb)?,
+                    _ => unreachable!(),
+                };
+                Some(BuiltPlanInfo {
+                    schema: plan.schema().clone(),
+                    output_names: plan.output_names(),
+                })
+            }
             Stmt::Show(show) if show.tp == tidb_parser::ast::ShowStmtType::TableNextRowId => {
                 let plan = dest_builder.build_show_next_row_id_plan(ctx, show);
                 Some(BuiltPlanInfo {

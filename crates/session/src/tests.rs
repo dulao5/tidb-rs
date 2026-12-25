@@ -9574,6 +9574,44 @@ fn set_subquery_and_multi_row_user_vars() {
         tidb_base::blocked::blocked_by(&err).is_none(),
         "SET @a = ? must return a Go error, not Blocked: {err}"
     );
+
+    // 6.-7. #1627 R1-S4: the uncorrelated KV subquery makes the statement plan twice (lazy
+    //    `GetStmtReadTS`), but an assignment in a derived table or a CTE body runs in the
+    //    executor, after the retry: it runs once.
+    for (init, sql, var) in [
+        (
+            "SET @d = 0",
+            "SELECT x.n FROM (SELECT @d := @d + 1 AS n) x WHERE EXISTS (SELECT 1 FROM sbtest1)",
+            "@d",
+        ),
+        (
+            "SET @c = 0",
+            "WITH w AS (SELECT @c := @c + 1 AS n) SELECT n FROM w WHERE EXISTS (SELECT 1 FROM sbtest1)",
+            "@c",
+        ),
+    ] {
+        rt.block_on(s.execute_stmt(parse(init), init)).unwrap();
+        assert_eq!(read_i64_col(&mut s, sql, "n"), vec![1], "{sql}");
+        let check = format!("SELECT {var}");
+        assert_eq!(read_i64_col(&mut s, &check, var), vec![1], "{sql}");
+    }
+
+    // 8. The same assignment in a scalar subquery would run once per plan: refused before
+    //    planning (`tidb_executor::retry_guard`), and the variable is untouched.
+    rt.block_on(s.execute_stmt(parse("SET @r = 0"), "SET @r = 0"))
+        .unwrap();
+    let sql = "SELECT (SELECT @r := @r + 1), EXISTS (SELECT 1 FROM sbtest1)";
+    let err = rt
+        .block_on(s.execute_stmt(parse(sql), sql))
+        .err()
+        .expect("retry-unsafe subquery must be refused");
+    assert_eq!(err.code(), 1235, "{err}");
+    assert!(
+        String::from_utf8_lossy(&err.get_msg())
+            .contains("a user variable assignment inside a subquery on tidb-rs"),
+        "{err}"
+    );
+    assert_eq!(read_i64_col(&mut s, "SELECT @r", "@r"), vec![0]);
 }
 
 #[test]
