@@ -596,7 +596,10 @@ fn adjust_cached_plan(
         stmt.definer_visit_infos = Arc::clone(dvis);
     }
     let plan = {
-        // Rebuilding the ranges reads only the session variables and the expression context.
+        // Rebuilding the ranges may use only `vars` and `expr_ctx`: this context carries no info
+        // schema. A rebuild that needs one (`PointGetPlan::prune_partitions` takes the table from
+        // `domain_info_schema` and falls back to `mock_table_from_meta` without it) must get it
+        // set here first.
         let mut ctx = PlanCtx::new(vars, Arc::clone(&parts.expr_ctx));
         match rebuild_plan4_cached_plan(&mut ctx, &cached_val.plan)? {
             Some(p) => p,
