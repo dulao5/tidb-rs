@@ -1614,6 +1614,11 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
         ("SET SESSION_STATES '{}'", 0),
         ("DO 1", 0),
         ("DO ?", 1),
+        ("SHOW PROFILE", 0),
+        ("SHOW PROFILE CPU FOR QUERY 1 LIMIT 5", 0),
+        // Go `ShowStmt.Accept` (dml.go:3528-3571) does not visit `ShowProfileLimit`, so a
+        // `?` in `SHOW PROFILE LIMIT ?` is not extracted as a parameter (0 params).
+        ("SHOW PROFILE LIMIT ?", 0),
     ] {
         let (res, _) = run(sql);
         let (_, _, param_count) = res.unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -1625,9 +1630,9 @@ fn d022_slice4_prepare_accept_walk_and_dispatch() {
         .expect("EXPLAIN FOR CONNECTION 1 with no matching thread id returns 1094");
     assert_eq!(err.code(), 1094, "{err}");
 
-    // 9. Unported statement (e.g. SHOW PROFILE) hits D09.15 (not D02.2).
-    let (res, _) = run("SHOW PROFILE");
-    let err = res.err().expect("SHOW PROFILE is unported");
+    // 9. Unported statement (e.g. FLUSH TABLES) hits D09.15 (not D02.2).
+    let (res, _) = run("FLUSH TABLES");
+    let err = res.err().expect("FLUSH TABLES is unported");
     assert_eq!(blocked_by(&err), Some("D09.15"), "{err}");
 }
 

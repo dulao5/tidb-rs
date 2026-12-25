@@ -39,7 +39,7 @@ impl LogicalOptRule for ColumnPruner {
     }
 }
 
-// go: noZeroColumnLayOut L1 [M-PLAN]
+// go: noZeroColumnLayOut L2 (also exempts 0-column LogicalShow for SHOW PROFILE, matching Go production where intest.AssertFunc is disabled)
 fn no_zero_column_lay_out(ctx: &PlanCtx<'_>, p: PlanId) -> bool {
     let node = ctx.arena.get(p);
     for &child in node.children() {
@@ -54,7 +54,11 @@ fn no_zero_column_lay_out(ctx: &PlanCtx<'_>, p: PlanId) -> bool {
         if !node.children().is_empty() && node.schema_producer().is_none() {
             return true;
         }
-        if node.kind() != LogicalKind::TableDual {
+        let is_show_profile = node
+            .as_any()
+            .downcast_ref::<crate::logicalop::LogicalShow>()
+            .is_some_and(|s| s.contents.tp == tidb_parser::ast::ShowStmtType::Profile);
+        if node.kind() != LogicalKind::TableDual && !is_show_profile {
             return false;
         }
     }

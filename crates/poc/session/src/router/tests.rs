@@ -6533,6 +6533,24 @@ fn show_spine_routing_strict_fallback_and_checkpoint() {
             );
         }
 
+        // SHOW PROFILE returns OK (0 columns, 0 rows) on the new stack without PoC fallback.
+        for sql in [
+            "SHOW PROFILE",
+            "SHOW PROFILE CPU, MEMORY FOR QUERY 1 LIMIT 5",
+        ] {
+            p.log.clear();
+            let res = block_on(r.query(&mut p, sql));
+            assert!(
+                matches!(res, Ok(Response::Ok(_))),
+                "expected new-stack Ok response for `{sql}`, got {res:?}"
+            );
+            assert_eq!(
+                p.log,
+                vec!["start_new Show"],
+                "`{sql}` must execute on the new stack without PoC fallback"
+            );
+        }
+
         p.log.clear();
         let Ok(Response::ResultSet(w_rs)) = block_on(r.query(&mut p, "SHOW WARNINGS")) else {
             panic!("SHOW WARNINGS must stay on the router/PoC warnings path in Strict mode");

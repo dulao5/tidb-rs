@@ -2,22 +2,22 @@
  "_generated": "by tools/parser-port/convert_typed.py from pkg/parser/parser.y of TiDB v8.5.8 (8b857efa20). Regenerate with: tools/parser-port/regen.sh <tidb-checkout>",
  "nonterminals": 693,
  "productions": 2958,
- "distinct_rust_types": 243,
+ "distinct_rust_types": 244,
  "type_buckets": {
   "AST enum (Expr/Stmt/ResultSetNode)": 179,
   "Box<concrete AST struct>": 147,
   "Vec<_>": 130,
   "String": 73,
+  "primitive": 70,
   "value struct / enum (CIStr, Op, JoinType, ...)": 70,
-  "primitive": 69,
-  "catch-all Item (Box<dyn Any + Send + Sync>)": 17,
+  "catch-all Item (Box<dyn Any + Send + Sync>)": 16,
   "unit (untyped in goyacc)": 8
  },
  "type_source": {
   "assert": 389,
   "tag": 237,
-  "handport": 22,
-  "catch_all": 17,
+  "handport": 23,
+  "catch_all": 16,
   "own_action": 12,
   "untyped": 8,
   "assert_majority": 5,
@@ -25,15 +25,15 @@
  },
  "catch_all_reasons": {
   "catch_all(unknown)": 10,
-  "catch_all(assert)": 7
+  "catch_all(assert)": 6
  },
- "option_wrapped": 43,
+ "option_wrapped": 44,
  "action_kinds": {
-  "placeholder": 1019,
+  "placeholder": 1006,
   "implicit_passthrough": 944,
-  "ported": 768,
+  "ported": 782,
   "bool_const": 93,
-  "nil": 51,
+  "nil": 50,
   "explicit_passthrough": 35,
   "empty_list": 25,
   "unit": 18,
@@ -58,7 +58,6 @@
   "OnDeleteUpdateOpt",
   "OptWild",
   "OptionalBraces",
-  "ShowProfileArgsOpt",
   "StatsPersistentVal",
   "StringType",
   "TableElement",
@@ -2316,9 +2315,9 @@
    "assert"
   ],
   "ShowProfileArgsOpt": [
-   "Item",
+   "Option<i64>",
    "*int64",
-   "catch_all(assert)"
+   "handport"
   ],
   "UsingRoles": [
    "Vec<AuthRoleIdentity>",
