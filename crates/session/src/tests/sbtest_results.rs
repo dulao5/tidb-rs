@@ -5268,6 +5268,44 @@ fn view_expansion_runs_end_to_end_on_new_stack() {
     );
 }
 
+/// #1639: the planner gets its subquery callback only when the statement may hold a subquery, and
+/// that check must look into window functions, the WINDOW clause and the clauses of a UNION.
+#[test]
+fn subqueries_in_window_and_union_clauses() {
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    for (sql, want) in [
+        (
+            "SELECT COUNT(id) OVER (ORDER BY (SELECT 1)) FROM sbtest1 WHERE id <= 2",
+            ["2", "2"],
+        ),
+        (
+            "SELECT COUNT(id) OVER (PARTITION BY (SELECT 1)) FROM sbtest1 WHERE id <= 2",
+            ["2", "2"],
+        ),
+        (
+            "SELECT COUNT(id) OVER w FROM sbtest1 WHERE id <= 2 WINDOW w AS (ORDER BY (SELECT 1))",
+            ["2", "2"],
+        ),
+        (
+            "SELECT SUM((SELECT 3)) OVER () FROM sbtest1 WHERE id <= 2",
+            ["6", "6"],
+        ),
+        (
+            "SELECT id FROM sbtest1 WHERE id = 1 UNION ALL SELECT id FROM sbtest1 WHERE id = 2 ORDER BY id * (SELECT -1)",
+            ["2", "1"],
+        ),
+        (
+            "SELECT * FROM (SELECT id FROM sbtest1 WHERE id = 1 UNION ALL SELECT id FROM sbtest1 WHERE id = 2 ORDER BY id * (SELECT -1) LIMIT 2) t",
+            ["2", "1"],
+        ),
+    ] {
+        let (_, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows, texts(&[&want[..1], &want[1..]]), "{sql}");
+    }
+}
+
 #[test]
 fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
     let rt = multi_thread_runtime();
