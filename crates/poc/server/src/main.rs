@@ -19,14 +19,11 @@ use clap::FromArgMatches;
 use clap::Parser;
 use clap::parser::ValueSource;
 use poc_kv::KvClient;
-use poc_session::Factory;
-use poc_session::Shared;
-use tidb_distsql::DagContext;
 use tidb_domain::{ClusterDomainConfig, Domain, ServerInfo};
-use tidb_meta::SchemaCache;
+use tidb_mysql_protocol::ServerConfig;
 use tidb_mysql_protocol::constants::auth_plugin;
 use tidb_mysql_protocol::tls::{self, TlsConfig};
-use tidb_mysql_protocol::{Credential, Server, ServerConfig};
+use tidb_session::cluster_globals::ClusterGlobals;
 use tidb_sessionctx::session_mgr::SessionManager;
 
 // Process-wide allocator: jemalloc (A1 / P0 decision D7), the same one the benchmarks use.
@@ -693,7 +690,6 @@ fn main() {
     } else {
         None
     };
-    let poc_tls_enabled = poc_tls.is_some();
     let config = ServerConfig {
         server_version: server_ver.clone(),
         default_auth_plugin: args.default_auth_plugin.clone(),
@@ -744,26 +740,6 @@ fn main() {
         }
     };
     tidb_runtime::metrics::init();
-    // Go `Config.Valid`: token-limit 0 -> 1000, at most MaxTokenLimit (1 << 20).
-    let token_limit = match args.token_limit {
-        0 => 1000,
-        n => n.min(1 << 20),
-    };
-    let admission = match tidb_runtime::Admission::new(&tidb_runtime::AdmissionConfig {
-        token_limit,
-        ..tidb_runtime::AdmissionConfig::default()
-    }) {
-        Ok(a) => a,
-        Err(e) => {
-            let err_str = e.to_string();
-            tidb_base::log_error!(
-                "invalid admission configuration",
-                "error" => err_str.as_str(),
-            );
-            let _ = tidb_log::sync();
-            std::process::exit(2);
-        }
-    };
     let ctrl_rt = match tidb_runtime::ControlRuntime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -941,10 +917,8 @@ fn main() {
             ),
         }
         install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
-        let kv = KvClient::from_driver_store(&data_store, pool.clone())
+        let kv_for_shutdown = KvClient::from_driver_store(&data_store, pool.clone())
             .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
-        let kv_for_shutdown = kv.clone();
-        let schema = SchemaCache::new(kv.clone());
         let tidb_table = {
             let ctrl_tidb_kv = KvClient::from_control_store(&ctrl_tikv_store).map_err(|e| {
                 std::io::Error::other(format!("control-plane mysql.tidb client: {e}"))
@@ -972,10 +946,6 @@ fn main() {
             "pd" => pd_refs.as_slice(),
             "new_collation" => new_collation,
         );
-        let dag = DagContext {
-            new_collation_enabled: new_collation,
-            ..DagContext::select_utc()
-        };
         let has_status_server = status_listener.is_some();
         // The sessions read the cluster's global variables (`mysql.global_variables`) from
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
@@ -1055,10 +1025,6 @@ fn main() {
         } else {
             None
         };
-        let tls_enabled = poc_tls_enabled
-            || server_tls_state
-                .as_ref()
-                .is_some_and(|(srv_tls, ..)| srv_tls.is_some());
         let (session_mgr, domain) = if args.schema_sync {
             let mgr = tidb_server::session_mgr::ServerSessionManager::new_with_config(
                 0,
@@ -1205,29 +1171,29 @@ fn main() {
                 );
             }
         }
-        let factory = Factory::new(Shared {
-            kv,
-            schema,
-            dag,
-            domain: domain.clone(),
-            privileges: Some(poc_session::privilege::PrivilegeSource::from_sync(
-                priv_sync.clone(),
-            )),
-            user: args.user.clone(),
-            credential: Credential::native_from_password(&args.password),
-            server_version: config.server_version.clone(),
-            tls_enabled,
-        })
-        .with_new_stack_store(
-            poc_session::router::NewStackMode::Strict,
-            std::sync::Arc::clone(&data_store),
+        let globals_cache = std::sync::Arc::clone(sys_vars.cache());
+        let globals_tidb_table = sys_vars.tidb_table();
+        let globals_domain = domain.clone();
+        let global_vars: tidb_server::driver_tidb::GlobalVarsFactory =
+            std::sync::Arc::new(move || {
+                Box::new(
+                    ClusterGlobals::new(std::sync::Arc::clone(&globals_cache))
+                        .with_tidb_table(std::sync::Arc::clone(&globals_tidb_table))
+                        .with_domain_opt(globals_domain.clone()),
+                )
+            });
+        let mut driver = tidb_server::driver_tidb::TiDBDriver::new(
+            std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
+            std::sync::Arc::new(tidb_session::glue::StoreOracle(data_store.get_oracle())),
+            global_vars,
         )
-        .with_sys_var_cache(std::sync::Arc::clone(sys_vars.cache()))
-        .with_tidb_table(sys_vars.tidb_table())
-        .with_session_manager(std::sync::Arc::clone(&session_mgr))
-        .with_upgrade_guard(std::sync::Arc::clone(&upgrade_guard));
+        .with_privilege_handle(std::sync::Arc::clone(priv_sync.handle()))
+        .with_exec_pool(pool.clone());
+        if let Some(domain) = &domain {
+            driver = driver.with_domain(std::sync::Arc::clone(domain));
+        }
         if args.route_trace || std::env::var("TIDB_RS_ROUTE_TRACE").is_ok_and(|v| v == "1") {
-            poc_session::router::trace::enable();
+            tidb_server::route_trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
         }
         // Go `pkg/server/server.go:449-455`: wait for initial stats load before binding the
@@ -1343,7 +1309,6 @@ fn main() {
                 auto_tls: bool,
                 rsa_key_size: usize,
             },
-            Poc(Factory),
         }
         let (shadow_mismatches, shadow_setup) = if args.shadow_exec_enabled {
             let schema_wait_timeout =
@@ -1396,7 +1361,7 @@ fn main() {
                 initial_loaded,
             ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
             let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
-                std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
+                std::sync::Arc::new(driver);
             let server_ready =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(initial_loaded));
             let tidb_server = tidb_server::server::Server::new_with_config_and_sysvar_ready(
@@ -1506,16 +1471,12 @@ fn main() {
                 rsa_key_size,
             }
         } else {
-            EngineInit::Poc(factory)
+            unreachable!("--protocol-engine accepts only `server`")
         };
         let (tidb_server_for_signal, health) = match &engine_init {
             EngineInit::Server { server, .. } => {
                 (Some(std::sync::Arc::clone(server)), server.health_handle())
             }
-            EngineInit::Poc(_) => (
-                None,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            ),
         };
         // Start Top SQL reporter, CPU collector, legacy single-target sink, and stmtstats
         // aggregator on ControlRuntime (Go `cmd/tidb-server/main.go:335`, D14.3).
@@ -1582,7 +1543,7 @@ fn main() {
             let cop_globals_fn: tidb_server::coprocessor::GlobalVarsProvider =
                 std::sync::Arc::new(move || {
                     Box::new(
-                        poc_session::router::newstack::ClusterGlobals::new(std::sync::Arc::clone(
+                        ClusterGlobals::new(std::sync::Arc::clone(
                             &cop_sys_cache,
                         ))
                         .with_tidb_table(std::sync::Arc::clone(&cop_tidb_table)),
@@ -1791,13 +1752,6 @@ fn main() {
                 }
                 tidb_server.set_domain(None);
                 res
-            }
-            EngineInit::Poc(factory) => {
-                let listener = tcp_listener.expect("tcp_listener bound for --protocol-engine=poc");
-                Server::new(config, factory)
-                    .with_runtime(pool, admission)
-                    .serve(listener, shutdown)
-                    .await
             }
         };
         signal_task.abort();

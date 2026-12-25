@@ -2388,14 +2388,32 @@ impl ClientConn {
         }
         guard.0.shadow_sink = Some(Box::new(DigestPacketSink::new(header.expected.proto_mode)));
 
+        // A shadow read runs one statement at the timestamp of its envelope. It must not enter or
+        // run inside a transaction of several statements, whose timestamp is another one.
+        let txn_refusal = guard
+            .0
+            .ctx
+            .as_deref()
+            .and_then(|c| c.as_tidb_session())
+            .and_then(|se| {
+                if se.vars().in_txn() {
+                    Some("explicit transaction")
+                } else if !se.vars().is_autocommit() {
+                    Some("autocommit=0")
+                } else {
+                    None
+                }
+            });
+
         let mut raw_sql = String::new();
-        let inner_res: Result<(), Error> = match inner_cmd {
-            mysql::ComQuery => {
+        let inner_res: Result<(), Error> = match (txn_refusal, inner_cmd) {
+            (Some(reason), _) => Err(shadow_unsupported_error(reason)),
+            (None, mysql::ComQuery) => {
                 let s = inner_payload.strip_suffix(&[0]).unwrap_or(inner_payload);
                 raw_sql = String::from_utf8_lossy(s).into_owned();
                 guard.0.dispatch_com_query(inner_payload).await
             }
-            mysql::ComStmtExecute => {
+            (None, mysql::ComStmtExecute) => {
                 if inner_payload.len() >= 4 {
                     let stmt_id = u32::from_le_bytes([
                         inner_payload[0],

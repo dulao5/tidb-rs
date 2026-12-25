@@ -62,6 +62,7 @@ use crate::external_read_ts::{
 use crate::glue::PhysicalPlanInfo;
 #[cfg(test)]
 use crate::glue::unwired::UnwiredStore;
+use crate::start_ts_guards::StartTsGuards;
 use crate::tidb::finish_stmt;
 use crate::txn::{LazyTxn, TxnFuture};
 use crate::txnmanager::{Optimistic, Pessimistic, TxnManager, new_txn_manager};
@@ -396,6 +397,8 @@ pub struct Session {
     /// called): the router checks that no fallback happens after that (VS1 plan §4.3).
     executed_stmts: u64,
     dialect: Dialect,
+    /// The start timestamps the connection's reads are using (`/tidb/server/minstartts`).
+    pub(crate) start_ts: StartTsGuards,
 }
 
 impl Drop for Session {
@@ -937,7 +940,16 @@ pub fn load_stmt_tables_into(
     // resolves resident non-view tables via `VersionHotCache` / SIEVE directly without
     // `ParseOptions`, `schema_by_id`, or `active_roles` / `privilege_manager` clones.
     let mut precomputed_raw: Option<Vec<(String, String)>> = None;
-    let sync_result: Option<Result<(), Error>> = if !stale_targets && live_domain_is.is_none() {
+    let sync_result: Option<Result<(), Error>> = if sctx
+        .domain
+        .as_ref()
+        .is_some_and(|d| d.sessions_intentionally_revoked())
+        && !collect_stmt_table_targets(sctx, stmt, None).0.is_empty()
+    {
+        // This node gave up following the cluster's schema changes, so DDL no longer waits for
+        // it and its InfoSchema may describe the tables wrongly.
+        Some(Err(tidb_domain::ErrInfoSchemaExpired.clone()))
+    } else if !stale_targets && live_domain_is.is_none() {
         match stmt {
             ast::Stmt::Execute(exec_stmt) => {
                 if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &sctx.vars) {
@@ -5875,6 +5887,7 @@ impl Session {
             next_seq: 0,
             executed_stmts: 0,
             dialect,
+            start_ts: StartTsGuards::default(),
         }
     }
 
@@ -6396,6 +6409,7 @@ impl Session {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
+        self.follow_domain_info_schema();
         let is = self.core.sctx.get_info_schema();
         let db_name = tidb_parser::model::CIStr::new(&self.vars().current_db);
         let t_name = tidb_parser::model::CIStr::new(table_name);
@@ -6671,6 +6685,22 @@ impl Session {
         }
     }
 
+    /// Go's `GetDomainInfoSchema` reads the domain's newest InfoSchema; the session takes it
+    /// over at the start of each statement.
+    // glue: session.GetDomainInfoSchema (domain.GetDomain(s).InfoSchema())
+    fn follow_domain_info_schema(&mut self) {
+        if let Some(domain) = self.core.sctx.domain.clone() {
+            self.refresh_domain_info_schema(&domain);
+        }
+    }
+
+    /// Registers the session's start timestamps in `start_ts`; the session's oracle must be a
+    /// [`crate::start_ts_guards::TrackedOracle`] over the same guards.
+    // glue: per-connection registrations of MinStartTsTracker
+    pub fn set_start_ts_guards(&mut self, start_ts: StartTsGuards) {
+        self.start_ts = start_ts;
+    }
+
     /// Installs or clears an optional observer notified whenever a new `Arc<PinnedTables>` is
     /// created for a compile frame (for non-retention tests enforcing `Weak::upgrade().is_none()`).
     // glue: test hook observing compile-frame Arc<PinnedTables> lifetimes (D06.3 §2.3)
@@ -6800,6 +6830,7 @@ impl Session {
         let _ = self.core.sctx.vars.mem_root.detach();
         let _ = self.core.sctx.vars.disk_root.detach();
         self.core.sctx.process_info.store(None);
+        self.start_ts.clear();
         self.core.sctx.stmt_stats.set_finished();
         // ClearDiskFullOpt: write option.
     }
@@ -6853,9 +6884,15 @@ impl Session {
         let se = trace_guard.inner_mut();
         se.core.sctx.external_read.begin_stmt();
         se.core.sctx.last_executed_plan = None;
-        let res = se
+        let clear_start_ts = se.start_ts.clear_on_drop();
+        let mut res = se
             .execute_stmt_with_raw_span_inner(stmt_node, text, raw_span_bytes, client_enc)
             .await;
+        match &mut res {
+            // The rows are still read at the statement's timestamp.
+            Ok(Some(rs)) => rs.hold_start_ts(clear_start_ts),
+            _ => se.start_ts.sync(&se.core.sctx.vars),
+        }
         if se.core.sctx.external_read.last_report.is_none() {
             se.core.finalize_external_read_report(res.as_ref().err());
         }
@@ -6920,11 +6957,23 @@ impl Session {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
         self.finish_unfinished_stmt().await;
+        self.follow_domain_info_schema();
         self.core.sctx.reset_kv_exec_details();
 
         self.core.resolve_external_schema_before_stmt()?;
         self.core.prepare_txn_ctx().await?;
         self.core.sctx.load_common_global_variables_if_needed()?;
+
+        if let Some(scope) = admin_flush_plan_cache_scope(&stmt_node) {
+            self.admin_flush_plan_cache(&stmt_node, text, scope)?;
+            if !self.core.sctx.vars.in_txn() {
+                self.core
+                    .sctx
+                    .vars
+                    .set_txn_isolation_level_one_shot_state_for_next_txn();
+            }
+            return Ok(None);
+        }
 
         // sessVars.StartTime = time.Now() (taken at statement start — after admission token
         // acquisition and SQL parsing, matching Go session.go:2031 — so Query_time and
@@ -7711,6 +7760,7 @@ impl Session {
         let last_err = crate::exec_result::join_errors(&run.last_errs);
         run.stmt
             .close_record_set(&mut self.core, run.txn_start_ts, last_err);
+        self.start_ts.sync(&self.core.sctx.vars);
         self.core.sctx.prefetched_sql_digests.clear();
         self.core
             .sctx
@@ -7759,8 +7809,20 @@ impl Session {
         self.prepare_stmt_inner(name, sql.as_bytes()).await
     }
 
-    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
+    // glue: ends the start timestamp registrations of session.PrepareStmt
     async fn prepare_stmt_inner(
+        &mut self,
+        name: &str,
+        sql: &[u8],
+    ) -> Result<PreparedStmtInfo, Error> {
+        let _clear_start_ts = self.start_ts.clear_on_drop();
+        let res = self.prepare_stmt_tracked(name, sql).await;
+        self.start_ts.sync(&self.core.sctx.vars);
+        res
+    }
+
+    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
+    async fn prepare_stmt_tracked(
         &mut self,
         name: &str,
         sql: &[u8],
@@ -7768,6 +7830,7 @@ impl Session {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
+        self.follow_domain_info_schema();
         let core = &mut self.core;
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
@@ -8781,6 +8844,33 @@ fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(),
         return Err(tidb_sessiontxn::isolation::err_read_only_txn());
     }
     Ok(())
+}
+
+/// The scope of `ADMIN FLUSH <scope> PLAN_CACHE` (`AdminStmt#28` of the grammar; still untyped
+/// in `Stmt::Admin`), `None` for any other statement. The label is positional (a grammar
+/// regeneration can renumber it); `crates/parser/tests/placeholder_labels.rs` pins it and the
+/// `StatementScope` child read here.
+// glue: untyped AdminStmt#28 alternative and its StatementScope child
+pub fn admin_flush_plan_cache_scope(
+    stmt: &ast::Stmt,
+) -> Option<tidb_executor::simple::StatementScope> {
+    use tidb_executor::simple::StatementScope;
+    let ast::Stmt::Unported(node) = stmt else {
+        return None;
+    };
+    if node.kind != "AdminStmt#28" {
+        return None;
+    }
+    let scope = node
+        .children
+        .first()?
+        .downcast_ref::<tidb_parser::gen_types::StatementScope>()?;
+    Some(match scope.0.as_ref().map(|n| n.kind) {
+        Some("StatementScope#1") => StatementScope::Global,
+        Some("StatementScope#2") => StatementScope::Instance,
+        // StatementScope#0 (no keyword) and #3 (SESSION): ast.StatementScopeSession
+        _ => StatementScope::Session,
+    })
 }
 
 /// `validateStatementReadOnlyInStaleness`. The Rust AST has no node for some statements

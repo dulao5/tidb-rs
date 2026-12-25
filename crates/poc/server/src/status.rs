@@ -1176,10 +1176,10 @@ async fn forward_optimize_trace_get(
 }
 
 /// `GET /debug/route?conn=<id>`: the route trace of a connection
-/// (`poc_session::router::trace`), as `<seq>\t<engine>\t<reason>\n`; 404 while the trace is
+/// (`tidb_server::route_trace`), as `<seq>\t<engine>\t<reason>\n`; 404 while the trace is
 /// off (`--route-trace`).
 fn route_trace_http_response(query: Option<&str>) -> tidb_server::http_status::HttpResponse {
-    use poc_session::router::trace;
+    use tidb_server::route_trace as trace;
     const TEXT: &str = "text/plain; charset=utf-8";
     if !trace::enabled() {
         return tidb_server::http_status::HttpResponse::with_text(
