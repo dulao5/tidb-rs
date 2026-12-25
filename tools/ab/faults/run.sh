@@ -51,10 +51,10 @@ fi
 out="$root/target/faults"
 mkdir -p "$out"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-# RS_EXTRA_ARGS (optional): extra flags passed to tidb-rs (e.g. --new-stack=fallback; TIDB_RS_NEW_STACK
-# also overrides --new-stack).
+# RS_EXTRA_ARGS (optional): extra flags passed to tidb-rs.
 # shellcheck disable=SC2086
-"$bin" -P 28001 --status-port 10082 --pd "$pd" --auto-tls=false ${RS_EXTRA_ARGS:-} >"$out/$stamp-tidb-rs.log" 2>&1 &
+"$bin" -P 28001 --status-port 10082 --pd "$pd" --auto-tls=false --new-stack=strict ${RS_EXTRA_ARGS:-} \
+    >"$out/$stamp-tidb-rs.log" 2>&1 &
 rs_pid=$!
 cleanup() {
     kill "$rs_pid" 2>/dev/null || true
@@ -71,12 +71,13 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in $(seq 120); do
-    mysql -h 127.0.0.1 -P 28001 -u root -N -e 'select 1' >/dev/null 2>&1 && break
+    mysql -h 127.0.0.1 -P 28001 -u root -N -e 'set names utf8mb4' >/dev/null 2>&1 && break
     sleep 0.5
 done
 
 # FAULTS_METRICS_DIR (optional): /metrics of Go TiDB and tidb-rs before and after faults.py
-# ({start,end}-{go,tidb-rs}.prom), for the weekly report's CPU and fallback-rate columns.
+# ({start,end}-{go,tidb-rs}.prom), for the weekly report's CPU column
+# and its count of statements that reached the prototype.
 metrics_snapshot() {
     [ -n "${FAULTS_METRICS_DIR:-}" ] || return 0
     mkdir -p "$FAULTS_METRICS_DIR"

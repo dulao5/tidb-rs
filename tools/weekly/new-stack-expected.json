@@ -1,0 +1,15 @@
+{
+ "_comment": "How many statements per round of the weekly / nightly build may stay off the new stack (report.py, section 'Statements off the new stack'; docs/testing/coverage-census.md). More is RED; fewer is listed, then lower the number. `census`: per census layer, its `fallback` path (the prototype ran the statement, or it was refused with 1235 because only the prototype could run it). `routes`: for the parts without a census, tidbrs_route_total{engine=\"poc\"}. null: reported only. The tiflash part has its own ratchet (tiflash-expected.json). integrationtest: 2144 at 033cdb3a = 1752 refused with 1235 + 392 that reached the prototype (SHOW WARNINGS, EXPLAIN of DML, nextval / setval, TABLE and a few more). A statement that moves from the prototype to a refusal leaves this number as it is; the prototype alone is the routes row.",
+ "census": {
+  "workload-strict": 0,
+  "imported-fallback": 0,
+  "integrationtest": 2144,
+  "tpch": 0,
+  "tpcc-strict": 0
+ },
+ "routes": {
+  "sysbench": 0,
+  "locks": 0,
+  "faults": 0
+ }
+}

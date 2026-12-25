@@ -55,9 +55,8 @@ parameters):
 - column definitions: name, org_name, schema, table, org_table, type, length, decimals, flags,
   charset/collation; for prepared statements also the parameter count and the columns returned
   by COM_STMT_PREPARE, and that B's EXECUTE returns the columns its PREPARE returned (a
-  difference A does not have, or a field A changed to another value, is a `metadata` mismatch: with `--new-stack=fallback` an
-  EXECUTE that falls back to the PoC must carry the new stack's PREPARE metadata,
-  vertical-slice plan §4.7).
+  difference A does not have, or a field A changed to another value, is a `metadata` mismatch: an EXECUTE
+  must carry its PREPARE's metadata, vertical-slice plan §4.7).
 - errors: both fail with the same code, SQLSTATE and message => `both_error` (counts as
   agreement; with the same code and SQLSTATE a trailing `[conn=<digits>]`, Go's connection id,
   is removed from both messages first, tolerance T7); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
@@ -154,7 +153,7 @@ dropped and why). `expr.sql`: scalar expressions as `SELECT <expr>`; `query.sql`
 SELECTs, including those of the parser-only inputs that run on an empty database; `table.sql`:
 the table scripts in order, each in its own database `ab_imported_<script>`, writes in setup
 sections and reads in test sections. Each statement's template is its corpus file. The weekly
-`ab` part runs them Go against Go and against `--new-stack=fallback` (`tools/weekly/README.md`).
+`ab` part runs them Go against Go and against tidb-rs (`tools/weekly/README.md`).
 
 Prepared statements with parameters: each `-- ab:execute PARAMS` comment line right before a
 SELECT-like statement (test section) adds one EXECUTE of it with that parameter list, one value
@@ -350,7 +349,9 @@ to B). The route comes from tidb-rs's route trace: start tidb-rs with `--route-t
 its status address as `--b-status host:port` (without it every statement B ran is `error`).
 `--census-layer` names the layer (`integrationtest`, `workload`, `workload-strict`, `tpch`,
 `tpch-fallback`, `tpcc`, `tpcc-fallback`, `tpcc-strict`, `tiflash-fallback`, `tiflash-strict`,
-`imported-fallback`; default by subcommand); unknown names are refused. A negative control (`SELECT 'negative
+`imported-fallback`; default by subcommand; the weekly build uses
+`workload-strict`, `imported-fallback`, `tpch`, `tpcc-strict`, `integrationtest` and
+`tiflash-strict`); unknown names are refused. A negative control (`SELECT 'negative
 control'`, B's answer falsified) runs last and must be judged a mismatch. Output:
 `census.tsv`, `census-summary.tsv`, `census-reasons.tsv`. If the four paths do not add up to the
 statements given (INCOMPLETE CENSUS) or the negative control passed / did not run, `ab` exits 3.

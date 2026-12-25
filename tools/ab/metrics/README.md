@@ -10,13 +10,11 @@ after each run, and compares the two windows per metric family.
 # The 1-TiKV cluster and data of tools/ab (sbtest.sbtest1, 100k rows, 8 regions)
 scripts/playground.sh start
 scripts/sysbench-prepare.sh -t 1 -s 100000 -r 8
-# tidb-rs on 27001 (status 10081), and optionally a strict one on 27002 (status 10082)
-target/release/tidb-server -P 27001 --pd 127.0.0.1:25379 --auto-tls=false &
-TIDB_RS_NEW_STACK=strict target/release/tidb-server -P 27002 --status-port 10082 --pd 127.0.0.1:25379 --auto-tls=false &
+# tidb-rs on 27001 (status 10081)
+target/release/tidb-server -P 27001 --pd 127.0.0.1:25379 --auto-tls=false --new-stack=strict &
 
 tools/ab/metrics/metrics_parity.py --a 127.0.0.1:27000 --a-status 127.0.0.1:33080 \
     --b 127.0.0.1:27001 --b-status 127.0.0.1:10081 \
-    --b-strict 127.0.0.1:27002 --b-strict-status 127.0.0.1:10082 \
     --json /tmp/metrics.json --dump-dir /tmp/metrics-pages
 ```
 
@@ -55,15 +53,12 @@ statistics). Then each round runs the workload on A, then on B, never at the sam
 | round | A | B |
 |---|---|---|
 | `self-check` | Go TiDB | **the same Go TiDB**: the calibration (see below) |
-| `tidb-rs` | Go TiDB | tidb-rs (`--new-stack=off`, the default), running only the steps it supports |
-| `strict` | Go TiDB | tidb-rs with `--new-stack=strict` (with `--b-strict`), running only the steps it supports |
+| `tidb-rs` | Go TiDB | tidb-rs (`--new-stack=strict`), running only the steps it supports |
 
-The warm-up on each tidb-rs is also a probe: a step any of whose statements it answers with 1235
-(not supported: by the prototype, or under strict) is left out of that round on both sides, and
+The warm-up on tidb-rs is also a probe: a step any of whose statements it answers with 1235
+(not supported) is left out of that round on both sides, and
 listed as `dropped_steps`. A feature tidb-rs has not ported is not a metrics difference, and the
-counters it would move (errors, statement types) would otherwise hide the real ones. In the first
-weekly run the prototype answered 1235 to `SHOW DATABASES`, `SHOW TABLES`, `SET @v = 1` and
-`SLEEP()`; the strict tidb-rs to `SLEEP()`.
+counters it would move (errors, statement types) would otherwise hide the real ones.
 
 On each side: a scrape, an idle window (`--idle`, 35 s), a scrape, the workload, `--settle` (2 s),
 a scrape. A series that moved in either side's idle window is **background** (Go's internal
@@ -72,7 +67,7 @@ round on both sides. The idle window is longer than the longest Go timer that mo
 family (`BACKGROUND_PERIOD`, 30 s: the sysvar cache rebuild, `pkg/domain/domain.go:2041`; the
 log-backup advancer ticks every 12 s), so each such timer fires in it at least once. With the
 earlier 10 s window weekly run 48913481681 saw `tidb_domain_load_sysvarcache_total`
-move in only one of Go's two self-check windows, and the advancer tick in Go's strict window only.
+move in only one of Go's two self-check windows, and the advancer tick in one of Go's later windows only.
 
 ## The self-check calibrates
 
@@ -87,7 +82,7 @@ the GC worker and the TTL timer). So the self-check is not a gate for series; it
 
 - A series that Go's two self-check windows did not both move, or moved by different amounts
   where the amount is compared, is **unstable** in this run and listed (`unstable`).
-- In the `tidb-rs` and `strict` rounds, an unstable series, or a series Go moves that the
+- In the `tidb-rs` round, an unstable series, or a series Go moves that the
   self-check did not see both windows move (it cannot be the workload's), is compared only by
   whether its family exists on B (`missing_on_b` still counts). It is listed as unstable for that
   round. Every other series is compared as below.
@@ -113,7 +108,7 @@ of the first self-check).
 ## What is compared
 
 For every family the workload moved on A, or moved on B when A has the family (in the tidb-rs
-rounds, the series kinds only for stable series, see above):
+round, the series kinds only for stable series, see above):
 
 | kind | difference |
 |---|---|

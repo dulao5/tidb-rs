@@ -11,7 +11,6 @@
 |---|---|---|
 | integrationtest A/B（含 weekly 的 integrationtest 部分） | `ab integrationtest`（`tools/ab/src/integration.rs`） | `classify` + `compare`（T4 时 `compare_status_only`） |
 | sysbench 语句 / 工作负载文件（含 weekly 的 ab、tpch 部分） | `ab sysbench`、`ab file`（`tools/ab/src/main.rs`） | `classify` + `compare` |
-| 新栈 strict 轮（weekly ab 部分对 `--new-stack=strict` 的 tidb-rs） | 同上，B 换成 strict 实例 | 同上 |
 
 任何测试层都不得自己写"差不多就算一样"的判断。要放宽，只能在 `docs/testing/tolerances.toml`
 加一条有编号的容差条目（§6），并在比较器中实现。逐条接受的已知差异写进偏差台账

@@ -32,18 +32,29 @@ def write(d, name, obj):
         json.dump(obj, f)
 
 
+def strict_part(d, part, poc=0, new=10, **doc):
+    """<part>.json and <part>-strict-routes.txt as run.sh writes them (the one mode); `doc`: more of
+    the JSON (status: default ok). Tests that write a <part>.json without "new_stack" have a run from
+    before the one mode."""
+    write(d, f"{part}.json", {"part": part, "status": "ok", "new_stack": "strict", **doc})
+    with open(f"{d}/{part}-strict-routes.txt", "w") as f:
+        f.write(f'tidbrs_route_total{{engine="new",reason="ok"}} {new}\n')
+        if poc:
+            f.write(f'tidbrs_route_total{{engine="poc",reason="kind"}} {poc}\n')
+
+
 CENSUS_HEADER = ("layer\texpected\ttotal\tnew_stack\tfallback\terror\tskipped\tnew_stack_equal\t"
                  "negative_control\tstatus\n")
 PART_LAYERS = {
-    "ab": ("workload", "workload-strict", "imported-fallback"),
-    "tpch": ("tpch", "tpch-fallback"),
-    "tpcc": ("tpcc", "tpcc-fallback", "tpcc-strict"),
+    "ab": ("workload-strict", "imported-fallback"),
+    "tpch": ("tpch",),
+    "tpcc": ("tpcc-strict",),
     "integrationtest": ("integrationtest",),
-    "tiflash": ("tiflash-fallback", "tiflash-strict"),
+    "tiflash": ("tiflash-strict",),
 }
 
 
-def census_file(d, layer, new_stack=1, fallback=2, error=0, skipped=1, equal=1, expected=None,
+def census_file(d, layer, new_stack=1, fallback=0, error=0, skipped=1, equal=1, expected=None,
                 control="failed as required", status="ok", header=CENSUS_HEADER):
     """A census-summary.tsv as tools/ab writes it."""
     total = new_stack + fallback + error + skipped
@@ -144,7 +155,7 @@ def report(inp, prev=None, parts="ab", expected=None, census=True, extra=(), pla
 def it_results(d, rows, status="ok"):
     """An integrationtest part: integrationtest.json and ab-integrationtest/results.jsonl from
     (test, verdict) pairs; the statement of the i-th pair is at line i."""
-    write(d, "integrationtest.json", {"part": "integrationtest", "status": status, "tests": 2, "seconds": 60})
+    strict_part(d, "integrationtest", status=status, tests=2, seconds=60)
     os.makedirs(f"{d}/ab-integrationtest", exist_ok=True)
     with open(f"{d}/ab-integrationtest/results.jsonl", "w") as f:
         for i, (test, verdict) in enumerate(rows):
@@ -156,7 +167,7 @@ def it_results(d, rows, status="ok"):
 
 def it_records(d, records):
     """An integrationtest part from raw results.jsonl records (dicts)."""
-    write(d, "integrationtest.json", {"part": "integrationtest", "status": "ok", "tests": 1, "seconds": 60})
+    strict_part(d, "integrationtest", tests=1, seconds=60)
     os.makedirs(f"{d}/ab-integrationtest", exist_ok=True)
     with open(f"{d}/ab-integrationtest/results.jsonl", "w") as f:
         for r in records:
@@ -293,7 +304,7 @@ class VerdictTest(unittest.TestCase):
         # The nightly (no integrationtest part) does not audit, whatever the history says.
         with tempfile.TemporaryDirectory() as d:
             write(d, "ab.json", {"part": "ab", "status": "ok"})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             hits_file(f"{d}/ab", {"R1": 0})
             ledger = os.path.join(d, "rulings.toml")
             with open(ledger, "w") as f:
@@ -307,17 +318,17 @@ class VerdictTest(unittest.TestCase):
         # part as incomplete, but the raw results hold a mismatch.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "incomplete", "exit": 2})
-            write(f"{d}/part-ab", "ab-classified.json", classified(mismatch=1))
+            write(f"{d}/part-ab", "ab-strict-classified.json", classified(mismatch=1))
             rc, first = report(d)
             self.assertEqual(rc, 1)
             self.assertTrue(first.startswith("**RED**"), first)
 
     def test_mismatch_in_results_jsonl_is_red_without_classified(self):
-        # classify.py failed: no ab-classified.json, but tidb-ab's results hold a mismatch.
+        # classify.py failed: no ab-strict-classified.json, but tidb-ab's results hold a mismatch.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "incomplete"})
-            os.makedirs(f"{d}/part-ab/ab-sysbench")
-            with open(f"{d}/part-ab/ab-sysbench/results.jsonl", "w") as f:
+            os.makedirs(f"{d}/part-ab/ab-strict-sysbench")
+            with open(f"{d}/part-ab/ab-strict-sysbench/results.jsonl", "w") as f:
                 f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "mismatch", "query": "q"}) + "\n")
             rc, first = report(d)
             self.assertEqual(rc, 1)
@@ -339,11 +350,11 @@ class VerdictTest(unittest.TestCase):
     def test_incomplete_and_green(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "ab.json", {"part": "ab", "status": "incomplete"})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             self.assertEqual(report(d)[0], 2)
         with tempfile.TemporaryDirectory() as d:
             write(d, "ab.json", {"part": "ab", "status": "ok"})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             rc, first = report(d)
             self.assertEqual(rc, 0)
             self.assertTrue(first.startswith("**GREEN**"), first)
@@ -351,8 +362,8 @@ class VerdictTest(unittest.TestCase):
     def test_more_unsupported_than_baseline_is_regressed(self):
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/cur", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/cur", "ab-classified.json", classified(unsupported=3))
-            write(f"{d}/prev", "ab-classified.json", classified())
+            write(f"{d}/cur", "ab-strict-classified.json", classified(unsupported=3))
+            write(f"{d}/prev", "ab-strict-classified.json", classified())
             rc, first = report(f"{d}/cur", f"{d}/prev")
             self.assertEqual(rc, 2)
             self.assertTrue(first.startswith("**REGRESSED**"), first)
@@ -360,7 +371,7 @@ class VerdictTest(unittest.TestCase):
     @staticmethod
     def earlier_run(d, verdict, title, unsupported):
         """An earlier run's results as the workflow downloads them: report.md and the parts."""
-        write(f"{d}/results/part-ab", "ab-classified.json", classified(unsupported=unsupported))
+        write(f"{d}/results/part-ab", "ab-strict-classified.json", classified(unsupported=unsupported))
         with open(f"{d}/report.md", "w") as f:
             f.write(f"**{verdict}**: something.\n\n# {title}\n")
 
@@ -369,7 +380,7 @@ class VerdictTest(unittest.TestCase):
         # unsupported) instead of the previous one (W47: 33), and did not say which run.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/cur", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/cur", "ab-classified.json", classified(unsupported=117))
+            write(f"{d}/cur", "ab-strict-classified.json", classified(unsupported=117))
             self.earlier_run(f"{d}/prev", "REGRESSED", "tidb-rs weekly build 2026-W47 (2026-11-20)", 33)
             self.earlier_run(f"{d}/base", "GREEN", "tidb-rs weekly build 2026-W46 (2026-11-13)", 27)
             rc, first = report(f"{d}/cur", f"{d}/prev", extra=[
@@ -387,7 +398,7 @@ class VerdictTest(unittest.TestCase):
         # The previous run was already as bad (REGRESSED, not accepted): still reported.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/cur", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/cur", "ab-classified.json", classified(unsupported=3))
+            write(f"{d}/cur", "ab-strict-classified.json", classified(unsupported=3))
             self.earlier_run(f"{d}/prev", "REGRESSED", "prev", 3)
             self.earlier_run(f"{d}/base", "GREEN", "base", 0)
             rc, first = report(f"{d}/cur", f"{d}/prev", extra=["--baseline", f"{d}/base"])
@@ -398,7 +409,7 @@ class VerdictTest(unittest.TestCase):
         # The baseline is the previous run: listed once.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/cur", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/cur", "ab-classified.json", classified(unsupported=3))
+            write(f"{d}/cur", "ab-strict-classified.json", classified(unsupported=3))
             self.earlier_run(f"{d}/prev", "GREEN", "prev", 0)
             rc, first = report(f"{d}/cur", f"{d}/prev", extra=["--baseline", f"{d}/prev"])
             self.assertEqual(rc, 2, first)
@@ -411,7 +422,7 @@ class VerdictTest(unittest.TestCase):
             d = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, d, True)
             write(f"{d}/cur", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/cur", "ab-classified.json", classified(mismatch=2))
+            write(f"{d}/cur", "ab-strict-classified.json", classified(mismatch=2))
             prev = None
             if prev_verdict:
                 self.earlier_run(f"{d}/prev", prev_verdict, "tidb-rs nightly build 2026-W48 (2026-11-26)", 0)
@@ -433,13 +444,14 @@ class VerdictTest(unittest.TestCase):
         # Not red: no notice.
         with tempfile.TemporaryDirectory() as d:
             write(d, "ab.json", {"part": "ab", "status": "ok"})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             self.assertEqual(report(d)[0], 0)
             self.assertFalse(os.path.exists(f"{d}/turned-red.md"))
 
     def test_tpch_query_no_longer_executable_is_regressed(self):
         with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/cur", "tpch.json", {"part": "tpch", "status": "ok"})
+            for x in ("cur", "prev"):
+                strict_part(f"{d}/{x}", "tpch")
             write(f"{d}/cur", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": None, "b_error": "1235: x"}})
             write(f"{d}/prev", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
             rc, first = report(f"{d}/cur", f"{d}/prev", parts="tpch")
@@ -623,7 +635,7 @@ class VerdictTest(unittest.TestCase):
         # A mismatch of the integration tests must not turn the ab part red.
         with tempfile.TemporaryDirectory() as d:
             write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "ok"})
-            write(f"{d}/part-ab", "ab-classified.json", classified())
+            write(f"{d}/part-ab", "ab-strict-classified.json", classified())
             it_results(f"{d}/part-integrationtest", [("a/t", "mismatch")])
             rc, first = report(d, parts="ab")
             self.assertEqual(rc, 0)
@@ -632,8 +644,7 @@ class VerdictTest(unittest.TestCase):
     def test_strict_round_unsupported_is_not_a_failure(self):
         # VS1: the strict round's 1235 answers are expected; the report counts them.
         with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
-            write(f"{d}/part-ab", "ab-classified.json", classified())
+            write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "ok"})
             strict_round(f"{d}/part-ab", new_ok=0, unsupported=5)
             rc, first = report(d)
             self.assertEqual(rc, 0)
@@ -641,6 +652,7 @@ class VerdictTest(unittest.TestCase):
             with open(os.path.join(d, "report.md")) as f:
                 text = f.read()
             self.assertIn("## New stack (`--new-stack=strict`)", text)
+            self.assertIn("5 unsupported on tidb-rs", text)
             self.assertIn("on the new stack: **0**", text)
             self.assertIn("| `D05.3` | 5 |", text)
             self.assertIn("| poc | D05.3 | 5 |", text)
@@ -648,8 +660,7 @@ class VerdictTest(unittest.TestCase):
 
     def test_strict_round_mismatch_is_red(self):
         with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
-            write(f"{d}/part-ab", "ab-classified.json", classified())
+            write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "ok"})
             strict_round(f"{d}/part-ab", mismatch=1)
             rc, first = report(d)
             self.assertEqual(rc, 1)
@@ -659,8 +670,7 @@ class VerdictTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             prev, cur = f"{d}/prev", f"{d}/cur"
             for x, n in ((prev, 5), (cur, 3)):
-                write(x, "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
-                write(x, "ab-classified.json", classified())
+                write(x, "ab.json", {"part": "ab", "status": "ok"})
                 strict_round(x, new_ok=n)
             rc, first = report(cur, prev)
             self.assertEqual(rc, 2)
@@ -675,38 +685,15 @@ class VerdictTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             prev, cur = f"{d}/prev", f"{d}/cur"
             for x, per in ((prev, {"sysbench": 5, "sample": 4}), (cur, {"sysbench": 6})):
-                write(x, "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
-                write(x, "ab-classified.json", classified())
+                write(x, "ab.json", {"part": "ab", "status": "ok"})
                 strict_round(x, new_ok=sum(per.values()), per_workload=per)
             rc, first = report(cur, prev)
             self.assertEqual(rc, 0, first)
-            write(cur, "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
+            write(cur, "ab.json", {"part": "ab", "status": "ok"})
             strict_round(cur, new_ok=8, per_workload={"sysbench": 4, "sample": 4})
             rc, first = report(cur, prev)
             self.assertEqual(rc, 2)
             self.assertTrue(first.startswith("**REGRESSED**"), first)
-
-    def test_strict_unsupported_does_not_count_as_ab_unsupported(self):
-        # The strict round answers more 1235s than the baseline's default round had
-        # `unsupported`: not a regression of the ab part.
-        with tempfile.TemporaryDirectory() as d:
-            prev, cur = f"{d}/prev", f"{d}/cur"
-            write(prev, "ab.json", {"part": "ab", "status": "ok"})
-            write(prev, "ab-classified.json", classified())
-            write(cur, "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
-            write(cur, "ab-classified.json", classified())
-            strict_round(cur, new_ok=0, unsupported=50)
-            rc, first = report(cur, prev)
-            self.assertEqual(rc, 0, first)
-
-    def test_strict_round_incomplete_is_shown(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/part-ab", "ab.json", {"part": "ab", "status": "incomplete", "strict": "incomplete"})
-            write(f"{d}/part-ab", "ab-classified.json", classified())
-            rc, first = report(d)
-            self.assertEqual(rc, 2)
-            with open(os.path.join(d, "report.md")) as f:
-                self.assertIn("The strict round did not run fully", f.read())
 
     def test_shipped_integrationtest_expected_is_well_formed(self):
         # Only tidb-rs bugs (with an issue) and nondeterministic answers, each with a reason.
@@ -730,42 +717,39 @@ class CensusTest(unittest.TestCase):
 
     def green_ab(self, d):
         write(d, "ab.json", {"part": "ab", "status": "ok"})
-        write(d, "ab-classified.json", classified())
+        write(d, "ab-strict-classified.json", classified())
         census_file(f"{d}/ab-imported-expr", "imported-fallback")
 
     def test_complete_census_is_green_and_published(self):
         with tempfile.TemporaryDirectory() as d:
             self.green_ab(d)
-            census_file(f"{d}/ab-sysbench", "workload")
             census_file(f"{d}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
             rc, first = report(d)
             self.assertEqual(rc, 0, first)
             with open(f"{d}/report.md") as f:
                 text = f.read()
             self.assertIn("## Coverage census", text)
-            self.assertIn("| workload-strict | 1 | 8 | 5 | 4 | 2 | 0 | 1 |", text)
+            self.assertIn("| workload-strict | 1 | 6 | 5 | 4 | 0 | 0 | 1 |", text)
             with open(f"{d}/census.tsv") as f:
                 rows = f.read().splitlines()
-            self.assertEqual(len(rows), 4)
+            self.assertEqual(len(rows), 3)
             self.assertTrue(rows[0].startswith("commit\tlayer\texpected"), rows[0])
 
     def test_incomplete_census_is_red(self):
         # A statement dropped: the four paths add up to fewer than the statements given.
         with tempfile.TemporaryDirectory() as d:
             self.green_ab(d)
-            census_file(f"{d}/ab-sysbench", "workload", expected=5)
-            census_file(f"{d}/ab-strict-sysbench", "workload-strict")
+            census_file(f"{d}/ab-strict-sysbench", "workload-strict", expected=5)
             rc, first = report(d)
             self.assertEqual(rc, 1, first)
             with open(f"{d}/report.md") as f:
-                self.assertIn("INCOMPLETE CENSUS (4 of 5 statements)", f.read())
+                self.assertIn("INCOMPLETE CENSUS (2 of 5 statements)", f.read())
 
     def test_negative_control_passed_or_not_run_is_red(self):
         for control in ("PASSED (match)", "NOT RUN"):
             with tempfile.TemporaryDirectory() as d:
                 self.green_ab(d)
-                census_file(f"{d}/ab-sysbench", "workload", control=control)
-                census_file(f"{d}/ab-strict-sysbench", "workload-strict")
+                census_file(f"{d}/ab-strict-sysbench", "workload-strict", control=control)
                 rc, first = report(d)
                 self.assertEqual(rc, 1, (control, first))
 
@@ -773,7 +757,6 @@ class CensusTest(unittest.TestCase):
         # The part ran but wrote no census for one of its layers: the gate did not run.
         with tempfile.TemporaryDirectory() as d:
             self.green_ab(d)
-            census_file(f"{d}/ab-sysbench", "workload")
             rc, first = report(d)
             self.assertEqual(rc, 1, first)
         with tempfile.TemporaryDirectory() as d:
@@ -783,13 +766,11 @@ class CensusTest(unittest.TestCase):
     def test_unknown_layer_or_columns_are_red(self):
         with tempfile.TemporaryDirectory() as d:
             self.green_ab(d)
-            census_file(f"{d}/ab-sysbench", "workload")
             census_file(f"{d}/ab-strict-sysbench", "workload-strict")
             census_file(f"{d}/ab-other", "workload-strikt")
             self.assertEqual(report(d)[0], 1)
         with tempfile.TemporaryDirectory() as d:
             self.green_ab(d)
-            census_file(f"{d}/ab-sysbench", "workload")
             census_file(f"{d}/ab-strict-sysbench", "workload-strict",
                         header=CENSUS_HEADER.replace("skipped", "ignored"))
             self.assertEqual(report(d)[0], 1)
@@ -798,17 +779,14 @@ class CensusTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as prev, tempfile.TemporaryDirectory() as cur:
             for d in (prev, cur):
                 self.green_ab(d)
-            census_file(f"{prev}/ab-sysbench", "workload")
             census_file(f"{prev}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
-            census_file(f"{cur}/ab-sysbench", "workload", skipped=0)
-            census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
+            census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4, skipped=0)
             rc, first = report(cur, prev)
             self.assertEqual(rc, 2, first)
             self.assertTrue(first.startswith("**REGRESSED**"), first)
         with tempfile.TemporaryDirectory() as prev, tempfile.TemporaryDirectory() as cur:
             for d in (prev, cur):
                 self.green_ab(d)
-                census_file(f"{d}/ab-sysbench", "workload")
             census_file(f"{prev}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
             census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=3)
             self.assertEqual(report(cur, prev)[0], 2)
@@ -829,17 +807,17 @@ def imported_run(d, name, verdicts, mismatches=()):
 
 class ImportedTest(unittest.TestCase):
     """The imported differential corpus in the ab part (#1006): a Go-vs-Go self-check that must
-    agree, and a run against --new-stack=fallback judged against imported-expected.json."""
+    agree, and a run against tidb-rs judged against imported-expected.json."""
 
     ROWS = [("expr/abs", "SELECT abs(1)", "match"), ("expr/abs", "SELECT abs('x')", "both_error"),
             ("expr/hex", "SELECT hex(1)", "unsupported")]
 
-    def run_report(self, d, expected=None, selfcheck=None, fallback=None):
+    def run_report(self, d, expected=None, selfcheck=None, rs=None):
         write(d, "ab.json", {"part": "ab", "status": "ok"})
-        write(d, "ab-classified.json", classified())
+        write(d, "ab-strict-classified.json", classified())
         imported_run(d, "ab-imported-selfcheck-expr", selfcheck if selfcheck is not None
                      else [(t, q, "match" if v == "unsupported" else v) for t, q, v in self.ROWS])
-        imported_run(d, "ab-imported-expr", fallback if fallback is not None else self.ROWS)
+        imported_run(d, "ab-imported-expr", rs if rs is not None else self.ROWS)
         exp = os.path.join(d, "imported-expected.json")
         with open(exp, "w") as f:
             json.dump({"workloads": {"expr": expected or {}}}, f)
@@ -857,7 +835,7 @@ class ImportedTest(unittest.TestCase):
     def test_new_mismatch_is_red_and_listed(self):
         with tempfile.TemporaryDirectory() as d:
             rows = self.ROWS + [("expr/abs", "SELECT abs(-1)", "mismatch")]
-            rc, first, text = self.run_report(d, fallback=rows)
+            rc, first, text = self.run_report(d, rs=rows)
             self.assertEqual(rc, 1, first)
             self.assertIn("- `expr/abs` [text] `SELECT abs(-1)`: rows differ", text)
             self.assertIn("| expr | 6 / 6 | 8 | 2 | 2 | 0 | 2 | 0 | 2 |", text)
@@ -868,7 +846,7 @@ class ImportedTest(unittest.TestCase):
             expected = {"expr/abs: SELECT abs(-1)": {"reason": "r", "issue": "#1"},
                         "expr/abs: SELECT abs(1)": {"reason": "r", "issue": "#2"},
                         "expr/gone: SELECT 9": {"reason": "r", "issue": "#3"}}
-            rc, first, text = self.run_report(d, expected=expected, fallback=rows)
+            rc, first, text = self.run_report(d, expected=expected, rs=rows)
             self.assertEqual(rc, 0, first)
             self.assertIn("| expr | 6 / 6 | 8 | 2 | 2 | 2 | 0 | 0 | 2 |", text)
             self.assertIn("Fixed, remove from imported-expected.json: `expr` `expr/abs: SELECT abs(1)`", text)
@@ -891,14 +869,13 @@ class ImportedTest(unittest.TestCase):
             imported_run(d, "ab-imported-expr", [("expr/abs", "SELECT 1", "mismatch")])
             imported_run(d, "ab-imported-selfcheck-expr", [("expr/abs", "SELECT 1", "match")])
             self.assertEqual(report_mod.wrong_results(d), {})
-            imported_run(d, "ab-sample", [("select", "SELECT 1", "mismatch")])
+            imported_run(d, "ab-strict-sample", [("select", "SELECT 1", "mismatch")])
             self.assertEqual(report_mod.wrong_results(d), {"ab": "2 mismatches"})
 
     def test_missing_imported_census_is_red(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "ab.json", {"part": "ab", "status": "ok"})
-            write(d, "ab-classified.json", classified())
-            census_file(f"{d}/ab-sysbench", "workload")
+            write(d, "ab-strict-classified.json", classified())
             census_file(f"{d}/ab-strict-sysbench", "workload-strict")
             rc, first = report(d)
             self.assertEqual(rc, 1, first)
@@ -917,7 +894,7 @@ class ImportedTest(unittest.TestCase):
 
 
 class TiflashTest(unittest.TestCase):
-    """The `tiflash` part: TPC-H with TiFlash replicas, the DEF.MPP fallback count (#851)."""
+    """The `tiflash` part: TPC-H with TiFlash replicas, the count of statements off the new stack (#851)."""
 
     QUERIES = "-- ab:setup\n-- ab:test\n\n-- Q1\nselect 1;\n\n-- Q2\nselect\n 2;\n"
 
@@ -928,7 +905,7 @@ class TiflashTest(unittest.TestCase):
             for line, proto, path, reason, verdict in rows:
                 f.write(f"{layer}\tq\t{line}\t{proto}\t{path}\t{reason}\t{verdict}\t0\n")
 
-    def queries_json(self, d, expected=None, q2_fallback=("fallback", "DEF.MPP", "match"), q2_binary=True,
+    def queries_json(self, d, expected=None, q2=("fallback", "DEF.MPP", "unsupported"), q2_binary=True,
                      explain=None, explain_self=None, write_expected=False):
         """tiflash_tpch.py report on two queries: Q1 on the new stack, Q2 stopping at DEF.MPP.
         Returns (tiflash-queries.json, stdout, exit status)."""
@@ -938,15 +915,12 @@ class TiflashTest(unittest.TestCase):
         write(d, "eng.json", {"settings": {"tidb_allow_mpp": "1"},
                               "queries": {"Q1": {"engine": "tikv"}, "Q2": {"engine": "mpp"}}})
         rows = [(5, "text", "new_stack", "ok", "match"), (5, "binary", "new_stack", "ok", "match"),
-                (8, "text") + q2_fallback]
+                (8, "text") + q2]
         if q2_binary:
             rows.append((8, "binary", "error", "not routed (rejected before routing)", "unsupported"))
-        self.census_tsv(f"{d}/fb", "tiflash-fallback", rows)
-        self.census_tsv(f"{d}/st", "tiflash-strict",
-                        [(5, "text", "new_stack", "ok", "match"),
-                         (8, "text", "fallback", "DEF.MPP", "unsupported")])
+        self.census_tsv(f"{d}/st", "tiflash-strict", rows)
         cmd = [sys.executable, os.path.join(HERE, "tiflash_tpch.py"), "report", "--queries", q,
-               "--engines", f"{d}/eng.json", "--fallback", f"{d}/fb", "--strict", f"{d}/st",
+               "--engines", f"{d}/eng.json", "--strict", f"{d}/st",
                "--json", f"{d}/run/tiflash-queries.json"]
         if expected is not None:
             write(d, "expected.json", expected)
@@ -968,7 +942,7 @@ class TiflashTest(unittest.TestCase):
 
     EXPECTED = {"not_new_stack": 2, "statements": {
         "Q1 text": {"outcome": "new stack", "equal": True}, "Q1 binary": {"outcome": "new stack", "equal": True},
-        "Q2 text": {"outcome": "DEF.MPP", "equal": True},
+        "Q2 text": {"outcome": "DEF.MPP", "equal": None},
         "Q2 binary": {"outcome": "pre-routing failure", "equal": None}}}
 
     def test_report_counts_statements_off_the_new_stack_by_blocker(self):
@@ -979,12 +953,11 @@ class TiflashTest(unittest.TestCase):
             self.assertEqual(res["not_new_stack"], 2)
             self.assertEqual(res["by_blocker"], {"DEF.MPP": 1, "pre-routing failure": 1})
             self.assertEqual(res["mpp_fallbacks"], 1)
-            self.assertEqual(res["queries"]["Q1"]["fallback"]["outcome"], "new stack")
-            self.assertEqual(res["queries"]["Q2"]["fallback"]["outcome"], "DEF.MPP / pre-routing failure")
-            self.assertTrue(res["queries"]["Q2"]["fallback"]["equal"])
-            # strict: 1235 is not a comparison
+            self.assertEqual(res["queries"]["Q1"]["strict"]["outcome"], "new stack")
+            self.assertEqual(res["queries"]["Q2"]["strict"]["outcome"], "DEF.MPP / pre-routing failure")
+            # 1235 is not a comparison
             self.assertIsNone(res["queries"]["Q2"]["strict"]["equal"])
-            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | yes | DEF.MPP | no answer (1235) |", table)
+            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | no answer (1235) |", table)
 
     def test_ratchet_worse_and_improved(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1014,8 +987,8 @@ class TiflashTest(unittest.TestCase):
             res, md, rc = self.queries_json(d, self.EXPECTED, ("new_stack", "ok", "ruled"))
             self.assertEqual(rc, 0)
             self.assertEqual(res["gate"]["worse"], [])
-            self.assertEqual(res["queries"]["Q2"]["fallback"]["equal"], None)
-            self.assertEqual(res["queries"]["Q2"]["fallback"]["ruled"], 1)
+            self.assertEqual(res["queries"]["Q2"]["strict"]["equal"], None)
+            self.assertEqual(res["queries"]["Q2"]["strict"]["ruled"], 1)
             self.assertIn("| ruled |", md)
 
     def gate_case(self, **kw):
@@ -1034,19 +1007,19 @@ class TiflashTest(unittest.TestCase):
         self.assertFalse(any("lower the expected file" in i for i in g["improved"]), g)
 
     def test_ratchet_statement_now_skipped_is_worse(self):
-        g, rc, report_rc = self.gate_case(q2_fallback=("skipped", "session diverged", "skipped"))
+        g, rc, report_rc = self.gate_case(q2=("skipped", "session diverged", "skipped"))
         self.assertEqual((rc, report_rc), (1, 1), g)
         self.assertIn("Q2 text: DEF.MPP -> skipped (no longer measured)", g["worse"])
         self.assertEqual(g["improved"], [])
 
     def test_ratchet_statement_now_an_error_is_worse(self):
-        g, rc, report_rc = self.gate_case(q2_fallback=("error", "connection lost", "b_error"))
+        g, rc, report_rc = self.gate_case(q2=("error", "connection lost", "b_error"))
         self.assertEqual((rc, report_rc), (1, 1), g)
         self.assertIn("Q2 text: DEF.MPP -> error (connection lost) (no longer measured)", g["worse"])
         self.assertEqual(g["improved"], [])
 
     def test_ratchet_statement_now_on_the_new_stack_is_improved(self):
-        g, rc, report_rc = self.gate_case(q2_fallback=("new_stack", "ok", "match"))
+        g, rc, report_rc = self.gate_case(q2=("new_stack", "ok", "match"))
         self.assertEqual((rc, report_rc), (0, 0), g)
         self.assertEqual(g["worse"], [])
         self.assertEqual(g["improved"], ["Q2 text: DEF.MPP -> new stack",
@@ -1058,12 +1031,12 @@ class TiflashTest(unittest.TestCase):
             self.queries_json(d, self.EXPECTED)
             write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok", "not_new_stack": 2})
             # The tpch part ran Q1 and Q2 (lines 5 and 8) on the new stack without TiFlash.
-            self.census_tsv(f"{d}/run/ab-tpch-fallback", "tpch-fallback",
+            self.census_tsv(f"{d}/run/ab-tpch", "tpch",
                             [(5, "text", "new_stack", "ok", "match"), (8, "text", "new_stack", "ok", "match")])
             rc, first = report(f"{d}/run", parts="tiflash")
             self.assertEqual(rc, 0, first)
             text = read(f"{d}/run/report.md")
-            self.assertIn("**Statements not on the new stack** (`--new-stack=fallback`, both protocols): **2**", text)
+            self.assertIn("**Statements not on the new stack** (both protocols): **2**", text)
             self.assertIn("DEF.MPP 1, pre-routing failure 1", text)
             self.assertIn("Lost with TiFlash", text)
             self.assertIn("Q2 (DEF.MPP / pre-routing failure)", text)
@@ -1084,13 +1057,13 @@ class TiflashTest(unittest.TestCase):
     def test_mismatch_and_missing_census_are_red(self):
         with tempfile.TemporaryDirectory() as d:
             write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
-            os.makedirs(f"{d}/ab-tiflash-fallback")
-            with open(f"{d}/ab-tiflash-fallback/results.jsonl", "w") as f:
+            os.makedirs(f"{d}/ab-tiflash-strict")
+            with open(f"{d}/ab-tiflash-strict/results.jsonl", "w") as f:
                 f.write(json.dumps({"template": "q", "verdict": "mismatch"}) + "\n")
             self.assertEqual(report(d, parts="tiflash")[0], 1)
         with tempfile.TemporaryDirectory() as d:
             write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
-            census_file(f"{d}/ab-tiflash-fallback", "tiflash-fallback")
+            census_file(f"{d}/ab-tpch", "tpch")
             rc, _ = report(d, parts="tiflash")
             self.assertEqual(rc, 1)
             self.assertIn("tiflash-strict", read(f"{d}/report.md"))
@@ -2207,7 +2180,7 @@ class TiflashExplainTest(unittest.TestCase):
             self.assertEqual(res["explain_by_state"], {"blocked:DEF.MPP": 1, "equal": 1})
             self.assertEqual(res["queries"]["Q2"]["explain"], "blocked:DEF.MPP")
             self.assertEqual(res["explain_self"], {"equal": 2, "queries": 2, "not_equal": {}})
-            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | yes | DEF.MPP | no answer (1235) "
+            self.assertIn("| Q2 | mpp | DEF.MPP / pre-routing failure | no answer (1235) "
                           "| blocked:DEF.MPP |", table)
             with open(f"{d}/written.json") as f:
                 written = json.load(f)
@@ -2221,7 +2194,7 @@ class TiflashExplainTest(unittest.TestCase):
             rc, first = report(f"{d}/run", parts="tiflash")
             self.assertEqual(rc, 1, first)
             text = read(f"{d}/run/report.md")
-            self.assertIn("**EXPLAIN equal to Go's** (`--new-stack=strict`, whole rows, `estRows` within a "
+            self.assertIn("**EXPLAIN equal to Go's** (whole rows, `estRows` within a "
                           "relative 1e-4): **0** of 2, expected at least 1", text)
             self.assertIn("Q1 EXPLAIN: equal -> differs", text)
 
@@ -2229,7 +2202,7 @@ class TiflashExplainTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(f"{d}/run")
             run = TiflashTest.queries_json
-            # The explain step did not run (the strict tidb-rs did not come up).
+            # The explain step did not run (tidb-rs did not come up).
             res, _, rc = run(TiflashTest(), d, self.EXPECTED, explain="absent", explain_self=self.SELF)
             self.assertEqual(rc, 1)
             self.assertIn("Q1 EXPLAIN: equal -> not run", res["gate"]["worse"])
@@ -2260,7 +2233,7 @@ class TikvHeaderTest(unittest.TestCase):
             tikv = {"version": "8.5.8", "commit": "a87863eb7ce3b848f1d9ea964e4a84c823da2359",
                     "tag": "tikv-v8.5.8-tidbrs.1"}
             write(d, "ab.json", {"part": "ab", "status": "ok", "tikv": tikv})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             rc, _ = report(d, extra=["--commit", "deadbeef"])
             self.assertEqual(rc, 0)
             with open(f"{d}/report.md") as f:
@@ -2268,14 +2241,14 @@ class TikvHeaderTest(unittest.TestCase):
             self.assertIn("Commit `deadbeef`.", head)
             self.assertIn("TiKV: `8.5.8` (`a87863eb7ce3b848f1d9ea964e4a84c823da2359`, `tikv-v8.5.8-tidbrs.1`).", head)
 
-    def test_report_header_shows_distinct_tikv_builds_and_faults_fallback(self):
+    def test_report_header_shows_distinct_tikv_builds_and_faults_raw(self):
         with tempfile.TemporaryDirectory() as d:
             t1 = {"version": "8.5.8", "commit": "a87863eb7ce3b848f1d9ea964e4a84c823da2359",
                   "tag": "tikv-v8.5.8-tidbrs.1"}
             t2 = {"version": "8.5.8", "commit": "1111111111111111111111111111111111111111",
                   "tag": "tikv-v8.5.8-tidbrs.2"}
             write(d, "ab.json", {"part": "ab", "status": "ok", "tikv": t1})
-            write(d, "ab-classified.json", classified())
+            write(d, "ab-strict-classified.json", classified())
             write(d, "faults.json", {"part": "faults", "status": "ok"})
             write(d, "faults-raw.json", {"tikv": t2, "results": [], "new_inconsistencies": [], "incomplete": []})
             rc, _ = report(d, parts="ab,faults")
@@ -2288,16 +2261,13 @@ class TikvHeaderTest(unittest.TestCase):
             self.assertIn("1111111111111111111111111111111111111111", head)
 
 
-class TpccAndFallbackTest(unittest.TestCase):
-    def test_tpcc_green_and_strict_section_rendered(self):
+class TpccTest(unittest.TestCase):
+    def test_tpcc_green_and_section_rendered(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "fallback": "ok", "strict": "ok"})
-            for name, unsup in (("tpcc-classified.json", 0),
-                                ("tpcc-fallback-classified.json", 0),
-                                ("tpcc-strict-classified.json", 4)):
-                c = classified(unsupported=unsup)
-                c["templates"] = {"os_customer_by_id": {"match": 10, "mismatch": 0, "unsupported": unsup, "both_error": 0}}
-                write(d, name, c)
+            strict_part(d, "tpcc")
+            c = classified(unsupported=4)
+            c["templates"] = {"os_customer_by_id": {"match": 10, "mismatch": 0, "unsupported": 4, "both_error": 0}}
+            write(d, "tpcc-strict-classified.json", c)
             with open(f"{d}/tpcc-strict-routes.txt", "w") as f:
                 f.write('tidbrs_route_total{engine="new",reason="ok"} 10\n')
                 f.write('tidbrs_route_total{engine="none",reason="D10.8"} 4\n')
@@ -2310,210 +2280,249 @@ class TpccAndFallbackTest(unittest.TestCase):
             self.assertTrue(first.startswith("**GREEN**"), first)
             text = read(f"{d}/report.md")
             self.assertIn("## TPC-C read workload", text)
-            self.assertIn("| `os_customer_by_id` |", text)
+            self.assertIn("| `os_customer_by_id` | 10 | 0 | 0 | 0 | 4 |", text)
             self.assertIn("| `D10.8` | 1 |", text)
 
-    def test_tpcc_mismatch_in_any_mode_is_red(self):
-        for subdir in ("ab-tpcc", "ab-tpcc-fallback", "ab-tpcc-strict"):
-            with tempfile.TemporaryDirectory() as d:
-                write(d, "tpcc.json", {"part": "tpcc", "status": "ok"})
-                os.makedirs(f"{d}/{subdir}", exist_ok=True)
-                with open(f"{d}/{subdir}/results.jsonl", "w") as f:
-                    f.write(json.dumps({"template": "os_customer_by_id", "protocol": "text",
-                                        "verdict": "mismatch", "query": "select 1"}) + "\n")
-                rc, first = report(d, parts="tpcc")
-                self.assertEqual(rc, 1, subdir)
-                self.assertTrue(first.startswith("**RED**"), f"{subdir}: {first}")
+    def test_tpcc_mismatch_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            strict_part(d, "tpcc")
+            os.makedirs(f"{d}/ab-tpcc-strict", exist_ok=True)
+            with open(f"{d}/ab-tpcc-strict/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "os_customer_by_id", "protocol": "text",
+                                    "verdict": "mismatch", "query": "select 1"}) + "\n")
+            rc, first = report(d, parts="tpcc")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
 
     def test_tpcc_missing_census_layer_is_red(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "tpcc.json", {"part": "tpcc", "status": "ok"})
-            census_file(f"{d}/ab-tpcc", "tpcc")
-            census_file(f"{d}/ab-tpcc-fallback", "tpcc-fallback")
-            # tpcc-strict census missing
+            strict_part(d, "tpcc")
             rc, first = report(d, parts="tpcc", census=False)
             self.assertEqual(rc, 1)
             self.assertTrue(first.startswith("**RED**"), first)
 
-    def test_tpcc_strict_unsupported_increase_regresses(self):
+    def test_tpcc_unsupported_increase_regresses(self):
         with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/prev", "tpcc.json", {"part": "tpcc", "status": "ok"})
-            write(f"{d}/prev", "tpcc-strict-classified.json", classified(unsupported=4))
-            write(f"{d}/cur", "tpcc.json", {"part": "tpcc", "status": "ok"})
-            write(f"{d}/cur", "tpcc-strict-classified.json", classified(unsupported=6))
+            for x, n in (("prev", 4), ("cur", 6)):
+                strict_part(f"{d}/{x}", "tpcc")
+                write(f"{d}/{x}", "tpcc-strict-classified.json", classified(unsupported=n))
             rc, first = report(f"{d}/cur", f"{d}/prev", parts="tpcc")
             self.assertEqual(rc, 2)
             self.assertTrue(first.startswith("**REGRESSED**"), first)
-            self.assertIn("TPC-C (strict)", read(f"{d}/cur/report.md"))
+            self.assertIn("- TPC-C: `unsupported` statements up by 2 (4 → 6)", read(f"{d}/cur/report.md"))
 
-    def test_fallback_side_by_side_regressions_and_failures(self):
-        # sysbench fallback B/A >15% drop is REGRESSED
+
+def sysbench_rows(qps="100", errors="0"):
+    """The `results` of a sysbench.json as run.sh writes it, with p50 / p99 and CPU per run; `qps` and
+    `errors` are tidb-rs's."""
+    side = {"qps": "100", "avg_ms": "1.0", "p95_ms": "2.0", "errors": "0", "status": "ok",
+            "cpu_s": "3.000", "cpu_us_q": "10.0", "p50_ms": "0.900", "p99_ms": "4.500"}
+    return {"oltp_point_select": {"1": {"A": dict(side), "B": dict(side, qps=qps, errors=errors)}}}
+
+
+class SuitesTest(unittest.TestCase):
+    """The per-suite table: status, results, latency, CPU."""
+
+    def test_results_latency_and_cpu(self):
         with tempfile.TemporaryDirectory() as d:
-            sb_prev = {
-                "part": "sysbench", "status": "ok",
-                "results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
-                "fallback_results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
-            }
-            sb_cur = {
-                "part": "sysbench", "status": "ok",
-                "results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
-                "fallback_results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "70"}}}},
-            }
-            write(f"{d}/prev", "sysbench.json", sb_prev)
-            write(f"{d}/cur", "sysbench.json", sb_cur)
-            rc, first = report(f"{d}/cur", f"{d}/prev", parts="sysbench")
-            self.assertEqual(rc, 2)
-            self.assertTrue(first.startswith("**REGRESSED**"), first)
-            text = read(f"{d}/cur/report.md")
-            self.assertIn("fallback B/A", text)
-            self.assertIn("(fallback)", text)
-
-        # tpch fallback query no longer executable is REGRESSED
-        with tempfile.TemporaryDirectory() as d:
-            write(f"{d}/cur", "tpch.json", {"part": "tpch", "status": "ok"})
-            write(f"{d}/cur", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
-            write(f"{d}/cur", "tpch-fallback-time.json", {"Q6": {"a_ms": 1.0, "b_ms": None, "b_error": "1235"}})
-            write(f"{d}/prev", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
-            write(f"{d}/prev", "tpch-fallback-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
-            rc, first = report(f"{d}/cur", f"{d}/prev", parts="tpch")
-            self.assertEqual(rc, 2)
-            self.assertTrue(first.startswith("**REGRESSED**"), first)
-            self.assertIn("TPC-H (fallback)", read(f"{d}/cur/report.md"))
-
-        # faults & locks fallback wrong results turn RED
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "faults.json", {"part": "faults", "status": "ok"})
-            write(d, "faults-raw.json", {"results": [], "new_inconsistencies": []})
-            write(d, "faults-fallback-raw.json", {"results": [], "new_inconsistencies": ["boom"]})
-            write(d, "locks.json", {"part": "locks", "status": "ok"})
-            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
-            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": False}])
-            rc, first = report(d, parts="faults,locks")
-            self.assertEqual(rc, 1)
-            self.assertTrue(first.startswith("**RED**"), first)
-            text = read(f"{d}/report.md")
-            self.assertIn("### `--new-stack=fallback`", text)
-            self.assertIn("**mismatch** (`fallback`): c / s", text)
-
-
-def sysbench_doc(modes=None, fb_errors="0"):
-    """A sysbench.json as tools/weekly/run.sh writes it, with p50 / p99 and CPU per run."""
-    def rows(errors):
-        side = {"qps": "100", "avg_ms": "1.0", "p95_ms": "2.0", "errors": "0", "status": "ok",
-                "cpu_s": "3.000", "cpu_us_q": "10.0", "p50_ms": "0.900", "p99_ms": "4.500"}
-        return {"oltp_point_select": {"1": {"A": dict(side), "B": dict(side, errors=errors)}}}
-    doc = {"part": "sysbench", "status": "ok", "results": rows("0"), "fallback_results": rows(fb_errors)}
-    if modes is not None:
-        doc["modes"] = modes
-    return doc
-
-
-class ModesSideBySideTest(unittest.TestCase):
-    """#706: --new-stack=off and --new-stack=fallback reported side by side, each on its own."""
-
-    def test_red_fallback_does_not_hide_green_off(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "sysbench.json", dict(sysbench_doc({"off": "ok", "fallback": "fail"}, fb_errors="3"),
-                                           status="fail"))
-            rc, first = report(d, parts="sysbench")
-            self.assertEqual(rc, 1)
-            self.assertTrue(first.startswith("**RED**"), first)
-            text = read(f"{d}/report.md")
-            self.assertIn("| part | status | `--new-stack=off` | `--new-stack=fallback` |", text)
-            self.assertIn("| sysbench | **FAIL** | ok | **FAIL** |", text)
-            self.assertIn("`--new-stack=off` ok; `--new-stack=fallback` **RED** (sysbench).", text)
-            self.assertIn("| sysbench | `off` | ok | no result comparison; errors Go / tidb-rs: 0 / 0 |", text)
-            self.assertIn("| sysbench | `fallback` | **FAIL** | no result comparison; errors Go / tidb-rs: 0 / 3 |",
-                          text)
-
-    def test_red_off_does_not_hide_green_fallback(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": False}])
-            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
-            rc, first = report(d, parts="locks")
-            self.assertEqual(rc, 1)
-            text = read(f"{d}/report.md")
-            self.assertIn("| locks | **FAIL** | **FAIL** | ok |", text)
-            self.assertIn("`--new-stack=off` **RED** (locks); `--new-stack=fallback` ok.", text)
-            self.assertIn("| locks | `off` | **FAIL** | 0 / 1 lock cases the same |", text)
-            self.assertIn("| locks | `fallback` | ok | 1 / 1 lock cases the same |", text)
-
-    def test_mismatch_and_census_problem_count_for_their_own_mode(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            os.makedirs(f"{d}/ab-tpcc-fallback")
-            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
-                f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "mismatch"}) + "\n")
-            rc, _ = report(d, parts="tpcc")
-            self.assertEqual(rc, 1)
-            self.assertIn("| tpcc | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            census_file(f"{d}/ab-tpch", "tpch")
-            census_file(f"{d}/ab-tpch-fallback", "tpch-fallback", expected=99)
-            rc, _ = report(d, parts="tpch", census=False)
-            self.assertEqual(rc, 1)
-            self.assertIn("| tpch | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
-
-    def test_incomplete_mode_is_incomplete_not_red(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "faults.json", {"part": "faults", "status": "incomplete",
-                                     "modes": {"off": "ok", "fallback": "incomplete"}})
-            write(d, "faults-raw.json", {"results": [], "new_inconsistencies": []})
-            rc, first = report(d, parts="faults")
-            self.assertEqual(rc, 2)
-            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
-            self.assertIn("`--new-stack=off` ok; `--new-stack=fallback` **INCOMPLETE** (faults).",
-                          read(f"{d}/report.md"))
-
-    def test_side_by_side_metrics(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "sysbench.json", sysbench_doc({"off": "ok", "fallback": "ok"}))
+            strict_part(d, "sysbench", results=sysbench_rows())
             with open(f"{d}/sysbench-cpu.tsv", "w") as f:
-                for mode, go, rs in (("off", 10.0, 7.5), ("fallback", 20.0, 16.0)):
-                    f.write(f"{mode}\tgo\tstart\t{go}\n{mode}\ttidb-rs\tstart\t{rs}\n")
-                    f.write(f"{mode}\tgo\tend\t{go + 12.25}\n{mode}\ttidb-rs\tend\t{rs + 9.5}\n")
-            with open(f"{d}/sysbench-fallback-routes.txt", "w") as f:
-                f.write('tidbrs_route_total{engine="new",reason="ok"} 90\n')
-                f.write('tidbrs_route_total{engine="poc",reason="kind"} 8\n')
-                f.write('tidbrs_route_total{engine="poc",reason="ast"} 2\n')
-            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            write(d, "tpch-classified.json", classified())
-            write(d, "tpch-fallback-classified.json", classified(unsupported=2))
+                f.write("strict\tgo\tstart\t10.0\nstrict\ttidb-rs\tstart\t7.5\n")
+                f.write("strict\tgo\tend\t22.25\nstrict\ttidb-rs\tend\t17.0\n")
+            strict_part(d, "tpch")
+            write(d, "tpch-classified.json", classified(unsupported=2))
             times = {f"Q{i}": {"a_ms": float(i * 10), "b_ms": float(i * 20), "b_error": None} for i in range(1, 5)}
-            write(d, "tpch-time.json", times)
-            write(d, "tpch-fallback-time.json", dict(times, Q4={"a_ms": 40.0, "b_ms": None, "b_error": "1235"}))
+            write(d, "tpch-time.json", dict(times, Q4={"a_ms": 40.0, "b_ms": None, "b_error": "1235"}))
             rc, first = report(d, parts="sysbench,tpch")
             self.assertEqual(rc, 0, first)
             text = read(f"{d}/report.md")
-            self.assertIn("## `--new-stack=off` and `--new-stack=fallback` side by side", text)
-            self.assertIn("| sysbench | `off` | ok | no result comparison; errors Go / tidb-rs: 0 / 0 | "
-                          "point_select t1: 0.900 / 4.500 → 0.900 / 4.500 | 12.2 / 9.5 | — (all on the PoC) |", text)
-            self.assertIn("| 12.2 / 9.5 | 10.0% (10 / 100) |", text)
-            # TPC-H: nearest-rank p50 / p99 over the per-query times (Q4 failed on tidb-rs in fallback).
-            self.assertIn("| tpch | `off` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 0 unsupported | "
-                          "20.00 / 40.00 → 40.00 / 80.00 | not recorded | — (all on the PoC) |", text)
-            self.assertIn("| tpch | `fallback` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 2 unsupported | "
-                          "20.00 / 40.00 → 40.00 / 60.00 | not recorded | not recorded |", text)
+            self.assertIn("| sysbench | ok | no result comparison; errors Go / tidb-rs: 0 / 0 | "
+                          "point_select t1: 0.900 / 4.500 → 0.900 / 4.500 | 12.2 / 9.5 |", text)
+            self.assertIn("| oltp_point_select | 1 | 100 | 100 | 1.00 | — |", text)
+            # TPC-H: nearest-rank p50 / p99 over the per-query times (Q4 failed on tidb-rs).
+            self.assertIn("| tpch | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 2 unsupported | "
+                          "20.00 / 40.00 → 40.00 / 60.00 | not recorded |", text)
+            self.assertIn("tidb-rs executes 3 / 4 queries.", text)
 
-    def test_turned_red_notice_names_the_mode(self):
+    def test_sysbench_ratio_drop_is_regressed(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
-            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": False}])
-            self.assertEqual(report(d, parts="locks")[0], 1)
-            self.assertIn("Failing parts: `locks` (`--new-stack=fallback`).", read(f"{d}/turned-red.md"))
+            strict_part(f"{d}/prev", "sysbench", results=sysbench_rows())
+            strict_part(f"{d}/cur", "sysbench", results=sysbench_rows(qps="70"))
+            rc, first = report(f"{d}/cur", f"{d}/prev", parts="sysbench")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**REGRESSED**"), first)
+            self.assertIn("- oltp_point_select 1 threads: B/A 1.00 → 0.70", read(f"{d}/cur/report.md"))
 
-    def test_runs_before_modes_keep_the_one_status_column(self):
+    def test_faults_and_locks_sections_name_what_differs(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "locks.json", {"part": "locks", "status": "ok"})
-            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
-            self.assertEqual(report(d, parts="locks")[0], 0)
+            strict_part(d, "faults")
+            write(d, "faults-raw.json", {"results": [], "new_inconsistencies": ["boom"]})
+            strict_part(d, "locks")
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": False}])
+            rc, first = report(d, parts="faults,locks")
+            self.assertEqual(rc, 1)
             text = read(f"{d}/report.md")
-            self.assertIn("| part | status |\n|---|---|\n| locks | ok |", text)
-            self.assertIn("| locks | `off` | — | 1 / 1 lock cases the same |", text)
+            self.assertIn("- **new inconsistency**: boom", text)
+            self.assertIn("- **mismatch**: c / s", text)
+            self.assertIn("| locks | **FAIL** | 0 / 1 lock cases the same |", text)
 
+
+class OffNewStackTest(unittest.TestCase):
+    """Statements must really be answered by the new stack: more on the prototype (or refused in its
+    place) than new-stack-expected.json allows is RED."""
+
+    def test_part_without_a_census_counts_the_prototype_routes(self):
+        for poc, code in ((0, 0), (1, 1)):
+            with tempfile.TemporaryDirectory() as d:
+                strict_part(d, "locks", poc=poc, new=68)
+                write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+                rc, first = report(d, parts="locks")
+                self.assertEqual(rc, code, first)
+                text = read(f"{d}/report.md")
+                self.assertIn(f'| locks | routes, `engine="poc"` | {poc} | {68 + poc} | 0 |', text)
+                if poc:
+                    self.assertIn('- `locks`: 1 statements off the new stack (routes, `engine="poc"`), 0 expected',
+                                  read(f"{d}/turned-red.md"))
+
+    def test_census_layer_is_a_ratchet(self):
+        with open(os.path.join(HERE, "new-stack-expected.json")) as f:
+            limit = json.load(f)["census"]["integrationtest"]
+        for n, code in ((limit, 0), (limit + 1, 1)):
+            with tempfile.TemporaryDirectory() as d:
+                it_results(d, [("a/t", "match")])
+                census_file(f"{d}/ab-integrationtest", "integrationtest", fallback=n)
+                rc, first = report(d, parts="integrationtest")
+                self.assertEqual(rc, code, first)
+                self.assertIn(f"| integrationtest | census `integrationtest` | {n} |", read(f"{d}/report.md"))
+
+    def test_fewer_than_expected_asks_to_lower_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(d, [("a/t", "match")])
+            census_file(f"{d}/ab-integrationtest", "integrationtest", fallback=0)
+            self.assertEqual(report(d, parts="integrationtest")[0], 0)
+            self.assertIn("improved (lower `tools/weekly/new-stack-expected.json`)", read(f"{d}/report.md"))
+
+    def test_harness_statements_on_the_prototype_are_shown_not_gated(self):
+        # A part with a census is held to the census; its routes also count ab's own statements.
+        with tempfile.TemporaryDirectory() as d:
+            strict_part(d, "ab", poc=48)
+            write(d, "ab-strict-classified.json", classified())
+            for layer in PART_LAYERS["ab"]:
+                census_file(f"{d}/{layer}", layer, fallback=0)
+            rc, first = report(d)
+            self.assertEqual(rc, 0, first)
+            self.assertIn('| ab | routes, `engine="poc"` | 48 | 58 | — |', read(f"{d}/report.md"))
+
+    def test_missing_route_metrics_are_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            strict_part(d, "locks")
+            os.remove(f"{d}/locks-strict-routes.txt")
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            rc, first = report(d, parts="locks")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
+
+    def test_shipped_file_names_known_layers_and_parts(self):
+        sys.path.insert(0, HERE)
+        import report as r
+        exp = r.new_stack_expected()
+        self.assertLessEqual(set(exp["census"]), set(r.CENSUS_LAYERS))
+        self.assertLessEqual(set(exp["routes"]), set(r.PARTS))
+
+
+class OldLayoutTest(unittest.TestCase):
+    """An earlier run with off / fallback rounds, as the previous run and the baseline: no crash,
+    and nothing REGRESSED or RED only because the rounds changed."""
+
+    def old_run(self, d, sysbench_fallback="100"):
+        write(d, "ab.json", {"part": "ab", "status": "ok", "strict": "ok"})
+        write(d, "ab-classified.json", classified())
+        strict_round(d, new_ok=5, unsupported=0)
+        write(d, "sysbench.json", {"part": "sysbench", "status": "ok", "modes": {"off": "ok", "fallback": "ok"},
+                                   "results": sysbench_rows(qps="300"),
+                                   "fallback_results": sysbench_rows(qps=sysbench_fallback)})
+        for p in ("locks", "faults", "tpch", "tpcc", "integrationtest", "tiflash"):
+            write(d, f"{p}.json", {"part": p, "status": "ok"})
+        write(d, "tpch-time.json", {"Q2": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
+        write(d, "tpch-fallback-time.json", {"Q2": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
+        write(d, "tpcc-classified.json", classified())
+        write(d, "tpcc-strict-classified.json", classified(unsupported=2))
+        os.makedirs(f"{d}/ab-integrationtest")
+        with open(f"{d}/ab-integrationtest/results.jsonl", "w") as f:
+            f.write(json.dumps({"template": "a/t", "verdict": "match", "query": "q", "line": 0}) + "\n")
+        for layer, n in (("workload", 9), ("workload-strict", 5), ("imported-fallback", 9), ("tpch", 9),
+                         ("tpch-fallback", 9), ("tpcc", 9), ("tpcc-fallback", 9), ("tpcc-strict", 5),
+                         ("integrationtest", 9), ("tiflash-fallback", 9), ("tiflash-strict", 5)):
+            census_file(f"{d}/census/{layer}", layer, new_stack=n, fallback=0, equal=n)
+        with open(f"{d}/report.md", "w") as f:
+            f.write("**GREEN**: fine.\n\n# old\n")
+
+    PARTS = "ab,sysbench,locks,faults,tpch,tpcc,integrationtest,tiflash"
+
+    def new_run(self, d, sysbench="95"):
+        """Worse than the old run in everything only the prototype (or a retired round) answered, the
+        same in what strict mode answered."""
+        strict_round(d, new_ok=5, unsupported=0)
+        strict_part(d, "ab")
+        strict_part(d, "sysbench", results=sysbench_rows(qps=sysbench))
+        for p in ("locks", "faults", "tiflash"):
+            strict_part(d, p)
+        strict_part(d, "tpch")
+        write(d, "tpch-time.json", {"Q2": {"a_ms": 1.0, "b_ms": None, "b_error": "1235"}})
+        strict_part(d, "tpcc")
+        write(d, "tpcc-strict-classified.json", classified(unsupported=2))
+        it_results(d, [("a/t", "unsupported")])
+        for p in self.PARTS.split(","):
+            for layer in PART_LAYERS.get(p, ()):
+                census_file(f"{d}/census/{layer}", layer, new_stack=5, fallback=0, equal=5)
+
+    def test_as_previous_run_and_baseline(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.old_run(f"{d}/prev")
+            self.old_run(f"{d}/base")
+            self.new_run(f"{d}/cur")
+            rc, first = report(f"{d}/cur", f"{d}/prev", parts=self.PARTS, extra=["--baseline", f"{d}/base"])
+            text = read(f"{d}/cur/report.md")
+            self.assertEqual(rc, 0, text[:1500])
+            self.assertTrue(first.startswith("**GREEN**"), first)
+            # sysbench is compared with the old fallback round (1.00), not with the off round (3.00).
+            self.assertIn("| oltp_point_select | 1 | 100 | 95 | 0.95 | 1.00 |", text)
+
+    def test_what_strict_mode_measured_is_still_compared(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.old_run(f"{d}/prev")
+            self.new_run(f"{d}/cur", sysbench="70")
+            strict_round(f"{d}/cur", new_ok=4, unsupported=1)
+            strict_part(f"{d}/cur", "ab")
+            write(f"{d}/cur", "tpcc-strict-classified.json", classified(unsupported=3))
+            census_file(f"{d}/cur/census/tiflash-strict", "tiflash-strict", new_stack=4, fallback=1, equal=4)
+            rc, _ = report(f"{d}/cur", f"{d}/prev", parts=self.PARTS)
+            self.assertEqual(rc, 2)
+            text = read(f"{d}/cur/report.md")
+            for line in ("- new stack, workload `sysbench`: statements executed down by 1 (5 → 4)",
+                         "- `unsupported` statements up by 1 (0 → 1)",
+                         "- TPC-C: `unsupported` statements up by 1 (2 → 3)",
+                         "- oltp_point_select 1 threads: B/A 1.00 → 0.70",
+                         "- census tiflash-strict: new-stack coverage 4, 5 last time"):
+                self.assertIn(line, text)
+
+    def test_old_results_can_still_be_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.old_run(d)
+            report(d, parts=self.PARTS)
+            text = read(f"{d}/report.md")
+            self.assertIn("| tpch | n/a (not run, or results from before the one mode)", text)
+            self.assertNotIn("unknown census layer", text)
+
+    def test_retired_layer_in_a_run_of_today_is_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.new_run(d)
+            census_file(f"{d}/census/other", "workload")
+            self.assertEqual(report(d, parts=self.PARTS)[0], 1)
+            self.assertIn("unknown census layer 'workload'", read(f"{d}/report.md"))
+
+
+class PercentileTest(unittest.TestCase):
     def test_percentile_is_nearest_rank(self):
         sys.path.insert(0, HERE)
         import report as r
@@ -2554,15 +2563,15 @@ class CutOffResultsTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(first.startswith("**RED**"), first)
 
-    def test_truncated_tpcc_round_is_incomplete_in_its_mode(self):
+    def test_truncated_tpcc_round_is_incomplete(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            os.makedirs(f"{d}/ab-tpcc-fallback")
-            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+            strict_part(d, "tpcc")
+            os.makedirs(f"{d}/ab-tpcc-strict")
+            with open(f"{d}/ab-tpcc-strict/results.jsonl", "w") as f:
                 f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "match"}) + "\n" + self.CUT)
             rc, _ = report(d, parts="tpcc")
             self.assertEqual(rc, 2)
-            self.assertIn("| tpcc | **INCOMPLETE** | ok | **INCOMPLETE** |", read(f"{d}/report.md"))
+            self.assertIn("| tpcc | **INCOMPLETE** |", read(f"{d}/report.md"))
 
     def test_malformed_line_before_the_last_is_red_and_named(self):
         with tempfile.TemporaryDirectory() as d:
@@ -2601,87 +2610,64 @@ def tpcc_latency_file(d, groups, not_timed=0, not_timed_prepare=None):
 
 
 class TpccLatencyTest(unittest.TestCase):
-    """#722: tpcc latency per transaction type and mode, from tidb-ab's latency.json."""
+    """#722: tpcc latency per transaction type, from tidb-ab's latency.json."""
 
-    def tpcc_run(self, d):
-        write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-        write(d, "tpcc-classified.json", classified(unsupported=3))
-        fb = classified()
-        fb["totals"].update(ruled=1, both_error=2)
-        write(d, "tpcc-fallback-classified.json", fb)
-        tpcc_latency_file(f"{d}/ab-tpcc", {
+    def tpcc_run(self, d, **latency):
+        strict_part(d, "tpcc")
+        c = classified(unsupported=3)
+        c["totals"].update(ruled=1, both_error=2)
+        write(d, "tpcc-strict-classified.json", c)
+        tpcc_latency_file(f"{d}/ab-tpcc-strict", {
             "stock_level": (4, ("1.100", "1.500", "2.000"), ("1.200", "1.800", "2.500")),
             "order_status": (10, ("0.500", "0.700", "0.900"), ("0.600", "0.800", "1.000")),
-        }, not_timed=3)
-        tpcc_latency_file(f"{d}/ab-tpcc-fallback", {
-            "order_status": (12, ("0.510", "0.710", "0.910"), ("0.650", "0.850", "1.050")),
-        })
+        }, not_timed=3, **latency)
 
-    def test_side_by_side_has_tpcc_latency_per_transaction(self):
+    def test_latency_per_transaction(self):
         with tempfile.TemporaryDirectory() as d:
-            self.tpcc_run(d)
+            self.tpcc_run(d, not_timed_prepare=23)
             rc, first = report(d, parts="tpcc")
             self.assertEqual(rc, 0, first)
             text = read(f"{d}/report.md")
             # Same cell format as sysbench: p50 / p99, Go TiDB → tidb-rs; TPC-C's transaction order.
-            self.assertIn("| tpcc | `off` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 3 unsupported | "
+            self.assertIn("| tpcc | ok | 10 match, 0 mismatch, 1 ruled, 2 both error, 3 unsupported | "
                           "order_status: 0.500 / 0.900 → 0.600 / 1.000<br>stock_level: 1.100 / 2.000 → "
                           "1.200 / 2.500 |", text)
-            self.assertIn("| tpcc | `fallback` | ok | 10 match, 0 mismatch, 1 ruled, 2 both error, 0 unsupported | "
-                          "order_status: 0.510 / 0.910 → 0.650 / 1.050 |", text)
-
-    def test_tpcc_section_has_p50_p95_p99_per_mode(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.tpcc_run(d)
-            self.assertEqual(report(d, parts="tpcc")[0], 0)
-            text = read(f"{d}/report.md")
-            self.assertIn("| transaction | mode | statements timed | Go TiDB p50 / p95 / p99 | "
+            self.assertIn("| transaction | statements timed | Go TiDB p50 / p95 / p99 | "
                           "tidb-rs p50 / p95 / p99 |", text)
-            self.assertIn("| order_status | `off` | 10 | 0.500 / 0.700 / 0.900 | 0.600 / 0.800 / 1.000 |", text)
-            self.assertIn("| stock_level | `off` | 4 | 1.100 / 1.500 / 2.000 | 1.200 / 1.800 / 2.500 |", text)
-            self.assertIn("| order_status | `fallback` | 12 | 0.510 / 0.710 / 0.910 | 0.650 / 0.850 / 1.050 |",
-                          text)
-            self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
-            # Files from before #736 carry no PREPARE count: no such line.
-            self.assertNotIn("Not timed (a PREPARE in the round trip)", text)
+            self.assertIn("| order_status | 10 | 0.500 / 0.700 / 0.900 | 0.600 / 0.800 / 1.000 |", text)
+            self.assertIn("| stock_level | 4 | 1.100 / 1.500 / 2.000 | 1.200 / 1.800 / 2.500 |", text)
+            self.assertIn("Not timed: 3 (an error on either side), 23 (a PREPARE in the round trip).", text)
             self.assertIn("mysql_async evicts from its own statement cache", text)
 
-    def test_tpcc_not_timed_prepare_per_mode(self):
-        # #736: prepared executions whose round trip included a PREPARE, per mode; a mode whose
-        # latency.json has no such count shows "—", not 0.
+    def test_file_without_a_prepare_count_shows_a_dash(self):
+        # A latency.json from before #736 has no such count: "—", not 0.
         with tempfile.TemporaryDirectory() as d:
             self.tpcc_run(d)
-            tpcc_latency_file(f"{d}/ab-tpcc", {
-                "order_status": (10, ("0.500", "0.700", "0.900"), ("0.600", "0.800", "1.000")),
-            }, not_timed=3, not_timed_prepare=23)
             self.assertEqual(report(d, parts="tpcc")[0], 0)
-            text = read(f"{d}/report.md")
-            self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
-            self.assertIn("Not timed (a PREPARE in the round trip): 23 (`off`), — (`fallback`).", text)
+            self.assertIn("— (a PREPARE in the round trip)", read(f"{d}/report.md"))
 
     def test_latency_changes_no_status(self):
         # Latency is reported only: a mismatch is RED with or without it, and a run without
-        # latency.json (an older run, or tidb-ab stopped early) is not marked down for it.
+        # latency.json (tidb-ab stopped early) is not marked down for it.
         with tempfile.TemporaryDirectory() as d:
             self.tpcc_run(d)
-            os.makedirs(f"{d}/ab-tpcc-fallback", exist_ok=True)
-            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+            with open(f"{d}/ab-tpcc-strict/results.jsonl", "w") as f:
                 f.write(json.dumps({"template": "os_customer_by_id", "protocol": "text",
                                     "verdict": "mismatch", "query": "select 1"}) + "\n")
             self.assertEqual(report(d, parts="tpcc")[0], 1)
-            self.assertIn("| tpcc | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
+            self.assertIn("| tpcc | **FAIL** |", read(f"{d}/report.md"))
         with tempfile.TemporaryDirectory() as d:
             self.tpcc_run(d)
-            os.remove(f"{d}/ab-tpcc/latency.json")
+            os.remove(f"{d}/ab-tpcc-strict/latency.json")
             self.assertEqual(report(d, parts="tpcc")[0], 0)
             text = read(f"{d}/report.md")
             self.assertIn("3 unsupported | not recorded |", text)
-            self.assertNotIn("Not timed (an error on either side): 3", text)
+            self.assertNotIn("Not timed", text)
 
     def test_unreadable_latency_file_is_not_recorded(self):
         with tempfile.TemporaryDirectory() as d:
             self.tpcc_run(d)
-            with open(f"{d}/ab-tpcc/latency.json", "w") as f:
+            with open(f"{d}/ab-tpcc-strict/latency.json", "w") as f:
                 f.write('{"groups": ')
             self.assertEqual(report(d, parts="tpcc")[0], 0)
             self.assertIn("3 unsupported | not recorded |", read(f"{d}/report.md"))
@@ -2692,26 +2678,16 @@ class ReviewFollowUpsTest(unittest.TestCase):
 
     def test_locks_row_without_same_counts_as_the_same(self):
         with tempfile.TemporaryDirectory() as d:
-            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            strict_part(d, "locks")
             write(d, "locks-raw.json", [{"case": "c", "shape": "s"}, {"case": "d", "shape": "s", "same": True}])
-            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
             rc, first = report(d, parts="locks")
             self.assertEqual(rc, 0, first)
-            self.assertIn("| locks | `off` | ok | 2 / 2 lock cases the same |", read(f"{d}/report.md"))
-
-    def test_by_mode_line_names_parts(self):
-        with tempfile.TemporaryDirectory() as d:
-            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
-            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
-            report(d, parts="locks")
-            self.assertIn("By mode (parts: locks): `--new-stack=off` ok; `--new-stack=fallback` ok.",
-                          read(f"{d}/report.md"))
+            self.assertIn("| locks | ok | 2 / 2 lock cases the same |", read(f"{d}/report.md"))
 
     def unowned(self, d, content):
         """A clean locks run plus an ab-sysbench/results.jsonl, whose part (ab) the run lacks."""
-        write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+        strict_part(d, "locks")
         write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
-        write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
         os.makedirs(f"{d}/ab-sysbench")
         with open(f"{d}/ab-sysbench/results.jsonl", "w") as f:
             f.write(content)
@@ -2724,7 +2700,7 @@ class ReviewFollowUpsTest(unittest.TestCase):
             self.assertTrue(first.startswith("**INCOMPLETE**"), first)
             text = read(f"{d}/report.md")
             # No part is blamed for it: locks stays ok.
-            self.assertIn("| locks | ok | ok | ok |", text)
+            self.assertIn("| locks | ok |\n", text)
             self.assertIn("- `ab-sysbench/results.jsonl` line 2: the last line is cut off (tidb-ab stopped "
                           "mid-write); `ab` is not a part of this run, so the run is INCOMPLETE", text)
 
@@ -2735,7 +2711,7 @@ class ReviewFollowUpsTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(first.startswith("**RED**"), first)
             text = read(f"{d}/report.md")
-            self.assertIn("| locks | ok | ok | ok |", text)
+            self.assertIn("| locks | ok |\n", text)
             self.assertIn("- **`ab-sysbench/results.jsonl` line 1: not JSON** (", text)
             self.assertIn("`ab` is not a part of this run, so the run is RED", text)
             notice = read(f"{d}/turned-red.md")

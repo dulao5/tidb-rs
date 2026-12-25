@@ -3,18 +3,18 @@
 # end to end: build, start a tiup playground, join tidb-rs, run `ab integrationtest`, tear down.
 #
 #   scripts/integrationtest.sh [-t tag] [-o port-offset] [-v version] [-d tests-dir] [-O out-dir]
-#                              [-n off|fallback|strict] [-k] [-- test names or prefixes...]
+#                              [-k] [-- test names or prefixes...]
 #
 #   -d  tests/integrationtest/t of a TiDB tree (default: $TIDB_SRC/tests/integrationtest/t;
 #       TIDB_SRC defaults to the reference tree of tidb-reference.lock, scripts/tidb-reference.sh,
 #       and a given TIDB_SRC must match the lock too)
 #   -O  output directory (default target/integrationtest): statements.tsv, files.tsv,
 #       mismatches.jsonl, run.tsv, ab.log, tidb-rs.log
-#   -n  tidb-rs --new-stack mode (default fallback). tidb-rs runs with --route-trace, and ab writes
-#       the coverage census (census.tsv, census-summary.tsv, census-reasons.tsv; see
-#       docs/testing/coverage-census.md): an incomplete census or a negative control that passes
-#       fails the run (ab exit 3)
 #   -k  keep the playground and tidb-rs running afterwards (default: stop and clean them)
+#
+# tidb-rs runs with --new-stack=strict and --route-trace, and ab writes the coverage census
+# (census.tsv, census-summary.tsv, census-reasons.tsv; see docs/testing/coverage-census.md): an
+# incomplete census or a negative control that passes fails the run (ab exit 3).
 #
 # Defaults: tag maya-it, offset 25000, version v8.5.8. Ports: Go TiDB 4000+offset, tidb-rs
 # 4001+offset (status 10081+offset), PD 2379+offset. Only this tag's processes are touched.
@@ -36,15 +36,13 @@ fi
 tests_dir=
 out=$repo/target/integrationtest
 keep=0
-new_stack=fallback
-while getopts "t:o:v:d:O:n:k" opt; do
+while getopts "t:o:v:d:O:k" opt; do
     case $opt in
         t) tag=$OPTARG ;;
         o) offset=$OPTARG ;;
         v) version=$OPTARG ;;
         d) tests_dir=$OPTARG ;;
         O) out=$OPTARG ;;
-        n) new_stack=$OPTARG ;;
         k) keep=1 ;;
         *) sed -n '2,20p' "$0" >&2; exit 2 ;;
     esac
@@ -98,11 +96,11 @@ tikv_json=$("$repo/tools/tikv-patched.sh" --inspect-pd "127.0.0.1:$((2379 + offs
 mysql -h 127.0.0.1 -P "$a_port" -u root -e \
     "SET GLOBAL tidb_ddl_enable_fast_reorg = OFF; SET GLOBAL tidb_enable_dist_task = OFF"
 
-echo "== tidb-rs on $b_port (--new-stack=$new_stack)"
+echo "== tidb-rs on $b_port (--new-stack=strict)"
 rs_cfg=$out/integrationtest-tidb-rs.toml
 printf '[performance]\nstats-lease = "%s"\nlite-init-stats = false\n' "${IT_STATS_LEASE:-100ms}" >"$rs_cfg"
 "$repo/scripts/playground-join.sh" start -t "$tag" -P "$b_port" -s "$b_status" \
-    -- --new-stack="$new_stack" --route-trace --config "$rs_cfg" --status-host 127.0.0.1
+    -- --new-stack=strict --route-trace --config "$rs_cfg" --status-host 127.0.0.1
 
 echo "== ab integrationtest ($tests_dir) -> $out"
 start=$(date +%s)
@@ -132,7 +130,7 @@ tikv_commit=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["com
     printf 'runner\t%s\n' "$(uname -sm) $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -n)"
     printf 'seconds\t%s\n' "$seconds"
     printf 'tidb_rs_alive_at_end\t%s\n' "$b_alive"
-    printf 'new_stack\t%s\n' "$new_stack"
+    printf 'new_stack\tstrict\n'
 } >"$out/run.tsv"
 echo "== done in ${seconds}s (ab exit $status, tidb-rs alive at end: $b_alive); output in $out"
 # ab exits 1 when there are mismatches; that is a result, not a failure of the run. 3: the
