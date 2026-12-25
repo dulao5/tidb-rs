@@ -278,6 +278,32 @@ impl BaseTxnContextProvider {
         Ok(())
     }
 
+    /// The conditions of [`Self::rc_advise_warmup`] and [`Self::rc_prepare_stmt_ts`] under which
+    /// a statement of a started transaction requests its own normal timestamp from the oracle.
+    // glue: AdviseWarmup split in two (TxnContextProvider::warmup_ts_scope)
+    pub(crate) fn rc_warmup_ts_scope(&self, sctx: &dyn SessionCtx, rc: &RcState) -> Option<String> {
+        let vars = sctx.get_session_vars();
+        if rc.stmt_ts != 0
+            || rc.stmt_ts_future.is_some()
+            || rc.stmt_use_start_ts
+            || (rc.latest_oracle_ts_valid && vars.stmt_ctx().rc_check_ts)
+            || vars.use_low_resolution_tso()
+            || self.is_tidb_snapshot_enabled(sctx)
+            || self.should_skip_warmup_for_zero_non_kv(sctx)
+            || self.pinned_external_ts(sctx).is_some()
+        {
+            return None;
+        }
+        Some(vars.state.txn_ctx.txn_scope.clone())
+    }
+
+    /// The timestamp request of the statement, already started by the planner.
+    // glue: AdviseWarmup split in two (TxnContextProvider::advise_warmup_with)
+    pub(crate) fn rc_advise_warmup_with(&mut self, started: TsFuture) {
+        self.stmt_tso_requests += 1;
+        self.rc().stmt_ts_future = Some(StmtTsFuture::Oracle(started));
+    }
+
     /// AdviseOptimizeWithPlan in read-committed covers as many cases as repeatable-read. We
     /// do not fetch latest ts immediately for such scenes. 1. A query like the form of
     /// "SELECT ... FOR UPDATE" whose execution plan is "PointGet". 2. An INSERT statement

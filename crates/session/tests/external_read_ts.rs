@@ -1825,6 +1825,35 @@ async fn start_ts_is_requested_while_planning() {
     assert_eq!(sent, 1);
     assert_eq!(read_ts[0], read_ts[1]);
     assert!(read_ts[0] <= ts);
+
+    // READ COMMITTED: each statement of a transaction requests its own ts, also while planning.
+    exec_cmd(&mut session, "ROLLBACK").await.unwrap();
+    session
+        .vars_mut()
+        .set_system_var("transaction_isolation", "READ-COMMITTED")
+        .unwrap();
+    let begin = parse("BEGIN PESSIMISTIC", &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .remove(0);
+    session
+        .execute_stmt(begin, "BEGIN PESSIMISTIC")
+        .await
+        .unwrap();
+    stale_query(&mut session, scan).await.unwrap();
+    since_last();
+    stale_query(&mut session, "SELECT no_such FROM t1 WHERE v > 0")
+        .await
+        .unwrap_err();
+    assert_eq!(since_last(), (1, vec![]));
+    for _ in 0..2 {
+        let ts = next_ts();
+        stale_query(&mut session, scan).await.unwrap();
+        assert_eq!(since_last(), (1, vec![ts]));
+    }
+    let ts = next_ts();
+    stale_query(&mut session, sql).await.unwrap();
+    assert_eq!(since_last(), (1, vec![ts, ts]));
 }
 
 fn v_column() -> Vec<(String, String, u8)> {
