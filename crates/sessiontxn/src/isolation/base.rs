@@ -791,7 +791,11 @@ pub(crate) fn new_oracle_future(sctx: &dyn SessionCtx, scope: &str) -> TsFuture 
 impl TxnContextProvider for BaseTxnContextProvider {
     // glue: AdviseWarmup split in two
     fn warmup_ts_scope(&self, sctx: &dyn SessionCtx) -> Option<String> {
-        self.warmup_ts_scope_base(sctx)
+        match &self.kind {
+            // A started transaction: the request is for the statement's own timestamp.
+            Kind::PessimisticRC(rc) if self.is_txn_prepared => self.rc_warmup_ts_scope(sctx, rc),
+            _ => self.warmup_ts_scope_base(sctx),
+        }
     }
 
     // glue: AdviseWarmup split in two
@@ -800,7 +804,11 @@ impl TxnContextProvider for BaseTxnContextProvider {
         sctx: &mut dyn SessionCtx,
         started: TsFuture,
     ) -> Result<(), Error> {
-        if self.warmup_ts_scope_base(sctx).is_none() {
+        if self.warmup_ts_scope(sctx).is_none() {
+            return Ok(());
+        }
+        if self.is_txn_prepared {
+            self.rc_advise_warmup_with(started);
             return Ok(());
         }
         self.stmt_tso_requests += 1;
