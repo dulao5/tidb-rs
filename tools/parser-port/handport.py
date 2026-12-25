@@ -46,6 +46,8 @@ TYPES = {
     # Go: *string, nil when absent.
     "Starting": "Option<Vec<u8>>",
     "LinesTerminated": "Option<Vec<u8>>",
+    # Go: ast.StmtNode; Rust also carries the inner statement's start byte offset for TRACE.
+    "TraceableStmt": "(Stmt, usize)",
 }
 
 A = {}
@@ -1139,6 +1141,14 @@ show_stmt("show OptFull processlist", show("ProcessList", "full: $2, "))
 show_stmt("show profiles", show("Profiles"))
 show_stmt("show privileges", show("Privileges"))
 show_stmt("show builtins", show("Builtins"))
+act("ShowStmt", "show placement forKwd ShowPlacementTarget", "Stmt::Show($4)")
+act("ShowPlacementTarget", "DatabaseSym DBName", show("PlacementForDatabase", "db_name: $2, "))
+act("ShowPlacementTarget", "tableKwd TableName", show("PlacementForTable", "table: Some($2), "))
+act(
+    "ShowPlacementTarget",
+    "tableKwd TableName partition Identifier",
+    show("PlacementForPartition", "table: Some($2), partition: CIStr::new($4), "),
+)
 show_stmt("show importKwd job Int64Num", show("ImportJobs", "import_job_id: Some($4), "))
 show_stmt("show distribution job Int64Num", show("DistributionJobs", "distribution_job_id: Some($4), "))
 show_stmt("show create procedure TableName", show("CreateProcedure", "procedure: Some($4), "))
@@ -1652,6 +1662,48 @@ act("AdminStmt", "admin evolve bindings",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminEvolveBindings, ..Default::default() }))")
 act("AdminStmt", "admin reload bindings",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadBindings, ..Default::default() }))")
+act("AdminStmt", "admin show slow AdminShowSlow",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowSlow, show_slow: Some($4), ..Default::default() }))")
+act("AdminShowSlow", "recent NUM",
+    "Box::new(ShowSlow { tp: ShowSlowType::ShowSlowRecent, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindDefault })")
+act("AdminShowSlow", "top NUM",
+    "Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindDefault })")
+act("AdminShowSlow", "top internal NUM",
+    "Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindInternal })")
+act("AdminShowSlow", "top all NUM",
+    "Box::new(ShowSlow { tp: ShowSlowType::ShowSlowTop, count: trailing_ascii_digits($lexer.src_bytes($span)).parse::<u64>().unwrap_or(0), kind: ShowSlowKind::ShowSlowKindAll })")
+
+# --- SET ROLE / DO / TRACE / DROP QUERY WATCH ---------------------------------------------------
+act("SetRoleStmt", "set role SetRoleOpt", "Stmt::SetRole($3)")
+act("SetDefaultRoleOpt", "none",
+    "Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::None, role_list: Vec::new() })")
+act("SetDefaultRoleOpt", "all",
+    "Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::All, role_list: Vec::new() })")
+act("SetDefaultRoleOpt", "RolenameList",
+    "Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::Regular, role_list: $1 })")
+act("SetRoleOpt", "all except RolenameList",
+    "Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::AllExcept, role_list: $3 })")
+act("SetRoleOpt", "defaultKwd",
+    "Box::new(SetRoleStmt { set_role_opt: SetRoleStmtType::Default, role_list: Vec::new() })")
+act("DoStmt", "do ExpressionList", "Stmt::Do(Box::new(DoStmt { exprs: $2 }))")
+act("TraceStmt", "trace TraceableStmt",
+    'Stmt::Trace(Box::new(TraceStmt { stmt: $2.0, format: "row".to_owned(), trace_plan: false, trace_plan_target: String::new(), inner_start_offset: $2.1 }))')
+act("TraceStmt", "trace format eq stringLit TraceableStmt",
+    "Stmt::Trace(Box::new(TraceStmt { stmt: $5.0, format: tok_text($lexer, &$4), trace_plan: false, trace_plan_target: String::new(), inner_start_offset: $5.1 }))")
+act("TraceStmt", "trace plan TraceableStmt",
+    "Stmt::Trace(Box::new(TraceStmt { stmt: $3.0, format: String::new(), trace_plan: true, trace_plan_target: String::new(), inner_start_offset: $3.1 }))")
+act("TraceStmt", "trace plan target eq stringLit TraceableStmt",
+    "Stmt::Trace(Box::new(TraceStmt { stmt: $6.0, format: String::new(), trace_plan: true, trace_plan_target: tok_text($lexer, &$5), inner_start_offset: $6.1 }))")
+for _sym in [
+    "DeleteFromStmt", "UpdateStmt", "InsertIntoStmt", "ReplaceIntoStmt",
+    "SetOprStmt", "SelectStmt", "SelectStmtWithClause", "LoadDataStmt",
+    "BeginTransactionStmt", "CommitStmt", "SavepointStmt",
+    "ReleaseSavepointStmt", "RollbackStmt", "SetStmt", "AnalyzeTableStmt",
+]:
+    act("TraceableStmt", _sym, "($1, $span.start())")
+act("TraceableStmt", "SubSelect", "(subselect_to_stmt($1, $span), $span.start())")
+act("DropQueryWatchStmt", "query watch remove NUM",
+    "Stmt::DropQueryWatch(Box::new(DropQueryWatchStmt { int_value: $4 }))")
 
 # --- SQL Binding DDL / SET BINDING (D13.2 S5) ----------------------------------------------------
 act("BindingStatusType", "enabled", "BindingStatusType::Enabled")
@@ -1689,8 +1741,14 @@ act("ExplainStmt", "ExplainSym TableName ColumnName",
     "Stmt::Explain(Box::new(ExplainStmt { stmt: Stmt::Show(Box::new(ShowStmt { tp: ShowStmtType::Columns, table: Some($2), column: Some($3), ..Default::default() })), format: String::new(), analyze: false }))")
 act("ExplainStmt", "ExplainSym ExplainableStmt",
     'Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false }))')
+act("ExplainStmt", "ExplainSym forKwd connection NUM",
+    'Stmt::ExplainFor(Box::new(ExplainForStmt { format: "row".to_owned(), connection_id: kill_num($lexer.src_bytes($span), p) }))')
+act("ExplainStmt", "ExplainSym format eq stringLit forKwd connection NUM",
+    "Stmt::ExplainFor(Box::new(ExplainForStmt { format: tok_text($lexer, &$4), connection_id: kill_num($lexer.src_bytes($span), p) }))")
 act("ExplainStmt", "ExplainSym format eq stringLit ExplainableStmt",
     "Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: tok_text($lexer, &$4), analyze: false }))")
+act("ExplainStmt", "ExplainSym format eq ExplainFormatType forKwd connection NUM",
+    "Stmt::ExplainFor(Box::new(ExplainForStmt { format: $4, connection_id: kill_num($lexer.src_bytes($span), p) }))")
 act("ExplainStmt", "ExplainSym format eq ExplainFormatType ExplainableStmt",
     "Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: $4, analyze: false }))")
 act("ExplainStmt", "ExplainSym analyze ExplainableStmt",
@@ -1979,5 +2037,27 @@ fn normalize_decimal(s: &str) -> String {
     let int = int.trim_start_matches('0');
     let int = if int.is_empty() { "0" } else { int };
     if frac.is_empty() { int.to_string() } else { format!("{int}.{frac}") }
+}
+
+/// Convert a `SubSelect` (`Expr::Subquery`) to a `Stmt` with `is_in_braces = true`
+/// (Go `TraceableStmt#7`, `parser.y:12429-12441`).
+fn subselect_to_stmt(e: Expr, span: Span) -> Stmt {
+    if let Expr::Subquery(mut sq) = e {
+        match sq.query {
+            ResultSetNode::Select(mut sel) => {
+                sel.is_in_braces = true;
+                return Stmt::Select(sel);
+            }
+            ResultSetNode::SetOpr(mut set_opr) => {
+                set_opr.is_in_braces = true;
+                return Stmt::SetOpr(set_opr);
+            }
+            other => {
+                sq.query = other;
+                return ph("TraceableStmt#7", span, vec![Box::new(Expr::Subquery(sq)) as Item]);
+            }
+        }
+    }
+    ph("TraceableStmt#7", span, vec![Box::new(e) as Item])
 }
 '''
