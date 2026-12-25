@@ -17,12 +17,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
-use tidb_domain::{MinStartTsTracker, StartTsGuard};
+use tidb_domain::MinStartTsTracker;
 use tidb_mysql_protocol::{
     ColumnDef, ColumnType, EncodedResultSet, OkInfo, Param, PreparedInfo, RawParams, Response,
 };
@@ -32,322 +32,18 @@ use tidb_server::conn::{ResultPackets, init_input_encoder_for_session, write_res
 use tidb_server::driver::QueryStmt;
 use tidb_server::driver_tidb::TiDBContext;
 use tidb_server::resultset::ResultSet;
+pub use tidb_session::cluster_globals::{ClusterGlobals, compiled_defaults_cache};
 use tidb_session::exec_result::ExecStmtResult;
+pub use tidb_session::start_ts_guards::ClearGuards;
+use tidb_session::start_ts_guards::{StartTsGuards, TrackedOracle};
 use tidb_session::{Dialect, Session};
-use tidb_sessionctx::variable::error::ErrUnknownSystemVar;
-use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
-use tidb_sessionctx::variable::variable::ScopeGlobal;
+#[cfg(test)]
+use tidb_sessionctx::variable::session::GlobalVarAccessor;
+#[cfg(test)]
 use tidb_sessiontxn::sctx::{Oracle, TsFuture};
 use tidb_systable::sysvar_cache::SysVarCache;
 
 use super::{BoxFut, NewPrepared, NewStack};
-
-/// The global values of system variables for the new session (Go's `GlobalVarAccessor`,
-/// which the session itself implements over the domain's sysvar cache): the loader's
-/// [`SysVarCache`] of `mysql.global_variables` (`poc_domain::sysvar_loader`, D06.5 spec §8),
-/// so that the new session sees the `SET GLOBAL`s made on Go TiDB. With `--new-stack=off`
-/// the prototype's plan-cache decision reads it too; until the cache is first built it
-/// reads [`ClusterGlobals::compiled_defaults`] (a cache built from an empty table: every
-/// variable has its default; D13.1 spec known difference 13).
-pub struct ClusterGlobals {
-    cache: Arc<SysVarCache>,
-    tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
-    domain: Option<Arc<tidb_domain::Domain>>,
-    /// The session the type validation of a global value runs on (Go validates on the
-    /// calling session, which the accessor cannot reach from inside it; made at the first
-    /// read, D06.5 spec §8.2).
-    scratch: Mutex<Option<Box<SessionVars>>>,
-}
-
-impl ClusterGlobals {
-    /// The accessor over `cache` (shared by every session of the process).
-    pub fn new(cache: Arc<SysVarCache>) -> ClusterGlobals {
-        ClusterGlobals {
-            cache,
-            tidb_table: None,
-            domain: None,
-            scratch: Mutex::new(None),
-        }
-    }
-
-    /// Attach a shared `mysql.tidb` table snapshot (`tidb_gc_*`).
-    pub fn with_tidb_table(mut self, tidb_table: Arc<RwLock<HashMap<String, String>>>) -> Self {
-        self.tidb_table = Some(tidb_table);
-        self
-    }
-
-    /// Attach an optional shared `mysql.tidb` table snapshot (`tidb_gc_*`).
-    pub(crate) fn with_tidb_table_opt(
-        mut self,
-        tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
-    ) -> Self {
-        self.tidb_table = tidb_table;
-        self
-    }
-
-    /// Attach an optional ported [`tidb_domain::Domain`] so `get_tidb_table_value` delegates
-    /// through `Domain::get_tidb_table_value`.
-    pub(crate) fn with_domain_opt(mut self, domain: Option<Arc<tidb_domain::Domain>>) -> Self {
-        self.domain = domain;
-        self
-    }
-
-    /// The accessor over a cache built from an empty `mysql.global_variables`: every variable
-    /// has its compiled default (the off-mode plan-cache decision before the cache is first built,
-    /// and the unit tests).
-    pub fn compiled_defaults() -> ClusterGlobals {
-        ClusterGlobals::new(compiled_defaults_cache())
-    }
-
-    /// The error of a read while the cache was never built (the loader has not read
-    /// `mysql.global_variables` yet): the session that gets it stays on the PoC.
-    fn not_loaded() -> Error {
-        tidb_base::errors::new(
-            "the global variables of the cluster are not loaded yet (mysql.global_variables)",
-        )
-    }
-}
-
-/// The process's cache built from an empty table (built once; no SetGlobal hook runs).
-pub(crate) fn compiled_defaults_cache() -> Arc<SysVarCache> {
-    static CACHE: std::sync::LazyLock<Arc<SysVarCache>> = std::sync::LazyLock::new(|| {
-        let cache = SysVarCache::new();
-        cache
-            .rebuild(None, &mut || Ok(std::collections::HashMap::new()))
-            .expect("a rebuild from an empty table does not fail");
-        Arc::new(cache)
-    });
-    Arc::clone(&CACHE)
-}
-
-impl GlobalVarAccessor for ClusterGlobals {
-    /// GetGlobalSysVar implements GlobalVarAccessor.GetGlobalSysVar interface.
-    ///
-    /// Go's `GetGlobalVar` rebuilds a cache that was never built and, when that fails or
-    /// the variable has no entry, reads the table row (`getTableValue`), falling back to the
-    /// default. Here the new session cannot block on TiKV: a cache that was never built is
-    /// an error (the router keeps the session on the PoC), and a variable without an entry
-    /// (a variable without global scope; a built cache has every global one) has its
-    /// default, as Go's table read finds no row for it (D06.5 spec §8.2).
-    // go: pkg/session/session.go session.GetGlobalSysVar L2 (no bootstrap branch; no rebuild or table read from a session, see the doc comment)
-    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
-        // log-skip: session.GetGlobalSysVar:1297 bootstrap/upgrade Initing branch does not apply to new session
-        let Some(sv) = tidb_sessionctx::variable::get_sys_var(name) else {
-            // It might be a recently unregistered sysvar. We should return unknown
-            // since GetSysVar is the canonical version, but we can update the cache
-            // so the next request doesn't attempt to load this.
-            tidb_base::log_info!("sysvar does not exist. sysvar cache may be stale", "name" => name);
-            return Err(ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()]));
-        };
-        // `domain.sys_var_cache()` swaps atomic `Arc`s on rebuild, while `SysVarCache` protects
-        // its internal global/session `Arc` maps under its own `RwLock`; falling back to the
-        // domain's latest cache when this session-captured cache still `needs_rebuild()` is
-        // race-free and picks up the cluster rebuild without blocking on KV I/O.
-        let sys_var = match &self.domain {
-            Some(domain)
-                if Arc::ptr_eq(&domain.sys_var_cache(), &self.cache)
-                    || self.cache.needs_rebuild() =>
-            {
-                if domain.sys_var_cache().needs_rebuild() {
-                    return Err(ClusterGlobals::not_loaded());
-                }
-                match domain.get_global_var(name) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        // The sysvar exists, but there is no cache entry yet.
-                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
-                        return Ok(sv.value.clone());
-                    }
-                }
-            }
-            _ => {
-                if self.cache.needs_rebuild() {
-                    return Err(ClusterGlobals::not_loaded());
-                }
-                match self.cache.global_var(name) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        // The sysvar exists, but there is no cache entry yet.
-                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
-                        return Ok(sv.value.clone());
-                    }
-                }
-            }
-        };
-        // It might have been written from an earlier TiDB version, so we should do type
-        // validation. If validation fails, we should return the default value.
-        let mut scratch = self.scratch.lock();
-        let vars = scratch.get_or_insert_with(|| {
-            Box::new(SessionVars::new(Box::new(
-                ClusterGlobals::new(Arc::clone(&self.cache))
-                    .with_tidb_table_opt(self.tidb_table.clone())
-                    .with_domain_opt(self.domain.clone()),
-            )))
-        });
-        let (sys_var, err) = sv.validate_from_type(vars, &sys_var, ScopeGlobal);
-        if err.is_err() {
-            return Ok(sv.value.clone());
-        }
-        Ok(sys_var)
-    }
-    // glue: stand-in (the read-only node never writes global variables)
-    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
-        Err(blocked("X", "SET GLOBAL in the new session"))
-    }
-    // glue: delegates through Domain::get_tidb_table_value when attached, else reads synced mysql.tidb snapshot
-    fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
-        if let Some(domain) = &self.domain {
-            return domain.get_tidb_table_value(name);
-        }
-        if let Some(table) = &self.tidb_table
-            && let Some(val) = table.read().get(name).cloned()
-        {
-            return Ok(val);
-        }
-        Err(tidb_base::errors::new("empty result"))
-    }
-    // glue: stand-in (the read-only node never writes mysql.tidb)
-    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
-        Err(blocked("X", "mysql.tidb in the new session"))
-    }
-    // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
-    fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
-        // Same invariant as `get_global_sys_var`: `SysVarCache` protects its internal `Arc` maps
-        // under its own `RwLock`, allowing lock-safe delegation when `self.cache` still `needs_rebuild()`.
-        if let Some(domain) = &self.domain
-            && (Arc::ptr_eq(&domain.sys_var_cache(), &self.cache) || self.cache.needs_rebuild())
-        {
-            return Some(
-                domain
-                    .get_session_cache()
-                    .map_err(|_| ClusterGlobals::not_loaded()),
-            );
-        }
-        if self.cache.needs_rebuild() {
-            return Some(Err(ClusterGlobals::not_loaded()));
-        }
-        Some(Ok(self.cache.session_cache()))
-    }
-    // glue: SysVarSync::rebuild skips SetGlobal hooks (#539), so ScopeGlobal reads come from SysVarCache
-    fn uses_cached_globals(&self) -> bool {
-        true
-    }
-}
-
-struct TrackedOracle<O = tidb_session::glue::StoreOracle> {
-    inner: O,
-    tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
-    guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
-    guards_dirty: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl<O: Oracle> TrackedOracle<O> {
-    fn track_ts_future(&self, fut: TsFuture) -> TsFuture {
-        let tracker = Arc::clone(&self.tracker);
-        let guards = Arc::clone(&self.guards);
-        let guards_dirty = Arc::clone(&self.guards_dirty);
-        Box::pin(async move {
-            let ts = fut.await?;
-            let maybe_tracker = tracker.lock().clone();
-            if let Some(t) = maybe_tracker
-                && let Some(guard) = t.register(ts)
-            {
-                guards.lock().push((ts, guard));
-                guards_dirty.store(true, Ordering::Release);
-            }
-            Ok(ts)
-        })
-    }
-}
-
-impl<O: Oracle> Oracle for TrackedOracle<O> {
-    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
-        self.track_ts_future(self.inner.get_timestamp_async(txn_scope))
-    }
-
-    fn get_timestamp_async_with_ctx(&self, ctx: &tidb_kv::Context, txn_scope: &str) -> TsFuture {
-        self.track_ts_future(self.inner.get_timestamp_async_with_ctx(ctx, txn_scope))
-    }
-
-    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
-        self.inner.get_low_resolution_timestamp_async(txn_scope)
-    }
-
-    fn set_low_resolution_timestamp_update_interval(
-        &self,
-        interval: std::time::Duration,
-    ) -> Result<(), Error> {
-        self.inner
-            .set_low_resolution_timestamp_update_interval(interval)
-    }
-
-    fn validate_read_ts<'a>(
-        &'a self,
-        ctx: &'a tidb_kv::Context,
-        read_ts: u64,
-        is_stale_read: bool,
-        txn_scope: &'a str,
-    ) -> tidb_kv::kv::KvFuture<'a, ()> {
-        self.inner
-            .validate_read_ts(ctx, read_ts, is_stale_read, txn_scope)
-    }
-
-    // The stale read ts of `AS OF` expressions (`GetStaleTimestamp`): without this forward
-    // the trait's default error makes `NOW()` in an `AS OF` fall back to the local clock.
-    fn get_stale_timestamp(&self, txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
-        self.inner.get_stale_timestamp(txn_scope, prev_second)
-    }
-}
-
-/// Prunes transient statement-level `StartTsGuard`s while retaining at most one guard for an
-/// active transaction's `start_ts` (`keep_ts != 0`). When `keep_ts == 0` (no active transaction),
-/// all guards are dropped immediately.
-pub(crate) fn prune_ts_guards(guards: &Mutex<Vec<(u64, StartTsGuard)>>, keep_ts: u64) {
-    let mut list = guards.lock();
-    if keep_ts == 0 {
-        list.clear();
-        return;
-    }
-    let mut kept = false;
-    list.retain(|(ts, _)| {
-        if *ts == keep_ts && !kept {
-            kept = true;
-            true
-        } else {
-            false
-        }
-    });
-}
-
-pub struct ClearGuards {
-    guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
-    retained_txn_ts: Arc<AtomicU64>,
-    guards_dirty: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl ClearGuards {
-    pub(crate) fn new(
-        guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
-        retained_txn_ts: Arc<AtomicU64>,
-        guards_dirty: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
-        Self {
-            guards,
-            retained_txn_ts,
-            guards_dirty,
-        }
-    }
-}
-
-impl Drop for ClearGuards {
-    fn drop(&mut self) {
-        if !self.guards_dirty.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let keep = self.retained_txn_ts.load(Ordering::Acquire);
-        prune_ts_guards(&self.guards, keep);
-    }
-}
 
 /// The ported stack of one connection, owning a single [`TiDBContext`] (and therefore a single
 /// `tidb_session::Session`) shared by both the VS1 router and [`crate::server_driver::PocSessionCtx`].
@@ -360,29 +56,22 @@ pub struct NewSession {
     rs_encoder: Option<ResultEncoder>,
     /// The loader's sysvar cache the session's global variables come from.
     globals: Arc<SysVarCache>,
-    /// Tracker for active statement and transaction `start_ts` values reported to `/tidb/server/minstartts`.
-    ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
-    /// Guards registered during the active statement and/or open transaction.
-    ts_guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
-    /// Active transaction `start_ts` whose `StartTsGuard` must persist across statements until
-    /// `COMMIT`/`ROLLBACK`/disconnect (`0` when not in a transaction).
-    retained_txn_ts: Arc<AtomicU64>,
-    /// Fast-path flag: set whenever a new `StartTsGuard` is pushed or `retained_txn_ts` changes,
-    /// avoiding `ts_guards.lock()` on read statements that reuse an existing explicit-txn `start_ts`.
-    ts_guards_dirty: Arc<std::sync::atomic::AtomicBool>,
+    /// The start timestamps the connection's reads are using.
+    start_ts: StartTsGuards,
 }
 
 impl Drop for NewSession {
     fn drop(&mut self) {
-        self.retained_txn_ts.store(0, Ordering::Release);
-        self.ts_guards.lock().clear();
+        self.start_ts.clear();
     }
 }
 
 impl NewSession {
-    /// Attaches (or clears) the shared [`MinStartTsTracker`] for autocommit reads on this session.
+    /// Attaches the shared [`MinStartTsTracker`] for autocommit reads on this session.
     pub fn set_min_start_ts_tracker(&mut self, tracker: Option<Arc<MinStartTsTracker>>) {
-        *self.ts_tracker.lock() = tracker;
+        if let Some(tracker) = tracker {
+            self.start_ts.set_tracker(tracker);
+        }
     }
 
     /// A new session in the MySQL dialect (the only protocol and front end, ADR 0010), over
@@ -422,18 +111,13 @@ impl NewSession {
                 .with_tidb_table_opt(tidb_table)
                 .with_domain_opt(domain.clone()),
         );
-        let ts_tracker = Arc::new(Mutex::new(None));
-        let ts_guards = Arc::new(Mutex::new(Vec::new()));
-        let retained_txn_ts = Arc::new(AtomicU64::new(0));
-        let ts_guards_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start_ts = StartTsGuards::default();
         let mut session = match store {
             Some(store) => {
-                let oracle = Arc::new(TrackedOracle {
-                    inner: tidb_session::glue::StoreOracle(store.get_oracle()),
-                    tracker: Arc::clone(&ts_tracker),
-                    guards: Arc::clone(&ts_guards),
-                    guards_dirty: Arc::clone(&ts_guards_dirty),
-                });
+                let oracle = Arc::new(TrackedOracle::new(
+                    tidb_session::glue::StoreOracle(store.get_oracle()),
+                    start_ts.clone(),
+                ));
                 Session::with_store(Dialect::MySQL, accessor, store, oracle)
             }
             #[cfg(test)]
@@ -449,10 +133,7 @@ impl NewSession {
             domain,
             rs_encoder: None,
             globals,
-            ts_tracker,
-            ts_guards,
-            retained_txn_ts,
-            ts_guards_dirty,
+            start_ts,
         }
     }
 
@@ -466,34 +147,6 @@ impl NewSession {
         &mut self.ctx
     }
 
-    /// Synchronizes `retained_txn_ts` with the session's active transaction and prunes any
-    /// transient per-statement `StartTsGuard`s. Also ensures an active stale transaction (which
-    /// activates via `ConstantFuture` without calling `TrackedOracle`) registers a `StartTsGuard`
-    /// in `ts_tracker` so `/tidb/server/minstartts/<id>` protects its `start_ts` until exit.
-    fn sync_retained_txn_ts(&self) {
-        let vars = self.ctx.session().vars();
-        let keep = if vars.in_txn() {
-            vars.state.txn_ctx.start_ts
-        } else {
-            0
-        };
-        if keep != 0 {
-            let mut list = self.ts_guards.lock();
-            if !list.iter().any(|(ts, _)| *ts == keep)
-                && let Some(tracker) = self.ts_tracker.lock().clone()
-                && let Some(guard) = tracker.register(keep)
-            {
-                list.push((keep, guard));
-                self.ts_guards_dirty.store(true, Ordering::Release);
-            }
-        }
-        let prev = self.retained_txn_ts.swap(keep, Ordering::AcqRel);
-        let dirty = self.ts_guards_dirty.swap(false, Ordering::AcqRel);
-        if prev != keep || dirty {
-            prune_ts_guards(&self.ts_guards, keep);
-        }
-    }
-
     /// Test-only [`NewSession`] wired to a minimal in-memory empty store whose DAG coprocessor
     /// client returns zero rows and whose oracle allocates monotonically increasing TSOs
     /// tracked by [`MinStartTsTracker`], so router tests can run table-backed `COM_QUERY`,
@@ -502,25 +155,14 @@ impl NewSession {
     #[cfg(test)]
     pub(crate) fn new_with_empty_store(globals: Arc<SysVarCache>) -> NewSession {
         let accessor = Box::new(ClusterGlobals::new(Arc::clone(&globals)));
-        let ts_tracker = Arc::new(Mutex::new(None));
-        let ts_guards = Arc::new(Mutex::new(Vec::new()));
-        let retained_txn_ts = Arc::new(AtomicU64::new(0));
-        let ts_guards_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let session = new_empty_wired_test_session(
-            accessor,
-            Arc::clone(&ts_tracker),
-            Arc::clone(&ts_guards),
-            Arc::clone(&ts_guards_dirty),
-        );
+        let start_ts = StartTsGuards::default();
+        let session = new_empty_wired_test_session(accessor, start_ts.clone());
         NewSession {
             ctx: TiDBContext::from_session(session),
             domain: None,
             rs_encoder: None,
             globals,
-            ts_tracker,
-            ts_guards,
-            retained_txn_ts,
-            ts_guards_dirty,
+            start_ts,
         }
     }
 
@@ -668,9 +310,7 @@ pub(crate) fn new_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session 
 #[cfg(test)]
 fn new_empty_wired_test_session(
     accessor: Box<dyn GlobalVarAccessor>,
-    ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
-    ts_guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
-    ts_guards_dirty: Arc<std::sync::atomic::AtomicBool>,
+    start_ts: StartTsGuards,
 ) -> Session {
     struct EmptyClient;
     impl tidb_kv::kv::Client for EmptyClient {
@@ -900,12 +540,10 @@ fn new_empty_wired_test_session(
     let store = Arc::new(EmptyStore {
         next_ts: AtomicU64::new(100),
     });
-    let oracle = Arc::new(TrackedOracle {
-        inner: ArcOracle(Arc::clone(&store)),
-        tracker: ts_tracker,
-        guards: ts_guards,
-        guards_dirty: ts_guards_dirty,
-    });
+    let oracle = Arc::new(TrackedOracle::new(
+        ArcOracle(Arc::clone(&store)),
+        start_ts.clone(),
+    ));
     let mut s = Session::with_store(
         Dialect::MySQL,
         accessor,
@@ -962,15 +600,11 @@ impl NewStack for NewSession {
     }
 
     fn clear_guards(&self) -> Option<ClearGuards> {
-        Some(ClearGuards::new(
-            Arc::clone(&self.ts_guards),
-            Arc::clone(&self.retained_txn_ts),
-            Arc::clone(&self.ts_guards_dirty),
-        ))
+        Some(self.start_ts.clear_on_drop())
     }
 
     fn sync_ts_guards(&self) {
-        self.sync_retained_txn_ts();
+        self.start_ts.sync(self.ctx.session().vars());
     }
 
     fn can_prepare(&self) -> bool {
@@ -1015,11 +649,7 @@ impl NewStack for NewSession {
         sql: &'a str,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards::new(
-                Arc::clone(&self.ts_guards),
-                Arc::clone(&self.retained_txn_ts),
-                Arc::clone(&self.ts_guards_dirty),
-            );
+            let _clear = self.start_ts.clear_on_drop();
             let res = async {
                 let rs = match self.ctx.session_mut().execute_stmt(stmt, sql).await {
                     Ok(rs) => rs,
@@ -1037,7 +667,7 @@ impl NewStack for NewSession {
                 self.write_result(rs, false).await
             }
             .await;
-            self.sync_retained_txn_ts();
+            self.start_ts.sync(self.ctx.session().vars());
             res
         })
     }
@@ -1048,11 +678,7 @@ impl NewStack for NewSession {
 
     fn prepare_bytes<'a>(&'a mut self, sql: &'a [u8]) -> BoxFut<'a, Result<NewPrepared, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards::new(
-                Arc::clone(&self.ts_guards),
-                Arc::clone(&self.retained_txn_ts),
-                Arc::clone(&self.ts_guards_dirty),
-            );
+            let _clear = self.start_ts.clear_on_drop();
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
             let res = async {
                 let info = self.ctx.session_mut().prepare_stmt_bytes(sql).await?;
@@ -1076,7 +702,7 @@ impl NewStack for NewSession {
                 })
             }
             .await;
-            self.sync_retained_txn_ts();
+            self.start_ts.sync(self.ctx.session().vars());
             res
         })
     }
@@ -1088,11 +714,7 @@ impl NewStack for NewSession {
         raw: &'a RawParams,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards::new(
-                Arc::clone(&self.ts_guards),
-                Arc::clone(&self.retained_txn_ts),
-                Arc::clone(&self.ts_guards_dirty),
-            );
+            let _clear = self.start_ts.clear_on_drop();
             // Go `executePreparedStmtAndWriteResult`: parseBinaryParams with the statement's
             // long data and parameter types, then Session::execute_stmt evaluates ExecBinaryParam
             // AFTER `reset_context_of_stmt` so current statement `TypeContext` & warnings apply.
@@ -1133,7 +755,7 @@ impl NewStack for NewSession {
                 self.write_result(rs, true).await
             }
             .await;
-            self.sync_retained_txn_ts();
+            self.start_ts.sync(self.ctx.session().vars());
             res
         })
     }
@@ -1249,168 +871,5 @@ fn column_def(c: Info) -> ColumnDef {
         column_type: ColumnType::from_u8(c.tp).unwrap_or(ColumnType::LongBlob),
         flags: c.flag,
         decimals: c.decimal,
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "unit tests: blocking waits on the test thread are fine"
-)]
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::executor::block_on;
-
-    struct FixedOracle(u64);
-
-    impl Oracle for FixedOracle {
-        fn get_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
-            let ts = self.0;
-            Box::pin(async move { Ok(ts) })
-        }
-
-        fn get_low_resolution_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
-            let ts = self.0;
-            Box::pin(async move { Ok(ts) })
-        }
-
-        fn get_stale_timestamp(&self, _txn_scope: &str, prev_second: u64) -> Result<u64, Error> {
-            Ok(self.0 - ((prev_second * 1000) << 18))
-        }
-    }
-
-    /// The session's oracle forwards `GetStaleTimestamp` (the stale TSO of `AS OF`
-    /// expressions) to the store's oracle instead of the trait's default error, which made
-    /// `NOW()` in an `AS OF` silently use the local clock.
-    #[test]
-    fn tracked_oracle_forwards_the_stale_timestamp() {
-        let ts = 1_700_000_000_000_u64 << 18;
-        let oracle = TrackedOracle {
-            inner: FixedOracle(ts),
-            tracker: Arc::new(Mutex::new(None)),
-            guards: Arc::new(Mutex::new(Vec::new())),
-            guards_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        assert_eq!(oracle.get_stale_timestamp("global", 0).unwrap(), ts);
-        assert_eq!(
-            oracle.get_stale_timestamp("global", 5).unwrap(),
-            ts - (5000 << 18)
-        );
-    }
-
-    #[test]
-    fn clear_guards_prunes_only_when_dirty() {
-        let tracker = MinStartTsTracker::new();
-        let guards = Arc::new(Mutex::new(Vec::new()));
-        let retained = Arc::new(AtomicU64::new(0));
-        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let oracle = |ts: u64| TrackedOracle {
-            inner: FixedOracle(ts),
-            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
-            guards: Arc::clone(&guards),
-            guards_dirty: Arc::clone(&dirty),
-        };
-        let clear = || {
-            ClearGuards::new(
-                Arc::clone(&guards),
-                Arc::clone(&retained),
-                Arc::clone(&dirty),
-            )
-        };
-        let listed = || guards.lock().iter().map(|(t, _)| *t).collect::<Vec<_>>();
-        let txn_ts = (1_700_000_000_000_u64 << 18) + 1;
-        let stale_ts = txn_ts + (1 << 18);
-        let late_ts = txn_ts + (2 << 18);
-
-        // An explicit transaction registers its start_ts and retains it.
-        retained.store(txn_ts, Ordering::Release);
-        {
-            let _clear = clear();
-            block_on(oracle(txn_ts).get_timestamp_async("global")).unwrap();
-        }
-        assert_eq!(listed(), vec![txn_ts]);
-        assert!(!dirty.load(Ordering::Acquire));
-
-        // Not dirty and `keep` unchanged: the fast path must not prune. A guard slipped in
-        // without marking the flag stays, which is how this test observes "no prune".
-        guards
-            .lock()
-            .push((stale_ts, tracker.register(stale_ts).unwrap()));
-        drop(clear());
-        assert_eq!(listed(), vec![txn_ts, stale_ts]);
-
-        // A late push through the oracle marks the flag, so the drop prunes back to the
-        // retained transaction guard. Dropping `store(true)` in TrackedOracle fails here.
-        {
-            let _clear = clear();
-            block_on(oracle(late_ts).get_timestamp_async("global")).unwrap();
-            assert!(dirty.load(Ordering::Acquire));
-            assert_eq!(listed(), vec![txn_ts, stale_ts, late_ts]);
-        }
-        assert_eq!(listed(), vec![txn_ts]);
-        assert!(!dirty.load(Ordering::Acquire));
-        assert_eq!(tracker.active_count(), 1);
-    }
-
-    #[test]
-    fn tracked_oracle_registers_real_tso_until_clear_and_skips_max_ts() {
-        let tracker = MinStartTsTracker::new();
-        let guards = Arc::new(Mutex::new(Vec::new()));
-        let retained = Arc::new(AtomicU64::new(0));
-        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let tso = (1_700_000_000_000_u64 << 18) + 1;
-        let oracle = TrackedOracle {
-            inner: FixedOracle(tso),
-            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
-            guards: Arc::clone(&guards),
-            guards_dirty: Arc::clone(&dirty),
-        };
-        {
-            let _clear = ClearGuards::new(
-                Arc::clone(&guards),
-                Arc::clone(&retained),
-                Arc::clone(&dirty),
-            );
-            let got = block_on(oracle.get_timestamp_async("global")).unwrap();
-            assert_eq!(got, tso);
-            assert_eq!(tracker.active_count(), 1);
-            assert_eq!(tracker.compute(tso + (1000 << 18), 86_400), tso);
-        }
-        assert_eq!(tracker.active_count(), 0);
-
-        // When retained_txn_ts matches the active transaction start_ts, ClearGuards keeps it.
-        retained.store(tso, Ordering::Release);
-        {
-            let _clear = ClearGuards::new(
-                Arc::clone(&guards),
-                Arc::clone(&retained),
-                Arc::clone(&dirty),
-            );
-            assert_eq!(block_on(oracle.get_timestamp_async("global")).unwrap(), tso);
-            assert_eq!(tracker.active_count(), 1);
-        }
-        assert_eq!(tracker.active_count(), 1);
-        retained.store(0, Ordering::Release);
-        prune_ts_guards(&guards, 0);
-        assert_eq!(tracker.active_count(), 0);
-
-        let max_oracle = TrackedOracle {
-            inner: FixedOracle(u64::MAX),
-            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
-            guards: Arc::clone(&guards),
-            guards_dirty: Arc::clone(&dirty),
-        };
-        {
-            let _clear = ClearGuards::new(
-                Arc::clone(&guards),
-                Arc::clone(&retained),
-                Arc::clone(&dirty),
-            );
-            assert_eq!(
-                block_on(max_oracle.get_timestamp_async("global")).unwrap(),
-                u64::MAX
-            );
-            assert_eq!(tracker.active_count(), 0);
-        }
     }
 }
