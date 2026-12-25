@@ -12143,3 +12143,50 @@ fn r1_s1_prepared_show_and_admin_show_route_to_new_stack() {
         );
     }
 }
+
+/// `#1627` R1-S1: retry-unsafe subqueries inside `ADMIN SHOW` (`@@tidb_current_ts` with a
+/// subquery) and prepared `SHOW` (`sleep(?)` inside a subquery) remain rejected by precheck
+/// rather than admitted to the new stack.
+#[test]
+fn r1_s1_prepared_show_and_admin_reject_retry_unsafe_subqueries() {
+    let p = poc();
+    let r = real(NewStackMode::Fallback, &p);
+
+    let admin_stmt = parse("ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT @@tidb_current_ts)");
+    let ast::Stmt::Admin(ref admin) = admin_stmt else {
+        panic!("expected Stmt::Admin");
+    };
+    for allow_params in [false, true] {
+        let err = precheck::admin_precheck(admin, allow_params).unwrap_err();
+        assert_eq!(err.reason, Reason::Ast("tidb_current_ts with subquery"));
+        assert_eq!(
+            r.route(&admin_stmt, &p, allow_params),
+            Route::Poc(Reason::Ast("tidb_current_ts with subquery"))
+        );
+    }
+    assert_eq!(
+        precheck::check_prepared_inner_stmt(&admin_stmt)
+            .unwrap_err()
+            .reason,
+        Reason::Ast("tidb_current_ts with subquery")
+    );
+
+    let show_stmt = parse("SHOW TABLES WHERE Tables_in_test IN (SELECT sleep(?))");
+    let ast::Stmt::Show(ref show) = show_stmt else {
+        panic!("expected Stmt::Show");
+    };
+    assert_eq!(
+        precheck::show_precheck(show, true).unwrap_err().reason,
+        Reason::Ast("side-effecting function in subquery")
+    );
+    assert_eq!(
+        precheck::check_prepared_inner_stmt(&show_stmt)
+            .unwrap_err()
+            .reason,
+        Reason::Ast("side-effecting function in subquery")
+    );
+    assert_eq!(
+        r.route(&show_stmt, &p, true),
+        Route::Poc(Reason::Ast("side-effecting function in subquery"))
+    );
+}
