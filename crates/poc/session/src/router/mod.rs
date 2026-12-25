@@ -1958,7 +1958,7 @@ impl Router {
                             };
                         }
                     }
-                    Err(NotRun::Blocked(block, orig_err)) => {
+                    Err(NotRun::Blocked(_, orig_err)) => {
                         if poc_unfit_for_stmt {
                             poc.start_new_stack_statement(stmt_type, parse);
                             let sqle = sql_error(&orig_err);
