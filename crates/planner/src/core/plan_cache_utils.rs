@@ -987,7 +987,7 @@ pub fn prepare_cacheability(
                 false,
             )
         {
-            warnings.push(Error::plain(format!(
+            warnings.push(tidb_base::errors::new_no_stack_error(format!(
                 "force plan-cache: may use risky cached plan: {reason}"
             )));
             cacheable = true;
@@ -995,7 +995,9 @@ pub fn prepare_cacheability(
         }
 
         if !cacheable {
-            warnings.push(Error::plain(format!("skip prepared plan-cache: {reason}")));
+            warnings.push(tidb_base::errors::new_no_stack_error(format!(
+                "skip prepared plan-cache: {reason}"
+            )));
         }
     }
     Ok((cacheable, reason, warnings))
@@ -1753,7 +1755,9 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         cacheable = false;
         reason = "static partition prune mode used".to_owned();
         vars.stmt_ctx()
-            .append_warning(Error::plain(format!("skip prepared plan-cache: {reason}")));
+            .append_warning(tidb_base::errors::new_no_stack_error(format!(
+                "skip prepared plan-cache: {reason}"
+            )));
     }
 
     // Collect information for metadata lock.

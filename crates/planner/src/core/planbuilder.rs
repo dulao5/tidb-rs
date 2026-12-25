@@ -1886,9 +1886,10 @@ pub fn get_possible_access_paths(
         .is_some_and(|m| !m.is_empty());
     if has_hinted_hypo {
         if !vars.stmt_ctx().in_explain_stmt {
-            vars.stmt_ctx().append_warning(tidb_base::errors::new(
-                "can only use HYPO_INDEX hint in explain-statements",
-            ));
+            vars.stmt_ctx()
+                .append_warning(tidb_base::errors::new_no_stack_error(
+                    "can only use HYPO_INDEX hint in explain-statements",
+                ));
         } else if let Some(tbl_map) = vars
             .stmt_ctx()
             .stmt_hints
@@ -4067,11 +4068,13 @@ impl<'ast> PlanBuilder<'ast> {
         );
         let parsed_orig = tidb_parser::parse(&bindable_stmt.query, &parse_opts).map_err(|pe| {
             let err = tidb_parser::format_parse_error(&bindable_stmt.query, &pe);
-            Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
+            tidb_base::errors::new_no_stack_error(format!(
+                "binding failed: {err}. Plan Digest: {plan_digest}"
+            ))
         })?;
         if parsed_orig.stmts.len() != 1 {
             let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
-            return Err(Error::plain(format!(
+            return Err(tidb_base::errors::new_no_stack_error(format!(
                 "binding failed: {err}. Plan Digest: {plan_digest}"
             )));
         }
@@ -4094,11 +4097,13 @@ impl<'ast> PlanBuilder<'ast> {
         );
         let parsed_hint = tidb_parser::parse(&raw_bind_sql, &parse_opts).map_err(|pe| {
             let err = tidb_parser::format_parse_error(&raw_bind_sql, &pe);
-            Error::plain(format!("binding failed: {err}. Plan Digest: {plan_digest}"))
+            tidb_base::errors::new_no_stack_error(format!(
+                "binding failed: {err}. Plan Digest: {plan_digest}"
+            ))
         })?;
         if parsed_hint.stmts.len() != 1 {
             let err = tidb_base::terror::ClassParser.new_std(tidb_base::errno::ErrSyntax);
-            return Err(Error::plain(format!(
+            return Err(tidb_base::errors::new_no_stack_error(format!(
                 "binding failed: {err}. Plan Digest: {plan_digest}"
             )));
         }
@@ -4114,16 +4119,18 @@ impl<'ast> PlanBuilder<'ast> {
             tidb_parser::normalize_digest_for_binding(&restored_sql);
         let sql_digest_str = sql_digest_with_db.string().to_owned();
         if handled_sql_digests.contains(&sql_digest_str) {
-            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
+            ctx.vars.stmt_ctx().append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "{plan_digest} is ignored because it corresponds to the same SQL digest as another Plan Digest"
             )));
             return Ok(None);
         }
         handled_sql_digests.insert(sql_digest_str.clone());
         if !complete {
-            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
-                "{reason}. Plan Digest: {plan_digest}"
-            )));
+            ctx.vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new_no_stack_error(format!(
+                    "{reason}. Plan Digest: {plan_digest}"
+                )));
         }
         Ok(Some(crate::core::common_plans::SQLBindOpDetail {
             normd_orig_sql,

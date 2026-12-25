@@ -1484,9 +1484,11 @@ pub fn try_fast_plan(
             }
             // The deferred function of Go.
             if ctx.vars.select_limit != u64::MAX && p.is_some() {
-                ctx.vars.stmt_ctx().append_warning(Error::plain(
-                    "sql_select_limit is set, so point get plan is not activated".to_owned(),
-                ));
+                ctx.vars
+                    .stmt_ctx()
+                    .append_warning(tidb_base::errors::new_no_stack_error(
+                        "sql_select_limit is set, so point get plan is not activated".to_owned(),
+                    ));
                 p = None;
             }
             if ctx.vars.stmt_ctx().enable_optimize_trace

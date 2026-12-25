@@ -71,10 +71,12 @@ pub fn rebuild_plan4_cached_plan(
             if blocked_by(&err).is_some() {
                 return Err(err);
             }
-            ctx.vars.stmt_ctx().append_warning(Error::plain(format!(
-                "skip plan-cache: plan rebuild failed, {}",
-                String::from_utf8_lossy(&err.error())
-            )));
+            ctx.vars
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new_no_stack_error(format!(
+                    "skip plan-cache: plan rebuild failed, {}",
+                    String::from_utf8_lossy(&err.error())
+                )));
             return Ok(None); // fail to rebuild ranges
         }
     };
@@ -461,7 +463,7 @@ fn compute_point_get_rebuild(
             false,
         )
     {
-        return Err(Error::plain(
+        return Err(tidb_base::errors::new_no_stack_error(
             "Fix33031 fix-control set and partitioned table in cached Point Get plan",
         ));
     }
@@ -620,7 +622,7 @@ fn rebuild_batch_point_get(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Re
             false,
         )
     {
-        return Err(Error::plain(
+        return Err(tidb_base::errors::new_no_stack_error(
             "Fix33031 fix-control set and partitioned table in cached Batch Point Get plan",
         ));
     }

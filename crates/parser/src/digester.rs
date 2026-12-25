@@ -42,7 +42,12 @@ pub struct Digest {
 /// NewDigest returns a new digest.
 // go: NewDigest L1
 pub fn new_digest(b: Vec<u8>) -> Digest {
-    let str = b.iter().map(|x| format!("{x:02x}")).collect();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut str = String::with_capacity(b.len() * 2);
+    for x in &b {
+        str.push(char::from(HEX[usize::from(x >> 4)]));
+        str.push(char::from(HEX[usize::from(x & 0xf)]));
+    }
     Digest { b, str }
 }
 

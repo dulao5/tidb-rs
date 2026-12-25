@@ -58,9 +58,10 @@ pub fn execute_admin_flush_plan_cache(
         ));
     }
     if !vars.enable_prepared_plan_cache {
-        vars.stmt_ctx().append_warning(Error::plain(
-            "The plan cache is disable. So there no need to flush the plan cache",
-        ));
+        vars.stmt_ctx()
+            .append_warning(tidb_base::errors::new_no_stack_error(
+                "The plan cache is disable. So there no need to flush the plan cache",
+            ));
         return Ok(());
     }
     // now := ...; LastUpdateTime4PC = now; GetSessionPlanCache().DeleteAll(): there is no
@@ -119,7 +120,7 @@ pub async fn execute_kill_stmt(
                 sm.kill(kill_stmt.connection_id, kill_stmt.query, false, false);
             }
         } else if let Some(sc) = stmt_ctx {
-            sc.append_warning(Error::plain(invalid_op));
+            sc.append_warning(tidb_base::errors::new_no_stack_error(invalid_op));
         }
         return Ok(());
     }
@@ -142,7 +143,9 @@ pub async fn execute_kill_stmt(
         Ok(parsed) => parsed,
         Err(err) => {
             if let Some(sc) = stmt_ctx {
-                sc.append_warning(Error::plain(format!("Parse ConnectionID failed: {err}")));
+                sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
+                    "Parse ConnectionID failed: {err}"
+                )));
             }
             return Ok(());
         }
@@ -154,7 +157,7 @@ pub async fn execute_kill_stmt(
             "conn" => kill_stmt.connection_id,
         );
         if let Some(sc) = stmt_ctx {
-            sc.append_warning(Error::plain(message));
+            sc.append_warning(tidb_base::errors::new_no_stack_error(message));
         }
         return Ok(());
     }
@@ -172,7 +175,7 @@ pub async fn execute_kill_stmt(
         if let Err(err) = res
             && let Some(sc) = stmt_ctx
         {
-            sc.append_warning(Error::plain(format!(
+            sc.append_warning(tidb_base::errors::new_no_stack_error(format!(
                 "KILL remote connection failed: {err}"
             )));
         }

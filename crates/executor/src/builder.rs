@@ -4112,9 +4112,9 @@ fn build_union_scan_from_reader_inner(
         reader.as_mut()
     };
 
-    let any = inner_reader
-        .as_any_mut()
-        .ok_or_else(|| Error::plain("unexpected operator under UnionScan"))?;
+    let any = inner_reader.as_any_mut().ok_or_else(|| {
+        tidb_base::errors::new_no_stack_error("unexpected operator under UnionScan")
+    })?;
 
     if let Some(x) = any.downcast_mut::<TableReaderExecutor>() {
         us.compare_exec.desc = x.desc;
@@ -4210,7 +4210,9 @@ fn build_union_scan_from_reader_inner(
         };
         // Go `builder.go:1517`: IndexMerge does NOT call handleCachedTable; reads TiKV directly.
     } else {
-        return Err(Error::plain("unexpected operator under UnionScan"));
+        return Err(tidb_base::errors::new_no_stack_error(
+            "unexpected operator under UnionScan",
+        ));
     }
 
     let _ = us.base.base.meta.replace_children(vec![reader]);

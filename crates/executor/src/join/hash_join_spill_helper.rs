@@ -1066,7 +1066,9 @@ impl HashJoinSpillHelper {
             // `last_round + 1 > max_spill_round` unconditionally before checking whether
             // `build_rows_in_disk` was populated in this round.
             if last_round + 1 > max_spill_round {
-                return Err(Error::plain(exceedMaxSpillRoundErrInfo));
+                return Err(tidb_base::errors::new_no_stack_error(
+                    exceedMaxSpillRoundErrInfo,
+                ));
             }
             if d.build_rows_in_disk.is_empty() {
                 return Ok((Vec::new(), Vec::new()));
