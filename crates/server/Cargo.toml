@@ -85,6 +85,7 @@ ring = "0.17"
 sha1 = "0.10"
 futures = { workspace = true }
 protobuf = { workspace = true }
+tidb-systable = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
