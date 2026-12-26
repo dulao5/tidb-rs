@@ -78,7 +78,7 @@ tables.**
   broadcast). Measured on playground v8.5.8 with exactly one tidb-rs node registered
   (2026-10-28). With more nodes registered, each one adds its own fan-out failure.
 - **Fixed by issue #161**: the status port now serves `tikvpb.Tikv/Coprocessor` (Go's
-  `CoprocessorDAGHandler`, `crates/poc/server/src/rpc.rs`) and `diagnosticspb.Diagnostics`
+  `CoprocessorDAGHandler`, `crates/server-bin/src/rpc.rs`) and `diagnosticspb.Diagnostics`
   (`server_info`, `search_log`). The broadcast succeeds, memory-table scans return an empty
   result, diagnostics return no rows; Go's queries take their own time again (table below)
   with no warning for this node. Other gRPC methods answer `Unimplemented`; the

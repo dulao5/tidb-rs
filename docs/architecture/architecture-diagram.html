@@ -63,7 +63,7 @@ svg .nt{stroke:none}
 
 <header class="band top"><div class="in">
 <h1>tidb-rs 架构图</h1>
-<p>一个 <code>tidb-server</code> 进程里有两套栈：逐块移植 Go TiDB v8.5.8 的新栈，以及冻结的 PoC。路由器按语句选栈，新栈只负责只读查询，写入和 DDL 仍由同集群的 Go TiDB 承担。下面按 C4 的思路逐级放大（系统上下文 → 进程内容器 → 组件），但每个问题域用适合它的画法。</p>
+<p>一个 <code>tidb-server</code> 进程里只有一个引擎，逐块移植自 Go TiDB v8.5.8，只负责只读查询，写入和 DDL 仍由同集群的 Go TiDB 承担。下面按 C4 的思路逐级放大（系统上下文 → 进程内容器 → 组件），但每个问题域用适合它的画法。</p>
 <div class="kpi">
 <div><b>17 级</b><span>crate 分层（rank 0–16），只许向下依赖</span></div>
 <div><b>15.5 万行</b><span>优化器（planner）</span></div>
@@ -81,7 +81,7 @@ svg .nt{stroke:none}
 <svg viewBox="0 0 960 360" role="img" aria-label="系统上下文：客户端经 TiProxy 或直连进入 tidb-rs 与 Go TiDB，二者共享 PD 和 TiKV">
 <rect class="bx" x="20" y="150" width="140" height="60" rx="4"/><text x="90" y="177" text-anchor="middle" class="h">MySQL 客户端</text><text x="90" y="196" text-anchor="middle" class="s">应用 / tiup bench</text>
 <rect class="bx" x="220" y="150" width="130" height="60" rx="4"/><text x="285" y="177" text-anchor="middle" class="h">TiProxy</text><text x="285" y="196" text-anchor="middle" class="s">dulao5/tiproxy</text>
-<rect class="mt" x="430" y="60" width="200" height="80" rx="4"/><text x="530" y="92" text-anchor="middle" class="h nt">tidb-rs</text><text x="530" y="112" text-anchor="middle" class="nt">只读 SQL · strict/fallback</text>
+<rect class="mt" x="430" y="60" width="200" height="80" rx="4"/><text x="530" y="92" text-anchor="middle" class="h nt">tidb-rs</text><text x="530" y="112" text-anchor="middle" class="nt">只读 SQL</text>
 <rect class="bx" x="430" y="220" width="200" height="80" rx="4"/><text x="530" y="252" text-anchor="middle" class="h">Go TiDB v8.5.8</text><text x="530" y="272" text-anchor="middle">写入 · DDL · ANALYZE</text>
 <rect class="bx" x="770" y="30" width="170" height="60" rx="4"/><text x="855" y="56" text-anchor="middle" class="h">PD / etcd</text><text x="855" y="75" text-anchor="middle" class="s">TSO · region · schema 版本</text>
 <rect class="bx" x="770" y="150" width="170" height="70" rx="4"/><text x="855" y="180" text-anchor="middle" class="h">TiKV</text><text x="855" y="200" text-anchor="middle" class="s">打补丁版本 · coprocessor</text>
@@ -102,17 +102,13 @@ svg .nt{stroke:none}
 
 <section class="band sec" id="proc"><div class="in">
 <h2>2. 一个进程两个运行时：数据面跑 SQL，控制面保证 lease 不被饿死</h2>
-<p class="lede">进程内容器（C4 第 2 层）。协议适配层是唯一接触线协议的地方；路由器按 <code>--new-stack</code> 模式决定交给哪套栈。SQL 全部在 tokio 数据面池里跑，PD TSO、schema/权限/sysvar 同步放在独立的 2 线程控制面里，重查询再多也不会拖住 schema lease 续约。</p>
+<p class="lede">进程内容器（C4 第 2 层）。协议适配层是唯一接触线协议的地方，它把 AST 交给 SQL 引擎。SQL 全部在 tokio 数据面池里跑，PD TSO、schema/权限/sysvar 同步放在独立的 2 线程控制面里，重查询再多也不会拖住 schema lease 续约。</p>
 <figure><div class="scroll">
-<svg viewBox="0 0 960 430" role="img" aria-label="tidb-server 进程内部：协议层、路由器、新栈与 PoC 栈、共享缓存、数据面与控制面两个运行时">
+<svg viewBox="0 0 960 430" role="img" aria-label="tidb-server 进程内部：协议层、SQL 引擎、共享缓存、数据面与控制面两个运行时">
 <rect class="sf" x="10" y="10" width="940" height="410" rx="6"/><text x="26" y="34" class="h nt">tidb-server 进程（入口 crates/server-bin/src/main.rs）</text>
 <rect class="bx" x="30" y="56" width="280" height="80" rx="4"/><text x="170" y="84" text-anchor="middle" class="h">协议适配层（rank 16）</text><text x="170" y="104" text-anchor="middle" class="s">packetio · 握手/TLS · 命令分派</text><text x="170" y="122" text-anchor="middle" class="s">结果编码 DumpTextRow/BinaryRow</text>
-<rect class="bx" x="350" y="56" width="190" height="80" rx="4"/><text x="445" y="84" text-anchor="middle" class="h">路由器 Router</text><text x="445" y="104" text-anchor="middle" class="s">off / fallback / strict</text><text x="445" y="122" text-anchor="middle" class="s">/debug/route</text>
-<rect class="mt" x="590" y="46" width="340" height="104" rx="4"/><text x="760" y="72" text-anchor="middle" class="h nt">新栈（rank 0–15）</text><text x="760" y="94" text-anchor="middle" class="nt">session → planner → executor</text><text x="760" y="114" text-anchor="middle" class="nt">→ store（client-rust）</text><text x="760" y="136" text-anchor="middle" class="s nt">每个函数带 // go: 标记</text>
-<rect class="bx" x="590" y="172" width="340" height="56" rx="4" style="stroke-dasharray:5 4"/><text x="760" y="196" text-anchor="middle" class="h">PoC 栈（冻结，Rule 13）</text><text x="760" y="215" text-anchor="middle" class="s">只修崩溃和正确性 · 新栈不支持时兜底</text>
-<path class="ar" d="M310 96H348"/><text x="329" y="88" text-anchor="middle" class="s">AST</text>
-<path class="ar" d="M540 90H588"/><text x="564" y="82" text-anchor="middle" class="s">新栈</text>
-<path class="ad" d="M520 136V200H588"/><text x="512" y="160" text-anchor="end" class="s">off / blocked 回滚</text>
+<rect class="mt" x="590" y="46" width="340" height="182" rx="4"/><text x="760" y="82" text-anchor="middle" class="h nt">SQL 引擎（rank 0–15）</text><text x="760" y="108" text-anchor="middle" class="nt">session → planner → executor</text><text x="760" y="130" text-anchor="middle" class="nt">→ store（client-rust）</text><text x="760" y="160" text-anchor="middle" class="s nt">每个函数带 // go: 标记</text><text x="760" y="184" text-anchor="middle" class="s nt">未移植的部分返回 1235，写明卡在哪个块</text>
+<path class="ar" d="M310 96H588"/><text x="449" y="88" text-anchor="middle" class="s">AST</text>
 <rect class="bx" x="30" y="170" width="520" height="74" rx="4"/><text x="40" y="190" class="h">实例级共享（全进程一份）</text>
 <rect class="mt" x="40" y="200" width="118" height="34" rx="3"/><text x="99" y="222" text-anchor="middle" class="nt">InfoSchema v2</text>
 <rect class="mt" x="166" y="200" width="118" height="34" rx="3"/><text x="225" y="222" text-anchor="middle" class="nt">Stats cache</text>
@@ -126,7 +122,7 @@ svg .nt{stroke:none}
 <path class="ar" d="M250 280V246"/><text x="258" y="266" class="s">查</text>
 <path class="ar" d="M560 280L520 246"/><text x="560" y="262" class="s">后台 reload / 加载</text>
 </svg></div>
-<figcaption>新栈遇到未移植的边界时，fallback 模式在打开执行器之前回滚会话、交给 PoC；strict 模式直接返回 1235 并写明卡在哪个块。压测和与 Go 的对比都用 strict。</figcaption>
+<figcaption>语句用到未移植的部分时，直接返回 1235 并写明卡在哪个块。</figcaption>
 </figure>
 </div></section>
 
@@ -139,7 +135,7 @@ svg .nt{stroke:none}
 <rect class="bx" x="20" y="40" width="160" height="74" rx="4"/><text x="100" y="66" text-anchor="middle" class="h">packetio 读包</text><text x="100" y="86" text-anchor="middle" class="s">16 KiB 缓冲 · 0xffffff 分包</text><text x="100" y="103" text-anchor="middle" class="s">zlib/zstd 压缩 · 读超时</text>
 <rect class="bx" x="210" y="40" width="160" height="74" rx="4"/><text x="290" y="66" text-anchor="middle" class="h">握手与认证</text><text x="290" y="86" text-anchor="middle" class="s">rustls · auth switch</text><text x="290" y="103" text-anchor="middle" class="s">sha2/sm3 须走 TLS（R39）</text>
 <rect class="bx" x="400" y="40" width="160" height="74" rx="4"/><text x="480" y="66" text-anchor="middle" class="h">命令分派 dispatch</text><text x="480" y="86" text-anchor="middle" class="s">COM_QUERY · STMT_*</text><text x="480" y="103" text-anchor="middle" class="s">SET_OPTION · FIELD_LIST</text>
-<rect class="bx" x="590" y="40" width="160" height="74" rx="4"/><text x="670" y="66" text-anchor="middle" class="h">解析与路由</text><text x="670" y="86" text-anchor="middle" class="s">tidb_parser::parse</text><text x="670" y="103" text-anchor="middle" class="s">Router::query 选栈</text>
+<rect class="bx" x="590" y="40" width="160" height="74" rx="4"/><text x="670" y="66" text-anchor="middle" class="h">解析</text><text x="670" y="86" text-anchor="middle" class="s">tidb_parser::parse</text><text x="670" y="103" text-anchor="middle" class="s">ClientConn 分派</text>
 <rect class="mt" x="800" y="40" width="140" height="210" rx="4"/><text x="870" y="120" text-anchor="middle" class="h nt">会话 Session</text><text x="870" y="142" text-anchor="middle" class="nt">协议无关</text><text x="870" y="166" text-anchor="middle" class="s nt">入：AST + Datum 参数</text><text x="870" y="186" text-anchor="middle" class="s nt">出：chunk 流 + 错误</text>
 <path class="ar" d="M180 77H208"/><path class="ar" d="M370 77H398"/><path class="ar" d="M560 77H588"/><path class="ar" d="M750 77H798"/>
 <rect class="bx" x="590" y="176" width="160" height="74" rx="4"/><text x="670" y="202" text-anchor="middle" class="h">列信息</text><text x="670" y="222" text-anchor="middle" class="s">write_column_info</text><text x="670" y="239" text-anchor="middle" class="s">列元数据与 Go 一致</text>
@@ -156,11 +152,11 @@ svg .nt{stroke:none}
 <section class="band sec" id="sql">
 <div class="in">
 <h2>4. 一条 SELECT：编译分两条路，执行从根往下拉 chunk</h2>
-<p class="lede">SQL 处理流程（C4 第 3 层，新栈组件）。第一排是编译前的准备；第二排是优化器，点查走快速路径，其余走逻辑优化 → 物理优化 → 后处理；第三排是执行，从右往左一直到 TiKV。虚线框是各阶段查询的共享缓存。</p>
+<p class="lede">SQL 处理流程（C4 第 3 层）。第一排是编译前的准备；第二排是优化器，点查走快速路径，其余走逻辑优化 → 物理优化 → 后处理；第三排是执行，从右往左一直到 TiKV。虚线框是各阶段查询的共享缓存。</p>
 <figure><div class="scroll">
-<svg viewBox="0 0 960 440" role="img" aria-label="SQL 处理流程：解析、路由、事务准备、编译；优化器快速路径与完整路径；执行器经 TableReader、coprocessor 到 TiKV">
+<svg viewBox="0 0 960 440" role="img" aria-label="SQL 处理流程：解析、schema 检查、事务准备、编译；优化器快速路径与完整路径；执行器经 TableReader、coprocessor 到 TiKV">
 <rect class="bx" x="20" y="30" width="140" height="56" rx="4"/><text x="90" y="54" text-anchor="middle" class="h">解析</text><text x="90" y="73" text-anchor="middle" class="s">LR(1) · 5,683 状态</text>
-<rect class="bx" x="190" y="30" width="130" height="56" rx="4"/><text x="255" y="54" text-anchor="middle" class="h">路由</text><text x="255" y="73" text-anchor="middle" class="s">schema 检查 · 选栈</text>
+<rect class="bx" x="190" y="30" width="130" height="56" rx="4"/><text x="255" y="54" text-anchor="middle" class="h">检查</text><text x="255" y="73" text-anchor="middle" class="s">schema 检查 · 准入</text>
 <rect class="bx" x="350" y="30" width="160" height="56" rx="4"/><text x="430" y="54" text-anchor="middle" class="h">事务上下文</text><text x="430" y="73" text-anchor="middle" class="s">TSO future · 重置语句</text>
 <rect class="mt" x="540" y="30" width="170" height="56" rx="4"/><text x="625" y="54" text-anchor="middle" class="h nt">Compiler::compile</text><text x="625" y="73" text-anchor="middle" class="s nt">同步 · 应用全局绑定</text>
 <rect class="dz" x="750" y="30" width="190" height="56" rx="4"/><text x="845" y="54" text-anchor="middle" class="h">Plan cache</text><text x="845" y="73" text-anchor="middle" class="s">命中：按路径复制重建</text>

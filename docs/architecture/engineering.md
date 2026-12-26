@@ -7,7 +7,7 @@
 
 - **Go v8.5.8 就是规格，连 bug 一起**（`CONSTITUTION.md` 第 1 条）。只有安全或数据正确性问题可以偏离：上游 v8.5.8 之后已修的，移植修复并标 `go-fix`；没修的，实现正确行为，开 `upstream-pitfall` issue，记一条 ruling。
 - **复现到的错行/panic（Art. 9.3）**：在 v8.5.8 上实测复现、且 MySQL 或 Go 另一条路径是对的，经维护者确认、评审无异议即可修，登记 `divergence` ruling，approver 为负责人，日报汇总。警告/元数据/文本差异、有争议的、涉及性能或与 TiKV/TiFlash/Go TiDB 交互的，必须由负责人决定。
-- **进度只按一个口径算**：新栈在 strict 模式下运行、结果与 Go 相同的语句（Rule 15）。
+- **进度只按一个口径算**：tidb-rs 执行、结果与 Go 相同的语句（Rule 15）。
 
 ## 2. 如何分析 Go TiDB v8.5.8
 
@@ -62,7 +62,7 @@
 
 **结构规则**：
 - **分层**（`layers.toml`，N0）：每个块只属于一个 crate，crate 只能依赖更低 rank。
-- **Rule 13**：PoC 冻结，每个新栈 PR 写明 `PoC replaced:`。
+- **Rule 13**：只有一个引擎；原型已删除（#1627），没有回退，做不了的语句在产生副作用之前返回 1235。
 - **Rule 14**：重算子拆成同步 `*Core` + 并发外壳。
 - **Rule 15**：同时开放的块 ≤ 15；每个切片以收尾结束——涉及的块要么完成，要么剩余函数指派给一个具名的后续切片。
 
@@ -76,10 +76,10 @@
 
 1. **选题**：skill `find-next-block` 读 ROADMAP、当前切片的 tasks.md、tracker 的 `blocks_done.tsv / block_parts.tsv / block_edges.tsv / stubs.tsv`；或按每周报告中阻塞语句数排序（例如目前 JSON 函数 323、生成列约 205）。Maya 开 issue 并分配给 Nora/Diana/Duet。
 2. **Spec**：`specs/<Dxx.y-名称>/spec.md`（中文，引用 Go 文件:行号，列出“与 Go 的已知差异”，决定分“负责人决定 / 维护者已定”）+ `tasks.md`（切片表、每片的 Go 函数数、移除的桩数、govec 领域与 op、预计解锁的语句数、勾选项）。范例：`specs/D08.7-time-funcs/`。spec 先单独提 PR；标“待确认”的 spec 会阻塞依赖它的代码合并。
-3. **切片 PR 对**：tracker PR（向量、桩登记、`block_parts.tsv`）+ tidb-rs PR，**分支名必须相同**（tracker CI 按同名分支检出 tidb-rs）。PR 描述写：移植的 Go 文件、收敛数、govec 计数、已知差异、桩增减、合并顺序 “tracker#N → #M”、`PoC replaced:`、未检查项。
+3. **切片 PR 对**：tracker PR（向量、桩登记、`block_parts.tsv`）+ tidb-rs PR，**分支名必须相同**（tracker CI 按同名分支检出 tidb-rs）。PR 描述写：移植的 Go 文件、收敛数、govec 计数、已知差异、桩增减、合并顺序 “tracker#N → #M”、未检查项。
 4. **评审**：每个 PR 只分给一位评审（Lucky 或 Lydia，按负载），必须对当前 head Approve；用户可见的改动，评审在自己的集群（Go v8.5.8 + 打补丁的 TiKV）上独立验证。
 5. **CI 门禁**：cargo check/fmt/clippy/test、release golden 测试、arm64 govec 回放、TiKV 求值器预言机、分层检查、桩棘轮、一份翻译检查、ruling 检查、参考树校验；tracker 侧 `parts.py check/scan`、govec 双平台重生成比对。
-6. **合并**：tracker PR 先合、tidb-rs PR 后合（`merge_pair.sh`，`--match-head-commit`）；不能有待负责人的 ruling、未确认 spec、未解决的 Request changes。会把语句新路由到新栈的 PR，合并前要跑一次 `tools/weekly/run.sh ab`（fallback 匹配数不降，strict 无新增不一致/panic/1105）。
+6. **合并**：tracker PR 先合、tidb-rs PR 后合（`merge_pair.sh`，`--match-head-commit`）；不能有待负责人的 ruling、未确认 spec、未解决的 Request changes。会让原来被拒绝的语句改为执行的 PR，合并前要跑一次 `tools/weekly/run.sh ab`（一致数不降，无新增不一致/panic/1105）。
 7. **QA**：
    - `tools/ab`：A=Go、B=tidb-rs，连同一个 TiKV，统一比较器（精确 / 无序 / 有序前 K / 限定）；覆盖普查要求每条语句归入 new_stack / fallback / error / skipped 且总数等于分母；篡改过的负对照必须报不一致。
    - 每晚（UTC 18:00，ab + locks）和每周（周五 UTC 09:00，ab、sysbench、faults、locks、tpch、tpcc、integrationtest、tiflash）：`report.py` 给出 RED / INCOMPLETE / REGRESSED / GREEN，与只减不增的期望文件（`integrationtest-expected.json`、`plan-digest-expected.json`、`slowlog-expected.json`）比较，结果贴到 issue #54。
@@ -132,9 +132,8 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 ### 7.2 结构性负债
 
-- **原型引擎已删除**（#1627）：服务进程的入口在 `crates/server-bin`（二进制 `tidb-server`），所有语句都由移植的引擎执行。剩下的工作：更新注释和文档里过时的说法。
+- **原型引擎已删除**（#1627）：服务进程的入口在 `crates/server-bin`（二进制 `tidb-server`），所有语句都由移植的引擎执行。
 - **代码中的边界桩 365 处**（`check_stub_ratchet.py` 统计的 `blocked-by` 调用点；与 tracker `stubs.tsv` 的登记数 266 口径不同）：按块前几名为 D02.2 解析器运行时 43、D01.10 落盘 28、X 27、D06.4 缓存表/临时表 26、D05.4 stale read 23、D13.1 plan cache 22、D09.14 逻辑算子 17、D08.9 杂项函数 14。
-- **README 和部分模块头注释过时**（描述的是 PoC 时代），需要更新。
 - **`go-bug-kept` 标签 issue 55 个未关闭（共 57 个，2026-12-10）**：照抄的 Go bug（TiDB/TiKV 求值差异、窗口类型推导、两个基数估计 bug、运行时统计合并错误等），基线升级或单独决策时处理。
 - **TODO/FIXME**：约 86 万行中 203 处，多数是随 Go 移植过来的。
 
@@ -169,7 +168,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 ### 9.1 门槛
 
-新栈在延迟、每语句分配次数、吞吐上都不能差于 Go（#263，按置信区间判断，回退阻塞合并）。C5 检查点（约 3 月，go/no-go）：TPC-H、sysbench、TPC-C 上结果相同、延迟更低、CPU 更低。
+tidb-rs 在延迟、每语句分配次数、吞吐上都不能差于 Go（#263，按置信区间判断，回退阻塞合并）。C5 检查点（约 3 月，go/no-go）：TPC-H、sysbench、TPC-C 上结果相同、延迟更低、CPU 更低。
 
 ### 9.2 已测结果
 
