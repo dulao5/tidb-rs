@@ -909,7 +909,7 @@ fn a_statement_written_to_the_slow_log_encodes_its_plan() {
 
 /// A statement written to the slow log observes its total time and its coprocessor process and
 /// wait times in `tidb_server_slow_query_{process,cop,wait}_duration_seconds{sql_type="general"}`
-/// (Go `ExecStmt.LogSlowQuery`, `adapter.go:1833-1835`).
+/// (Go `ExecStmt.LogSlowQuery`, `adapter.go:1826-1835`).
 #[test]
 fn a_statement_written_to_the_slow_log_observes_its_total_and_cop_times() {
     const TOTAL: &str =
