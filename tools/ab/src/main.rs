@@ -541,7 +541,7 @@ async fn run_control(a: &mut Side, b: &mut Side, census: &mut Census) {
     let oa = a.query(&case.sql).await;
     let mut ob = b.query(&case.sql).await;
     census::tamper(&mut ob, census.fault("untampered-negative-control"));
-    let v = judge(&case, &case.sql, Rerun::Text, a, b, &oa, &ob, false).await;
+    let v = judge(&case, &case.sql, Rerun::Text, a, b, &oa, &ob).await;
     census.control = Control::Judged(v.name().to_string());
 }
 

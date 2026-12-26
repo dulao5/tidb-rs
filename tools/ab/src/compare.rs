@@ -685,15 +685,6 @@ fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
     d
 }
 
-/// A `SHOW WARNINGS` cell as the runner renders it (strings are quoted, `exec::render`), back
-/// to its text.
-fn cell_text(c: &str) -> String {
-    match c.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(inner) => inner.replace("\\\"", "\"").replace("\\\\", "\\"),
-        None => c.to_string(),
-    }
-}
-
 /// At most this many differing rows are listed per side.
 const MAX_ROW_DIFFS: usize = 5;
 
@@ -1174,19 +1165,22 @@ mod tests {
             cmp(&err(1146), &err(1105), &u),
             Verdict::Mismatch(_)
         ));
-        // T1: only a not-implemented 1235 (a boundary stub's).
+        // T1: only a not-implemented 1235, which its `blocked-by` mark identifies.
         let stub = Outcome::Error {
             code: 1235,
             state: "42000".into(),
             message: "This version of TiDB doesn't yet support 'x (blocked-by:D09.1)'".into(),
         };
-        let poc = Outcome::Error {
+        let unmarked = Outcome::Error {
             code: 1235,
             state: "42000".into(),
             message: "This version of TiDB doesn't yet support 'joins'".into(),
         };
         assert_eq!(cmp(&rows(&["a"]), &stub, &u), Verdict::Unsupported);
-        assert_eq!(cmp(&rows(&["a"]), &poc, &u), Verdict::Unsupported);
+        assert!(matches!(
+            cmp(&rows(&["a"]), &unmarked, &u),
+            Verdict::Mismatch(_)
+        ));
         assert_eq!(cmp(&err(1146), &stub, &u), Verdict::Unsupported);
         assert!(matches!(
             cmp(&rows(&["a"]), &err(1235), &u),
