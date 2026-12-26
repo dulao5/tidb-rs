@@ -53,12 +53,7 @@ std	unicode/utf8.DecodeLastRune	2	baseline 2026-11-21: copies in base, types; to
 std	unicode/utf8.DecodeRune	4	baseline 2026-11-21: copies in base, planner, types; to consolidate (Go std into tidb_base::gostd)
 std	unicode/utf8.RuneCount	2	baseline 2026-11-21: copies in base, planner; to consolidate (Go std into tidb_base::gostd)
 type-def	pkg/expression/exprctx	ExprContext	2	false positive: trait for the Go interface exprctx.ExprContext and the struct exprstatic.ExprContext (another Go type of the same name)
-type-def	pkg/meta/model	ColumnInfo	2	PoC stand-in in crates/meta (pre-port metadata reader); goes when the PoC is replaced (methodology Q4)
-type-def	pkg/meta/model	IndexColumn	2	PoC stand-in in crates/meta; goes when the PoC is replaced
-type-def	pkg/meta/model	IndexInfo	2	PoC stand-in in crates/meta; goes when the PoC is replaced
-type-def	pkg/meta/model	SchemaState	2	PoC stand-in in crates/meta; goes when the PoC is replaced
-type-def	pkg/meta/model	TableInfo	2	PoC stand-in in crates/meta; goes when the PoC is replaced
 type-def	pkg/parser/model	CIStr	2	parser/src/ast.rs hand-written AST stand-in (glue: poc); goes with the AST port
-type-def	pkg/parser/types	FieldType	3	PoC stand-ins: crates/meta and parser/src/ast.rs (glue: poc, replaced when the AST nodes holding it are ported)
+type-def	pkg/parser/types	FieldType	2	stand-in in parser/src/ast.rs (glue: poc, replaced when the AST nodes holding it are ported)
 type-def	pkg/session	LazyTxn	2	boundary trait in sessiontxn for session.LazyTxn (crate layering), one implementation
 type-def	pkg/store/driver/backoff	Backoffer	2	boundary trait in store/copr for the driver's Backoffer (crate layering), one implementation
