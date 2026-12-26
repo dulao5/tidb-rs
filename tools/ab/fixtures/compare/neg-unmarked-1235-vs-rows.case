@@ -1,5 +1,4 @@
-# A 1235 without the boundary-stub marker and not a prototype answer (a ported Go
-# ErrNotSupportedYet branch) where Go answers: a wrong answer, not "unsupported".
+# A 1235 without the boundary-stub marker (a ported Go ErrNotSupportedYet branch) where Go answers: a wrong answer, not "unsupported".
 sql: SELECT a FROM t
 cols: a
 class: unordered

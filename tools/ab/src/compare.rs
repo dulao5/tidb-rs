@@ -21,26 +21,11 @@ use crate::sql::{self, Token, TokenKind};
 /// ER_NOT_SUPPORTED_YET: tidb-rs's "not implemented" answer.
 pub const ER_NOT_SUPPORTED_YET: u16 = 1235;
 
-/// The fixed "not supported" answers (T1) of the prototype engine, which is deleted.
-const PROTOTYPE_NOT_SUPPORTED: &str = include_str!("../prototype-not-supported.txt");
-
-static PROTOTYPE_ANSWER: LazyLock<Regex> = LazyLock::new(|| {
-    let alts: Vec<&str> = PROTOTYPE_NOT_SUPPORTED
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    Regex::new(&format!(
-        "^This version of TiDB doesn't yet support '(?:{})'$",
-        alts.join("|")
-    ))
-    .expect("tools/ab/prototype-not-supported.txt: bad pattern")
-});
-
-/// T1: whether a 1235 message is tidb-rs's conventional "not implemented yet" answer: a
-/// boundary stub's (`blocked-by:<block>`, `tidb_base::blocked`) or one of the prototype's
-/// fixed answers. Any other 1235 (a ported Go `ErrNotSupportedYet` branch) is a normal error.
+/// T1: whether a 1235 message is tidb-rs's conventional "not implemented yet" answer, a
+/// boundary stub's (`blocked-by:<block>`, `tidb_base::blocked`). Any other 1235 (a ported Go
+/// `ErrNotSupportedYet` branch) is a normal error.
 pub fn is_not_implemented_answer(message: &str) -> bool {
-    message.contains("blocked-by:") || PROTOTYPE_ANSWER.is_match(message)
+    message.contains("blocked-by:")
 }
 
 /// T1: B's answer counts as `unsupported`: B returned a not-implemented 1235 (see
@@ -67,7 +52,6 @@ pub const TOLERANCES: &[(&str, &str)] = &[
     ("T3", "replace-directives"),
     ("T4", "result-log-off"),
     ("T5", "go-execute-metadata-drift"),
-    ("T6", "prototype-plan-cache-optimizer-reasons"),
     ("T7", "error-message-connection-id"),
     ("T8", "explain-stats-partial-load-status"),
 ];
@@ -77,8 +61,7 @@ pub enum Verdict {
     Match,
     /// Both failed with the same error (code, SQLSTATE and message).
     BothError,
-    /// B answered a not-implemented 1235 (T1: a boundary stub's or the prototype's fixed
-    /// answer). Never equal, never coverage.
+    /// B answered a not-implemented 1235 (T1: a boundary stub's). Never equal, never coverage.
     Unsupported,
     Mismatch(Vec<String>),
     /// A mismatch an approved ruling of the divergence ledger covers (`ruled:<id>`,
@@ -702,120 +685,6 @@ fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
     d
 }
 
-/// T6: the reasons Go's optimizer (not its PREPARE) gives for skipping the plan cache, as
-/// patterns over the reason text (Go v8.5.8 `SetSkipPlanCache` call sites: `find_best_task.go`
-/// / `isPhysicalPlanCacheable` "get a TableDual plan" (an empty range, `LIMIT 0`) and
-/// "Batch/PointGet plans may be over-optimized", the ranger (`detacher.go`, `ranger.go`),
-/// predicate simplification, constant propagation, `builtin_compare.go` refining, the null
-/// check of `expression.go`, the expression rewriter's INT conversion, read-only variables in
-/// preprocess, `planner/util/path.go`'s correlated subquery, and "in-list is too long"). The
-/// prototype has no optimizer that could decide these (#512).
-const OPTIMIZER_SKIP_REASONS: &[&str] = &[
-    r"get a TableDual plan",
-    r"Batch/PointGet plans may be over-optimized",
-    r"some parameters may be overwritten",
-    r".+ when converting .+",
-    r"NE/INList simplification is triggered",
-    r"OR predicate simplification is triggered",
-    r"some parameters may be overwritten when constant propagation",
-    r"Skip plan cache since mutable constant is restored and propagated",
-    r"'.*' may be converted to INT",
-    r"'.*' may be converted to datetime",
-    r".+ affects null check",
-    r"read-only variables are used",
-    r"Correlated subquery is not cached currently",
-    r"in-list is too long",
-];
-
-/// Prototype plan-cache warning tolerance (T6): Go's plan-cache rebuild failure reasons
-/// (`RebuildPlan4CachedPlan`, `pkg/planner/core/plan_cache_rebuild.go:40`: `skip plan-cache:
-/// plan rebuild failed, <reason>`). The prototype has no plan cache to rebuild (#512, #664,
-/// #694).
-const PLAN_REBUILD_SKIP_REASONS: &[&str] = &[
-    r"rebuild to get an unsafe range",
-    r"Convert constant to datum is failed, because the constant has changed after the covert",
-    r"\[types:1690\]constant .+ overflows [a-z_]+",
-];
-
-static OPTIMIZER_SKIP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        "^(?:skip prepared plan-cache: (?:{})|skip plan-cache: plan rebuild failed, (?:{}))$",
-        OPTIMIZER_SKIP_REASONS.join("|"),
-        PLAN_REBUILD_SKIP_REASONS.join("|"),
-    ))
-    .expect("OPTIMIZER_SKIP_REASONS: bad pattern")
-});
-
-/// A `SHOW WARNINGS` cell as the runner renders it (strings are quoted, `exec::render`), back
-/// to its text.
-fn cell_text(c: &str) -> String {
-    match c.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
-        Some(inner) => inner.replace("\\\"", "\"").replace("\\\\", "\\"),
-        None => c.to_string(),
-    }
-}
-
-/// Prototype plan-cache warning tolerance (T6): whether a `SHOW WARNINGS` row is Go's warning
-/// for an optimizer-time or rebuild-time plan-cache skip reason (`Warning | 1105 | skip
-/// prepared plan-cache: <reason>` or `Warning | 1105 | skip plan-cache: plan rebuild failed,
-/// <reason>`, [`OPTIMIZER_SKIP_REASONS`] and [`PLAN_REBUILD_SKIP_REASONS`]).
-pub fn is_optimizer_skip_warning(row: &[String]) -> bool {
-    let [level, code, message] = row else {
-        return false;
-    };
-    cell_text(level) == "Warning" && cell_text(code) == "1105" && {
-        OPTIMIZER_SKIP.is_match(&cell_text(message))
-    }
-}
-
-/// T6 (prototype path only): A's answer without the optimizer-time plan-cache skip warnings
-/// (see [`is_optimizer_skip_warning`]) that B does not report, with A's warning count lowered
-/// to match; `None` when there is none to remove. The caller applies it only to a statement B
-/// answered on the prototype (route trace engine `poc`): the new stack is compared in full.
-/// Every other warning, and every other difference, still compares.
-pub fn without_optimizer_skip_warnings(
-    a: Observed<'_>,
-    b: Observed<'_>,
-) -> Option<(Outcome, Vec<Vec<String>>)> {
-    let wa = a.warnings?;
-    let mut b_left: Vec<&Vec<String>> = b.warnings.unwrap_or(&[]).iter().collect();
-    let mut kept = Vec::new();
-    let mut removed: u16 = 0;
-    for row in wa {
-        if let Some(i) = b_left.iter().position(|r| *r == row) {
-            b_left.swap_remove(i);
-            kept.push(row.clone());
-        } else if is_optimizer_skip_warning(row) {
-            removed += 1;
-        } else {
-            kept.push(row.clone());
-        }
-    }
-    if removed == 0 {
-        return None;
-    }
-    let outcome = match a.outcome.clone() {
-        Outcome::Rows {
-            columns,
-            rows,
-            warnings,
-        } => Outcome::Rows {
-            columns,
-            rows,
-            warnings: warnings.saturating_sub(removed),
-        },
-        Outcome::Ok {
-            affected_rows,
-            warnings,
-        } => Outcome::Ok {
-            affected_rows,
-            warnings: warnings.saturating_sub(removed),
-        },
-        _ => return None,
-    };
-    Some((outcome, kept))
-}
-
 /// At most this many differing rows are listed per side.
 const MAX_ROW_DIFFS: usize = 5;
 
@@ -1296,19 +1165,22 @@ mod tests {
             cmp(&err(1146), &err(1105), &u),
             Verdict::Mismatch(_)
         ));
-        // T1: only a not-implemented 1235 (boundary stub or prototype answer).
+        // T1: only a not-implemented 1235, which its `blocked-by` mark identifies.
         let stub = Outcome::Error {
             code: 1235,
             state: "42000".into(),
             message: "This version of TiDB doesn't yet support 'x (blocked-by:D09.1)'".into(),
         };
-        let poc = Outcome::Error {
+        let unmarked = Outcome::Error {
             code: 1235,
             state: "42000".into(),
             message: "This version of TiDB doesn't yet support 'joins'".into(),
         };
         assert_eq!(cmp(&rows(&["a"]), &stub, &u), Verdict::Unsupported);
-        assert_eq!(cmp(&rows(&["a"]), &poc, &u), Verdict::Unsupported);
+        assert!(matches!(
+            cmp(&rows(&["a"]), &unmarked, &u),
+            Verdict::Mismatch(_)
+        ));
         assert_eq!(cmp(&err(1146), &stub, &u), Verdict::Unsupported);
         assert!(matches!(
             cmp(&rows(&["a"]), &err(1235), &u),
@@ -1537,30 +1409,6 @@ mod tests {
     }
 
     #[test]
-    fn prototype_list_compiles() {
-        assert!(is_not_implemented_answer(
-            "This version of TiDB doesn't yet support 'aggregate function FOO'"
-        ));
-        assert!(!is_not_implemented_answer(
-            "This version of TiDB doesn't yet support 'something Go says'"
-        ));
-        // The read-only node's reasons a table cannot be read (crates/meta `Unsupported`,
-        // passed on as `unsupported(e.to_string())`): fixed answers too (#510).
-        for what in [
-            "table `tp` is partitioned; partitioned tables are not supported",
-            "`cte.v1` is a view",
-            "table `t` has a clustered non-integer primary key (common handle)",
-        ] {
-            assert!(
-                is_not_implemented_answer(&format!(
-                    "This version of TiDB doesn't yet support '{what}'"
-                )),
-                "{what}"
-            );
-        }
-    }
-
-    #[test]
     fn both_1235() {
         let e = |m: &str| Outcome::Error {
             code: ER_NOT_SUPPORTED_YET,
@@ -1568,7 +1416,6 @@ mod tests {
             message: format!("This version of TiDB doesn't yet support '{m}'"),
         };
         // Both refuse with different texts, B's is a not-implemented answer: unsupported.
-        assert!(b_not_implemented(&e("this feature"), &e("joins")));
         assert!(b_not_implemented(
             &e("this feature"),
             &e("x (blocked-by:D09.1)")
@@ -1711,7 +1558,7 @@ mod tests {
             match k {
                 "diff" => diffs.push(v.to_string()),
                 "sql" | "cols" | "b_cols" | "sorted" | "result_log" | "class" | "verdict"
-                | "tolerance" | "b_engine" => {
+                | "tolerance" => {
                     kv.insert(k.to_string(), v.to_string());
                 }
                 _ => return Err(format!("unknown key {k:?}")),
@@ -1781,30 +1628,12 @@ mod tests {
         let wa = table("a_warnings");
         let wb = table("b_warnings");
         let full = table("a_full");
-        // T6 applies only to a statement B answered on the prototype (the runner's route).
-        let on_prototype = match kv.get("b_engine").map(String::as_str) {
-            None | Some("new") => false,
-            Some("poc") => true,
-            Some(e) => return Err(format!("unknown b_engine {e:?}")),
-        };
-        let tolerated = on_prototype
-            .then(|| {
-                without_optimizer_skip_warnings(
-                    Observed::new(&a, wa.as_deref()),
-                    Observed::new(&b, wb.as_deref()),
-                )
-            })
-            .flatten();
-        let obs_a = match &tolerated {
-            Some((o, w)) => Observed::new(o, Some(w.as_slice())),
-            None => Observed::new(&a, wa.as_deref()),
-        };
         let v = if kv.get("result_log").is_some_and(|v| v == "off") {
             compare_status_only(&a, &b)
         } else {
             compare(
                 &class,
-                obs_a,
+                Observed::new(&a, wa.as_deref()),
                 Observed::new(&b, wb.as_deref()),
                 full.as_deref(),
             )
@@ -1920,207 +1749,6 @@ mod tests {
                     .to_string(),
                 "col[0].charset: A=46(utf8mb4_bin) B=63(binary)".to_string(),
             ]
-        );
-    }
-
-    /// T6: every optimizer-time reason Go reports is recognised (texts as Go v8.5.8 formats
-    /// them, quoted as the runner renders `SHOW WARNINGS` cells); prepare-time reasons, other
-    /// warnings and other codes are not.
-    #[test]
-    fn optimizer_skip_warnings() {
-        let row = |level: &str, code: &str, msg: &str| -> Vec<String> {
-            vec![
-                format!("{level:?}"),
-                format!("{code:?}"),
-                format!("{msg:?}"),
-            ]
-        };
-        for reason in [
-            "get a TableDual plan",
-            "Batch/PointGet plans may be over-optimized",
-            "some parameters may be overwritten",
-            "[types:1292]Truncated incorrect DOUBLE value: 'x' when converting x",
-            "NE/INList simplification is triggered",
-            "OR predicate simplification is triggered",
-            "some parameters may be overwritten when constant propagation",
-            "Skip plan cache since mutable constant is restored and propagated",
-            "'abc' may be converted to INT",
-            "'1.5' may be converted to INT",
-            "'2024-01-01' may be converted to datetime",
-            "isnull(test.t.a) affects null check",
-            "read-only variables are used",
-            "Correlated subquery is not cached currently",
-            "in-list is too long",
-        ] {
-            let msg = format!("skip prepared plan-cache: {reason}");
-            assert!(
-                is_optimizer_skip_warning(&row("Warning", "1105", &msg)),
-                "{reason}"
-            );
-            // Unquoted cells (the fixtures) read the same.
-            assert!(is_optimizer_skip_warning(&[
-                "Warning".into(),
-                "1105".into(),
-                msg.clone()
-            ]));
-            assert!(!is_optimizer_skip_warning(&row("Note", "1105", &msg)));
-            assert!(!is_optimizer_skip_warning(&row("Warning", "1292", &msg)));
-        }
-        for reason in [
-            "rebuild to get an unsafe range",
-            "Convert constant to datum is failed, because the constant has changed after the covert",
-            "[types:1690]constant -9223372036854775808 overflows int",
-            "[types:1690]constant 9223372036854775807 overflows int",
-            "[types:1690]constant 18446744073709551615 overflows bigint",
-            "[types:1690]constant 99999 overflows var_string",
-        ] {
-            let msg = format!("skip plan-cache: plan rebuild failed, {reason}");
-            assert!(
-                is_optimizer_skip_warning(&row("Warning", "1105", &msg)),
-                "{reason}"
-            );
-            assert!(is_optimizer_skip_warning(&[
-                "Warning".into(),
-                "1105".into(),
-                msg.clone()
-            ]));
-            assert!(!is_optimizer_skip_warning(&row("Note", "1105", &msg)));
-            assert!(!is_optimizer_skip_warning(&row("Warning", "1292", &msg)));
-        }
-        for msg in [
-            // Prepare-time reasons: the prototype reports them itself (#512).
-            "skip prepared plan-cache: query has 'database' is un-cacheable",
-            "skip prepared plan-cache: query has user-defined variables is un-cacheable",
-            "skip prepared plan-cache: plan cache is disabled",
-            // Optimizer-time or rebuild-time, but not in the approved list.
-            "skip prepared plan-cache: Static partition pruning mode",
-            "skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable",
-            "skip plan-cache: plan rebuild failed, unexpected range for PhysicalIndexScan",
-            "skip plan-cache: plan rebuild failed, get a TableDual plan",
-            "skip plan-cache: plan rebuild failed, [types:1292]Truncated incorrect INTEGER value: 'abc'",
-            "skip prepared plan-cache: rebuild to get an unsafe range",
-            "skip plan-cache: rebuild to get an unsafe range",
-            "skip prepared plan-cache: [types:1690]constant -9223372036854775808 overflows int",
-            "skip plan-cache: [types:1690]constant -9223372036854775808 overflows int",
-            // Not a prepared plan-cache skip, or more text than Go writes.
-            "skip non-prepared plan-cache: get a TableDual plan",
-            "force plan-cache: may use risky cached plan: get a TableDual plan",
-            "skip prepared plan-cache: get a TableDual plan (and more)",
-            "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range (and more)",
-            "skip plan-cache: plan rebuild failed, [types:1690]constant -9223372036854775808 overflows int (and more)",
-            "Truncated incorrect INTEGER value: 'abc'",
-        ] {
-            assert!(
-                !is_optimizer_skip_warning(&row("Warning", "1105", msg)),
-                "{msg}"
-            );
-        }
-    }
-
-    /// T6 removes only A's optimizer-time skip warnings that B does not report, and lowers A's
-    /// count by as many; nothing else changes.
-    #[test]
-    fn without_optimizer_skip_warnings_removes_only_those() {
-        let w = |m: &str| vec!["Warning".to_string(), "1105".to_string(), m.to_string()];
-        let dual = w("skip prepared plan-cache: get a TableDual plan");
-        let rebuild_datum = w(
-            "skip plan-cache: plan rebuild failed, Convert constant to datum is failed, because the constant has changed after the covert",
-        );
-        let rebuild_range =
-            w("skip plan-cache: plan rebuild failed, rebuild to get an unsafe range");
-        let rebuild_overflow = w(
-            "skip plan-cache: plan rebuild failed, [types:1690]constant -9223372036854775808 overflows int",
-        );
-        let other = w("Truncated incorrect INTEGER value: 'x'");
-        let ok = |n: u16| Outcome::Ok {
-            affected_rows: 0,
-            warnings: n,
-        };
-        let (a, b) = (ok(2), ok(1));
-        let (wa, wb) = (vec![dual.clone(), other.clone()], vec![other.clone()]);
-        let (o, kept) = without_optimizer_skip_warnings(
-            Observed::new(&a, Some(&wa)),
-            Observed::new(&b, Some(&wb)),
-        )
-        .unwrap();
-        assert_eq!(warning_count(&o), 1);
-        assert_eq!(kept, vec![other.clone()]);
-        // Out-of-INT32-range point_select on Go emits both rebuild_datum and TableDual (#664).
-        let (a2, b0) = (ok(2), ok(0));
-        let wa_both = vec![rebuild_datum, dual.clone()];
-        let (o2, kept2) = without_optimizer_skip_warnings(
-            Observed::new(&a2, Some(&wa_both)),
-            Observed::new(&b0, Some(&[])),
-        )
-        .unwrap();
-        assert_eq!(warning_count(&o2), 0);
-        assert!(kept2.is_empty());
-        // Range rebuild failure after an empty range (#664).
-        let (a1, b0) = (ok(1), ok(0));
-        let wa_range = vec![rebuild_range];
-        let (o1, kept1) = without_optimizer_skip_warnings(
-            Observed::new(&a1, Some(&wa_range)),
-            Observed::new(&b0, Some(&[])),
-        )
-        .unwrap();
-        assert_eq!(warning_count(&o1), 0);
-        assert!(kept1.is_empty());
-        // Constant-overflow rebuild failure on cached PointGetPlan (#694): tolerated on poc,
-        // still a mismatch on new stack / unknown route where T6 is not applied.
-        let wa_overflow = vec![rebuild_overflow];
-        assert!(matches!(
-            compare(
-                &StmtClass::Unordered,
-                Observed::new(&a1, Some(&wa_overflow)),
-                Observed::new(&b0, Some(&[])),
-                None,
-            ),
-            Verdict::Mismatch(_)
-        ));
-        let (o_ov, kept_ov) = without_optimizer_skip_warnings(
-            Observed::new(&a1, Some(&wa_overflow)),
-            Observed::new(&b0, Some(&[])),
-        )
-        .unwrap();
-        assert_eq!(warning_count(&o_ov), 0);
-        assert!(kept_ov.is_empty());
-        assert_eq!(
-            compare(
-                &StmtClass::Unordered,
-                Observed::new(&o_ov, Some(&kept_ov)),
-                Observed::new(&b0, Some(&[])),
-                None,
-            ),
-            Verdict::Match
-        );
-        // B reports the same skip warning: nothing to remove.
-        let (a, b) = (ok(1), ok(1));
-        let both = vec![dual.clone()];
-        assert!(
-            without_optimizer_skip_warnings(
-                Observed::new(&a, Some(&both)),
-                Observed::new(&b, Some(&both))
-            )
-            .is_none()
-        );
-        // Only other warnings: nothing to remove.
-        let only = vec![other];
-        let b0 = ok(0);
-        assert!(
-            without_optimizer_skip_warnings(
-                Observed::new(&a, Some(&only)),
-                Observed::new(&b0, Some(&[]))
-            )
-            .is_none()
-        );
-        // An error is compared in full.
-        let e = err(1105);
-        assert!(
-            without_optimizer_skip_warnings(
-                Observed::new(&e, Some(&both)),
-                Observed::new(&b0, Some(&[]))
-            )
-            .is_none()
         );
     }
 

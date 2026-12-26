@@ -162,27 +162,6 @@ def row_swap_status(rows, host_threshold_pages=DEFAULT_SWAP_HOST_THRESHOLD_PAGES
     return True, ""
 
 
-def row_poc_full_load_status(rows):
-    """Returns (state: str, note: str) checking Rust `tidbrs_poc_schema_full_load_total` deltas.
-    `state` is `"ok"`, `"unknown"` (at least one round missed a scrape; never falls back to
-    absolute end value and never invalidates), or `"invalid"` (a round observed delta > 0).
-    """
-    bad = []
-    has_unknown = False
-    for x in rows:
-        if x.get("engine") != "rust":
-            continue
-        delta = x.get("poc_schema_full_load_delta")
-        if delta is None:
-            has_unknown = True
-        elif delta > 0:
-            bad.append(f"r{x.get('round', '?')}: +{int(round(delta))}")
-    if bad:
-        return "invalid", f"INVALID (POC_FULL_LOAD: {', '.join(bad)})"
-    if has_unknown:
-        return "unknown", "poc_full_load unknown (?)"
-    return "ok", ""
-
 
 def main():
     ap = argparse.ArgumentParser(description="Summarize InfoSchema 700k E2E JSONL results.")
@@ -326,14 +305,6 @@ def main():
         if not ok
     ]
     swap_invalid_regime_set = {rg for rg, _, _ in swap_invalid_regimes}
-    poc_load_invalid_regimes = [
-        (rg, note)
-        for rg in regime_order
-        for rows in [grouped.get((rg, "rust"), [])]
-        if rows
-        for state, note in [row_poc_full_load_status(rows)]
-        if state == "invalid"
-    ]
     asym_regimes = [
         (rg, pair)
         for rg in regime_order
@@ -367,15 +338,6 @@ def main():
             + ", ".join(f"`{rg}`/{eng}: {note}" for rg, eng, note in swap_invalid_regimes[:3])
             + (f", ... +{len(swap_invalid_regimes) - 3} more" if len(swap_invalid_regimes) > 3 else "")
             + "). Both engines' rows and comparisons for affected regimes are marked **INVALID (SWAP_ACTIVITY)** below."
-        )
-        print()
-    if poc_load_invalid_regimes:
-        print(
-            "> **WARNING — INVALID (POC_FULL_LOAD)**: Legacy PoC full-catalog schema loads (`tidbrs_poc_schema_full_load_total`) "
-            "were non-zero during one or more Rust regimes ("
-            + ", ".join(f"`{rg}`: {note}" for rg, note in poc_load_invalid_regimes[:3])
-            + (f", ... +{len(poc_load_invalid_regimes) - 3} more" if len(poc_load_invalid_regimes) > 3 else "")
-            + "). Affected rows are marked **INVALID (POC_FULL_LOAD)** below."
         )
         print()
     if asym_regimes:
@@ -434,8 +396,6 @@ def main():
                 st_ok, st_note = row_steady_status(rows)
                 sw_ok, sw_note = swap_status_by_key.get((rg, eng), (True, ""))
                 rg_sw_ok = rg not in swap_invalid_regime_set
-                poc_state, poc_note = row_poc_full_load_status(rows)
-                poc_ok = poc_state != "invalid"
                 sane_ok, sane_note = (
                     cold_uniform_sanity_status(rg, rows, probe_bpt_by_eng.get(eng))
                     if st_ok
@@ -443,7 +403,6 @@ def main():
                 )
                 stats_eng[eng]["steady_ok"] = st_ok
                 stats_eng[eng]["swap_ok"] = sw_ok and rg_sw_ok
-                stats_eng[eng]["poc_ok"] = poc_ok
                 stats_eng[eng]["sane_ok"] = sane_ok
                 stats_eng[eng]["sane_note"] = sane_note
                 if not rg_valid:
@@ -452,8 +411,6 @@ def main():
                     eng_label = f"`{eng}` (**{sw_note}**)"
                 elif not rg_sw_ok:
                     eng_label = f"`{eng}` (**INVALID (SWAP_ACTIVITY: regime invalidated)**)"
-                elif not poc_ok:
-                    eng_label = f"`{eng}` (**{poc_note}**)"
                 elif not st_ok:
                     eng_label = f"`{eng}` (**{st_note}**)"
                 elif not sane_ok:
@@ -481,11 +438,6 @@ def main():
                 elif not (stats_eng["go"]["swap_ok"] and stats_eng["rust"]["swap_ok"]):
                     print(
                         f"| `{rg}` | `{qt}` | **INVALID (SWAP_ACTIVITY)** | **INVALID (SWAP_ACTIVITY)** | "
-                        "— | — | — | — | — | — | — | — | — |"
-                    )
-                elif not (stats_eng["go"]["poc_ok"] and stats_eng["rust"]["poc_ok"]):
-                    print(
-                        f"| `{rg}` | `{qt}` | **INVALID (POC_FULL_LOAD)** | **INVALID (POC_FULL_LOAD)** | "
                         "— | — | — | — | — | — | — | — | — |"
                     )
                 elif not (stats_eng["go"]["steady_ok"] and stats_eng["rust"]["steady_ok"]):
@@ -578,7 +530,6 @@ def main():
             st_ok, st_note = row_steady_status(rows)
             sw_ok, sw_note = swap_status_by_key.get((rg, eng), (True, ""))
             rg_sw_ok = rg not in swap_invalid_regime_set
-            poc_state, poc_note = row_poc_full_load_status(rows)
             sane_ok, sane_note = (
                 cold_uniform_sanity_status(rg, rows, probe_bpt) if st_ok else (True, "")
             )
@@ -592,10 +543,6 @@ def main():
                     parts.append(f"**{sw_note}**")
                 elif not rg_sw_ok:
                     parts.append("**INVALID (SWAP_ACTIVITY: regime invalidated)**")
-                if poc_state == "invalid":
-                    parts.append(f"**{poc_note}**")
-                elif poc_state == "unknown":
-                    parts.append(poc_note)
                 if not st_ok:
                     parts.append(f"**{st_note}**")
                 elif st_note:
@@ -624,9 +571,9 @@ def main():
     print("## 4. Per-Process CPU Accounting & Verified Allowed CPUs (Median CPU s & % of Pinned Cores)")
     print()
     print(
-        "| Regime | Engine | Target `tidb-server` | Go GC CPU% (cumulative since process start, not this regime) | Go GC STW% (this regime, STW only) | PoC Full Loads | Swap (Target VmSwap start->end MiB / majflt / Host pswpin+pswpout) | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
+        "| Regime | Engine | Target `tidb-server` | Go GC CPU% (cumulative since process start, not this regime) | Go GC STW% (this regime, STW only) | Swap (Target VmSwap start->end MiB / majflt / Host pswpin+pswpout) | `load-client` (Go) | `tikv-server` | `pd-server` | `ddl-helper` | `reload-daemon` |"
     )
-    print("|---|---|---|---|---|---:|---|---|---|---|---|---|")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
 
     def fmt_cpu(rows, key):
         s_vals = [((x.get("proc_cpu") or {}).get(key) or {}).get("cpu_s") for x in rows]
@@ -658,17 +605,6 @@ def main():
                     stw_pcts.append(100.0 * gs / dur)
             stw_med = med(stw_pcts)
             stw_s = f"{stw_med:.3f}%" if stw_med is not None else "—"
-            if eng != "rust":
-                poc_s = "—"
-            else:
-                poc_vals = [x.get("poc_schema_full_load_delta") for x in rows]
-                known = [v for v in poc_vals if v is not None]
-                has_unknown = any(v is None for v in poc_vals)
-                if has_unknown:
-                    pos_sum = int(round(sum(v for v in known if v > 0)))
-                    poc_s = f"+{pos_sum}, ?" if pos_sum > 0 else "?"
-                else:
-                    poc_s = f"{int(round(sum(known)))}"
             t_sw0 = med([x.get("target_vmswap_start_mb") for x in rows])
             t_sw1 = med([x.get("target_vmswap_end_mb") for x in rows])
             t_maj = med([x.get("target_majflt_delta") for x in rows])
@@ -689,7 +625,7 @@ def main():
             else:
                 sw_s = "—"
             print(
-                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {gc_s} | {stw_s} | {poc_s} | {sw_s} | "
+                f"| `{rg}` | `{eng}` | {fmt_cpu(rows, 'target')} | {gc_s} | {stw_s} | {sw_s} | "
                 f"{fmt_cpu(rows, 'load_client')} | {fmt_cpu(rows, 'tikv')} | {fmt_cpu(rows, 'pd')} | "
                 f"{fmt_cpu(rows, 'ddl_helper')} | {fmt_cpu(rows, 'reload_daemon')} |"
             )
@@ -699,8 +635,6 @@ def main():
         "since process start (mixing startup / cold-load GC) rather than a per-regime rate. "
         "**Go GC STW%** is computed per regime as `Δgo_gc_duration_seconds_sum / duration_s` "
         "(STW stops all cores, so wall-clock fraction is not divided by core count; excludes concurrent mark CPU). "
-        "**PoC Full Loads** is the per-regime delta of `tidbrs_poc_schema_full_load_total` for Rust "
-        "(`?` = unknown when one or both scrapes missed the metric; unknown is never treated as invalid)."
     )
     print()
 

@@ -59,15 +59,11 @@ parameters):
   must carry its PREPARE's metadata, vertical-slice plan §4.7).
 - errors: both fail with the same code, SQLSTATE and message => `both_error` (counts as
   agreement; with the same code and SQLSTATE a trailing `[conn=<digits>]`, Go's connection id,
-  is removed from both messages first, tolerance T7); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer or one
-  of the prototype's fixed answers in `prototype-not-supported.txt`) while A did not answer the
+  is removed from both messages first, tolerance T7); B fails with a not-implemented 1235 (a boundary stub's `blocked-by:` answer) while A did not answer the
   same 1235 => `unsupported` (tolerance T1; A answering 1235 with another text counts the same); any other 1235 is a normal error; anything else (one side errors, another code / SQLSTATE / message, connection errors,
   timeouts) => `mismatch`.
 - OK packets: affected rows and warning count. Warnings: when either side reports any, `SHOW
-  WARNINGS` runs on both and must be identical, except (prototype plan-cache warning tolerance T6,
-  prototype path only) A's optimizer-time `skip prepared plan-cache: <reason>` and rebuild-time
-  `skip plan-cache: plan rebuild failed, <reason>` warnings that B does not report, when the
-  route trace says B answered on the prototype (`--b-status` given, engine `poc`).
+  WARNINGS` runs on both and must be identical.
 
 A mismatch that an approved ruling of the divergence ledger covers (`docs/testing/rulings.toml`,
 spec `docs/testing/rulings.md`) is `ruled` instead: never a match, still counted, listed in
@@ -343,8 +339,8 @@ publishes per-file counts, reasons and every mismatch (R1).
 ## Coverage census and negative control
 
 Every run also writes a coverage census (`docs/testing/coverage-census.md`, #260): each statement
-it was given is `new_stack`, `fallback` (prototype, or 1235 in strict mode, with the router's
-reason / `blocked-by` block), `error` (sent to B, no route attributable) or `skipped` (never sent
+it was given is `new_stack`, `fallback` (refused with 1235, with the `blocked-by` block; the
+name is from the time of the prototype engine), `error` (sent to B, no route attributable) or `skipped` (never sent
 to B). The route comes from tidb-rs's route trace: start tidb-rs with `--route-trace` and pass
 its status address as `--b-status host:port` (without it every statement B ran is `error`).
 `--census-layer` names the layer (`integrationtest`, `workload`, `workload-strict`, `tpch`,

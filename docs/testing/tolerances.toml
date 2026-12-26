@@ -12,12 +12,12 @@
 id = "T1"
 name = "b-not-supported"
 scope = "所有层"
-rule = "B 返回 1235 且是\"尚未实现\"的约定回答时判为 unsupported（既不算一致也不算不一致，不计入新栈覆盖）。只认两种：消息带 blocked-by:<块名> 的边界桩回答（tidb_base::blocked），以及原型自己的固定文案（逐条列在 tools/ab/prototype-not-supported.txt，由 scripts/prototype_not_supported.py 从原型源码生成，CI 校验不过期）。A 也返回 1235 时：文案相同按错误完整比较（两边同错），文案不同也判为 unsupported（两边都不执行，#510）；其他 1235 是普通错误，A 成功或 A 的 1235 文案不同都是不一致"
+rule = "B 返回 1235 且是\"尚未实现\"的约定回答时判为 unsupported（既不算一致也不算不一致，不计入新栈覆盖）。只认一种：消息带 blocked-by:<块名> 的边界桩回答（tidb_base::blocked）。A 也返回 1235 时：文案相同按错误完整比较（两边同错），文案不同也判为 unsupported（两边都不执行，#510）；其他 1235 是普通错误，A 成功或 A 的 1235 文案不同都是不一致"
 reason = "1235 是 tidb-rs 尚未实现的约定回答，单独计数；但移植来的 Go 代码本身也有 ErrNotSupportedYet 分支，新栈走错分支返回的 1235 不能被当成\"还不支持\"而漏掉"
 since = "2026-11-21"
 # 2026-11-28 负责人批准放宽（#510、#516）：两边都返回 1235 而文案不同时，B 的回答只有是带标记的
-# "尚未实现"回答（blocked-by: 边界桩，或 prototype-not-supported.txt 中的原型固定文案）才判为
-# unsupported；其他 1235 仍与 Go 完整比较。
+# "尚未实现"回答（blocked-by: 边界桩）才判为 unsupported；其他 1235 仍与 Go 完整比较。
+# 原型引擎删除后（#1627），原型的固定文案不再算"尚未实现"的回答（收紧）。
 approver = "zhigang-du"
 approved = "2026-11-28"
 
@@ -53,22 +53,7 @@ rule = "Go 自己的 EXECUTE 列定义与其 PREPARE 不同时，B 在同一字�
 reason = "Go 对选择列表中的 ? 在 EXECUTE 时给出不同的列定义，这是 Go 的行为本身"
 since = "2026-11-21"
 
-[[tolerance]]
-id = "T6"
-name = "prototype-plan-cache-optimizer-reasons"
-scope = "workload（tools/ab 的 sysbench / file 运行），只限 B 在原型上答复的语句（路由追踪 engine = poc：--new-stack=off，或路由器交给原型的语句）"
-rule = "B 在原型上答复时，A 的 SHOW WARNINGS 中 Go 优化或缓存重建阶段才给出的 plan cache 跳过原因（Warning | 1105 | skip prepared plan-cache: <原因>，原因逐条按文本匹配：get a TableDual plan（空范围、LIMIT 0）、Batch/PointGet plans may be over-optimized、some parameters may be overwritten、<错误> when converting <值>、NE/INList simplification is triggered、OR predicate simplification is triggered、some parameters may be overwritten when constant propagation、Skip plan cache since mutable constant is restored and propagated、'<值>' may be converted to INT、'<值>' may be converted to datetime、<表达式> affects null check、read-only variables are used、Correlated subquery is not cached currently、in-list is too long；以及 Warning | 1105 | skip plan-cache: plan rebuild failed, <原因>，原因逐条按文本匹配：rebuild to get an unsafe range、Convert constant to datum is failed, because the constant has changed after the covert、[types:1690]constant <值> overflows <类型>，#664、#694）而 B 没有报告的，比较前从 A 去掉、A 的 warning 数相应减少。其余 warning、warning 数和结果照常完整比较；PREPARE 时的原因（原型自己会报）不在此列；新栈答复的语句和路由未知的语句不适用"
-reason = "这些原因是 Go 优化器的决定，原型的规划器是另一套设计，照着造等于发明逻辑（宪章 2.4）；新栈已移植并照常比较。原型退役前它们是已知的 warning 数差异（#512，维护者决定 B 不在范围内）"
-since = "2026-11-28"
-# 2026-11-28 负责人批准（经维护者转达）：https://github.com/dulao5/tidb-rs/issues/512#issuecomment-7230706889
-# 2026-12-03 负责人批准放宽（Raft 2026-12-03 经维护者转达，https://github.com/dulao5/tidb-rs/issues/664#issuecomment-7371781177）：
-# 将原型路径（engine = poc）上的两条 Go RebuildPlan4CachedPlan 跳过原因（rebuild to get an unsafe range、
-# Convert constant to datum is failed, because the constant has changed after the covert）纳入 T6。
-# 2026-12-04 负责人批准放宽（Raft 2026-12-04 经维护者转达，https://github.com/dulao5/tidb-rs/issues/694#issuecomment-7398693530）：
-# 将原型路径（engine = poc）上第 3 条 Go RebuildPlan4CachedPlan 跳过原因（[types:1690]constant <值> overflows <类型>，
-# 来自 convertConstant2Datum -> ConvertTo -> overflow）纳入 T6。
-approver = "zhigang-du"
-approved = "2026-12-04"
+# T6（原型路径上的 plan cache warning 差异）已随原型引擎一起删除（#1627），编号不再使用。
 
 [[tolerance]]
 id = "T7"

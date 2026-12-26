@@ -98,6 +98,86 @@ async fn what_is_not_ported() {
     }
 }
 
+/// The fences of the read-only node (`specs/exceptions/fences.md`): writes, DDL and the other
+/// statements that Go TiDB runs for the cluster answer 1235, by text and prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_and_ddl() {
+    let mut c = Client::connect(Setup::default()).await;
+    for (sql, what) in [
+        (
+            "INSERT INTO e2e VALUES (1, 'c')",
+            "INSERT INTO (blocked-by:D09.15)",
+        ),
+        (
+            "REPLACE INTO e2e VALUES (1, 'c')",
+            "REPLACE INTO (blocked-by:D09.15)",
+        ),
+        ("UPDATE e2e SET c = 'c'", "UPDATE (blocked-by:D09.15)"),
+        ("DELETE FROM e2e", "DELETE (blocked-by:D09.15)"),
+        (
+            "CREATE TABLE t2 (a INT)",
+            "CREATE TABLE (blocked-by:D09.15)",
+        ),
+        ("DROP TABLE e2e", "DROP TABLE (blocked-by:D09.15)"),
+        (
+            "ALTER TABLE e2e ADD COLUMN b INT",
+            "ALTER TABLE (blocked-by:D09.15)",
+        ),
+        (
+            "CREATE INDEX i ON e2e (c)",
+            "a CreateIndex statement (blocked-by:X)",
+        ),
+        (
+            "DROP INDEX i ON e2e",
+            "a DropIndex statement (blocked-by:X)",
+        ),
+        ("TRUNCATE TABLE e2e", "TRUNCATE TABLE (blocked-by:D09.15)"),
+        ("CREATE DATABASE d", "CREATE DATABASE (blocked-by:D09.15)"),
+        ("RENAME TABLE e2e TO u", "RENAME TABLE (blocked-by:D09.15)"),
+        ("ANALYZE TABLE e2e", "ANALYZE TABLE (blocked-by:D09.15)"),
+        (
+            "LOAD DATA INFILE 'f' INTO TABLE e2e",
+            "LOAD DATA (blocked-by:D09.15)",
+        ),
+        (
+            "IMPORT INTO e2e FROM 'f'",
+            "IMPORT INTO (blocked-by:D09.15)",
+        ),
+        (
+            "BACKUP DATABASE * TO 'local:///tmp'",
+            "BACKUP / RESTORE (blocked-by:D09.15)",
+        ),
+        (
+            "SPLIT TABLE e2e BETWEEN (0) AND (10) REGIONS 2",
+            "SPLIT REGION (blocked-by:D09.15)",
+        ),
+        ("ADMIN CHECK TABLE e2e", "ADMIN (blocked-by:D09.15)"),
+        ("GRANT SELECT ON *.* TO u", "GRANT (blocked-by:D09.15)"),
+        ("CREATE USER u", "CREATE USER (blocked-by:D09.15)"),
+        ("LOCK TABLES e2e READ", "LOCK TABLES (blocked-by:D09.15)"),
+        ("SAVEPOINT s", "SAVEPOINT (blocked-by:D09.15)"),
+        (
+            "ROLLBACK TO SAVEPOINT s",
+            "ROLLBACK TO SAVEPOINT (blocked-by:X)",
+        ),
+    ] {
+        let refused = SqlErr {
+            code: 1235,
+            state: "42000".to_owned(),
+            message: format!("This version of TiDB doesn't yet support '{what}'"),
+        };
+        assert_eq!(c.fail(sql).await, refused, "{sql}");
+        // PREPARE accepts DML: only running it is refused.
+        match c.prepare(sql).await {
+            Ok(p) => {
+                let err = c.execute(p.id, &[]).await.unwrap_err();
+                assert_refused(&err, 1235, "blocked-by:");
+            }
+            Err(e) => assert_refused(&e, 1235, "blocked-by:"),
+        }
+    }
+}
+
 /// The old cost model is refused where a plan is chosen, not for SHOW VARIABLES.
 #[tokio::test]
 async fn the_old_cost_model() {

@@ -1,5 +1,5 @@
-//! The route trace (`--route-trace`, off by default): which engine ran each connection's last
-//! routed statement, for the coverage census of the test harness (`tools/ab`, #260).
+//! The route trace (`--route-trace`, off by default): whether each connection's last routed
+//! statement ran, for the coverage census of the test harness (`tools/ab`, #260).
 //!
 //! `tidbrs_route_total` counts routes per engine and reason for the whole server; the census
 //! needs them per statement. With the trace on, every routing decision of a connection bumps
@@ -26,10 +26,9 @@ static LAST: LazyLock<Mutex<HashMap<u64, Last>>> = LazyLock::new(|| Mutex::new(H
 pub struct Last {
     /// Routed statements of the connection so far (1 for the first).
     pub seq: u64,
-    /// The `engine` label of `tidbrs_route_total`: `new`, `poc` or `none` (1235, ran nowhere).
+    /// The `engine` label of `tidbrs_route_total`: `new` (it ran) or `none` (1235, ran nowhere).
     pub engine: &'static str,
-    /// Its `reason` label (`ok`, `error`, `kind`, `ast`, `session`, a block name, ...;
-    /// `new_stack_off` with `--new-stack=off`).
+    /// Its `reason` label (`ok`, `error`, or a block name).
     pub reason: String,
 }
 
@@ -75,13 +74,13 @@ mod tests {
     fn records_per_connection() {
         enable();
         record(9001, "new", "ok");
-        record(9001, "poc", "D05.3");
-        record(9002, "poc", "kind");
+        record(9001, "none", "D05.3");
+        record(9002, "new", "error");
         assert_eq!(
             get(9001),
             Last {
                 seq: 2,
-                engine: "poc",
+                engine: "none",
                 reason: "D05.3".into()
             }
         );

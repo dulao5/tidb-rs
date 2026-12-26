@@ -79,7 +79,7 @@ done
 
 # FAULTS_METRICS_DIR (optional): /metrics of Go TiDB and tidb-rs before and after faults.py
 # ({start,end}-{go,tidb-rs}.prom), for the weekly report's CPU column
-# and its count of statements that reached the prototype.
+# and its count of statements refused with 1235.
 metrics_snapshot() {
     [ -n "${FAULTS_METRICS_DIR:-}" ] || return 0
     mkdir -p "$FAULTS_METRICS_DIR"

@@ -6,45 +6,40 @@
 行为不同而不是拒绝的差异写在偏差台账 `docs/testing/rulings.toml`。
 
 tidb-rs 现在是只读计算节点：写路径、DDL、ANALYZE、导入、备份等由集群中的 Go TiDB 承担
-（ROADMAP "不移植（X）"、宪章第四条 3 的"委托"类）。这些语句的 SQL 入口今天在原型的语句降级
-（`crates/sql`）和原型会话（`crates/poc/session`）里报 1235。它们的固定文案登记在
-`tools/ab/prototype-not-supported.txt`，所以对照测试中按容差 T1 计为 unsupported。
+（ROADMAP "不移植（X）"、宪章第四条 3 的"委托"类）。这些语句由规划器的入口拒绝，报 1235，消息带
+`(blocked-by:<块>)` 标记，所以对照测试中按容差 T1 计为 unsupported。原型引擎已删除（#1627），本文
+原来引用的原型代码和固定文案不再存在。
 
 ## F1 写语句与 DDL（委托给 Go TiDB）
 
 - **边界**：所有写入和集群管理语句：`INSERT`、`REPLACE`、`UPDATE`、`DELETE`、`LOAD DATA`、
   `IMPORT INTO`、DDL（`CREATE` / `DROP` / `ALTER` / `TRUNCATE` / `RENAME` 表、库、索引）、
   `ANALYZE`、`ADMIN`、`SPLIT`、`BACKUP` / `RESTORE`、`GRANT` / `CREATE USER`、`LOCK TABLES`、`SAVEPOINT`
-  等。也就是解析器给出但原型没有降级的语句（`ast::Stmt::Unported`）。`SELECT`、`SET`、`USE`、
-  `SHOW WARNINGS` 等读语句和会话语句放行。
+  等。`SELECT`、`SET`、`USE`、`SHOW` 等读语句和会话语句放行。`INSERT` / `REPLACE` / `UPDATE` /
+  `DELETE` 的 PREPARE 放行，执行时才拒绝（R66）；假设索引（`CREATE INDEX ... TYPE HYPO`）放行。
 - **理由**：ROADMAP "不移植（X）"：写路径、DDL、ANALYZE、导入、BRIE 由 Go TiDB 承担（D09.15、
   D09.17、D11.3、D12.14 等 X 块）；宪章第四条 3 "委托"：SQL 入口报明确的错误。
-- **围栏位置**：`crates/sql/src/ir.rs:352`（`ast::Stmt::Unported` → `unsupported`）。
+- **围栏位置**：`crates/planner/src/core/planbuilder.rs` 的 `PlanBuilder::build`（建普通索引、删普通索引和其他
+  没有专门处理的语句）与 `crates/planner/src/optimize.rs` 的只读检查（其余语句）。
 - **用户看到的确切错误**：`ERROR 1235 (42000): This version of TiDB doesn't yet support
-  '<语句节点> statements (read-only prototype)'`，例如 `INSERT` 为
-  `'InsertIntoStmt#0 statements (read-only prototype)'`，`ALTER TABLE` 为
-  `'AlterTableStmt#0 statements (read-only prototype)'`。消息中带解析器的节点名，这是原型的写法，
-  与 Go 没有对应。
-- **重开条件**：负责人决定 tidb-rs 承担写路径（结束只读阶段）；或原型会话被移植的会话层
-  （D05.3）取代时，按 N11 D8 的决定改用统一的写语句错误码。
-- **测试**：`crates/sql/tests/fences.rs::writes_and_ddl_answer_1235`（21 种语句，逐字比对消息）。
+  '<语句名> (blocked-by:<块>)'`，例如 `INSERT` 为 `'INSERT INTO (blocked-by:D09.15)'`，`ALTER TABLE`
+  为 `'ALTER TABLE (blocked-by:D09.15)'`，`CREATE INDEX` 为 `'a CreateIndex statement (blocked-by:X)'`。
+- **重开条件**：负责人决定 tidb-rs 承担写路径（结束只读阶段）。
+- **测试**：`crates/server/tests/sql_end_to_end/refusals.rs::writes_and_ddl`（23 种语句，逐字比对消息）。
 
 ## F2 显式事务（已撤销，#547）
 
 原来 `BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK`、`SET autocommit = 0` 报 1235（"只读节点只有
-autocommit"）。显式只读事务的例外 N11 D8 已由负责人批准（#146），原型会话现在支持只读事务
-（D05.4 spec §6），这个围栏撤销。事务中（或 `autocommit = 0`）的写语句和 `SELECT ... FOR UPDATE`
-报 Go 的 1792（D8 的决定，不是 1235 围栏）；DDL 仍归 F1；`BEGIN ... AS OF TIMESTAMP` 由原型通用的
-`AS OF TIMESTAMP (stale reads)`（1235）挡住。
+autocommit"）。显式只读事务的例外 N11 D8 已由负责人批准（#146），这个围栏撤销。
 
 ## F3 ROLLBACK TO SAVEPOINT（写路径）
 
 - **边界**：`ROLLBACK TO [SAVEPOINT] <名字>`。`SAVEPOINT <名字>` 本身由 F1 挡住。
 - **理由**：savepoint 是事务内写缓冲的检查点，属于写路径（X；D05.2 plan 第 237 行建议 Savepoint 归 X）。
-- **围栏位置**：`crates/sql/src/ir.rs:330`。
-- **用户看到的确切错误**：`ERROR 1235 (42000): This version of TiDB doesn't yet support 'ROLLBACK TO SAVEPOINT'`。
-- **重开条件**：负责人决定 tidb-rs 承担写路径（结束只读阶段）；或原型会话被移植的会话层（D05.3）取代。
-- **测试**：`crates/sql/tests/fences.rs::rollback_to_savepoint_answers_1235`。
+- **围栏位置**：`crates/planner/src/core/planbuilder.rs` 的 `PlanBuilder::build_simple`，执行器 `crates/executor/src/simple.rs` 再挡一次。
+- **用户看到的确切错误**：`ERROR 1235 (42000): This version of TiDB doesn't yet support 'ROLLBACK TO SAVEPOINT (blocked-by:X)'`。
+- **重开条件**：负责人决定 tidb-rs 承担写路径（结束只读阶段）。
+- **测试**：`crates/server/tests/sql_end_to_end/refusals.rs::writes_and_ddl`。
 
 ## 其余条目（今天从 SQL 走不到围栏，或还没有围栏）
 
