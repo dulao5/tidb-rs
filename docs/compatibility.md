@@ -110,7 +110,7 @@ Owner decisions of 2026-11-26 ([#438](https://github.com/dulao5/tidb-rs/issues/4
 
 ## Connection, TLS, and protocol authentication (D03.1)
 
-Owner decisions of 2026-11-29 ([#573](https://github.com/dulao5/tidb-rs/issues/573), [#574](https://github.com/dulao5/tidb-rs/pull/574)); design in [`specs/D03.1-server/spec.md`](../specs/D03.1-server/spec.md) §2.2, §6, and §7.1. Implemented in `tidb-base`, `tidb-sessionctx`, `tidb-privilege`, `tidb-server`, `poc-domain`, `poc-session`, and `poc-server` (Part 2b).
+Owner decisions of 2026-11-29 ([#573](https://github.com/dulao5/tidb-rs/issues/573), [#574](https://github.com/dulao5/tidb-rs/pull/574)); design in [`specs/D03.1-server/spec.md`](../specs/D03.1-server/spec.md) §2.2, §6, and §7.1. Implemented in `tidb-base`, `tidb-sessionctx`, `tidb-privilege`, `tidb-server`, `poc-domain`, `poc-session`, and `tidb-server-bin` (Part 2b).
 
 | Area | v8.5.8 behavior | tidb-rs behavior | Reason |
 |---|---|---|---|

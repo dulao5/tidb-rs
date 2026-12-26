@@ -3,11 +3,11 @@
 # 每个 workspace 成员必须在这里登记。scripts/check_layers.py 在 CI 中按本表检查
 # `cargo metadata` 的依赖（含 dev / build 依赖）：
 #   - layered crate 只能依赖 rank 严格更小的 layered crate（不允许同层、不允许向上）；
-#   - layered crate 不能依赖 legacy crate；
+#   - layered crate 不能依赖 programs 中的 crate；
 #   - third_party crate 只能被 `users` 中列出的 crate 依赖；
-#   - legacy crate 不受方向约束（可以依赖 layered crate，以便逐步换上移植代码）。
+#   - programs（服务进程的入口和工具）不受方向约束，可以依赖任意 layered crate。
 #   - test_only crate 只能有 dev-dependencies，可以依赖任意 rank 的 layered crate（不能依赖
-#     legacy crate，third_party crate 同样按 users 检查）；任何 crate 都不能依赖 test_only crate。
+#     programs，third_party crate 同样按 users 检查）；任何 crate 都不能依赖 test_only crate。
 #
 # 规划中的 crate（planned = true）还没有建立，只用来固定位置；建立时去掉 planned。
 # blocks 是 tracker data/blocks.tsv 中的功能块 ID，每个块恰好属于一个 crate。
@@ -95,7 +95,7 @@ blocks = ["D00.1", "D05.1", "D05.2", "D13.0"]
 
 # D06.7: the system-table writes behind SET GLOBAL (REPLACE INTO mysql.global_variables /
 # mysql.tidb, the row-ID allocator, the sysvar cache rebuild): the pure logic. The I/O (TiKV
-# transactions, etcd, PD) is in the legacy poc-domain until D06.5 / D07.1 (D05.2 spec §6.2).
+# transactions, etcd, PD) is in tidb-domain and tidb-store (D05.2 spec §6.2).
 [crate.tidb-systable]
 rank = 8
 blocks = ["D06.7"]
@@ -207,16 +207,16 @@ blocks = [
 ]
 phases = ["P1", "P2", "P3", "P4", "P5", "EXC", "DONE"]
 
-# ---------------------------------------------------------------- legacy
-# 原型引擎已删除（#1627）；剩下服务进程的入口 poc-server 和两个工具。新代码不得依赖。
-[legacy]
+# ---------------------------------------------------------------- programs
+# 服务进程的入口（对应 Go 的 cmd/tidb-server）和两个工具。它们用各层的 crate；没有 crate 可以依赖它们。
+[programs]
 crates = [
-  "poc-server", "tidb-query-smoke", "tidb-ab",
+  "tidb-server-bin", "tidb-query-smoke", "tidb-ab",
 ]
 
 # ---------------------------------------------------------------- test_only
 # 只放测试的 crate（库为空，全部依赖都是 dev-dependencies），不属于任何层，也不拥有块。
-# 它们可以依赖任意 rank 的 layered crate；任何 crate（layered、legacy、test_only）都不能依赖它们，
+# 它们可以依赖任意 rank 的 layered crate；任何 crate（layered、programs、test_only）都不能依赖它们，
 # 所以测试专用的依赖（例如 vendored TiKV 求值器）进不了生产构建。
 [test_only]
 crates = [

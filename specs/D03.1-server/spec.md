@@ -43,9 +43,9 @@
 
 ## 1. 现状与 Go v8.5.8 `D03.1` 301 函数全量盘点
 
-### 1.1 PoC 协议路径（`crates/mysql-protocol`、`crates/poc/server`）现状与近期对齐能力
+### 1.1 PoC 协议路径（`crates/mysql-protocol`、`crates/server-bin`）现状与近期对齐能力
 
-当前生产连接入口仍由 legacy crate `tidb-mysql-protocol`（`crates/mysql-protocol/src/` 共 **5,912 LOC**，14 个文件：`conn.rs` 1,863、`value.rs` 824、`packet.rs` 560、`auth.rs` 519、`params.rs` 349、`handshake.rs` 322、`tls.rs` 291、`error.rs` 255、`handler.rs` 255、`server.rs` 221、`codec.rs` 212、`constants.rs` 165、`lib.rs` 43、`admission.rs` 33）与 `poc-server` 承担。近期已完成多项 Go v8.5.8 对齐工作，**Part 2 迁移时必须完整继承并清理残留缺口**：
+当前生产连接入口仍由 legacy crate `tidb-mysql-protocol`（`crates/mysql-protocol/src/` 共 **5,912 LOC**，14 个文件：`conn.rs` 1,863、`value.rs` 824、`packet.rs` 560、`auth.rs` 519、`params.rs` 349、`handshake.rs` 322、`tls.rs` 291、`error.rs` 255、`handler.rs` 255、`server.rs` 221、`codec.rs` 212、`constants.rs` 165、`lib.rs` 43、`admission.rs` 33）与 `tidb-server-bin` 承担。近期已完成多项 Go v8.5.8 对齐工作，**Part 2 迁移时必须完整继承并清理残留缺口**：
 
 | 近期对齐条目 / PR | 在 PoC 路径已实现的能力 | 迁入 `tidb-server` 时的继承与收口动作 |
 |---|---|---|
@@ -102,7 +102,7 @@
 > 注：**2026-12-01 修订（`#609 Q2 / #612`）与闭集归属收口**：负责人已拍板将 `tidb_session_token` 与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）从原 **D03.1-D4(a)** 无限期推迟改为**前移至 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片提前交付**；**两函数的唯一所有权明确封闭如下**：`TiDBContext.DecodeSessionStates` 唯一归属 TiProxy 影子读切片，`TiDBContext.EncodeSessionStates` 继续唯一归属 **`D12.12`**（随 `SHOW SESSION_STATES` 与 `ADR 0009` 模式 4 迁出需求交付）。为避免打断 `D03.1` Parts 2a–2g 现有跟踪台账，`D03.1` 自身 `converge.py` 基线目标仍维持 **`254 / 301`**（`D = 47` 归零后为 `254 / 254`），`DecodeSessionStates` 与 `EncodeSessionStates` 各自在所属切片/块中单独核销。
 >
 > **2026-12-24 关块最终核销口径（`259/259` 移植收敛 + `1 DEF.MPP` + `41 X` = `301`，0 桩，0 allowlist）**：
-> - **在 `D03.1` 闭集内完成移植收敛（`259` 项）**：除原 Parts 1 & 2a–2f 的 `254` 项外，另就地收敛已移植的 `driver_tidb.go::{TiDBContext.DecodeSessionStates, TiDBContext.EncodeSessionStates}`（2，含 `SHOW SESSION_STATES` 二进制 `param_types` 编码与 `bound_params` / `cursor_active` `8146` 拒收，均经实集群 Go v8.5.8 ↔ `tidb-rs` 双向迁移验证）、`internal/util/util.go::{NewCorsHandler, CorsHandler.ServeHTTP}`（2，位于 `crates/server/src/http_status/cors.rs`）与 `server.go::Server.initHTTPListener`（1，状态监听绑定与服务位于 `crates/poc/server/src/status.rs`，JWKS 周期刷新位于 `crates/server/src/tls.rs::init_jwks_reload`），不改动已关块的 `D03.2`；
+> - **在 `D03.1` 闭集内完成移植收敛（`259` 项）**：除原 Parts 1 & 2a–2f 的 `254` 项外，另就地收敛已移植的 `driver_tidb.go::{TiDBContext.DecodeSessionStates, TiDBContext.EncodeSessionStates}`（2，含 `SHOW SESSION_STATES` 二进制 `param_types` 编码与 `bound_params` / `cursor_active` `8146` 拒收，均经实集群 Go v8.5.8 ↔ `tidb-rs` 双向迁移验证）、`internal/util/util.go::{NewCorsHandler, CorsHandler.ServeHTTP}`（2，位于 `crates/server/src/http_status/cors.rs`）与 `server.go::Server.initHTTPListener`（1，状态监听绑定与服务位于 `crates/server-bin/src/status.rs`，JWKS 周期刷新位于 `crates/server/src/tls.rs::init_jwks_reload`），不改动已关块的 `D03.2`；
 > - **重划至 `DEF.MPP`（`1` 项）**：`server.go::Server.GetStatusServerAddr`（Go 仅 `mppcoordmanager.InitServerAddr` 一处调用，属 MPP 协调器路径）；
 > - **重划至 `X`（`41` 项）**：
 >   - `conn.go` **10** 项写路径（`writeReq`、`getDataFromPath`、`handleLoadStats`、`handlePlanReplayer{Load,Dump}`、`{pre,post}processLoadDataLocal`、`handleFileTransInConn`、`prefetchPointPlanKeys` [仅 UPDATE/DELETE]、`setResourceGroupTaggerForMultiStmtPrefetch`）；
@@ -340,7 +340,7 @@
      - `NewServer` 初始化能力位、调用 `set_system_time_zone_variable` / `set_txn_scope` / TLS 加载与 30 天轮转；`Server::Run` 上报 `tidb_server_event_total{type="server-start"}`、`report_config`（`tidb_config_status{type="token-limit"|"max_connections"}`），随后在调用 `init_tidb_listener()` 绑定 MySQL 监听端口前，若 `performance.force-init-stats = true` 且已注入 `DomainHooks`，等待 `DomainHooks::wait_init_stats_done()` 完成（对齐 Go `pkg/server/server.go:449-455` `<-dom.StatsHandle().InitStatsDone`，同时响应 `listener_cancel` 避免停机卡死），再监听端口、启动 accept 循环并设置 `health = true`；
      - 检查 `ServerSessionManager::is_lost_connection_to_pd()` 拒接新连接并打 Go WARN `"reject connection due to lost connection to PD"`；
      - **优雅停机严格继承 `#571`/`#572` 顺序（正式取代 `D00.3` §4.2 旧版过渡顺序说明）**：收到退出信号 → `start_shutdown()`（置 `health = false`，`/status` 立即返 500，打 `INFO "setting tidb-server to report unhealthy (shutting-down)"`，若配置 `graceful-wait-before-shutdown > 0` 则输出 `"waiting for stray connections before starting shutdown process"` `[waitTime=...]` 并等待）→ 停 `/status` 与 gRPC → `close_listener()` 立即关闭 TCP/Unix listener 并停 JWKS 等后台任务、发 `tidb_server_event_total{type="server-stop"}` → `DrainClients(15s)`（只等活跃命令或处于事务中的连接，精确对比 `in_txn`）→ 无条件 `KillAllConnections()` 等待 `1s` → 停看门狗 → `Domain/SchemaSync/PrivilegeSync/SysVarSync` 退出释放 etcd 租约 → 关 `ControlRuntime` → 刷日志；
-     - **Part 2f `poc-server` 过渡同步**：同步在 `crates/poc/server/src/status.rs` 接入共享 `health: Arc<AtomicBool>`（`health == false` 时 `GET /status` 立即返回 `500`），并在 `crates/poc/server/src/main.rs` 接入 `graceful-wait-before-shutdown` 等待及精确 INFO 日志，以及在预绑定 TCP/Unix MySQL 监听端口前按 `performance.force-init-stats` 等待 `ported_domain().stats_handle().wait_init_stats_done()`（同时在 `PocDomainHooks::wait_init_stats_done()` 委托同一句柄），确保监听就绪前初始统计信息已加载完成且信号处理、看门狗、`/status` 与 `ControlRuntime` 与此序列 100% 一致。
+     - **Part 2f `tidb-server-bin` 过渡同步**：同步在 `crates/server-bin/src/status.rs` 接入共享 `health: Arc<AtomicBool>`（`health == false` 时 `GET /status` 立即返回 `500`），并在 `crates/server-bin/src/main.rs` 接入 `graceful-wait-before-shutdown` 等待及精确 INFO 日志，以及在预绑定 TCP/Unix MySQL 监听端口前按 `performance.force-init-stats` 等待 `ported_domain().stats_handle().wait_init_stats_done()`（同时在 `PocDomainHooks::wait_init_stats_done()` 委托同一句柄），确保监听就绪前初始统计信息已加载完成且信号处理、看门狗、`/status` 与 `ControlRuntime` 与此序列 100% 一致。
   5. **完整 `SessionManager` 钩子与内部会话管理**：
      - 补齐 `crates/sessionctx/src/session_mgr.rs` 与 `crates/server/src/session_mgr.rs`：`get_user_process_list`（联合系统后台进程）、`show_txn_list`（`INFORMATION_SCHEMA.TIDB_TRX` 数据源）、`update_process_cpu_time`、`get_con_attrs`（`INFORMATION_SCHEMA.SESSION_CONNECT_ATTRS`）、`store/contains/delete_internal_session` 与 `get_internal_session_start_ts_list`（维护 `tidb_server_internal_sessions` 指标并支撑 GC safepoint）、`check_old_running_txn`（为 `D06.5` `mdlCheckLoop` 迭代所有新会话调用 `tidb_session::remove_lock_ddl_jobs`）、`kill_non_flashback_cluster_conn`（兼容保留接口，只读节点遇到非 DDL 会话逐一 `Kill`）、`kill_sys_processes`。
 
@@ -351,17 +351,17 @@
 为保持全阶段不回退、且不违反 `CLAUDE.md` 规则 11（禁止引入无生产调用者的死代码），切换按以下严格 4 步执行：
 
 1. **步骤 1（Part 2a–2c 阶段：`PocSessionCtx` 接入 + 双引擎运行开关就绪，PoC 冻结）**：
-   - 在 `crates/poc/server` 引入配置/CLI 标志 `--protocol-engine=poc|server`（测试和灰度阶段使用，**默认先 `poc`，直至 2a–2f 全覆盖后切默认 `server`**）。
+   - 在 `crates/server-bin` 引入配置/CLI 标志 `--protocol-engine=poc|server`（测试和灰度阶段使用，**默认先 `poc`，直至 2a–2f 全覆盖后切默认 `server`**）。
    - `poc-session` 实现内嵌 `TiDBContext`（`driver_tidb.rs`）的 `PocSessionCtx`（`IDriver`/`QueryCtx`/`PreparedStatement`），将新栈可执行查询与预处理直接委托给 `TiDBContext`；**Parts 2a–2f 全部新增协议特性仅实现于 `crates/server/`（`tidb-server`），`crates/mysql-protocol` 保持冻结**。
    - **CI 在 `--protocol-engine=poc` 与 `--protocol-engine=server` 双模式下同步执行协议集成测试**，确保增量过程零回归、零死代码（Rule 11）。
 2. **步骤 2（Part 2d–2f 完成：全部集成测试与混合集群基线移至 `tidb-server`）**：
    - 将 `crates/mysql-protocol/tests/*`（包括 `panic_recover.rs`、`handshake_log_parity.rs`、`kill_protocol.rs`、`kill_log_golden.rs`、`tls.rs`、`integration.rs`）与 `crates/poc/session/tests/{privilege_auth,cluster,schema_sync}.rs` 迁为针对 `tidb-server` 公共 API 的测试；
    - 确认 weekly integrationtest / playground / sysbench / tpch 与 Go v8.5.8 对拍在 `--protocol-engine=server` 下全面通过（与 `poc` 零退化且解开 `#473`/`#215`/`#187`/流式结果集/空闲超时）。
 3. **步骤 3（单次独立 PR 切换默认并下线 `--protocol-engine=poc`）**：
-   - `crates/poc/server/src/main.rs`、`crates/poc/server/tests/` 直接切换为 `tidb_server::{Server, ServerConfig}` 与 `poc_session` 的 `IDriver` 实现，移除 `tidb-mysql-protocol` 在 `poc-server` 与 `poc-session` 中的一切 `use`（同步删掉 §1.3 所列 4 处 `// glue:`）。
+   - `crates/server-bin/src/main.rs`、`crates/server-bin/tests/` 直接切换为 `tidb_server::{Server, ServerConfig}` 与 `poc_session` 的 `IDriver` 实现，移除 `tidb-mysql-protocol` 在 `tidb-server-bin` 与 `poc-session` 中的一切 `use`（同步删掉 §1.3 所列 4 处 `// glue:`）。
 4. **步骤 4（同 PR 或紧随 PR 整体删除 `crates/mysql-protocol` 并收口 tracker）**：
    - 清理全部 **5 个 legacy crates** 中对 `tidb-mysql-protocol` 的依赖与类型/常量引用（迁至 `tidb_base` / `tidb_types` / `tidb_server` 或内部最小类型）：
-     - `poc-server`（`crates/poc/server/Cargo.toml`）；
+     - `tidb-server-bin`（`crates/server-bin/Cargo.toml`）；
      - `poc-session`（4 处 `// glue:` 及 `{AccountAuth, ColumnDef, ColumnType, ConnectionInfo, Credential, OkInfo, Param, PreparedInfo, RawParams, Response, ResultSet, SessionFactory, SessionHandler, SqlError, Value, constants::*}`）；
      - `poc-domain`（`crates/poc/domain/{Cargo.toml,src/lib.rs,src/sync.rs}` 的 `SqlError`、`Value`）；
      - `poc-executor`（`crates/poc/executor/{Cargo.toml,src/{agg,compare,convert,lib}.rs}` 主动使用的 `{SqlError, Value, DateTime, Duration}`）；
@@ -496,7 +496,7 @@
 | `pkg/server/conn.go:2116` | `handleStmt` 开始执行前（`plugin.Starting`） | Part 2c `conn.rs` |
 | `pkg/server/conn.go:2709-2719` | `COM_CHANGE_USER` / `COM_RESET_CONNECTION` 重置后（`plugin.ChangeUser`） | Part 2c `conn.rs` |
 | `pkg/server/conn_stmt.go:584` | `COM_STMT_CLOSE` 成功关闭预处理语句后（`plugin.Completed` + `PrepareStmtIDCtxKey`） | Part 2d `conn_stmt.rs` |
-| `cmd/tidb-server/main.go:926` | 进程优雅停机阶段调用 `plugin.Shutdown` | 已位于 `crates/poc/server/src/main.rs:775` |
+| `cmd/tidb-server/main.go:926` | 进程优雅停机阶段调用 `plugin.Shutdown` | 已位于 `crates/server-bin/src/main.rs:775` |
 
 ---
 
@@ -567,4 +567,4 @@
 2. **301 函数严格闭集划分与 tracker 47 项清理**：明确固定 `A(53) + C(201) + D(47) == 301` 及 `D03.2`(133)/`X` 测试(96)/3 零函数文件划分；随 Part 2a 修复 `session_mgr.rs:253` `killQuery` 笔误、规范 `session_mgr.rs`/`conn_id.rs` 注释并清理 `stubs.tsv:311,319`；Part 2f/2g 提交 `tidb-rs-tracker` 对 47 项闭集外函数的重划/豁免使 `converge.py --block D03.1` 达 `254/254`。
 3. **异步边界（`async-trait` + `QueryStmt` + 内嵌 `TiDBContext`）与 `#538`/`#215`/`#187` 收口**：在 `tidb-server` 以 `#[async_trait]` 定义 `IDriver`/`QueryCtx`/`PreparedStatement`/`ResultSet` 及 `QueryStmt` 载体，令 `PocSessionCtx` 内嵌 `TiDBContext` 委托新栈分支（遵守 Rule 11 且支持恒定内存流式验收）；在 rank-0 `tidb-base` 安置 `TlsConnectionState`；在 Part 2a/2b/2c/2f 内部解桩 `SessionCore::set_collation`、对齐 `Server.GetScope`（`Uptime` 等 3 项为 `Global|Session`）、同步扩展 `tidb-privilege` `GetUserResources` 与 `specs/D04.1-privilege/spec.md:408`、收口 `MaxAllowedPacket` 每包同步（`#215`）、处理 Lucky `#538` 2 项 follow-ups（保留 `D04.1` `1045` 并补 Rule-B `3118` INFO 日志）及 `InputDecoder`/`ResultField.default_value`/`Session::field_list` Wiring（`#187`）。
 4. **零新增 `Cargo.lock` 依赖的 TLS/X509/JWKS/SM3/PROXY 方案**：TLS 与 X509/SAN 校验使用 `Cargo.lock` 已有的 `tokio-rustls` + `rustls-webpki` + `x509-parser` + `rcgen`（通过 `TLSCipher2String` 与 `X509NameOnline` 对齐 Go 展示名称）；`tidb_auth_token` 本地 JWKS 与 JWT 验签使用 `Cargo.lock` 已有的 `ring`（`0.17.14`）+ `base64` + `serde_json`；异步 trait object 使用已有 `async-trait`（`0.1.92`）；SM3 与 PROXY protocol v1/v2 用紧凑纯 Rust 模块实现，零新增三方服务/LDAP/HTTP 客户端依赖。
-5. **增量开关 `--protocol-engine=poc|server` 与全量 5 包退役**：Parts 2a–2f 覆盖完成后单 PR 切走并删除 `crates/mysql-protocol` 及全部 5 个 legacy crates（`poc-server`、`poc-session`、`poc-domain`、`poc-executor`、`tidb-sql`）中的协议依赖。
+5. **增量开关 `--protocol-engine=poc|server` 与全量 5 包退役**：Parts 2a–2f 覆盖完成后单 PR 切走并删除 `crates/mysql-protocol` 及全部 5 个 legacy crates（`tidb-server-bin`、`poc-session`、`poc-domain`、`poc-executor`、`tidb-sql`）中的协议依赖。

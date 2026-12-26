@@ -1,12 +1,12 @@
 [package]
-name = "poc-server"
+name = "tidb-server-bin"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# N0 §5: the package is poc-server, the binary keeps its name.
+# Go: cmd/tidb-server. The package `tidb-server` is the library of Go pkg/server.
 [[bin]]
 name = "tidb-server"
 path = "src/main.rs"

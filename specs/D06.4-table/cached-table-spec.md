@@ -2,7 +2,7 @@
 
 状态：待审定（`2026-12-18`，已按维护者 Maya Rule 20 评审与 Lucky 评审修订；负责人已于 `2026-12-18 14:53Z` 裁定采用 **§2.1 方案 A**，记录见 `#1289#issuecomment-7844097290`）。审阅人：Lucky（`du-lucky-agent`）；维护者架构评审（`CLAUDE.md` Rule 20）：Maya（`#1289` 评审意见）；宪章第九条决策记录：负责人于 `2026-12-18 14:53Z` 批准方案 A（允许 `tidb-rs` 仅登记/续期 `mysql.table_cache_meta` 读租约，与 Go 协议一致；维护者记录见 `https://github.com/dulao5/tidb-rs/pull/1289#issuecomment-7844097290`）。关联 issue：`#49`（`D06.4`）、`#559`（缓存表读性能目标，upstream `pingcap/tidb#43249`）、`#1273`（后 `v8.5.8` Go bug 策略）。
 
-所属 crate：`tidb-metrics`、`tidb-sessionctx`、`tidb-infoschema`、`tidb-store`、`tidb-domain`、`tidb-planner`、`tidb-executor`、`poc-server`（严格遵守 `layers.toml` 分层秩次，不引入任何反向依赖）。
+所属 crate：`tidb-metrics`、`tidb-sessionctx`、`tidb-infoschema`、`tidb-store`、`tidb-domain`、`tidb-planner`、`tidb-executor`、`tidb-server-bin`（严格遵守 `layers.toml` 分层秩次，不引入任何反向依赖）。
 
 基线与块归属（`CLAUDE.md` Rule 15）：TiDB `v8.5.8`（`8b857efa2`），Go 源码路径默认相对于 `pkg/`。本专项**不新开任何 tracker 块，在途开放块总数不增加**；全部函数与桩均归入既有已开放块：
 - `D06.4`（table 抽象，已开放）：`pkg/table/tables/{cache,state_remote}.go` 及规划器 `LogicalUnionScan` 对应桩（round-4 close-out 已归入 `D06.4`）；
@@ -23,7 +23,7 @@
 | 规划器前置守卫 | `crates/planner/src/core/common_plans.rs:2239`、`crates/planner/src/logicalop/logical_plans_misc.rs:201`、`crates/planner/src/core/planbuilder.rs:1272` | 缓存表禁用 `MaxTS`（确保点查走真实 TSO 而不复用过期 `PointGetExecutor`）、禁用协处理器下推（`CanPushToCop` 返回 `false`） |
 | 执行器前置守卫 | `crates/executor/src/builder.rs:2693` | `valid_can_read_cache_table` 已拦截对缓存表的 stale read（`"can not stale read cache table"`） |
 | InfoSchema 缓存与工厂 | `crates/infoschema/src/builder.rs:73,1115`、`crates/infoschema/src/infoschema_v2.rs:1306,2326` | `InfoSchemaV2` SIEVE 按 `TableCacheKey { table_id, schema_version }` 缓存 `TableRef`，驱逐重载路径 `load_table_info_once` 已透传 `Factory` |
-| 控制面隔离客户端 | `crates/runtime/src/control.rs`、`crates/poc/server/src/main.rs:736,799`（`#1275`） | `ControlRuntime`（`tidb-rs-ctrl`）及绑定于其上的专用控制面 `ctrl_kv`（PD TSO + TiKV gRPC 连接全在 `ControlRuntime` 上运行） |
+| 控制面隔离客户端 | `crates/runtime/src/control.rs`、`crates/server-bin/src/main.rs:736,799`（`#1275`） | `ControlRuntime`（`tidb-rs-ctrl`）及绑定于其上的专用控制面 `ctrl_kv`（PD TSO + TiKV gRPC 连接全在 `ControlRuntime` 上运行） |
 | KV 事务与行编解码 | `crates/tablecodec/src/rowcodec/{encoder.rs,decoder.rs}`、`crates/poc/domain/src/systable_io.rs` | `TransactionClient::begin_optimistic`、`get`/`put`/`commit`/`rollback` 及 RowCodec v2 编解码器已就绪 |
 
 ### 1.2 `D06.4` 缓存表 35 函数全量清单（遵守 Rule 11：不移植无生产调用方的写锁代码）
@@ -140,7 +140,7 @@ CREATE TABLE IF NOT EXISTS mysql.table_cache_meta (
    - `TableCacheMetaStore`：`async fn begin_optimistic(&self) -> Result<Box<dyn TableCacheMetaTxn>, Error>` 及独立只读 `async fn load_meta_row(&self, tid: i64) -> Result<MetaRow, Error>`。
    - `TableSnapshotLoader`：`async fn scan_table_kv(&self, table_id: i64, ...) -> Result<(ImmutableKvCache, u64 /*start_ts*/), Error>`（走 `ctrl_kv` 只读快照，支持合作式 yield 与取消）。
    - `TableCacheRuntime`：打包 `meta_store`、`loader`、`ctrl_handle: tokio::runtime::Handle`、`shutdown: CancellationToken`，经既有 `infoschema::builder::Factory` 注入 `table_from_meta` -> `cached_table.init(...)`。
-2. **`tidb-store` / `tidb-domain` / `poc-server` 实现 `TikvTableCacheMetaStore`（基于 `ctrl_kv`）**：
+2. **`tidb-store` / `tidb-domain` / `tidb-server-bin` 实现 `TikvTableCacheMetaStore`（基于 `ctrl_kv`）**：
    - **绝不硬编码表/列 ID**：从最新 `InfoSchema::table_by_name("mysql", "table_cache_meta")` 动态获取 `TableInfo`（提取 `meta_tbl_id` 与小写列名 `lock_type`/`lease`/`oldreadlease` 的列 ID）。若该表缺失，返回明确错误，由 `update_lock_for_read` 记告警日志并回退直读 TiKV，绝不阻塞用户查询。
    - **字节级格式兼容**：
      - 键：`tablecodec::encode_row_key(meta_tbl_id, IntHandle(tid))`（`PKIsHandle = true`，无二级索引，单键事务）。
@@ -274,7 +274,7 @@ pub struct ImmutableKvCache {
 
 | 阶段 | 建议分支名 | 范围与消除的桩 | 预估规模 |
 |---|---|---|---|
-| **Part C1** | `diana/d064-cached-table-core` | `tidb-metrics` 2 指标、`tidb-sessionctx` `READONLY_MEMORY_GLOBAL_SYSVARS` 补 `tidb_table_cache_lease`、`tidb-infoschema`（`cache.rs` + `state_remote.rs` 24 个读侧函数 + 11 个写路径桩登记 + `ImmutableKvCache` + 消除 `tables/mod.rs` 3 桩）、`tidb-store`/`tidb-domain`/`poc-server` `TikvTableCacheMetaStore` + `ControlRuntime` 注入与全套读侧状态机/ABA/隔离/生命周期单测 | ~1.3k 行 |
+| **Part C1** | `diana/d064-cached-table-core` | `tidb-metrics` 2 指标、`tidb-sessionctx` `READONLY_MEMORY_GLOBAL_SYSVARS` 补 `tidb_table_cache_lease`、`tidb-infoschema`（`cache.rs` + `state_remote.rs` 24 个读侧函数 + 11 个写路径桩登记 + `ImmutableKvCache` + 消除 `tables/mod.rs` 3 桩）、`tidb-store`/`tidb-domain`/`tidb-server-bin` `TikvTableCacheMetaStore` + `ControlRuntime` 注入与全套读侧状态机/ABA/隔离/生命周期单测 | ~1.3k 行 |
 | **Part C2** | `diana/d064-cached-table-pointget` | `ExecutorBuilder::get_cache_table`（消除 1 桩）、`CacheTableSnapshot`（含 `WithReturnCommitTS` 报错对齐）、`PointGetExecutor` & `BatchPointGetExec` 接线、`adapter.rs` `ReadFromTableCacheCounter` 计数与点查集成测试 | ~0.8k 行 |
 | **Part C3** | `diana/d064-cached-table-unionscan` | `tidb-planner`（`LogicalUnionScan` / `PhysicalUnionScan` / `eliminate_union_scan_and_lock` / `construct_inner_union_scan` / `build_data_source` 缓存表分支，消除 2 桩）、`tidb-executor`（`UnionScanExec` + `memTableReader` / `memIndexReader` / `memIndexLookUpReader` + `build_union_scan_for_index_join` 缓存表内侧 + 消除 `builder.rs` 剩余 5 桩及 `IndexMerge` 阻断）与全套 Go 对齐集成测试 | ~1.8k 行 |
 | **Part C4** | `diana/d064-cached-table-bench` | `#559` 同环境对照 Go TiDB `v8.5.8` 性能基准（点查/批量点查/全表扫描/范围扫描/二级索引覆盖与回表/Join）与 `docs/perf/cached-table-benchmark.md` 报告；若未达 `#559` 目标则附列存缓存后续 spec 提案 | ~0.5k 行 |

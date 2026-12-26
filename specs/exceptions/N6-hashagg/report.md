@@ -210,7 +210,7 @@ Go 的 `EXPLAIN ANALYZE`（3 次）中 root `HashAgg` 的 partial + final `tot_e
 tools/bench/hashagg/p1.sh -n 10 -r 5 -o /tmp/p1
 # P1（amd64）：gh workflow run hashagg-bench.yml --ref <branch> -f rounds=7
 # P2（集群和数据见 §1）
-cargo build --release -p poc-server --bin tidb-server
+cargo build --release -p tidb-server-bin --bin tidb-server
 tools/bench/hashagg/p2.sh -b target/release/tidb-server -n 10 -r 5 -o /tmp/p2
 ```
 

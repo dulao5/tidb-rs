@@ -61,7 +61,7 @@ pub enum HeapProfileOutcome {
     Error(String),
 }
 
-/// Async callback wired by `poc-server` to dump a symbolized jemalloc heap pprof.
+/// Async callback wired by `tidb-server-bin` to dump a symbolized jemalloc heap pprof.
 pub type HeapProfilerFn =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = HeapProfileOutcome> + Send>> + Send + Sync>;
 

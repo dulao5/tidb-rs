@@ -3,7 +3,7 @@
 - **状态**：待评审（2026-12-02，Round 2）
 - **追踪 Issue**：`dulao5/tidb-rs#582`（`#612` Q6 TiProxy 影子读前置项；解除 `docs/compatibility.md:80` 临时差异）
 - **Go 基线**：TiDB `v8.5.8`（`8b857efa20363d50a8fa2ea7dd9809a85a61b115`），并在本地 `tidb-server v8.5.8 --store=unistore` 上经原始 MySQL 线协议探针逐项实测确认
-- **涉及 crate**：`tidb-parser`（rank 1）、`tidb-types`、`tidb-expression`、`tidb-planner`、`tidb-sql`、`tidb-executor`、`tidb-session`、`tidb-server`、`poc-session`、`poc-server`（零新增第三方依赖，零 `layers.toml` 变更）
+- **涉及 crate**：`tidb-parser`（rank 1）、`tidb-types`、`tidb-expression`、`tidb-planner`、`tidb-sql`、`tidb-executor`、`tidb-session`、`tidb-server`、`poc-session`、`tidb-server-bin`（零新增第三方依赖，零 `layers.toml` 变更）
 
 ### 术语与项目编号说明（Project IDs）
 
@@ -273,7 +273,7 @@ Go **从不**对 SQL 文本命令执行 `InputDecoder`；`InputDecoder` 仅用�
    - `crates/server/src/util.rs`：删除不再使用的 `decode_input_strict_cow` / `decode_input_strict`。
    - `GetLastStmtInConn::format`（`conn.rs:3725-3756`）与 `conn_stmt.rs:856`：对 `last_packet`（含 `ComQuery`/`ComInitDB`/`ComFieldList`）直接走 `tidb_parser::normalize_bytes`，不再先经过 `InputDecoder`。
 3. **全部 `QueryCtx` 实现与 `poc-session` 最小正确性补齐（遵守 Rule 13 PoC 冻结）**：
-   - 统一更新 `QueryCtx`（`crates/server/src/driver.rs`）及全部实现：`driver_tidb.rs`、`crates/poc/session/src/server_driver.rs`、`crates/poc/server/src/server_engine.rs`（`TxnTestCtx`）、`crates/server/tests/*.rs`（含 `cmdloop_part2c.rs:691-748` `MockCtx`）、`crates/poc/session/tests/privilege_auth.rs`。
+   - 统一更新 `QueryCtx`（`crates/server/src/driver.rs`）及全部实现：`driver_tidb.rs`、`crates/poc/session/src/server_driver.rs`、`crates/server-bin/src/server_engine.rs`（`TxnTestCtx`）、`crates/server/tests/*.rs`（含 `cmdloop_part2c.rs:691-748` `MockCtx`）、`crates/poc/session/tests/privilege_auth.rs`。
    - `QueryStmt` 同时持有 `orig_bytes: Vec<u8>`（供 `SelectField` `Span` 切片、`OriginalText()` 与重试）与 `text: String`（经 `stmt_text_decoded` 生成，供 `OriginalSQL` / `ProcessInfo` / `GENERAL_LOG`）。
    - **`poc-session` 正确性修复**（均属 Rule 13 允许的 bug/routing 修复，不触碰冻结的 `tidb-mysql-protocol`）：
      1. `crates/poc/session/src/lib.rs:2528, 2554, 2915` 与 `router/mod.rs:997`：解析错误分类补充 `1300`（`matches!(e.code, 1064 | 1115 | 1273 | 1300)`）。
@@ -322,7 +322,7 @@ Go **从不**对 SQL 文本命令执行 `InputDecoder`；`InputDecoder` 仅用�
 - `crates/executor/src/prepared.rs`：`PrepareExec` 切至 `sql_bytes: Vec<u8>`、尊重 `need_reset`、同时移除 `blocked("D02.1", "syntax error text")` 与 `blocked("D02.1", "parser warnings")`、保留 `Diagnostic.code`（`1300`/`1115`/`1273`/hint 码）、更新 `scripts/stub_ratchet.tsv`（`scripts/check_stub_ratchet.py --write`）并配套更新 `dulao5/tidb-rs-tracker` `data/stubs.tsv`；`adapter.rs`/`glue.rs` 透传 `raw_col_name`。
 - `crates/session/src/session.rs`：`Session::prepare_stmt_bytes` 预热与执行全链路 `&[u8]` + `GetParseParams()`。
 - `crates/server`：`Response41.db_name` 与 `ClientConn.dbname` 改 `Vec<u8>`（握手 / `COM_INIT_DB` / `COM_CHANGE_USER` / `COM_RESET_CONNECTION`）；移除 `ClientConn::dispatch` 整包 `InputDecoder` / `from_utf8`，删除 `decode_input_strict_cow`；`COM_QUERY`/`COM_STMT_PREPARE`/`COM_INIT_DB`/`COM_FIELD_LIST`（`go_utf8_replace_per_byte` 查表）原字节直通；`convert.rs`/`column.rs` 透传 `raw_name` 且在 `EncodeMeta` 前按 256 字节截断；`GetLastStmtInConn` 切 `normalize_bytes`。
-- `crates/poc/session` & `crates/poc/server`：补齐 `1300` 解析错误分类、`SET NAMES gbk` 路由/支持、`Router::prepare(&[u8])`、`parse_one_with_bytes` 回退与 `TxnTestCtx` 适配；更新 `cmdloop_part2c.rs`（`1338-1367` 与 `1757-1862`）并移除 `docs/compatibility.md:80`。
+- `crates/poc/session` & `crates/server-bin`：补齐 `1300` 解析错误分类、`SET NAMES gbk` 路由/支持、`Router::prepare(&[u8])`、`parse_one_with_bytes` 回退与 `TxnTestCtx` 适配；更新 `cmdloop_part2c.rs`（`1338-1367` 与 `1757-1862`）并移除 `docs/compatibility.md:80`。
 - **实机 Go v8.5.8 vs `tidb-rs` 逐字节对比验收**（独立 `tiup playground v8.5.8 --kv.binpath "$(tools/tikv-patched.sh)"` + 原始 MySQL 协议探针）：
   - 逐项核对 §2.4 全部只读场景（#1–#4, #8–#31，含 `#1b`/`#11b`/`#13b` `character_set_results` 对照、M1 `#17b`/`#17c`/`#17d`、M2 `#28b`/`#28c` `SET NAMES latin1` + `\xe9\x80` 建库建表后跨连接 `COM_INIT_DB`/`COM_FIELD_LIST`/`SELECT` 及 `utf8mb4` `d\uFFFD\uFFFD` vs `d\uFFFD`、带 `FROM t` 的 `SELECT HEX('\xff\xfe') FROM t`、以及 `COM_STMT_PREPARE` + `EXECUTE` 计划缓存防碰撞用例），在 PR 中贴出 Go vs Rust 实测对照表。
 - 门禁：`cargo fmt $(tools/first-party.sh) -- --check`、`cargo clippy $(tools/first-party.sh) --all-targets -- -D warnings`、`python3 scripts/check_layers.py`、`python3 scripts/check_stub_ratchet.py`、受影响 crate 全量单测及 CI 全绿。

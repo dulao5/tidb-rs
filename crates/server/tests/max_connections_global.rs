@@ -266,7 +266,7 @@ impl QueryCtx for WireCtx {
 async fn tcp_server_honors_set_global_max_connections_over_nonzero_startup_config() {
     let _restore = RestoreGlobalCfg((**get_global_config()).clone());
 
-    // Start the server exactly like `crates/poc/server/src/main.rs:1241` with
+    // Start the server exactly like `crates/server-bin/src/main.rs:1241` with
     // `[instance] max_connections = 100` in global config.
     update_global_config(|c| {
         c.host = "127.0.0.1".to_owned();

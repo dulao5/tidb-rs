@@ -26,7 +26,7 @@ pub enum PubSubMessage {
 
 impl PubSubMessage {
     /// Serializes this message as a `tipb.TopSQLSubResponse` protobuf payload.
-    // glue: wire-exact TopSQLSubResponse serializer for poc-server gRPC framing
+    // glue: wire-exact TopSQLSubResponse serializer for tidb-server-bin gRPC framing
     pub fn write_to_bytes(&self) -> Result<Vec<u8>, String> {
         match self {
             Self::Record(record) => {
@@ -135,7 +135,7 @@ pub fn new_top_sql_pub_sub_service(
 
 impl TopSqlPubSubService {
     /// Registers a [`PubSubDataSink`] synchronously and returns a [`PubSubSubscription`] handle
-    /// that can be driven on a background task (used by `poc-server::rpc` to reject errors like
+    /// that can be driven on a background task (used by `tidb-server-bin::rpc` to reject errors like
     /// `"too many datasinks"` before sending HTTP/2 response headers).
     ///
     /// Matches Go v8.5.8 `TopSQLPubSubService.Subscribe` (`pubsub.go:48`): `_req` (including any

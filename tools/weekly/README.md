@@ -70,7 +70,7 @@ INCOMPLETE and REGRESSED show as a warning (a failed `continue-on-error` step). 
 Locally:
 
 ```sh
-cargo build --release -p poc-server -p tidb-ab
+cargo build --release -p tidb-server-bin -p tidb-ab
 tools/weekly/run.sh ab /tmp/weekly/ab
 python3 tools/weekly/report.py --in /tmp/weekly --parts ab --out /tmp/weekly/report.md
 ```

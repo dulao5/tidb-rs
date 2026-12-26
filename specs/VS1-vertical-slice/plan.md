@@ -199,7 +199,7 @@ PoC 连接循环（tidb-mysql-protocol：握手、包读写，C2 时保留）
 
 ### 4.3 路由规则与开关
 
-**开关**：`poc-server` 的启动参数 `--new-stack=off|fallback|strict`，环境变量 `TIDB_RS_NEW_STACK` 可以覆盖。不新增 SQL 可见的系统变量，避免自创 sysvar。
+**开关**：`tidb-server-bin` 的启动参数 `--new-stack=off|fallback|strict`，环境变量 `TIDB_RS_NEW_STACK` 可以覆盖。不新增 SQL 可见的系统变量，避免自创 sysvar。
 
 | 模式 | 行为 | 用途 |
 |---|---|---|

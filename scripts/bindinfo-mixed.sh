@@ -31,7 +31,7 @@
 #   session-token-signing-key  = "/tmp/d132-session.key"
 #   EOF
 #   scripts/playground.sh start -t d132-mix -o 26000 -c /tmp/d132-go.toml
-#   cargo run -p poc-server --bin tidb-server -- --config /tmp/d132-rs.toml \
+#   cargo run -p tidb-server-bin --bin tidb-server -- --config /tmp/d132-rs.toml \
 #     --pd 127.0.0.1:28379 -P 30001 --status-port 36081 --socket "" --new-stack strict &
 #   scripts/bindinfo-mixed.sh 127.0.0.1:28379 30000 30001
 set -euo pipefail

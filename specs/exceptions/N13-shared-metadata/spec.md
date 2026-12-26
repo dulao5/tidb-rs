@@ -218,7 +218,7 @@ Go 用指针共享长期存在的元数据：`InfoSchema` 中的 `*model.TableIn
 
 ### 9.2 大小级别与规则
 
-**分配器**：tidb-server（`crates/poc/server/src/main.rs`）无条件以 jemalloc（`tikv-jemallocator`）为全局分配器，Linux 与 macOS 相同（A1 / P0 决定 D7），没有按平台的条件编译；基准程序和 §5 的内存测试用的也是它。jemalloc 把请求向上取整到大小级别：128 B 以内每 16 B 一级，之后每次翻倍分四级（…、256、320、384、448、512、640…）。级别与平台无关（64 位目标上 `size_of` 也相同）。一个长期存活的 `Arc<T>` 是一次 `ArcInner<T>` = 16 B 引用计数 + `T` 的分配，所以：
+**分配器**：tidb-server（`crates/server-bin/src/main.rs`）无条件以 jemalloc（`tikv-jemallocator`）为全局分配器，Linux 与 macOS 相同（A1 / P0 决定 D7），没有按平台的条件编译；基准程序和 §5 的内存测试用的也是它。jemalloc 把请求向上取整到大小级别：128 B 以内每 16 B 一级，之后每次翻倍分四级（…、256、320、384、448、512、640…）。级别与平台无关（64 位目标上 `size_of` 也相同）。一个长期存活的 `Arc<T>` 是一次 `ArcInner<T>` = 16 B 引用计数 + `T` 的分配，所以：
 
 - 结构体变小只在 `ArcInner<T>` 跨进更低的级别时省内存。`ColumnInfo` 从 400 B 缩到 369 B 不省一个字节（385–448 B 都是 448 B 级别）；缩到 368 B 每列省 64 B。
 - 反过来，在级别边界上加一个字段，每张表的每一列都多付一整级。

@@ -38,8 +38,8 @@ Escape: `// async-blocking-ok: <reason>` on the line of the call or the line abo
 Not scanned: crates/spike, test files (tests/, benches/, examples/, tests.rs, *_tests.rs,
 *_test.rs), `#[cfg(test)]` items and `#[test]` / `#[tokio::test]` functions. Vendored code is outside crates/ (third_party/).
 
-The baseline (scripts/async_blocking_ratchet.tsv) holds the count per crate (`crates/<name>` or
-`crates/poc/<name>`). The count may only go down: a new blocking call in async code fails here
+The baseline (scripts/async_blocking_ratchet.tsv) holds the count per crate (`crates/<name>`).
+The count may only go down: a new blocking call in async code fails here
 unless it is moved off the executor or carries the escape comment with a reason a reviewer can
 check; a PR that removes hits lowers the baseline with --write.
 """

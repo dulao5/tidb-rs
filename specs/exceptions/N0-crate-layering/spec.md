@@ -116,19 +116,20 @@
 2. **改名**：PoC 中有 5 个 crate 与规划的正式 crate 同名（`tidb-kv`、`tidb-domain`、`tidb-executor`、`tidb-session`、`tidb-server`）。第一个同名 crate 是 P1 的 `tidb-kv`（D07.0）。在它开工之前，用一个只做机械改名的 PR，把 PoC crate 移到 `crates/poc/` 下，包名加前缀 `poc-`（如 `poc-kv`）。不改逻辑，二进制名保持 `tidb-server`，部署和脚本不受影响。
 3. **替换**：某个块移植完成后，PoC 中对应的部分改为调用新 crate（legacy 可以依赖正式 crate），再删掉 PoC 中的旧代码。PoC crate 变空后删除，同时从 `[legacy]` 中去掉。端到端测试在替换过程中不能回退（方法论 §0）。
 4. **third_party**：vendored 的 TiKV crate 按路径识别。正式 crate 使用它们，必须在 `[third_party.users]` 中登记，并符合 ADR 0007（只复用字节格式）。目前只登记了 `tidb-codec` 使用 `codec`。`[third_party.users]` 只能按 crate 登记，而 ADR 0007 的限制在模块级：比如 `tidb_query_datatype` 只允许用 `::codec` 下的字节格式，不允许用 `::expr` 或 `mysql::Decimal`。所以某个正式 crate 第一次登记 `tidb_query_datatype` 时，同一个 PR 要给检查脚本加上 `use tidb_query_datatype::…` 的路径白名单检查。在此之前，这一点由评审人工检查。
+5. **完成（2026-12-27）**：PoC crate 已全部删除（#1627），`crates/poc/` 不再存在。以前叫 `poc-server` 的服务进程入口（对应 Go 的 `cmd/tidb-server`）现在是 `crates/server-bin`，包名 `tidb-server-bin`，二进制名仍是 `tidb-server`。`layers.toml` 的 `[legacy]` 改名为 `[programs]`，只列这个入口和两个工具：它们可以依赖任意正式 crate，没有 crate 可以依赖它们。
 
 ## 6. 检查（CI）
 
 `scripts/check_layers.py` 读取 `layers.toml` 和 `cargo metadata --no-deps`，以下情况失败：
 
 - 正式 crate 依赖了 rank 不小于自己的正式 crate（包括 dev 和 build 依赖）；
-- 正式 crate 依赖了 legacy crate，或者依赖了未登记的 third_party crate；
+- 正式 crate 依赖了 `[programs]` 中的 crate（原来的 `[legacy]`，见 §5 第 5 条），或者依赖了未登记的 third_party crate；
 - workspace 成员没有在 `layers.toml` 中登记，或者标了 `planned` 的 crate 实际已经存在；
 - 同一个块被分到两个 crate。加 `--blocks <tracker>/data/blocks.tsv` 时，还检查块 ID 是否存在，以及 P1–P5、EXC、DONE 的每个块都已登记到某个 crate，或者列在 `[unassigned]` 中并写明原因（目前是 EXC.B 和 D00.3）。
 
 依赖是否属于 workspace，按依赖项的 `path` 判断，不按包名：crates.io 上有和 third_party 成员同名的包（如 `tracker`、`collections`），按包名会误报。
 
-dev 依赖也受约束。测试需要上层的东西时（比如要用 SQL 做端到端测试），写在上层 crate 的测试里，或者放进 legacy 的集成测试 crate。
+dev 依赖也受约束。测试需要上层的东西时（比如要用 SQL 做端到端测试），写在上层 crate 的测试里，或者放进 `[programs]` 中的工具。
 
 当前结果：3 个正式 crate、11 个 legacy crate，没有违规。评审时 Lucky 构造了 12 种违规（向上、同层、dev/build 依赖、重命名依赖、按 target 的依赖、依赖 legacy、未登记 third_party、未登记成员、planned 已存在、重复块、未知块），都能正确报错。
 

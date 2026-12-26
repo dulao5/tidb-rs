@@ -80,7 +80,7 @@ file and over any task description.
 9. **Shared plans are immutable**: executors never write a plan (`crates/executor/clippy.toml`
    forbids `make_mut_plan` / `map_children`); keep per-execution state in the executor.
 10. **Audit log plugin hooks (#448)**: when porting code in `tidb-server`, `tidb-session`, or
-    `crates/poc/server` that has a Go plugin hook (`plugin.ForeachPlugin(plugin.Audit, ...)`,
+    `crates/server-bin` that has a Go plugin hook (`plugin.ForeachPlugin(plugin.Audit, ...)`,
     `OnGeneralEvent`, `OnConnectionEvent`, `OnParseEvent`, `plugin.Load`/`Init`/`Shutdown`),
     leave `// TODO(audit-plugin #448): Go calls <hook> here (<go-file>:<line>).` at the exact
     spot instead of silently dropping it.
@@ -88,7 +88,7 @@ file and over any task description.
     both passed unit tests but did nothing in the running server):
     - Every new runtime entry point (a log line, a check, a background loop, a hook, a config
       item) needs a **production caller**, reachable from the server binary's `main`
-      (`crates/poc/server/src/main.rs`) outside `#[cfg(test)]`, or it is a registered stub
+      (`crates/server-bin/src/main.rs`) outside `#[cfg(test)]`, or it is a registered stub
       (rule 3) with a plain-language reason. The PR body names the production call path. Code
       only tests call is not "done".
     - A test must call the code it claims to test. Reviewers read the test body, not only its
@@ -192,7 +192,7 @@ Running the local comparison uses the **patched TiKV v8.5.8** binary pinned in
 ```sh
 scripts/playground.sh start                     # resolves & caches patched TiKV via tools/tikv-patched.sh (--kv.binpath) and verifies PD
 scripts/sysbench-prepare.sh -t 1 -s 100000 -r 8
-cargo run --release -p poc-server -- -P 27001 --pd 127.0.0.1:25379
+cargo run --release -p tidb-server-bin -- -P 27001 --pd 127.0.0.1:25379
 cargo run --release -p tidb-ab -- -a 127.0.0.1:27000 -b 127.0.0.1:27001 sysbench -n 200
 scripts/playground.sh clean
 ```

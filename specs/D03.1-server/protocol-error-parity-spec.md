@@ -20,7 +20,7 @@
 
 1. **未知或已关闭预处理语句句柄（`1243` vs Go 错包 `1105`）**：`COM_STMT_EXECUTE`、`COM_STMT_RESET`、`COM_STMT_FETCH`、`COM_STMT_SEND_LONG_DATA` 传入不存在或已关闭的 `stmt_id` 时，Go `v8.5.8` 返回 `1105 (HY000)` `"ERROR 1243 (HY000): Unknown prepared statement handler ..."`，而 `tidb-rs` 返回干净的 `1243 (HY000)` `"Unknown prepared statement handler ..."`。
 2. **`COM_STMT_PREPARE` 传入空 / 纯空白 / 纯注释 / 多语句 SQL**：必须统一返回 `8115 (HY000)` `"Can not prepare multiple statements"`，且不能清除或污染上一条语句留下的 `SHOW WARNINGS`。
-3. **`USE no_such_db` / `COM_INIT_DB` 失败后的 `SHOW WARNINGS` / `SHOW ERRORS`**：线上 `--protocol-engine=server`（CLI 默认 `--new-stack=off`，见 `crates/poc/server/src/main.rs:166`；`fallback` 与 `strict` 共用 `PocSessionCtx` 适配器）将 `Stmt::Use` 交由 PoC 执行后，虽然 `@@warning_count` 与 `@@error_count` 为 `(1, 1)`，但 `SHOW WARNINGS` 与 `SHOW ERRORS` 返回空集 `[]`，而 Go `v8.5.8` 返回 `[("Error", 1049, "Unknown database '...'")]` 并清除此前的 warnings。
+3. **`USE no_such_db` / `COM_INIT_DB` 失败后的 `SHOW WARNINGS` / `SHOW ERRORS`**：线上 `--protocol-engine=server`（CLI 默认 `--new-stack=off`，见 `crates/server-bin/src/main.rs:166`；`fallback` 与 `strict` 共用 `PocSessionCtx` 适配器）将 `Stmt::Use` 交由 PoC 执行后，虽然 `@@warning_count` 与 `@@error_count` 为 `(1, 1)`，但 `SHOW WARNINGS` 与 `SHOW ERRORS` 返回空集 `[]`，而 Go `v8.5.8` 返回 `[("Error", 1049, "Unknown database '...'")]` 并清除此前的 warnings。
 
 ### 明确不在本规格范围内
 
@@ -115,7 +115,7 @@
 
 1. **新栈现状**：`TiDBContext::execute_stmt_inner`（`crates/server/src/driver_tidb.rs:998, 1013, 1032-1035`）已在语句失败时调用 `self.session.vars().stmt_ctx().append_error(err.clone())`。
 2. **线上 `--protocol-engine=server` 为何缺失**：
-   - CLI 默认模式为 `--new-stack=off`（`crates/poc/server/src/main.rs:166`），且 `Stmt::Use` 在新栈 `PlanBuilder::build`（`crates/planner/src/core/planbuilder.rs:419-425`）仍返回 `blocked("D12.12", "the Simple plan")`。因此在 CLI 默认 `--new-stack=off`、`fallback` 与 `strict` 三种模式下，`COM_QUERY("USE ...")` 和 `COM_INIT_DB`（经 `ClientConn::use_db_bytes`，`crates/server/src/conn.rs:2446-2470`）均经 `PocSessionCtx::execute_stmt_inner`（`crates/poc/session/src/server_driver.rs:1248-1291`）落到 `PocState::run`（`off` 直调 `query_parsed_bytes`，`fallback`/`strict` 经 `Router::try_query_streaming` → `Router::run_poc_stmt`）。
+   - CLI 默认模式为 `--new-stack=off`（`crates/server-bin/src/main.rs:166`），且 `Stmt::Use` 在新栈 `PlanBuilder::build`（`crates/planner/src/core/planbuilder.rs:419-425`）仍返回 `blocked("D12.12", "the Simple plan")`。因此在 CLI 默认 `--new-stack=off`、`fallback` 与 `strict` 三种模式下，`COM_QUERY("USE ...")` 和 `COM_INIT_DB`（经 `ClientConn::use_db_bytes`，`crates/server/src/conn.rs:2446-2470`）均经 `PocSessionCtx::execute_stmt_inner`（`crates/poc/session/src/server_driver.rs:1248-1291`）落到 `PocState::run`（`off` 直调 `query_parsed_bytes`，`fallback`/`strict` 经 `Router::try_query_streaming` → `Router::run_poc_stmt`）。
    - `PocState::run`（`crates/poc/session/src/lib.rs:1121-1130`）在 `run_stmt` 内先调 `reset_warnings` 清空前置 warnings，再调 `use_db_inner` 返回 `Err(1049)`，而第 `:1128` 行 `Err(_) => {}` **未将错误追加进 `self.warnings`**，使其保持空集 `[]`。
    - 与此同时，`Router::finish_poc`（以及 `--new-stack=off` 的 `query_parsed_bytes`）调用 `LastStmtInfo::from_poc_stmt`（`crates/poc/session/src/router/last_stmt.rs:108-112`），已把 `warning_count = 1`、`error_count = 1` 和 `engine = Engine::Poc` 写入 `self.last` / `prev_stmt` 并同步到 `vars.sys_warning_count` / `vars.sys_error_count`（`apply_to`）。
    - `PocSessionCtx::execute_stmt_inner`（`server_driver.rs:1271-1274` 收到 `StreamingOutcome::Poc(Err(e))`，以及 CLI 默认 `--new-stack=off` 路径 `:1276-1289` 收到 `query_parsed_bytes` 的 `Err(e)`）仅执行 `r.map_err(sql_error_to_base)?`，未将错误写入 `self.session.state.warnings`。

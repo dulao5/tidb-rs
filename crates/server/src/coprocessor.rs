@@ -103,7 +103,7 @@ impl RpcServerConfig {
 ///
 /// Mirrors Go's `NewRPCServer`, which configures the 5 `status.grpc_*` limits and registers
 /// `diagnosticspb.Diagnostics`, `tikvpb.Tikv`, and `tipb.TopSQLPubSub` on the shared status-port
-/// HTTP/2 listener (`crates/poc/server/src/status.rs` + `rpc.rs`).
+/// HTTP/2 listener (`crates/server-bin/src/status.rs` + `rpc.rs`).
 pub struct RpcServer {
     pub config: RpcServerConfig,
     pub diagnostics: crate::diagnostics::DiagnosticsServer,
@@ -114,7 +114,7 @@ pub struct RpcServer {
 
 /// `NewRPCServer` (`pkg/server/rpc_server.go:50-82`): configures status-port gRPC limits and
 /// registers the Diagnostics, TiKV Coprocessor, and TopSQL PubSub services.
-// go: NewRPCServer L2 (builds RpcServerConfig from status.grpc_* and registers Diagnostics, Tikv, and TopSQLPubSub; HTTP/2 transport runs in poc-server)
+// go: NewRPCServer L2 (builds RpcServerConfig from status.grpc_* and registers Diagnostics, Tikv, and TopSQLPubSub; HTTP/2 transport runs in tidb-server-bin)
 pub fn new_rpc_server(
     cfg: &Config,
     coprocessor: Option<Arc<CoprocessorServer>>,
@@ -206,7 +206,7 @@ impl CoprocessorServer {
         self.handle_cop_request(req, source_addr).await
     }
 
-    /// Raw-bytes entrypoint for the status-port gRPC adapter (`poc-server/src/rpc.rs`),
+    /// Raw-bytes entrypoint for the status-port gRPC adapter (`tidb-server-bin/src/rpc.rs`),
     /// returning `(select_response_bytes, other_error)`.
     // glue: prost-to-protobuf bridge for status-port rpc::serve
     pub async fn coprocessor_bytes(

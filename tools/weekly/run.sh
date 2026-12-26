@@ -67,7 +67,7 @@
 # Exit status: the part's own (0 ok, 1 wrong results / new inconsistencies / gate failed,
 # 2 incomplete); the JSON carries the same as "status".
 set -uo pipefail
-# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+# The environment variable overrides --new-stack (crates/server-bin/src/main.rs).
 unset TIDB_RS_NEW_STACK
 
 part=${1:?part}

@@ -112,7 +112,7 @@ pub fn global_data_sink_registerer() -> Arc<dyn DataSinkRegisterer> {
 
 /// RegisterPubSubServer creates a [`TopSqlPubSubService`] bound to the global
 /// [`DataSinkRegisterer`] for status-port `/tipb.TopSQLPubSub/Subscribe` dispatch.
-// go: RegisterPubSubServer L2 (returns TopSqlPubSubService for poc-server hyper HTTP/2 dispatch instead of registering on grpc.Server)
+// go: RegisterPubSubServer L2 (returns TopSqlPubSubService for tidb-server-bin hyper HTTP/2 dispatch instead of registering on grpc.Server)
 pub fn register_pub_sub_server() -> TopSqlPubSubService {
     new_top_sql_pub_sub_service(global_data_sink_registerer())
 }
