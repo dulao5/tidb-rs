@@ -35,6 +35,49 @@ fn to_tidb_err(e: tikv_client::Error) -> Error {
     crate::driver::error::to_tidb_err(e.into())
 }
 
+/// client-go's `ErrConn` for a TiDB coprocessor request. `EXPLAIN ANALYZE` counts the error
+/// under its cause (`getErrMsg`), the session sees it with the address.
+struct TidbConnErr {
+    addr: String,
+    cause: String,
+}
+
+impl std::fmt::Display for TidbConnErr {
+    // go: client-go client.ErrConn.Error L1
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}](1) {}", self.addr, self.cause)
+    }
+}
+
+/// A failed TiDB coprocessor request: the text client-go counts it under, and the error.
+struct TidbSendErr {
+    cause: String,
+    err: Error,
+}
+
+impl TidbSendErr {
+    /// The request ran out of time. grpc-go reports that as a status, TiDB as a server timeout.
+    // glue: grpc-go status of an expired context, and ErrTiKVServerTimeout
+    fn timeout(addr: &str) -> Self {
+        Self {
+            cause: "rpc error: code = DeadlineExceeded desc = context deadline exceeded".to_owned(),
+            err: crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(tidb_base::go_args![
+                format!("TiDB server timeout, address is {addr}")
+            ]),
+        }
+    }
+}
+
+impl From<TidbConnErr> for TidbSendErr {
+    // glue: the session's error and the cause of a client-go ErrConn
+    fn from(e: TidbConnErr) -> Self {
+        Self {
+            err: Error::plain(e.to_string()),
+            cause: e.cause,
+        }
+    }
+}
+
 /// Formats a TiDB coprocessor connection or non-timeout RPC error in client-go's
 /// `ErrConn.Error()` form (`[%s](%d) %s`, `internal/client/client.go:137`), reusing the
 /// Diagnostics Go grpc-go text helpers (`crate::diag::go_grpc_connect_error_text_resolved` and
@@ -44,7 +87,7 @@ fn to_tidb_err(e: tikv_client::Error) -> Error {
 fn format_tidb_conn_err(
     addr: &str,
     err: &(dyn std::error::Error + 'static),
-) -> impl Future<Output = Error> + Send + 'static {
+) -> impl Future<Output = TidbConnErr> + Send + 'static {
     enum Detail {
         Ready(String),
         Pending(std::pin::Pin<Box<dyn Future<Output = String> + Send + 'static>>),
@@ -77,11 +120,11 @@ fn format_tidb_conn_err(
     };
     let addr = addr.to_owned();
     async move {
-        let detail = match detail {
+        let cause = match detail {
             Detail::Ready(s) => s,
             Detail::Pending(f) => f.await,
         };
-        Error::plain(format!("[{addr}](1) {detail}"))
+        TidbConnErr { addr, cause }
     }
 }
 
@@ -503,7 +546,7 @@ impl ClientHelper for ClientRustHelper {
                 .await
                 {
                     Ok(ch) => ch,
-                    Err(e) => return Err(format_tidb_conn_err(&addr, &*e).await),
+                    Err(e) => return Err(format_tidb_conn_err(&addr, &*e).await.into()),
                 };
                 let mut client = TikvClient::new(channel)
                     .max_decoding_message_size(usize::MAX)
@@ -518,16 +561,14 @@ impl ClientHelper for ClientRustHelper {
                         if status.code() == tonic::Code::DeadlineExceeded
                             || crate::diag::is_tonic_timeout_expired(&status) =>
                     {
-                        Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
-                            tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
-                        ))
+                        Err(TidbSendErr::timeout(&addr))
                     }
                     Err(status) => {
                         grpc_channels
                             .write()
                             .await
                             .remove(&(addr.clone(), COPR_GRPC_CONNECT_TIMEOUT));
-                        Err(format_tidb_conn_err(&addr, &status).await)
+                        Err(format_tidb_conn_err(&addr, &status).await.into())
                     }
                 }
             };
@@ -536,9 +577,7 @@ impl ClientHelper for ClientRustHelper {
             } else {
                 match tokio::time::timeout(timeout, fut).await {
                     Ok(res) => res,
-                    Err(_) => Err(crate::driver::error::ErrTiKVServerTimeout.fast_gen_by_args(
-                        tidb_base::go_args![format!("TiDB server timeout, address is {addr}")],
-                    )),
+                    Err(_) => Err(TidbSendErr::timeout(&addr)),
                 }
             }
         });
@@ -548,7 +587,10 @@ impl ClientHelper for ClientRustHelper {
                 tokio::select! {
                     biased;
                     _ = kc.cancelled() => {
-                        Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()))
+                        Err(TidbSendErr {
+                            cause: "rpc error: code = Canceled desc = context canceled".to_owned(),
+                            err: crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()),
+                        })
                     }
                     res = scope.run(rpc_fut) => res,
                 }
@@ -559,10 +601,10 @@ impl ClientHelper for ClientRustHelper {
             let mut stats = stats.lock().unwrap();
             stats.record_rpc_runtime_stats("Cop", start.elapsed().as_nanos() as i64);
             if let Err(e) = &res {
-                stats.error_stats.record_rpc_error_stats(&e.to_string());
+                stats.error_stats.record_rpc_error_stats(&e.cause);
             }
         }
-        let resp = res?;
+        let resp = res.map_err(|e| e.err)?;
         // Synthetic non-None RPCContext keeps handle_cop_response_keep on the TiDB path
         // instead of falling through into region-miss backoff (coprocessor.rs:2320).
         let ctx = RPCContext {
@@ -938,6 +980,14 @@ mod tests {
             format_tidb_conn_err(&addr, &status).await.to_string(),
             format!("[{addr}](1) rpc error: code = Unavailable desc = remote node shutting down")
         );
+
+        // 5. EXPLAIN ANALYZE counts an error under its cause (`getErrMsg`), without the address.
+        let sent = TidbSendErr::from(format_tidb_conn_err(&addr, &status).await);
+        assert_eq!(
+            sent.cause,
+            "rpc error: code = Unavailable desc = remote node shutting down"
+        );
+        assert_eq!(sent.err.to_string(), format!("[{addr}](1) {}", sent.cause));
     }
 
     #[test]
