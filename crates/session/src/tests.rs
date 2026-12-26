@@ -907,11 +907,13 @@ fn a_statement_written_to_the_slow_log_encodes_its_plan() {
     );
 }
 
-/// A statement written to the slow log observes its coprocessor process and wait times in
-/// `tidb_server_slow_query_{cop,wait}_duration_seconds{sql_type="general"}` (Go
-/// `ExecStmt.LogSlowQuery`, `adapter.go:1833-1835`).
+/// A statement written to the slow log observes its total time and its coprocessor process and
+/// wait times in `tidb_server_slow_query_{process,cop,wait}_duration_seconds{sql_type="general"}`
+/// (Go `ExecStmt.LogSlowQuery`, `adapter.go:1833-1835`).
 #[test]
-fn a_statement_written_to_the_slow_log_observes_its_cop_times() {
+fn a_statement_written_to_the_slow_log_observes_its_total_and_cop_times() {
+    const TOTAL: &str =
+        r#"tidb_server_slow_query_process_duration_seconds_count{sql_type="general"}"#;
     const COP: &str = r#"tidb_server_slow_query_cop_duration_seconds_count{sql_type="general"}"#;
     const WAIT: &str = r#"tidb_server_slow_query_wait_duration_seconds_count{sql_type="general"}"#;
     // The value of one series in the process's `/metrics` text, if it is exposed.
@@ -922,7 +924,7 @@ fn a_statement_written_to_the_slow_log_observes_its_cop_times() {
                 .and_then(|v| v.parse().ok())
         })
     };
-    let (cop, wait) = (metric_value(COP), metric_value(WAIT));
+    let (total, cop, wait) = (metric_value(TOTAL), metric_value(COP), metric_value(WAIT));
     let store = MockStore::new(10);
     let mut s = session(&store);
     let stmt = compile(&mut s, "SELECT a FROM t", 2);
@@ -934,10 +936,11 @@ fn a_statement_written_to_the_slow_log_observes_its_cop_times() {
     block_on(rs.close(&mut s)).unwrap();
     assert!(s.is_idle(), "{}", s.state_snapshot());
     // Other tests of this binary write slow logs too: at least this statement.
-    let after = (metric_value(COP), metric_value(WAIT));
-    let (Some(c1), Some(w1)) = after else {
+    let after = (metric_value(TOTAL), metric_value(COP), metric_value(WAIT));
+    let (Some(t1), Some(c1), Some(w1)) = after else {
         panic!("not exposed: {after:?}");
     };
+    assert!(t1 - total.unwrap_or(0.0) >= 1.0, "total {total:?} -> {t1}");
     assert!(c1 - cop.unwrap_or(0.0) >= 1.0, "cop {cop:?} -> {c1}");
     assert!(w1 - wait.unwrap_or(0.0) >= 1.0, "wait {wait:?} -> {w1}");
 }

@@ -563,8 +563,11 @@ pub(crate) static SLOW_QUERY_PROCESS: LazyLock<HistogramVec> = LazyLock::new(|| 
         &["sql_type"],
     )
 });
-static SLOW_QUERY_PROCESS_GENERAL: LazyLock<Histogram> =
-    LazyLock::new(|| SLOW_QUERY_PROCESS.with_label_values(&[GENERAL]));
+/// `[general, internal]` (Go `TotalQueryProcHistogram{General,Internal}`,
+/// `pkg/executor/metrics/metrics.go:148-149`).
+static SLOW_QUERY_PROCESS_CHILDREN: LazyLock<[Histogram; 2]> = LazyLock::new(|| {
+    [GENERAL, "internal"].map(|scope| SLOW_QUERY_PROCESS.with_label_values(&[scope]))
+});
 pub(crate) static SLOW_QUERY_COP: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
         ("tidb", "server", "slow_query_cop_duration_seconds"),
@@ -1451,7 +1454,7 @@ pub(crate) fn register_all_eager_children() {
     }
     LazyLock::force(&GET_TOKEN_DURATION);
     LazyLock::force(&MULTI_QUERY_NUM);
-    LazyLock::force(&SLOW_QUERY_PROCESS_GENERAL);
+    LazyLock::force(&SLOW_QUERY_PROCESS_CHILDREN);
     LazyLock::force(&SLOW_QUERY_COP_WAIT_CHILDREN);
     LazyLock::force(&SLOW_QUERY_COP_MVCC_RATIO_GENERAL);
     LazyLock::force(&MAXPROCS);
@@ -2259,9 +2262,17 @@ pub fn transaction_statement_num(count: i32, pessimistic: bool, ok: bool, intern
     .observe(f64::from(count));
 }
 
-/// A statement took at least [`SLOW_THRESHOLD`] (total cost, Go `LogSlowQuery`).
+/// A statement was written to the slow log: observes its total time in seconds (Go
+/// `ExecStmt.LogSlowQuery`, `pkg/executor/adapter.go:1826-1833`: `TotalQueryProcHistogram`,
+/// `sql_type` = `internal` for restricted SQL, else `general`).
+pub fn slow_query_process(total_secs: f64, internal: bool) {
+    SLOW_QUERY_PROCESS_CHILDREN[usize::from(internal)].observe(total_secs);
+}
+
+/// The prototype engine's own observation of a statement that took at least
+/// [`SLOW_THRESHOLD`]; the running server uses [`slow_query_process`].
 pub fn slow_query(total: Duration) {
-    SLOW_QUERY_PROCESS_GENERAL.observe(total.as_secs_f64());
+    SLOW_QUERY_PROCESS_CHILDREN[0].observe(total.as_secs_f64());
 }
 
 /// A statement was written to the slow log: observes the coprocessor process and wait times
