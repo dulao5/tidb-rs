@@ -489,6 +489,54 @@ fn union_column_values(
 }
 
 impl RangeDetacher<'_> {
+    /// Whether the ranges of single items of `conditions` ([`extract_best_cnf_item_ranges`]) cannot
+    /// change the result, once a point condition on the first column was found. Go always builds
+    /// them; this is the usual case when a cached plan is rebuilt, and costs half of it.
+    ///
+    /// An item wins only with point ranges on more columns than the conditions together have, so
+    /// one that compares a single column never does. It also matters when its ranges are empty, or
+    /// if it finds the constant value of a column. Both are known already if every item compares a
+    /// column with a constant, and only one does so with the first column. The rest is about
+    /// warnings, which a second look at the conditions could repeat: a constant is a value and
+    /// not an expression, the first column and its constant are integers, and there is no memory
+    /// limit.
+    // glue: skips extractBestCNFItemRanges when its result is not used
+    fn cnf_items_add_nothing(&self, conditions: &[ExprRef]) -> bool {
+        if self.range_max_size != 0 {
+            return false;
+        }
+        let ectx = self.sctx.expr_ctx.get_eval_ctx();
+        let mut on_first = 0;
+        for cond in conditions {
+            let Expr::ScalarFunction(f) = &**cond else {
+                return false;
+            };
+            let name = f.func_name.l.as_str();
+            let [column, constant] = f.get_args() else {
+                return false;
+            };
+            let (Expr::Column(column), Expr::Constant(value)) = (&**column, &**constant) else {
+                return false;
+            };
+            if !matches!(name, ast::EQ | ast::LT | ast::LE | ast::GT | ast::GE)
+                || value.deferred_expr.is_some()
+            {
+                return false;
+            }
+            if self.cols[0].equal_by_expr_and_id(&*ectx, column) {
+                on_first += 1;
+                if name != ast::EQ
+                    || self.cols[0].ret_type.eval_type() != ETInt
+                    || !eval_const(self.sctx, constant)
+                        .is_ok_and(|v| matches!(v.kind(), KindInt64 | KindUint64))
+                {
+                    return false;
+                }
+            }
+        }
+        on_first == 1
+    }
+
     /// detachCNFCondAndBuildRangeForIndex will detach the index filters from table filters. These conditions are connected with `and`
     /// It will first find the point query column and then extract the range query column.
     /// considerDNF is true means it will try to extract access conditions from the DNF expressions.
@@ -562,14 +610,34 @@ impl RangeDetacher<'_> {
             ctx: &*ectx,
         };
         if consider_dnf {
-            let (mut best_cnf_item_res, column_values) = extract_best_cnf_item_ranges(
-                self.sctx,
-                conditions,
-                self.cols,
-                self.lengths,
-                self.range_max_size,
-                self.convert_to_sort_key,
-            )?;
+            let best_cnf_item_ranges = || {
+                extract_best_cnf_item_ranges(
+                    self.sctx,
+                    conditions,
+                    self.cols,
+                    self.lengths,
+                    self.range_max_size,
+                    self.convert_to_sort_key,
+                )
+            };
+            let (mut best_cnf_item_res, column_values) = if eq_or_in_count > 0
+                && !res.ranges.is_empty()
+                && self.cnf_items_add_nothing(conditions)
+            {
+                if cfg!(debug_assertions) {
+                    let (best, column_values) = best_cnf_item_ranges()?;
+                    if let Some(best) = best {
+                        let result = &best.range_result;
+                        assert!(!result.ranges.is_empty() && best.min_col_num <= eq_or_in_count);
+                    }
+                    let known = res.column_values.clone();
+                    let union = union_column_values(known.clone(), column_values);
+                    assert_eq!(format!("{union:?}"), format!("{known:?}"));
+                }
+                (None, None)
+            } else {
+                best_cnf_item_ranges()?
+            };
             res.column_values = union_column_values(res.column_values.take(), column_values);
             if let Some(best) = best_cnf_item_res.as_mut() {
                 if best.range_result.ranges.is_empty() {
