@@ -1001,6 +1001,7 @@ fn main() {
                         "error" => &e,
                         "stack" => bt.as_str(),
                     );
+                    tidb_store::driver::store_shutting_down(true);
                     sys_vars.shutdown();
                     let _ = data_store_for_fatal.close();
                     kv_for_shutdown.shutdown_liveness();
@@ -1443,6 +1444,7 @@ fn main() {
                                 "error" => &err,
                                 "stack" => bt.as_str(),
                             );
+                            tidb_store::driver::store_shutting_down(true);
                             priv_sync_for_fatal.shutdown();
                             let _ = data_store_for_fatal.close();
                             kv_for_fatal.shutdown_liveness();
@@ -1764,6 +1766,9 @@ fn main() {
         // Step 4: leave the cluster (`cmd/tidb-server/main.go:327-334, 915-932` and
         // `pkg/domain/domain.go:1254-1321`, #570): stop privilege/sysvar sync and revoke
         // `/tidb/server/info`, `minstartts`, schema syncer lease, and `/tidb/server_id`.
+        // From here on a request that cannot be sent fails at once instead of being tried again
+        // (Go `closeDDLOwnerMgrDomainAndStorage`, `cmd/tidb-server/main.go:902`).
+        tidb_store::driver::store_shutting_down(true);
         priv_sync.shutdown();
         sys_vars.shutdown();
         if let Some(domain_ref) = &domain {

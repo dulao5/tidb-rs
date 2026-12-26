@@ -267,7 +267,7 @@ tidb-server = { path = "crates/server" }
 # plan (`client-rust#164`-`#166`, 3e351f04, tidb-rs#1680), less work per request
 # (`client-rust#167`), and each batch on the least loaded connection to the store
 # (`client-rust#168`, `#169`, 6ef94dd4).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "6ef94dd4ed006014b51e41e0d7e4dd2fd84225c3", default-features = false, features = ["client-go-metrics"] }
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "608b3922962485cbe1fdfefc24d19eae3b31b4f1", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
