@@ -56,6 +56,7 @@ Go 范围：`util/ranger` 的 `checker.go`、`detacher.go`、`points.go`、`rang
 3. `RangeSingleColToString` 打印值用的 `driver.ValueExpr.Restore`（D02.2）：Rust 的 parser 的 `ValueExpr` 不是 `types.Datum`，这里按 Go 对零值 `Type`、`DefaultRestoreFlags` 的行为写了一个 glue（`restore_value`）。
 4. `getPotentialEqOrInColOffset` 中 Go 的 `intest.AssertFunc`（测试构建的断言）不移植。
 5. `UnaryNot` 的参数不是 `ScalarFunction`、`checkLikeFunc` 的转义参数不是 `Constant` 等 Go 用单值类型断言（失败即 panic）的地方，Rust 同样 panic（`checker` 保证走不到）。
+6. `detachCNFCondAndBuildRangeForIndex` 在单个条件不可能胜出时不调用 `extractBestCNFItemRanges`（`cnf_items_add_nothing`）：第一列恰有一个等值条件，所有条件都是一列与一个值的比较，没有内存上限（重建缓存计划时就是如此）。结果和警告不变；带调试断言的构建仍然计算并核对。
 
 ## 4. 评审要点逐项对照（Lucky，VS1-25）
 

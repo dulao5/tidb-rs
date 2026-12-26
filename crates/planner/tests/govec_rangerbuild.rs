@@ -853,3 +853,95 @@ fn govec_rangerbuild() {
         }
     }
 }
+
+/// Without a memory limit, the detacher does not build the ranges of single conditions where they
+/// cannot change the result. With one, it always does, as Go: the results are the same, with the
+/// warnings, for every set of two or three of these conditions and for longer ones.
+#[test]
+fn ranges_of_single_conditions_are_skipped_only_when_unused() {
+    let int = |unsigned: bool| {
+        let flag = if unsigned { 32 } else { 0 };
+        ft_in(&json!([8, flag, 20, 0, "binary", "binary", null]))
+    };
+    let columns: Vec<Arc<Column>> = (1..=3)
+        .map(|id| {
+            Arc::new(Column {
+                id,
+                unique_id: id,
+                ret_type: Arc::new(int(id == 3)),
+                orig_name: format!("test.t.c{id}"),
+                ..Column::default()
+            })
+        })
+        .collect();
+    let text = ft_in(&json!([253, 0, 20, 0, "utf8mb4", "utf8mb4_bin", null]));
+    let values = [
+        (dm::new_int_datum(1), int(false)),
+        (dm::new_int_datum(5), int(false)),
+        (dm::new_int_datum(-5), int(false)),
+        (Datum::default(), int(false)),
+        (dm::new_uint_datum(u64::MAX), int(true)),
+        (dm::new_string_datum(b"5x".to_vec()), text),
+    ];
+    let compare = |column: usize, op: &str, value: usize| {
+        let (datum, ft) = values[value].clone();
+        let args = vec![
+            Expr::Column((*columns[column]).clone()).into_ref(),
+            Expr::Constant(Constant::new(datum, ft)).into_ref(),
+        ];
+        let f = BuiltinFunc::new(sig_of(op), args, int(false), "binary", "binary");
+        let mut sf = ScalarFunction::new(op, int(false), f);
+        sf.func_name = CIStr::new(op);
+        Expr::ScalarFunction(sf).into_ref()
+    };
+    let mut conditions = Vec::new();
+    for column in 0..3 {
+        conditions.extend((0..6).map(|value| compare(column, "eq", value)));
+        for (op, value) in [
+            ("ge", 0),
+            ("lt", 1),
+            ("gt", 1),
+            ("ge", 3),
+            ("le", 2),
+            ("gt", 5),
+        ] {
+            conditions.push(compare(column, op, value));
+        }
+    }
+    let check = |conds: &[ExprRef]| {
+        let detach = |max| {
+            caught(|| {
+                let e = env(None);
+                let lengths = [-1; 3];
+                let r = ranger::detach_cond_and_build_range_for_index(
+                    &e.rctx, conds, &columns, &lengths, max,
+                );
+                detach_out(&e, r)
+            })
+        };
+        let (Got::Value(got), Got::Value(want)) = (detach(0), detach(i64::MAX)) else {
+            panic!("not a value: {:?}", strs(conds));
+        };
+        assert_eq!(got, want, "{:?}", strs(conds));
+    };
+    let n = conditions.len();
+    for i in 0..n {
+        for j in (0..n).filter(|&j| j != i) {
+            check(&[conditions[i].clone(), conditions[j].clone()]);
+            for k in j + 1..n {
+                check(&[
+                    conditions[i].clone(),
+                    conditions[j].clone(),
+                    conditions[k].clone(),
+                ]);
+            }
+        }
+    }
+    let points = [compare(0, "eq", 0), compare(1, "eq", 1)];
+    for i in 24..n {
+        for j in 0..n {
+            let tail = [conditions[i].clone(), conditions[j].clone()];
+            check(&[&points[..], &tail[..]].concat());
+        }
+    }
+}
