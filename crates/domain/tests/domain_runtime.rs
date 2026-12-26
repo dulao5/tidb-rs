@@ -281,49 +281,6 @@ async fn init_forbids_owner_election_hard_assertion() {
 }
 
 #[tokio::test]
-async fn init_and_start_enforce_single_registration_ownership() {
-    let store = single_table_store();
-    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
-    let syncer = SimpleMockSyncer::new();
-
-    // Init rejects external_registration_owner + schema_syncer.
-    let err = domain
-        .init(DomainInitConfig {
-            schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>),
-            external_registration_owner: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("single-registration-ownership violation"),
-        "unexpected error: {err}"
-    );
-    assert_eq!(syncer.init_calls.load(Ordering::SeqCst), 0);
-
-    // Init succeeds with external_registration_owner and no syncer/info_syncer.
-    domain
-        .init(DomainInitConfig {
-            external_registration_owner: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-    // Attaching a syncer afterwards is caught by Domain::start re-assertion.
-    domain.set_schema_syncer(syncer as Arc<dyn SchemaSyncer>);
-    let err = domain
-        .start(&tokio::runtime::Handle::current())
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("single-registration-ownership violation"),
-        "unexpected error: {err}"
-    );
-}
-
-#[tokio::test]
 async fn init_reloads_twice_when_initial_reload_exceeds_half_lease() {
     let base = single_table_store();
     let slow_store = SlowFirstVersionStore::new(base, Duration::from_millis(35));
@@ -401,7 +358,6 @@ async fn start_and_close_invoke_on_close_and_shutdown_keepers() {
             info_syncer: Some(Arc::clone(&info)),
             schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>),
             skip_register_to_dashboard: false,
-            external_registration_owner: false,
             enable_owner_election: false,
             acquire_server_id: Some(Arc::new(|| Box::pin(async { Ok(7) }))),
             release_server_id: Some(Arc::new(move || {
@@ -517,7 +473,6 @@ async fn close_releases_server_id_before_signaling_exit_and_stopping_keepers() {
             info_syncer: Some(Arc::clone(&info)),
             schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>),
             skip_register_to_dashboard: false,
-            external_registration_owner: false,
             enable_owner_election: false,
             acquire_server_id: Some(Arc::new(|| Box::pin(async { Ok(99) }))),
             release_server_id: Some(Arc::new(move || {

@@ -497,7 +497,7 @@ async fn run_async(
                 // Logged once, not at every retry (maintainer decision on #521).
                 if !std::mem::replace(&mut warned, true) {
                     tidb_base::log_warn!(
-                        "loading the global variables from mysql.global_variables failed; retrying, new-stack sessions stay on the PoC until it succeeds",
+                        "loading the global variables from mysql.global_variables failed; retrying",
                         "error" => &e,
                     );
                 }

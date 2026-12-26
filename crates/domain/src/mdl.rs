@@ -43,13 +43,6 @@ pub const DEFAULT_MDL_CHECK_LOOK_DURATION: Duration = Duration::from_millis(50);
 /// (Go `domain.go:1116` `len(jobCache) > 1000`).
 pub(crate) const MDL_JOB_CACHE_LIMIT: usize = 1000;
 
-/// Dual-stack MDL filter callback installed by `poc-domain::SchemaSync` in
-/// `--schema-sync-engine=domain` mode so `Domain::mdl_check_loop` enforces version parity
-/// across both active schema consumers and withholds MDL ACKs for in-flight PoC statements
-/// and active PoC explicit read-only transactions (`#549` #1).
-pub type DualStackMdlFilter =
-    Arc<dyn Fn(&mut HashMap<i64, i64>, &HashMap<i64, String>) + Send + Sync>;
-
 /// Snapshot of pending MDL job steps from `mysql.tidb_mdl_info` (Go `mdlCheckTableInfo`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MdlCheckTableInfo {

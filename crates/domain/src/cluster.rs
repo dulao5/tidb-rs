@@ -144,7 +144,7 @@ impl Domain {
     /// (`loadSchemaInLoop`, `mdlCheckLoop`, `minJobIDRefresher`, `infoSyncerKeeper`,
     /// `topologySyncerKeeper`, `watch_ddl_owner_loop`, `ServerIdLease` keeper, stats, bindinfo,
     /// slow query, dump-file GC) explicitly on `ctrl_handle` (`ControlRuntime`).
-    // glue: single-owner Domain cluster bootstrap replacing poc-domain::SchemaSync
+    // glue: Domain cluster bootstrap
     pub async fn start_cluster_on(
         storage: Arc<dyn Storage>,
         cfg: ClusterDomainConfig,
@@ -324,7 +324,6 @@ impl Domain {
                     info_syncer: Some(Arc::clone(&info_syncer)),
                     schema_syncer: Some(syncer),
                     skip_register_to_dashboard: cfg.skip_register_to_dashboard,
-                    external_registration_owner: false,
                     enable_owner_election: false,
                     acquire_server_id: acquire_fn,
                     release_server_id: release_fn,

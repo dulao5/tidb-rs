@@ -514,8 +514,7 @@ async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
 }
 
 #[tokio::test]
-async fn self_version_gate_holds_mdl_off_report_until_ready() {
-    use std::sync::atomic::AtomicI64;
+async fn reload_reports_its_version_with_mdl_off() {
     use tidb_sessionctx::variable::tidb_vars::EnableMDL;
 
     struct MdlGuard(bool);
@@ -538,26 +537,12 @@ async fn self_version_gate_holds_mdl_off_report_until_ready() {
     let syncer = MockSchemaSyncer::new();
     domain.set_schema_syncer(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>);
 
-    let allowed_up_to = Arc::new(AtomicI64::new(0));
-    let allowed_cb = Arc::clone(&allowed_up_to);
-    domain.set_self_version_gate(Some(Arc::new(move |ver| {
-        allowed_cb.load(Ordering::SeqCst) >= ver
-    })));
-
-    // Reload loads v1 into InfoSchema, but gate returns false -> etcd NOT updated yet.
     domain.reload().await.unwrap();
     assert_eq!(domain.info_schema().unwrap().schema_meta_version(), 1);
-    assert!(syncer.updated_versions().is_empty());
-    assert!(!domain.report_self_version_if_ready(1).await.unwrap());
-    assert!(syncer.updated_versions().is_empty());
-
-    // Once PoC drains below v1, gate returns true -> report_self_version_if_ready writes v1.
-    allowed_up_to.store(1, Ordering::SeqCst);
-    assert!(domain.report_self_version_if_ready(1).await.unwrap());
     assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
-    // Never reports a version newer than Domain's own loaded InfoSchema.
-    allowed_up_to.store(2, Ordering::SeqCst);
-    assert!(!domain.report_self_version_if_ready(2).await.unwrap());
+
+    // A reload from the cache reports nothing.
+    domain.reload().await.unwrap();
     assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
 
     domain.close().await;

@@ -1,9 +1,7 @@
 //! Whole-line log parity test for `SchemaValidator`:
-//! 1. Verifies `"the schema version is much older than the latest version"` formats `deltas`
+//! `"the schema version is much older than the latest version"` formats `deltas`
 //!    as `[{},{}]` matching Go v8.5.8 `zap.Reflect("deltas", newerDeltas)` (since Go's
 //!    `deltaSchemaInfo` has only unexported fields).
-//! 2. Verifies `set_emit_logs(false)` suppresses all validator log output while preserving
-//!    state transitions.
 //!
 //! Standalone test binary because `tidb_log::init_logger_with_sinks` installs the global logger.
 
@@ -31,7 +29,7 @@ fn normalize_line(l: &str) -> String {
 }
 
 #[test]
-fn cache_miss_deltas_format_and_emit_logs_suppression() {
+fn cache_miss_deltas_format() {
     let sink = MemorySink::new();
     let cfg = LogConfig {
         level: "info".to_owned(),
@@ -70,32 +68,5 @@ fn cache_miss_deltas_format_and_emit_logs_suppression() {
             " [\"the schema version is much older than the latest version\"]",
             " [currVer=9] [latestSchemaVer=11] [deltas=\"[{},{}]\"]",
         )]
-    );
-
-    // With `set_emit_logs(false)`, all validator logs are suppressed while state transitions work.
-    v.set_emit_logs(false);
-    v.stop();
-    assert!(!v.is_started());
-    assert_eq!(
-        v.check(ts(2_000), 11, Some(&[100]), true).1,
-        CheckResult::Unknown
-    );
-    v.update(ts(3_000), 11, 12, Some(&c1));
-    v.restart_at(11);
-    assert!(v.is_started());
-    assert_eq!(
-        v.check(ts(3_000), 10, Some(&[100]), true).1,
-        CheckResult::Fail
-    );
-    v.update(ts(4_000), 11, 12, Some(&c1));
-    assert_eq!(v.check(ts(4_000), 11, None, true).1, CheckResult::Fail);
-    assert_eq!(
-        v.check(ts(4_000), 10, Some(&[100]), true).1,
-        CheckResult::Fail
-    );
-    let silent = String::from_utf8(sink.take()).unwrap();
-    assert!(
-        silent.is_empty(),
-        "expected no logs when emit_logs=false, got:\n{silent}"
     );
 }

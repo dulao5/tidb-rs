@@ -60,11 +60,8 @@ struct Expire {
     local: Instant,
 }
 
-#[derive(Clone)]
 struct SchemaValidatorInner {
     is_started: bool,
-    emit_metrics: bool,
-    emit_logs: bool,
     latest_schema_ver: i64,
     restart_schema_ver: i64,
     /// TSO (`lease_grant_ts`) of the most recent successful schema reload.
@@ -97,20 +94,6 @@ impl fmt::Debug for SchemaValidator {
     }
 }
 
-/// Produces an independent read-only snapshot of the validator's current state; a clone
-/// must not be driven (`update`/`stop`/`restart`).
-impl Clone for SchemaValidator {
-    // glue: value-cloning snapshot of SchemaValidator state (used by poc-domain Health)
-    fn clone(&self) -> Self {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner()).clone();
-        Self {
-            lease: self.lease,
-            schema_ver_getter: self.schema_ver_getter.as_ref().map(Arc::clone),
-            inner: RwLock::new(inner),
-        }
-    }
-}
-
 /// `NewSchemaValidator` returns a [`SchemaValidator`] structure.
 // go: NewSchemaValidator L1
 pub fn new_schema_validator(
@@ -123,8 +106,6 @@ pub fn new_schema_validator(
         schema_ver_getter,
         inner: RwLock::new(SchemaValidatorInner {
             is_started: true,
-            emit_metrics: true,
-            emit_logs: true,
             latest_schema_ver: 0,
             restart_schema_ver: 0,
             latest_synced_ts: 0,
@@ -136,21 +117,6 @@ pub fn new_schema_validator(
 }
 
 impl SchemaValidator {
-    /// Controls whether this validator updates global Prometheus metrics
-    /// (`tidb_domain_load_schema_total`, `tidb_domain_lease_expire_time`). Defaults to `true`.
-    // glue: allow secondary transition adapters (e.g. poc-domain) to avoid double-counting metrics
-    pub fn set_emit_metrics(&self, enabled: bool) {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.emit_metrics = enabled;
-    }
-
-    /// Controls whether this validator emits structured logs. Defaults to `true`.
-    // glue: allow secondary transition adapters (e.g. poc-domain) to avoid duplicate logs
-    pub fn set_emit_logs(&self, enabled: bool) {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.emit_logs = enabled;
-    }
-
     /// Registers the callback invoked when `Update` processes `ActionFlashbackCluster`.
     // glue: wire SessionManager::kill_non_flashback_cluster_conn without layering cycle
     pub fn set_flashback_killer(&self, killer: FlashbackKiller) {
@@ -169,12 +135,8 @@ impl SchemaValidator {
     // go: schemaValidator.Stop L1
     pub fn stop(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if inner.emit_logs {
-            tidb_base::log_info!("the schema validator stops");
-        }
-        if inner.emit_metrics {
-            tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_STOP);
-        }
+        tidb_base::log_info!("the schema validator stops");
+        tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_STOP);
         inner.is_started = false;
         inner.latest_schema_ver = 0;
         inner.delta_schema_infos.clear();
@@ -197,12 +159,8 @@ impl SchemaValidator {
     // go-part: schemaValidator.Restart
     fn restart_inner(&self, loaded_ver: Option<i64>) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if inner.emit_metrics {
-            tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
-        }
-        if inner.emit_logs {
-            tidb_base::log_info!("the schema validator restarts");
-        }
+        tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
+        tidb_base::log_info!("the schema validator restarts");
         inner.is_started = true;
         if let Some(ver) = loaded_ver {
             // When this instance reconnects PD, record the latest schema version after mustReload(),
@@ -215,20 +173,11 @@ impl SchemaValidator {
     // go: schemaValidator.Reset L1
     pub fn reset(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if inner.emit_metrics {
-            tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_RESET);
-        }
+        tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_RESET);
         inner.is_started = true;
         inner.latest_schema_ver = 0;
         inner.delta_schema_infos.clear();
         inner.restart_schema_ver = 0;
-    }
-
-    /// Clears the lease expiry so only a subsequent [`Self::update`] renews it.
-    // glue: ADR 0005 joining guard after re-registration
-    pub fn forget_lease(&self) {
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.latest_schema_expire = None;
     }
 
     /// Returns the TSO (`lease_grant_ts`) of the most recent successful schema reload, or `0`
@@ -265,9 +214,7 @@ impl SchemaValidator {
         let (flashback_killer, flashback_count) = {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if !inner.is_started {
-                if inner.emit_logs {
-                    tidb_base::log_info!("the schema validator stopped before updating");
-                }
+                tidb_base::log_info!("the schema validator stopped before updating");
                 return;
             }
 
@@ -286,9 +233,7 @@ impl SchemaValidator {
                 ts_time: lease_expire,
                 local: requested_at + effective_lease,
             });
-            if inner.emit_metrics {
-                tidb_metrics::lease_expire_time_set(expire_unix_secs);
-            }
+            tidb_metrics::lease_expire_time_set(expire_unix_secs);
 
             // Update the schema deltaItem information.
             let mut flashback_count = 0usize;
@@ -307,15 +252,13 @@ impl SchemaValidator {
                         flashback_count += 1;
                     }
                 }
-                if inner.emit_logs {
-                    tidb_base::log_debug!(
-                        "update schema validator",
-                        "oldVer" => old_ver,
-                        "currVer" => curr_ver,
-                        "changedTableIDs" => tbl_ids,
-                        "changedActionTypes" => action_types,
-                    );
-                }
+                tidb_base::log_debug!(
+                    "update schema validator",
+                    "oldVer" => old_ver,
+                    "currVer" => curr_ver,
+                    "changedTableIDs" => tbl_ids,
+                    "changedActionTypes" => action_types,
+                );
             }
 
             let killer = if flashback_count > 0 {
@@ -356,28 +299,20 @@ impl SchemaValidatorInner {
     // go: schemaValidator.isRelatedTablesChanged L1
     fn is_related_tables_changed(&self, curr_ver: i64, table_ids: &[i64]) -> bool {
         if self.delta_schema_infos.is_empty() {
-            if self.emit_metrics {
-                tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_EMPTY);
-            }
-            if self.emit_logs {
-                tidb_base::log_info!("schema change history is empty", "currVer" => curr_ver);
-            }
+            tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_EMPTY);
+            tidb_base::log_info!("schema change history is empty", "currVer" => curr_ver);
             return true;
         }
         let newer_deltas = self.find_newer_deltas(curr_ver);
         if newer_deltas.len() == self.delta_schema_infos.len() {
-            if self.emit_metrics {
-                tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_MISS);
-            }
-            if self.emit_logs {
-                let deltas_json = encode_deltas_json(newer_deltas);
-                tidb_base::log_info!(
-                    "the schema version is much older than the latest version",
-                    "currVer" => curr_ver,
-                    "latestSchemaVer" => self.latest_schema_ver,
-                    "deltas" => LogValue::JsonBytes(&deltas_json),
-                );
-            }
+            tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_MISS);
+            let deltas_json = encode_deltas_json(newer_deltas);
+            tidb_base::log_info!(
+                "the schema version is much older than the latest version",
+                "currVer" => curr_ver,
+                "latestSchemaVer" => self.latest_schema_ver,
+                "deltas" => LogValue::JsonBytes(&deltas_json),
+            );
             return true;
         }
 
@@ -401,16 +336,14 @@ impl SchemaValidatorInner {
             }
         }
         if !changed_tbl_map.is_empty() {
-            if self.emit_logs {
-                let mut tbl_ids: Vec<i64> = changed_tbl_map.keys().copied().collect();
-                tbl_ids.sort_unstable();
-                tidb_base::log_info!(
-                    "schema of tables in the transaction are changed",
-                    "conflicted table IDs" => tbl_ids.as_slice(),
-                    "transaction schema" => curr_ver,
-                    "schema versions that changed the tables" => changed_schema_vers.as_slice(),
-                );
-            }
+            let mut tbl_ids: Vec<i64> = changed_tbl_map.keys().copied().collect();
+            tbl_ids.sort_unstable();
+            tidb_base::log_info!(
+                "schema of tables in the transaction are changed",
+                "conflicted table IDs" => tbl_ids.as_slice(),
+                "transaction schema" => curr_ver,
+                "schema versions that changed the tables" => changed_schema_vers.as_slice(),
+            );
             return true;
         }
         false
@@ -471,45 +404,6 @@ impl SchemaValidator {
         )
     }
 
-    /// TSO-based check with an explicit `enable_mdl` flag (used by `poc-domain` under ADR 0005).
-    // glue: Check variant with explicit MDL state for poc-domain wrapper
-    pub fn check_with_mdl(
-        &self,
-        txn_ts: u64,
-        schema_ver: i64,
-        related_physical_table_ids: Option<&[i64]>,
-        need_check_schema: bool,
-        enable_mdl: bool,
-    ) -> (Option<RelatedSchemaChange>, CheckResult) {
-        let t = tidb_kv::txn::get_time_from_ts(txn_ts);
-        self.check_inner(
-            schema_ver,
-            related_physical_table_ids,
-            need_check_schema,
-            enable_mdl,
-            |e| t > e.ts_time,
-        )
-    }
-
-    /// Local-clock check with an explicit `enable_mdl` flag (used by `poc-domain` under ADR 0005).
-    // glue: check_now variant with explicit MDL state for poc-domain wrapper
-    pub fn check_now_with_mdl(
-        &self,
-        now: Instant,
-        schema_ver: i64,
-        related_physical_table_ids: Option<&[i64]>,
-        need_check_schema: bool,
-        enable_mdl: bool,
-    ) -> (Option<RelatedSchemaChange>, CheckResult) {
-        self.check_inner(
-            schema_ver,
-            related_physical_table_ids,
-            need_check_schema,
-            enable_mdl,
-            |e| now > e.local,
-        )
-    }
-
     // go-part: schemaValidator.Check
     fn check_inner(
         &self,
@@ -521,19 +415,15 @@ impl SchemaValidator {
     ) -> (Option<RelatedSchemaChange>, CheckResult) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if !inner.is_started {
-            if inner.emit_logs {
-                tidb_base::log_info!("the schema validator stopped before checking");
-            }
+            tidb_base::log_info!("the schema validator stopped before checking");
             return (None, CheckResult::Unknown);
         }
 
         if schema_ver < inner.restart_schema_ver {
-            if inner.emit_logs {
-                tidb_base::log_info!(
-                    "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
-                    "schemaVer" => schema_ver,
-                );
-            }
+            tidb_base::log_info!(
+                "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
+                "schemaVer" => schema_ver,
+            );
             return (None, CheckResult::Fail);
         }
 
@@ -543,13 +433,11 @@ impl SchemaValidator {
             // related_physical_table_ids to check only the schema version.
             // When a transaction only contains DML on temporary tables, it passes Some(&[]).
             let Some(table_ids) = related_physical_table_ids else {
-                if inner.emit_logs {
-                    tidb_base::log_info!(
-                        "the related physical table ID is empty",
-                        "schemaVer" => schema_ver,
-                        "latestSchemaVer" => inner.latest_schema_ver,
-                    );
-                }
+                tidb_base::log_info!(
+                    "the related physical table ID is empty",
+                    "schemaVer" => schema_ver,
+                    "latestSchemaVer" => inner.latest_schema_ver,
+                );
                 return (None, CheckResult::Fail);
             };
 
@@ -576,9 +464,7 @@ impl SchemaValidatorInner {
     fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
         let max_cnt = get_max_delta_schema_count();
         if max_cnt <= 0 {
-            if self.emit_logs {
-                tidb_base::log_info!("the schema validator enqueue", "delta max count" => max_cnt);
-            }
+            tidb_base::log_info!("the schema validator enqueue", "delta max count" => max_cnt);
             return;
         }
         let max_cnt_usize = max_cnt as usize;
@@ -606,13 +492,11 @@ impl SchemaValidatorInner {
         }
 
         if self.delta_schema_infos.len() > max_cnt_usize {
-            if self.emit_logs {
-                tidb_base::log_info!(
-                    "the schema validator enqueue, queue is too long",
-                    "delta max count" => max_cnt,
-                    "remove schema version" => self.delta_schema_infos[0].schema_version,
-                );
-            }
+            tidb_base::log_info!(
+                "the schema validator enqueue, queue is too long",
+                "delta max count" => max_cnt,
+                "remove schema version" => self.delta_schema_infos[0].schema_version,
+            );
             self.delta_schema_infos.remove(0);
         }
     }
@@ -1031,82 +915,5 @@ mod tests {
         assert!(contain_in(&a, &b));
         assert!(!contain_in(&b, &a));
         assert!(!contain_in(&a, &c));
-    }
-
-    #[test]
-    fn set_emit_metrics_false_suppresses_prometheus_updates() {
-        let _guard = TEST_GLOBAL_LOCK.blocking_lock();
-        let prev_max = get_max_delta_schema_count();
-        set_max_delta_schema_count(1024);
-
-        let v = new_schema_validator(LEASE, None);
-        v.set_emit_metrics(false);
-
-        tidb_metrics::lease_expire_time_set(12345.0);
-        let stop_before = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP);
-        let restart_before =
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
-        let reset_before = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET);
-        let empty_before =
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_CACHE_EMPTY);
-        let miss_before =
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_CACHE_MISS);
-
-        v.update(
-            ts(1_000),
-            0,
-            10,
-            Some(&change(&[1], &[ActionAddColumn.0 as u64])),
-        );
-        assert_eq!(
-            v.check(ts(1_000), 10, Some(&[1]), true).1,
-            CheckResult::Succ
-        );
-        // Cache miss on older version 5.
-        assert_eq!(v.check(ts(1_000), 5, Some(&[1]), true).1, CheckResult::Fail);
-
-        // Cache empty when max_cnt = 0.
-        set_max_delta_schema_count(0);
-        v.reset();
-        v.update(
-            ts(2_000),
-            0,
-            11,
-            Some(&change(&[1], &[ActionAddColumn.0 as u64])),
-        );
-        assert_eq!(
-            v.check(ts(2_000), 10, Some(&[1]), true).1,
-            CheckResult::Fail
-        );
-
-        // Stop & restart still transition state without incrementing metrics.
-        v.stop();
-        assert!(!v.is_started());
-        v.restart_at(11);
-        assert!(v.is_started());
-
-        assert_eq!(tidb_metrics::lease_expire_time(), 12345.0);
-        assert_eq!(
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
-            stop_before
-        );
-        assert_eq!(
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART),
-            restart_before
-        );
-        assert_eq!(
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
-            reset_before
-        );
-        assert_eq!(
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_CACHE_EMPTY),
-            empty_before
-        );
-        assert_eq!(
-            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_CACHE_MISS),
-            miss_before
-        );
-
-        set_max_delta_schema_count(prev_max);
     }
 }

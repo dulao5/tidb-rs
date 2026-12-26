@@ -5,8 +5,8 @@
 //! - `Domain::refresh_mdl_check_table_info` (`mysql.tidb_mdl_info` `tidb-tablecodec` scan +
 //!   `pk_is_handle` decoding, `job_id >= min_job_id && version <= domain_schema_ver`)
 //! - `Domain::mdl_check_loop`: 50ms tick + `mdl_check_ch` wakeup, `EnableMDL=false` skip,
-//!   `"session manager is nil"`, `SessionManager::check_old_running_txn`, `DualStackMdlFilter`,
-//!   consumer version parity withhold and release, `job_cache > 1000` clear, exact Go logs,
+//!   `"session manager is nil"`, `SessionManager::check_old_running_txn`
+//!   withhold and release, `job_cache > 1000` clear, exact Go logs,
 //!   failure retry, and clean `Domain::close` shutdown.
 
 use std::collections::{BTreeMap, HashMap};
@@ -624,7 +624,7 @@ async fn wait_until(cond: impl Fn() -> bool) {
 }
 
 #[tokio::test]
-async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
+async fn mdl_loop_refresher_table_info_and_log_parity() {
     let _lock = MDL_TEST_LOCK.lock().await;
     let _enable_guard = EnableMdlGuard::capture();
     let sink = MemorySink::new();
@@ -784,7 +784,7 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         "expected get mdl info from tidb_mdl_info failed WARN log, got:\n{missing_logs}"
     );
 
-    // 3. Domain::start + Domain::mdl_check_loop: dual-stack withhold, release, EnableMDL skip, retry, >1000 cache GC, and logs.
+    // 3. Domain::start + Domain::mdl_check_loop: withhold, release, EnableMDL skip, retry, >1000 cache GC, and logs.
     store.set_snapshot(build_pairs(
         10,
         Some(b"0"), // Start with EnableMDL = false
@@ -794,7 +794,7 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         &[
             (4, 9, "100"),  // < min_job_id (5): ignored
             (6, 10, "100"), // blocked by SessionManager (table 100 @ ver 9)
-            (7, 10, "200"), // blocked by DualStackMdlFilter (table 200)
+            (7, 10, "200"), // blocked by SessionManager (table 200 @ ver 9)
             (8, 10, "300"), // ready immediately once EnableMDL turns true
             (9, 11, "400"), // version 11 > domain_schema_ver 10: ignored
         ],
@@ -808,7 +808,7 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
         None,
     );
-    let sm = MockSessionManager::new([(100, 9)]);
+    let sm = MockSessionManager::new([(100, 9), (200, 9)]);
     info_syncer.set_session_manager(Arc::clone(&sm) as Arc<dyn SessionManager>);
 
     let syncer = MockSyncer::new();
@@ -820,27 +820,6 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         .min_job_id_refresher()
         .set_refresh_interval(Duration::from_millis(20));
     domain.set_mdl_check_duration(Duration::from_millis(15));
-
-    let poc_blocked_200 = Arc::new(AtomicBool::new(true));
-    let poc_consumer_ver = Arc::new(AtomicU64::new(9)); // PoC lagging at v9 initially
-    let blk_flag = Arc::clone(&poc_blocked_200);
-    let poc_ver_flag = Arc::clone(&poc_consumer_ver);
-    domain.set_dual_stack_mdl_filter(Some(Arc::new(move |jobs_ver_map, jobs_ids_map| {
-        let poc_ver = poc_ver_flag.load(Ordering::SeqCst) as i64;
-        jobs_ver_map.retain(|&job_id, &mut ver| {
-            if ver > poc_ver {
-                return false;
-            }
-            if blk_flag.load(Ordering::SeqCst)
-                && jobs_ids_map
-                    .get(&job_id)
-                    .is_some_and(|s| s.split(',').any(|p| p.trim() == "200"))
-            {
-                return false;
-            }
-            true
-        });
-    })));
 
     domain
         .init(DomainInitConfig {
@@ -861,25 +840,16 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         "EnableMDL=false must skip all MDL job reports"
     );
 
-    // Enable MDL while PoC consumer still lags (poc_ver = 9 < 10) -> all ver=10 jobs withheld!
+    // Enable MDL: job 8 (table 300) updates immediately, while the sessions hold 6 and 7 back.
     EnableMDL.store(true, Ordering::SeqCst);
-    domain.notify_mdl_check();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        syncer.job_updates().is_empty(),
-        "lagging active PoC consumer (v9 < v10) must withhold all MDL job reports"
-    );
-
-    // Bring PoC consumer to v10: now job 8 (table 300) updates immediately, while 6 (SM) and 7 (PoC filter) stay withheld!
-    poc_consumer_ver.store(10, Ordering::SeqCst);
     domain.notify_mdl_check();
     wait_until(|| syncer.job_updates() == vec![(8, 10)]).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(syncer.job_updates(), vec![(8, 10)]);
 
-    // Inject transient failure, then clear SessionManager lock on table 100 -> must log WARN and retry until succeeding!
+    // Inject transient failure, then release table 100 in the SessionManager -> must log WARN and retry until succeeding!
     syncer.fail_updates.store(true, Ordering::SeqCst);
-    sm.blocked_tables.lock().clear();
+    sm.blocked_tables.lock().remove(&100);
     wait_until(|| {
         String::from_utf8(sink.take())
             .unwrap()
@@ -894,12 +864,12 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
     assert_eq!(
         syncer.job_updates(),
         vec![(8, 10), (6, 10)],
-        "job 7 must stay withheld while PoC filter still holds table 200"
+        "job 7 must stay withheld while a session still holds table 200"
     );
 
-    // Release PoC filter lock on table 200 -> job 7 reports ONCE (and jobs 6, 8 remain cached, never duplicated).
+    // Release table 200 -> job 7 reports ONCE (and jobs 6, 8 remain cached, never duplicated).
     sink.take();
-    poc_blocked_200.store(false, Ordering::SeqCst);
+    sm.blocked_tables.lock().clear();
     domain.notify_mdl_check();
     wait_until(|| syncer.job_updates() == vec![(8, 10), (6, 10), (7, 10)]).await;
     tokio::time::sleep(Duration::from_millis(50)).await;

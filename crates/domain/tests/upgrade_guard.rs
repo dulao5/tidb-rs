@@ -2483,7 +2483,7 @@ async fn domain_recover_vs_revoke_race_never_leaves_refused_node_registered() {
         .expect("recover_sessions_after_refusal must pause inside syncer.restart()");
 
     // While `recover_sessions_after_refusal` is paused inside `syncer.restart()`, fire refusal gen N+1
-    // AND concurrently call `revoke_sessions_for_refusal()` (as PoC loop would do).
+    // AND concurrently call `revoke_sessions_for_refusal()` (as the reload loop would do).
     guard.trigger_systable_refusal(
         tidb_domain::SystableSource::Privilege,
         "mysql",

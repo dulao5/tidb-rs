@@ -80,7 +80,7 @@ pub use column_stats_usage::{
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, DEFAULT_STATS_LEASE,
     Domain, DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, OnSchemaReloadFn,
-    RelatedSchemaChange, ReleaseServerIdFn, SelfVersionGate, SysProcesses, TrackProc, new_domain,
+    RelatedSchemaChange, ReleaseServerIdFn, SysProcesses, TrackProc, new_domain,
     new_domain_with_lease, new_domain_with_lease_and_guard, schema_reload_interval,
     validate_schema_lease_limits,
 };
@@ -94,8 +94,8 @@ pub use infosync::{
     ServerInfo, ServerVersionInfo, TiCDCInfo, TiProxyServerInfo, TopologyInfo,
 };
 pub use mdl::{
-    DEFAULT_MDL_CHECK_LOOK_DURATION, DEFAULT_MIN_JOB_ID_REFRESH_INTERVAL, DualStackMdlFilter,
-    MdlCheckTableInfo, MinJobIDRefresher, get_min_job_id,
+    DEFAULT_MDL_CHECK_LOOK_DURATION, DEFAULT_MIN_JOB_ID_REFRESH_INTERVAL, MdlCheckTableInfo,
+    MinJobIDRefresher, get_min_job_id,
 };
 pub use meta_policy::{
     DEFAULT_META_FULL_LOAD_TIMEOUT, DEFAULT_META_JITTER_PERCENT, DEFAULT_META_PROBE_TIMEOUT,
@@ -148,8 +148,7 @@ pub use status_vars::{
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,
-    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, OnGlobalVersionFn, SchemaSyncer,
-    new_etcd_syncer,
+    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, SchemaSyncer, new_etcd_syncer,
 };
 pub use sysvar_sync::{OnRebuildCallback, SysVarSync};
 pub use topn_slow_query::SlowQueryInfo;
