@@ -52,6 +52,8 @@ struct MockStore {
     fail_send_after: Option<usize>,
     /// If true, the first `send_req_ctx` records a `txnLockFast` backoff on `bo` before returning.
     backoff_on_first_send: std::sync::atomic::AtomicBool,
+    /// If true, resolving a lock backs off (`txnNotFound`, 50 ms) before the wait for it.
+    backoff_in_resolving: std::sync::atomic::AtomicBool,
 }
 
 impl MockStore {
@@ -85,6 +87,7 @@ impl MockStore {
             bucket_updates: Mutex::new(Vec::new()),
             fail_send_after: None,
             backoff_on_first_send: std::sync::atomic::AtomicBool::new(false),
+            backoff_in_resolving: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -326,8 +329,12 @@ impl ClientHelper for Helper {
         bo: &mut Bo,
         _lock: kvrpcpb::LockInfo,
     ) -> Result<(), Error> {
+        if self.0.backoff_in_resolving.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            bo.record("txnNotFound", 50);
+        }
         // A lock wait sleeps (BackoffWithMaxSleepTxnLockFast).
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
         bo.backoff_with_max_sleep_txn_lock_fast(3, Error::plain("locked"))
             .await?;
         self.0.resolved.fetch_add(1, Ordering::SeqCst);
@@ -597,6 +604,7 @@ async fn request_stats_go_with_the_response_that_ends_the_task() {
         }
         echo(m, req, region)
     }));
+    mock.backoff_in_resolving.store(true, Ordering::SeqCst);
     let store = Arc::new(new_store_with_cache(
         Arc::new(Shared(mock.clone())),
         None,
@@ -613,6 +621,7 @@ async fn request_stats_go_with_the_response_that_ends_the_task() {
     it.open(None);
     let ctx = tidb_kv::Context::background();
     let mut got = Vec::new();
+    let mut resolving = 0;
     while let Some(r) = it.next(&ctx).await.unwrap() {
         let stats = r
             .get_cop_runtime_stats()
@@ -620,12 +629,19 @@ async fn request_stats_go_with_the_response_that_ends_the_task() {
             .req_stats
             .clone()
             .unwrap();
+        for s in &stats.rpc_stats_list {
+            if s.cmd == "ResolveLock" {
+                resolving += s.consume;
+            }
+        }
         got.push((
             stats.get_cmd_rpc_count("Cop"),
             stats.get_cmd_rpc_count("ResolveLock"),
         ));
     }
     assert_eq!(got, vec![(2, 1), (1, 0)]);
+    // As client-go, the time has the backoffs of the resolving (50 ms).
+    assert!(resolving >= 50_000_000, "ResolveLock took {resolving} ns");
 }
 
 /// A stale read's coprocessor request (`req.IsStaleness`) is sent as client-go's stale read

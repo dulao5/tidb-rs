@@ -2794,16 +2794,22 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         } else {
             tidb_base::log_debug!("coprocessor encounters lock", "lock" => lock_str.as_str());
         }
-        let (start, slept) = (Instant::now(), bo.get_total_sleep());
+        // `resolve_lock_and_wait` waits for a live lock at its end, and only that is a
+        // txnLockFast backoff. client-go counts the resolving, with its own backoffs, and not
+        // the wait.
+        let waited_ms = |bo: &S::Backoffer| {
+            let sleeps = bo.get_backoff_sleep_ms();
+            sleeps.get("txnLockFast").copied().unwrap_or(0) as i64
+        };
+        let (start, waited) = (Instant::now(), waited_ms(bo));
         let r = self
             .shared
             .kvclient
             .resolve_lock_and_wait(bo, lock_err)
             .await;
         if let Some(stats) = &mut *self.req_stats.lock().unwrap() {
-            // client-go counts the resolving without the wait after it.
-            let slept_ns = (bo.get_total_sleep() - slept).saturating_mul(1_000_000);
-            let resolving = (start.elapsed().as_nanos() as i64).saturating_sub(slept_ns);
+            let waited_ns = (waited_ms(bo) - waited).saturating_mul(1_000_000);
+            let resolving = (start.elapsed().as_nanos() as i64).saturating_sub(waited_ns);
             stats.record_rpc_runtime_stats("ResolveLock", resolving.max(0));
         }
         r
