@@ -519,8 +519,8 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_slow_query_process_duration_seconds",
         Wired {
-            prod_file: "poc/session/src/lib.rs",
-            symbol: "slow_query",
+            prod_file: "executor/src/adapter.rs",
+            symbol: "slow_query_process",
         },
     ),
     (
