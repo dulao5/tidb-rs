@@ -102,7 +102,7 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 
 - **Session（rank 15）**：协议无关、`Send`；`execute_stmt` 串起准入、事务上下文、参数、digest、编译执行；`external_read_ts` 支持影子读的固定读时间戳。
 - **会话布局（N2）**：`Session`（独占）→ `Arc<SessionShared>`（killer、tracker、process info）→ 语句开始时冻结的 `Arc<StmtCtx>`；worker 只拿 `ExecCtx`，从不接触 SessionVars。
-- **系统变量（N8）**：Go 顺序的静态注册表 + 函数指针 hook + `ArcSwap` 实例覆盖层，无动态注册。`SET GLOBAL` 经 `crates/systable` 的专用写入路径落到 `mysql.global_variables`。
+- **系统变量（N8）**：Go 顺序的静态注册表 + 函数指针 hook + `ArcSwap` 实例覆盖层，无动态注册。存放在 `mysql.global_variables` 里的变量，只读阶段的 `SET GLOBAL` 报 1235（`crates/systable` 的专用写入路径还没有接到会话上）；实例变量只改本进程。
 - **事务（`sessiontxn`）**：只读路径的隔离级别 provider（乐观、悲观 RR、RC、可串行化）、TSO 预取、autocommit MaxTS 点查。写路径未移植。
 - **权限（`crates/privilege`）**：MySQLPrivilege 缓存、认证。
 - **可观测性**：`execdetails`（EXPLAIN ANALYZE 运行时统计）、`observe`（plancodec、二进制计划、statements summary）、slow log、日志格式与 Go 逐字节一致（`check_log_parity.py`）、metrics 名称/标签/桶与 Go 相同（ADR 0006）。

@@ -182,4 +182,12 @@ Design in [`specs/exceptions/N6-hashagg/spec.md`](../specs/exceptions/N6-hashagg
 
 ## `SET GLOBAL`
 
-tidb-rs refuses `SET GLOBAL` with error `1235`: it is a write to `mysql.global_variables`. Set global variables, `tidb_redact_log` among them, on a Go TiDB of the same cluster; tidb-rs loads the change.
+tidb-rs refuses `SET GLOBAL` with error `1235` for a variable that is stored in
+`mysql.global_variables`, because it does not write that table. Set these variables,
+`tidb_redact_log` among them, on a Go TiDB of the same cluster; tidb-rs loads the change.
+
+`SET GLOBAL` of an instance variable is not stored there and changes only the server that runs it,
+as in Go. tidb-rs accepts it when the part the variable controls exists in tidb-rs, for example
+`tidb_slow_log_threshold`, `tidb_general_log` or `max_connections` (the full list:
+`is_supported_instance_scope_set` in `crates/planner/src/core/planbuilder.rs`). It refuses the
+others with `1235`, for example `tidb_enable_ddl` and `tidb_service_scope`.

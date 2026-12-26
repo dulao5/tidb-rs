@@ -10364,8 +10364,7 @@ fn session_system_variable_set() {
 
     // A SET GLOBAL that would write is refused, after Go's own checks (code, message: compared
     // with Go v8.5.8 for all but the 1235 rows).
-    let not_supported =
-        "This version of TiDB doesn't yet support 'SET GLOBAL on tidb-rs; run it on Go TiDB'";
+    let not_supported = "This version of TiDB doesn't yet support 'SET GLOBAL on tidb-rs; run it on Go TiDB (blocked-by:X)'";
     for (sql, code, msg) in [
         (
             "SET GLOBAL no_such_var = 1",
@@ -10421,13 +10420,14 @@ fn session_system_variable_set() {
         (
             "SET GLOBAL tidb_service_scope = 'background'",
             1235,
-            "This version of TiDB doesn't yet support 'SET GLOBAL tidb_service_scope on tidb-rs'",
+            "This version of TiDB doesn't yet support 'SET GLOBAL tidb_service_scope on tidb-rs (blocked-by:X)'",
         ),
     ] {
         let err = exec(&mut s, sql).unwrap_err();
         assert_eq!(err.code(), code, "{sql}: {err}");
         assert_eq!(String::from_utf8_lossy(&err.get_msg()), msg, "{sql}");
-        assert_eq!(tidb_base::blocked::blocked_by(&err), None, "{sql}");
+        let block = (code == 1235).then_some("X");
+        assert_eq!(tidb_base::blocked::blocked_by(&err), block, "{sql}");
         assert_eq!(sys(&s, "div_precision_increment"), "5", "{sql}");
     }
     // As in Go, the assignments before the failing one are kept.
@@ -15830,7 +15830,11 @@ async fn d053_c1_set_global_instance_scope_and_privileges() {
             .err()
             .expect("non-instance / excluded SET GLOBAL must fail");
         assert_eq!(err.code(), 1235, "{sql}: {err}");
-        assert_eq!(tidb_base::blocked::blocked_by(&err), None, "{sql}: {err}");
+        assert_eq!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("X"),
+            "{sql}: {err}"
+        );
     }
     let err = s
         .execute_stmt(

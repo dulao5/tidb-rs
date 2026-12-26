@@ -55,7 +55,7 @@ tidb-rs 是只读节点；显式事务里的写语句和加锁读由会话拒绝
 
   govec `sessiontxn` 的 `read_ts`（随机语句序列，记录每次读的来源与 TSO 请求数）是它的对照（#219 评审）。
 - **显式只读事务**（N11 D8，已确认）：`EnterNewTxnWithBeginStmt` 照 Go 进入（RR / optimistic 用一个 start ts，RC 每条语句一个 ts）。`READ ONLY` 的接受与写语句 1792 由会话负责（D05.3 / VS1-14）。
-- **`tidb_rc_read_check_ts`**（N11 D11，**暂定**，待负责人在 #146 决定）：Go 在事务内的只读语句上设置 `RCCheckTS`，复用上一个 ts 并让 TiKV 检查写冲突。client-rust 支持之前，该语句返回 TiDB 的 1235（`ErrNotSupportedYet`）。它是真正的错误，**不是** `blocked` 边界桩：路由器不能回退到 PoC（PoC 会只复用 ts 而不检查）。路由器测试 `rc_read_check_ts_is_not_a_fallback`（`crates/poc/session`）固定这一点。
+- **`tidb_rc_read_check_ts`**（N11 D11，**暂定**，待负责人在 #146 决定）：Go 在事务内的只读语句上设置 `RCCheckTS`，复用上一个 ts 并让 TiKV 检查写冲突。client-rust 支持之前，该语句返回带 `blocked-by:D07.1` 的 1235（只复用 ts 而不检查会读到过期数据，所以拒绝）。测试：`crates/sessiontxn/tests/providers.rs` 的 `pessimistic_rc_read_check_ts_is_rejected`。
 
 ## 3a. 元数据锁（MDL）与读路径（照 Go v8.5.8；Go 本身的缺口见 #252，标签 `go-gap`）
 

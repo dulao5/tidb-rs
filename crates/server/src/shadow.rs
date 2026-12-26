@@ -1267,9 +1267,7 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
     let deterministic_ts = input.header.external_read_ts != ExternalReadTs::UnpinnedFresh;
 
     let is_unsupported_err = input.actual_err.as_ref().is_some_and(|err| {
-        tidb_base::blocked::blocked_by(err).is_some()
-            || is_shadow_unsupported_error(err)
-            || tidb_executor::retry_guard::is_retry_unsafe_error(err)
+        tidb_base::blocked::blocked_by(err).is_some() || is_shadow_unsupported_error(err)
     });
 
     let verdict = if actual.result_kind == SHADOW_RESULT_KIND_ERR {

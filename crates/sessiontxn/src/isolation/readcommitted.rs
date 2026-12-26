@@ -77,19 +77,17 @@ pub fn new_pessimistic_rc_txn_context_provider(
     )
 }
 
-/// The error of a statement that would read with `tidb_rc_read_check_ts` (N11 D11):
-/// TiDB's 1235 "not supported" error, returned to the client. It is not a boundary stub
-/// (`tidb_base::blocked`).
+/// The refusal of a statement that would read with `tidb_rc_read_check_ts` (N11 D11): reading
+/// at the reused ts without the check would give a stale result.
 ///
 /// Provisional: N11 D11 is pending the owner's decision (#146); the alternative is to
 /// implement the check once client-rust supports `RcCheckTs` reads.
 // glue: N11 D11 (provisional, #146)
 pub fn err_rc_read_check_ts_not_supported() -> Error {
-    tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(vec![
-        tidb_base::gofmt::Arg::from(
-            "tidb_rc_read_check_ts (read-committed reads with ts checking; provisional, N11 D11)",
-        ),
-    ])
+    tidb_base::blocked::blocked(
+        "D07.1",
+        "tidb_rc_read_check_ts (read-committed reads with ts checking)",
+    )
 }
 
 /// NeedSetRCCheckTSFlag checks whether it's needed to set `RCCheckTS` flag in current stmtctx.

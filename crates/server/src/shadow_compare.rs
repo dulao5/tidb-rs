@@ -1166,8 +1166,7 @@ struct ApprovedRuling {
     detail: Option<Regex>,
 }
 
-/// Matcher covering approved entries from `docs/testing/rulings.toml` and the provisional
-/// refusal of `tidb_rc_read_check_ts` (`N11 D11`).
+/// Matcher covering approved entries from `docs/testing/rulings.toml`.
 pub struct ShadowRulingsMatcher {
     rulings: Vec<ApprovedRuling>,
     approved_ids: HashSet<String>,
@@ -1295,13 +1294,6 @@ impl ShadowRulingsMatcher {
             return Some(&r.id);
         }
         None
-    }
-
-    /// Returns `true` if `err_msg` (for a `1235` `ErrNotSupportedYet` error) is the provisional
-    /// refusal of `tidb_rc_read_check_ts` (`N11 D11`).
-    // glue: N11 D11 1235 unsupported error matcher
-    pub fn is_provisional_unsupported(&self, err_code: u16, err_msg: &str) -> bool {
-        err_code == errno::ErrNotSupportedYet && err_msg.contains("tidb_rc_read_check_ts")
     }
 }
 
@@ -1785,11 +1777,10 @@ impl PlanAwareShadowComparator {
             .actual_err
             .as_ref()
             .is_some_and(is_shadow_unsupported_error);
-        let is_provisional = matcher.is_provisional_unsupported(actual.err_code, &err_msg_str);
         let is_unsupported_1235 = actual.err_code == errno::ErrNotSupportedYet
-            && (blocked_tag.is_some() || is_shadow_unsup || is_provisional);
+            && (blocked_tag.is_some() || is_shadow_unsup);
 
-        // 2) Error comparison, rulings (`R44`, etc.), and `1235` (`blocked-by:`, `N11 D11`).
+        // 2) Error comparison, rulings (`R44`, etc.), and `1235` (`blocked-by:`).
         if actual.result_kind == SHADOW_RESULT_KIND_ERR {
             if expected.result_kind == SHADOW_RESULT_KIND_ERR {
                 if actual.err_code == expected.err_code
@@ -1808,7 +1799,7 @@ impl PlanAwareShadowComparator {
                 }
                 if expected.err_code == errno::ErrNotSupportedYet && is_unsupported_1235 {
                     return ShadowClassification::unsupported(
-                        unsupported_label(blocked_tag, &err_msg_str),
+                        unsupported_label(blocked_tag),
                         explain_brief,
                     );
                 }
@@ -1829,7 +1820,7 @@ impl PlanAwareShadowComparator {
             }
             if is_unsupported_1235 {
                 return ShadowClassification::unsupported(
-                    unsupported_label(blocked_tag, &err_msg_str),
+                    unsupported_label(blocked_tag),
                     explain_brief,
                 );
             }
@@ -2042,15 +2033,8 @@ impl ShadowClassification {
     }
 }
 
-fn unsupported_label(blocked_tag: Option<String>, err_msg: &str) -> Option<String> {
-    blocked_tag.or_else(|| {
-        let label = if err_msg.contains("tidb_rc_read_check_ts") {
-            "rc_read_check_ts"
-        } else {
-            "shadow_gate"
-        };
-        Some(label.to_owned())
-    })
+fn unsupported_label(blocked_tag: Option<String>) -> Option<String> {
+    blocked_tag.or_else(|| Some("shadow_gate".to_owned()))
 }
 
 impl ShadowCompareHandler for PlanAwareShadowComparator {
