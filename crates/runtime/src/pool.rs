@@ -23,12 +23,9 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -40,6 +37,8 @@ use tokio::task::JoinHandle;
 
 use crate::blocking::BlockingPool;
 use crate::metrics;
+use crate::place::Movable;
+use crate::place::Place;
 use crate::slice;
 use crate::slice::SliceConfig;
 
@@ -193,7 +192,13 @@ struct ConnectionTasksState {
 
 impl ConnectionTasks {
     // glue: connection task registry of the Pinned topology
-    fn spawn<F>(self: &Arc<Self>, on: &Handle, fut: F) -> JoinHandle<F::Output>
+    fn spawn<F>(
+        self: &Arc<Self>,
+        on: &Handle,
+        pool: &Handle,
+        place: Arc<Place>,
+        fut: F,
+    ) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -205,13 +210,13 @@ impl ConnectionTasks {
             s.live.insert(id, None);
             id
         };
-        let task = ConnectionTask {
-            fut: Box::pin(fut),
-            _ended: ConnectionEnded {
-                tasks: self.clone(),
-                id,
-            },
+        // The task counts as ended only once its future is gone, also when it never ran or was
+        // on the pool.
+        let ended = ConnectionEnded {
+            tasks: self.clone(),
+            id,
         };
+        let task = Movable::new(fut, place, ended, pool.clone());
         // Not under the lock: a runtime that has shut down drops the task right here.
         let h = on.spawn(task);
         let mut s = self.state.lock();
@@ -265,22 +270,6 @@ impl Drop for ConnectionEnded {
         if s.live.is_empty() {
             self.tasks.ended.notify_all();
         }
-    }
-}
-
-/// A registered connection task. Fields are dropped in order: the task counts as ended only
-/// once its future is gone, also when it never ran.
-struct ConnectionTask<F> {
-    fut: Pin<Box<F>>,
-    _ended: ConnectionEnded,
-}
-
-impl<F: Future> Future for ConnectionTask<F> {
-    type Output = F::Output;
-
-    // glue: forwards to the connection's future
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        self.fut.as_mut().poll(cx)
     }
 }
 
@@ -398,7 +387,12 @@ impl Runtime {
         F::Output: Send + 'static,
     {
         let handle = self.pool.pick();
-        let h = handle.spawn(slice::instrument("block_on", self.pool.inner.slice, fut));
+        let h = handle.spawn(slice::instrument(
+            "block_on",
+            self.pool.inner.slice,
+            None,
+            fut,
+        ));
         match handle.block_on(h) {
             Ok(v) => v,
             Err(e) => std::panic::resume_unwind(e.into_panic()),
@@ -547,11 +541,14 @@ impl ExecPool {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let fut = slice::instrument(name, self.inner.slice, fut);
+        let cfg = self.inner.slice;
         if self.inner.topology == Topology::Pinned {
-            self.inner.connections.spawn(runtime, fut)
+            let place = Arc::<Place>::default();
+            let fut = slice::instrument(name, cfg, Some(place.clone()), fut);
+            let pool = self.shared_runtime();
+            self.inner.connections.spawn(runtime, pool, place, fut)
         } else {
-            runtime.spawn(fut)
+            runtime.spawn(slice::instrument(name, cfg, None, fut))
         }
     }
 
@@ -575,7 +572,7 @@ impl ExecPool {
         F::Output: Send + 'static,
     {
         self.local()
-            .spawn(slice::instrument(name, self.inner.slice, fut))
+            .spawn(slice::instrument(name, self.inner.slice, None, fut))
     }
 
     /// Go `util.WithRecovery(exec, recoverFn)` as a task (N3 3.2, mapping rule M-PANIC):

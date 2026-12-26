@@ -36,6 +36,8 @@ use std::time::Instant;
 
 use crate::metrics;
 use crate::metrics::TaskMetrics;
+use crate::place::Command;
+use crate::place::Place;
 use crate::topsql_cpu::TopSqlTagInner;
 
 /// Time-slice and stall parameters.
@@ -52,6 +54,9 @@ pub struct SliceConfig {
     /// per poll, so off by default; on in tests and benchmarks (or with
     /// `TIDB_RS_STALL_CLASSIFY=1`).
     pub classify_stalls: bool,
+    /// `Topology::Pinned`: the CPU time a command may use on its connection's thread before the
+    /// rest of it moves to the work-stealing pool ([`crate::place`]).
+    pub home_budget: Duration,
 }
 
 impl Default for SliceConfig {
@@ -62,6 +67,7 @@ impl Default for SliceConfig {
             check_every: 1,
             stall_threshold: Duration::from_millis(10),
             classify_stalls: crate::stall::enabled_by_env(),
+            home_budget: Duration::from_millis(2),
         }
     }
 }
@@ -106,6 +112,8 @@ struct TaskState {
     cpu: Cell<Duration>,
     recorder: RefCell<Option<CpuRecorder>>,
     topsql_tag: RefCell<Option<Arc<TopSqlTagInner>>>,
+    /// Of a connection that can move ([`crate::place`]).
+    command: Option<Command>,
 }
 
 /// Resets `TaskState::in_poll` on return or panic unwind.
@@ -241,6 +249,9 @@ impl<F: Future> Future for Instrumented<F> {
         };
         let topsql_flush = TASK.with(|t| {
             t.cpu.set(t.cpu.get() + d);
+            if let Some(c) = &t.command {
+                c.polled(d);
+            }
             if let Some(r) = t.recorder.borrow().as_ref() {
                 r.add(d);
             }
@@ -283,6 +294,7 @@ impl<F: Future> Future for Instrumented<F> {
 pub(crate) fn instrument<F>(
     name: &'static str,
     cfg: SliceConfig,
+    place: Option<Arc<Place>>,
     fut: F,
 ) -> impl Future<Output = F::Output> + Send + 'static
 where
@@ -303,6 +315,7 @@ where
         cpu: Cell::new(Duration::ZERO),
         recorder: RefCell::new(recorder),
         topsql_tag: RefCell::new(topsql_tag),
+        command: place.map(Command::new),
     };
     let m = metrics::task(name);
     m.live.inc();
@@ -313,6 +326,14 @@ where
             metrics: m,
         },
     )
+}
+
+/// Calls `f` with the command state of the current task, if it is a connection that can move.
+// glue: connection placement
+pub(crate) fn with_command<R>(f: impl FnOnce(&Command, &SliceConfig) -> R) -> Option<R> {
+    TASK.try_with(|t| t.command.as_ref().map(|c| f(c, &t.cfg)))
+        .ok()
+        .flatten()
 }
 
 /// The checks a checkpoint runs on every call: the statement's KILL signal and memory quota

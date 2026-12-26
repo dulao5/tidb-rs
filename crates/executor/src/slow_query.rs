@@ -1884,7 +1884,7 @@ impl SlowQueryRetriever {
 
     /// Spawn the background producer task (`slowQueryRetriever.initializeAsyncParsing`).
     // go: slowQueryRetriever.initializeAsyncParsing L1 [M-GOCTX]
-    fn initialize_async_parsing(&mut self, _ctx: &ExecCtx) {
+    fn initialize_async_parsing(&mut self, ctx: &ExecCtx) {
         let (task_tx, task_rx) = mpsc::channel(1);
         self.task_rx = Some(task_rx);
         let files = std::mem::take(&mut self.pending_files);
@@ -1892,9 +1892,14 @@ impl SlowQueryRetriever {
             return;
         };
         let stats = Arc::clone(&self.stats);
-        self.producer_handle = Some(tokio::spawn(async move {
+        let fut = async move {
             Self::parse_data_for_slow_log(FileScanState::new(files, stats), shared, task_tx).await;
-        }));
+        };
+        // Its parse workers run where it runs: not on the thread of the connection.
+        self.producer_handle = Some(match &ctx.pool {
+            Some(pool) => pool.spawn("slow log parser", fut),
+            None => tokio::spawn(fut),
+        });
     }
 
     /// Producer entry point: open the first reader and drive batch parsing

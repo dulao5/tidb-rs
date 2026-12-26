@@ -205,6 +205,20 @@ static BLOCK_IN_PLACE: LazyLock<HistogramVec> = LazyLock::new(|| {
     )
 });
 
+static CONNECTION_MOVES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "connection_moves_total",
+                "Commands that used up their CPU time on the connection's thread and went on in the work-stealing pool",
+            )
+            .namespace("tidb_rs")
+            .subsystem("runtime"),
+        )
+        .expect("valid metric"),
+    )
+});
+
 static PANICS: LazyLock<IntCounter> = LazyLock::new(|| {
     register(
         IntCounter::with_opts(
@@ -322,6 +336,11 @@ pub(crate) fn block_in_place(site: &str, d: Duration) {
 }
 
 // glue: metric
+pub(crate) fn connection_moved() {
+    CONNECTION_MOVES.inc();
+}
+
+// glue: metric
 pub(crate) fn panic() {
     PANICS.inc();
 }
@@ -354,5 +373,6 @@ pub fn init() {
     LazyLock::force(&CPU_SLICE);
     LazyLock::force(&TASKS);
     LazyLock::force(&BLOCK_IN_PLACE);
+    LazyLock::force(&CONNECTION_MOVES);
     LazyLock::force(&PANICS);
 }
