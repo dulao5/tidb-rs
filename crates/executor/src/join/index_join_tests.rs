@@ -2234,16 +2234,23 @@ async fn every_task_holds_a_share_of_the_final_detach() {
     }
 }
 
-/// A join with one task's worth of outer rows runs in the caller's own task; with work for
-/// several inner workers, they run on the pool.
+/// A join with a few outer rows runs in the caller's own task; with work for several inner
+/// workers, or one large task, they run on the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_small_join_stays_in_the_callers_task() {
+    let one_task = |rows: i64| {
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.outer = (0..rows).map(|i| (Some(i % 100), i)).collect();
+        case
+    };
     for shell in SHELLS {
-        for (case, pool) in [
-            (Case::new(JoinType::InnerJoin), false),
-            (many_tasks_case(), true),
+        for (name, case, pool) in [
+            ("a few rows", Case::new(JoinType::InnerJoin), false),
+            ("the largest small task", one_task(128), false),
+            ("a large task", one_task(129), true),
+            ("many tasks", many_tasks_case(), true),
         ] {
-            let what = format!("{shell:?} pool={pool}");
+            let what = format!("{shell:?}, {name}");
             let sctx = session();
             let ctx = exec_ctx(&sctx);
             let expected = case.expected();
@@ -2262,11 +2269,14 @@ async fn a_small_join_stays_in_the_callers_task() {
                 .iter()
                 .any(|f| f.on_pool.load(Ordering::SeqCst));
             assert_eq!(inner_on_pool, pool, "{what}: inner side");
-            assert_eq!(
-                b.outer.on_pool.load(Ordering::SeqCst),
-                pool,
-                "{what}: outer side"
-            );
+            // The outer child of one large task is read to its end in one poll, still at home.
+            if name != "a large task" {
+                assert_eq!(
+                    b.outer.on_pool.load(Ordering::SeqCst),
+                    pool,
+                    "{what}: outer side"
+                );
+            }
         }
     }
 }

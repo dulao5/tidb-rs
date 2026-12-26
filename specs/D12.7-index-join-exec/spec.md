@@ -146,7 +146,7 @@ Go 的内侧 worker 在执行中对每个 task 调 `BuildExecutorForIndexJoin`�
 goroutine → `HomeTasks` 的 task（N3 §3.1 第 3 条的例外，不是 Go 移植），用 D12.6 的方式计数（`WaitGroup` + drop guard）：
 
 - **先在 `Next` 里运行**：外侧 worker 和第一个内侧 worker 由 `Next` 在等结果时顺便 poll，不另起 task，省掉跨线程唤醒。`Close` 等 worker 结束时也这样 poll。
-- **活多了就移到池里**：需要第二个内侧 worker 时，或 `Next` 装满一个 chunk、要交给上层处理时，全部移到 `ExecPool`（没有池时在当前 runtime 上），之后与 Go 一样并行。
+- **活多了就移到池里**：一个 task 超过 128 行外侧行时、需要第二个内侧 worker 时，或 `Next` 装满一个 chunk、要交给上层处理时，全部移到 `ExecPool`（没有池时在当前 runtime 上），之后与 Go 一样并行。128 行这一条是实测加上的：没有它时，外侧 worker 要和第一个大 task 轮流运行，读下一批就晚了，5,000 行的 join 延迟多出 9%–20%。
 - **内侧 worker 按需启动**：Go 一开始就起 N 个；这里由外侧 worker 在发 task 之前判断，已启动的都在忙才再起一个，上限仍是 N。内侧 worker 的结构（tracker、复制的区间）仍在 `startWorkers` 里一次建好 N 个，所以内存记账和超配额报错的时刻与 Go 相同。
 
 **IndexLookUpJoin**
@@ -260,7 +260,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
 14. **被外侧过滤拒绝的外侧行在 `IndexLookUpJoin` 中算作未匹配**（`index_lookup_join.go:366-376` `lookUpMatchedInners`、:276-332 `Next`）：Go v8.5.8 中被拒绝的行没有查找键（`constructDatumLookupKey` :645-647 返回 nil），编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与每个内侧行连接，而不是补 NULL（LEFT）或算作未匹配（semi / anti semi / inner）。已在 v8.5.8 上复现：`tj1(id pk,a,b,c)` 行 (1,1,0,1)、(2,1,0,10)、(3,1,5,2)、(4,1,5,20)，`ti1(id pk,a,b,v, key ab(a,b))` 行 (1,1,3,100)、(2,1,7,200)、(3,2,9,300)，`SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5` 中 tj1 的 1、3 两行没有补 NULL。正确结果是 tj1 1、3 补 NULL，tj1 2 连接 ti1 1、2，tj1 4 连接 ti1 2；Go 的 `IndexNestedLoopHashJoin`（`buildHashTableForOuterResult` :644-646 跳过被拒绝的行）与 `HashJoin` 给出正确结果。tidb-rs 在 `look_up_matched_inners` 中对被拒绝的行不查找（没有匹配的内侧行），由 `on_miss_match` 补 NULL 或算作未匹配，与 index hash join 相同；其余操作顺序照 Go。有 join key 时内侧编码键不会为空，结果不变。见 #770（`upstream-pitfall`、`go-bug-fixed`），裁定 R53（宪章第九条 3：在 v8.5.8 上复现的结果错误，Go 的另一条路径正确；负责人 2026-12-08 批准），测试 `outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。
 15. **内侧 task 各阶段之间的让出点**（§4.2，#792；`index_lookup_join.go` :552-575 `handleTask`、:722 `fetchInnerResults`，`index_lookup_hash_join.go` :679-771 `handleTask`，`builder.go` :4701 `buildTableReaderForIndexJoin`、:4968 `buildIndexReaderForIndexJoin`、:5030 `buildIndexLookUpReaderForIndexJoin`）：Go 里这些阶段在一个 goroutine 里连着跑，长时间运行的 goroutine 由 Go 的调度器抢占；Rust 没有抢占，外壳在阶段之间放让出点，本次 poll 用完时间片才让出。只影响调度，不做额外的 KILL 或内存检查，结果与错误不变。
-16. **小 join 的 worker 先在 `Next` 里运行，内侧 worker 按需启动**（§4.4，N3 §3.1 第 3 条的例外，负责人 2026-12-26 确认；Go `index_lookup_join.go` 与 `index_lookup_hash_join.go` 的 `startWorkers` 一开始就为每个 worker 起 goroutine）：结果、顺序、错误和内存记账不变。调用方在两次 `Next` 之间不会停着未移走的活：只要返回了整块的行，worker 就已移到池里。测试 `a_small_join_stays_in_the_callers_task`（一个 task 的 join 全程在调用方的 task 里，多个 task 时在池里）。
+16. **小 join 的 worker 先在 `Next` 里运行，内侧 worker 按需启动**（§4.4，N3 §3.1 第 3 条的例外，负责人 2026-12-26 确认；Go `index_lookup_join.go` 与 `index_lookup_hash_join.go` 的 `startWorkers` 一开始就为每个 worker 起 goroutine）：结果、顺序、错误和内存记账不变。调用方在两次 `Next` 之间不会停着未移走的活：只要返回了整块的行，worker 就已移到池里。测试 `a_small_join_stays_in_the_callers_task`（不超过 128 行的一个 task 全程在调用方的 task 里，更大的 task 或多个 task 时在池里）。
 
 ## 7. 已决定的点
 

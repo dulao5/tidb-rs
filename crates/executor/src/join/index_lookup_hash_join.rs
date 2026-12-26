@@ -122,9 +122,9 @@ struct InnerWorkerStarter {
 }
 
 impl InnerWorkerStarter {
-    /// To be called before each task is sent to the inner workers.
+    /// To be called before each task (of `outer_rows` rows) is sent to the inner workers.
     // glue: go util.WithRecovery(func() { e.newInnerWorker(...).run(...) }, ...) for one worker, when a task needs it (rs-native)
-    fn before_send(&mut self) {
+    fn before_send(&mut self, outer_rows: usize) {
         let Self {
             workers,
             idle,
@@ -137,6 +137,7 @@ impl InnerWorkerStarter {
             worker_wg,
             joiners,
         } = self;
+        workers.before_task_of(outer_rows);
         workers.before_send("index hash join inner worker", |_, tasks_in_hand| {
             let worker = inner_worker_run(
                 idle.next().expect("one worker for each of the limit"),
@@ -682,7 +683,7 @@ impl IndexHashJoinOuterWorker {
                             push_task_to_chan(ctx_with_cancel, ordered, task_ch).await;
                         }
                     }
-                    inner_workers.before_send();
+                    inner_workers.before_send(0);
                     push_task_to_chan(ctx_with_cancel, task, &inner_ch).await;
                     return;
                 }
@@ -690,7 +691,11 @@ impl IndexHashJoinOuterWorker {
             let Some((task, ordered)) = task else {
                 return;
             };
-            inner_workers.before_send();
+            inner_workers.before_send(
+                task.data
+                    .as_ref()
+                    .map_or(0, |data| data.lookup.outer_result.len()),
+            );
             if push_task_to_chan(ctx_with_cancel, task, &inner_ch).await {
                 return;
             }

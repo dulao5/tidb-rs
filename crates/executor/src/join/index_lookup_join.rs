@@ -8,8 +8,8 @@
 //! Mapping (spec §4.4):
 //! - goroutines are tasks counted in a `WaitGroup` (Go's `WorkerWg`); `Close` awaits them,
 //!   `Drop` aborts them. The outer worker and the first inner worker run inside `Next` until
-//!   there is work for a second inner worker, or `Next` returns a full chunk; then they move to
-//!   the statement's `ExecPool` (N3 §3.1 item 3). Go starts all inner workers at once; here the
+//!   there is a large task or work for a second inner worker, or `Next` returns a full chunk; then
+//!   they move to the statement's `ExecPool` (N3 §3.1 item 3). Go starts all inner workers at once; here the
 //!   outer worker starts one when a task finds the started ones busy.
 //! - A `lookUpJoinTask` moves from the outer worker (with a `oneshot` sender, Go's `doneCh`)
 //!   to an inner worker over `innerCh`, and then to the main thread through the `oneshot`;
@@ -113,9 +113,9 @@ struct InnerWorkerStarter {
 }
 
 impl InnerWorkerStarter {
-    /// To be called before each task is sent to the inner workers.
+    /// To be called before each task (of `outer_rows` rows) is sent to the inner workers.
     // glue: go e.newInnerWorker(...).run(...) for one worker, when a task needs it (rs-native)
-    fn before_send(&mut self) {
+    fn before_send(&mut self, outer_rows: usize) {
         let Self {
             workers,
             idle,
@@ -125,6 +125,7 @@ impl InnerWorkerStarter {
             share,
             worker_wg,
         } = self;
+        workers.before_task_of(outer_rows);
         workers.before_send("index lookup join inner worker", |_, tasks_in_hand| {
             let worker = inner_worker_run(
                 idle.next().expect("one worker for each of the limit"),
@@ -560,7 +561,7 @@ async fn outer_worker_loop(
         };
 
         let (done_tx, done_rx) = oneshot::channel();
-        inner_workers.before_send();
+        inner_workers.before_send(task.outer_result.len());
         if push_to_chan(cancel, (task, done_tx), inner_ch).await {
             return;
         }
