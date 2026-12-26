@@ -46,7 +46,7 @@ CI 已经跑的检查（clippy、fmt、test、TZ 步骤）看 CI 结果即可，
 5. 共享元数据只经 `make_mut` 修改；没有跨 `.await` 持锁；跨连接的锁不会毒化；持有 worker 的结构有 `Drop`；
 6. 与 Go 的差异都在 spec 的"已知差异"一节或文档注释中登记；spec 中关于 Go 的陈述与源码一致；
 7. govec 覆盖了每个移植的函数，豁免属实，`blocked` 条数有固定的断言，会读时区的回放在非 UTC 下也跑；
-8. 新代码都在默认路径上（只有新栈，#1627）：没有做完的部分必须返回 1235，不能给出错误结果。
+8. 新代码都在默认路径上（只有一个引擎，#1627）：没有做完的部分必须返回 1235，不能给出错误结果。
 9. 并发按 port-block 的「并发翻译清单（Go → tokio）」翻译：Go 里阻塞 goroutine 的等待、sleep、DNS / 文件 / socket I/O，在 Rust 里没有阻塞 tokio worker（包括被异步代码调用的同步函数里的，#1261；clippy 清单之外的文件、socket I/O 要人看）。
 
 完整的规则清单见 `.claude/skills/port-block/SKILL.md`；对照它逐条检查。

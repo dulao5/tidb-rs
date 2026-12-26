@@ -14,7 +14,7 @@
 //! - `container/list` is a `VecDeque` (only the ends are touched).
 //! - SQL texts are bytes: `formatSQL` cuts at a byte offset as Go does, which may split a
 //!   UTF-8 character.
-//! - The fields whose inputs the new stack does not collect (resource-control RU details,
+//! - The fields whose inputs tidb-rs does not collect (resource-control RU details,
 //!   the TiDB CPU time, the session memory/disk trackers) are not kept; the reader
 //!   returns a boundary error for their columns (spec §3.4).
 
@@ -153,7 +153,7 @@ pub(crate) struct ElementInner {
     pub(crate) plan_hint: String,
     /// The encoded binary plan (`GetBinaryPlan`).
     pub(crate) sample_binary_plan: String,
-    /// The boundary error of `GetBinaryPlan` (a branch of the binary plan the new stack cannot
+    /// The boundary error of `GetBinaryPlan` (a branch of the binary plan tidb-rs cannot
     /// follow yet, where Go always has a string); the reader returns it for `BINARY_PLAN`.
     pub(crate) sample_binary_plan_err: Option<Error>,
     pub(crate) index_names: Vec<String>,
@@ -275,7 +275,7 @@ pub struct StmtSummaryByDigestElement {
 
 /// StmtExecInfo records execution information of each statement.
 ///
-/// Go's fields `RUDetail`, `KeyspaceName` and `KeyspaceID` are not here: the new stack does not
+/// Go's fields `RUDetail`, `KeyspaceName` and `KeyspaceID` are not here: tidb-rs does not
 /// collect them (their columns are boundary errors, spec §3.4; the keyspace is not used by v1).
 /// `cpu_usages.tidb_cpu_time` stays 0 while Top SQL is unported (`AVG_TIDB_CPU_TIME` remains a
 /// boundary error).
@@ -824,7 +824,7 @@ impl StmtSummaryByDigestElement {
         }
     }
 
-    // go: stmtSummaryByDigestElement.add L2 (the inputs the new stack does not collect are not added, see StmtExecInfo)
+    // go: stmtSummaryByDigestElement.add L2 (the inputs tidb-rs does not collect are not added, see StmtExecInfo)
     fn add(&self, sei: &StmtExecInfo<'_>, interval_seconds: i64) {
         let mut e = self.inner.lock();
 

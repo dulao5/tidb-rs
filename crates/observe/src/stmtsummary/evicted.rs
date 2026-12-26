@@ -298,7 +298,7 @@ impl StmtSummaryByDigestMap {
 }
 
 /// addInfo adds information in addWith into addTo.
-// go: addInfo L2 (the inputs the new stack does not collect are not kept, see StmtExecInfo)
+// go: addInfo L2 (the inputs tidb-rs does not collect are not kept, see StmtExecInfo)
 fn add_info(add_to: &StmtSummaryByDigestElement, add_with: &ElementInner) {
     let mut add_to = add_to.inner.lock();
 

@@ -1860,7 +1860,7 @@ pub struct BuiltPlanInfo {
 }
 
 /// `rule.FlagPartitionProcessor` (the partition pruning rule, D09.12): not set by any rule
-/// the new stack runs.
+/// tidb-rs runs.
 // glue: rule.FlagPartitionProcessor (D09.12)
 const FLAG_PARTITION_PROCESSOR: u64 = 1 << 14;
 
@@ -2279,7 +2279,7 @@ pub struct PlanCacheKeyEnv<'a> {
 /// All information that might affect the plan should be considered in this function.
 ///
 /// The key is written into `stmt.cache_key` (the statement's reusable buffer); returns
-/// `(binding, cacheable, reason)`. Fields the new stack does not carry take the value Go has
+/// `(binding, cacheable, reason)`. Fields tidb-rs does not carry take the value Go has
 /// in the same situation: when `mysql.bind_info` has an enabled binding matching the prepared
 /// statement (`tidb_use_plan_baselines = ON`), its `bind_sql` is hashed into the plan cache
 /// key (and `IGNORE_PLAN_CACHE` marks the execution uncacheable). User identity

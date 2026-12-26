@@ -21,8 +21,7 @@ use crate::glue::InfoSchemaRef;
 use crate::internal::exec::executor::{BaseExecutorV2, Executor};
 
 /// Build-time preflight check invoked by `ExecutorBuilder::build_show_next_row_id` before
-/// `Executor::open` so an `AUTO_ID_CACHE = 1` `SinglePointAlloc` fails before `open` and allows
-/// `--new-stack=fallback` to restore `StmtCheckpoint` cleanly.
+/// `Executor::open` so an `AUTO_ID_CACHE = 1` `SinglePointAlloc` fails before `open`.
 // glue: pre-open build-time preflight for ShowNextRowID
 pub(crate) fn check_show_next_row_id_supported(
     tbl: &dyn tidb_infoschema::table::Table,

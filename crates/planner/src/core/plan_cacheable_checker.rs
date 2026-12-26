@@ -3,8 +3,7 @@
 //! The cacheability check of a prepared statement (block D13.1, the plan cache; the part that
 //! prepared-statement planning needs, VS1-15). The check decides whether a statement's plan
 //! may be cached and, when not, the reason that becomes the `skip prepared plan-cache: ...`
-//! warning; nothing is cached on the new stack (the cache itself waits for the plan-cache
-//! exception A3).
+//! warning.
 //!
 //! Mapping:
 //! - Go's `cacheableChecker` is an `ast.Visitor`; the Rust AST has no visitor yet (D02.2,
@@ -56,7 +55,7 @@ pub fn is_ast_cacheable(
         Stmt::Select(_) | Stmt::SetOpr(_) => {}
         Stmt::Unported(n) if is_unported_dml(n.kind) => {
             // UPDATE / INSERT / DELETE are cacheable statements in Go; DML write path is D09.15
-            // (the read-only node never prepares them on the new stack).
+            // (the read-only node refuses to execute them).
             return Err(blocked("D09.15", "DML statements in the Rust AST"));
         }
         _ => {
@@ -750,7 +749,7 @@ impl<V: Visit> Walker<'_, V> {
 
 /// isPlanCacheable returns whether this plan is cacheable and the reason if not.
 ///
-/// The new stack builds physical plans only (no `Insert` / `Update` / `Delete`: the
+/// tidb-rs builds physical plans only (no `Insert` / `Update` / `Delete`: the
 /// read-only node), so `p` is always Go's `base.PhysicalPlan` arm.
 // go: isPlanCacheable L1 [M-CTX]
 pub fn is_plan_cacheable(
@@ -797,8 +796,8 @@ pub fn is_plan_cacheable(
 /// isPhysicalPlanCacheable returns whether this physical plan is cacheable and return the
 /// reason if not.
 ///
-/// The operators of the new stack (`PhysicalKind`) are the point get and the operators of
-/// the first vertical slice. Go's arms for operators the new stack does not build
+/// The operators of tidb-rs (`PhysicalKind`) are the point get and the operators of
+/// the first vertical slice. Go's arms for operators tidb-rs does not build
 /// (IndexReader, IndexLookUp, IndexMerge, IndexScan, Shuffle, MemTable, Apply) cannot be
 /// reached; without an index merge `underIndexMerge` stays false, so the table scan's
 /// `isFullScan` (D10.9) is a boundary stub that cannot be reached either.

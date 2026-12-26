@@ -9,7 +9,7 @@
 //!   the runtime columns from the statement context the executors ran with (spec D12.12 §4.1
 //!   "渲染时机").
 //! - EXPLAIN ANALYZE of a statement without a result (DML, `getAnalyzeExecToExecutedNoDelay`)
-//!   is the write path (X): the router does not send it to the new stack.
+//!   is the write path (X): refused.
 //! - The memory debug mode (`tidb_memory_debug_mode_min_heap_inuse` and
 //!   `tidb_memory_debug_mode_alarm_ratio` both non-zero) relies on Go's `runtime.GC()`,
 //!   `runtime.ReadMemStats`, and `runtime/pprof.WriteHeapProfile` and is permanently out of

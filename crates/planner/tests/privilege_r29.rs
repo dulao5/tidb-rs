@@ -353,7 +353,7 @@ fn r29_table_read_select_visit_info_matrix() {
     // 6. R29 GROUP BY column privileges & alias shadowing (owner decision 2026-11-28):
     //    Go v8.5.8 guarded `resolveGbyExprs` instead of `rewriteGbyExprs`, so GROUP BY column
     //    references (including alias-shadowing queries like `SELECT COUNT(*) AS b FROM t GROUP BY b`)
-    //    skipped column-privilege checks. `tidb-rs` guards `rewrite_gby_exprs` on the new stack so
+    //    skipped column-privilege checks. `tidb-rs` guards `rewrite_gby_exprs`, so
     //    a partial-column `SELECT(a)` user is rejected with 1143 whenever GROUP BY resolves to an
     //    ungranted table column `b`, while authorized columns and non-table aliases still pass.
     let mut mp = MySQLPrivilege::new();

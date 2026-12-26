@@ -17,7 +17,7 @@ fn unported(sql: &str) -> Box<Node> {
 }
 
 /// `admin flush StatementScope planCache` is `AdminStmt#28` with the `StatementScope` as its
-/// only child; the PoC router (`admin_flush_plan_cache_scope`) matches both labels.
+/// only child.
 #[test]
 fn admin_flush_plan_cache_label_and_scope_child() {
     for (sql, scope) in [

@@ -107,11 +107,10 @@ file and over any task description.
     production code — use `tidb_base::panic_guard::catch_unwind_{silent,capture,future}` (enforced
     by `scripts/check_log_parity.py` and `scripts/log_parity_ratchet.tsv`).
 
-13. **The PoC is frozen (owner decision 2026-12-01, #609 Q5)**: no new features in `crates/poc`
-    — only crash and data-correctness fixes, and code that removes a PoC part. Parts switch over
-    to the new stack gradually: every new-stack PR body has a line **"PoC replaced:"** naming the
-    PoC part it makes unnecessary (and deletes, or says when it can be deleted), or "none".
-    Reviewers check this line.
+13. **One engine**: every statement runs on the engine ported from Go. The prototype it replaced
+    (frozen by owner decision 2026-12-01, #609 Q5) is deleted (#1627), so there is no fallback: a
+    statement that needs an unported part is refused with `blocked(...)` (rule 3), before it has a
+    side effect.
 14. **Heavy operators are a single-threaded core plus a worker shell (#609 B1)**: hash join,
     hash aggregation, sort and other heavy executors put their algorithm state machine in a
     synchronous `*Core` type (no channels, no tasks; ported L1 with `// go:` markers) and keep
@@ -120,8 +119,7 @@ file and over any task description.
 15. **Work in progress (owner decision 2026-12-01, #609 Q3; scope redefined 2026-12-17)**: at
     most 15 blocks are open at a time, and a vertical slice ends with a close-out: every block it
     touched is either finished or its remaining functions are assigned to a named later slice.
-    Progress counts only statements the new stack executes in strict mode with results equal to
-    Go.
+    Progress counts only statements tidb-rs executes with results equal to Go.
     - **What counts as open**: a block whose remaining functions include at least one that is
       reachable from SQL in the current (read-only, autocommit) phase. A block whose remaining
       functions are all write-path or TiFlash/MPP is closed as **phase-deferred** (recorded in the
@@ -180,8 +178,8 @@ python3 scripts/converge.py --block <Dxx.y> --part <functions.tsv> --item <task>
     --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv <your Rust files>   # exact form: port-block §5
 ```
 
-No local TiDB cluster is needed for these checks. But a PR that makes statements which used to fall
-back now **execute** on the new stack (a new executor, builder dispatch, routing) also needs the
+No local TiDB cluster is needed for these checks. But a PR that makes statements which used to be
+refused now **execute** (a new executor, builder dispatch) also needs the
 end-to-end comparison against Go (`tools/ab`) **before merge**; the maintainer runs it (see
 docs/process/agent-workflow.md). Session-level tests must check result rows **and** column metadata
 (names and types), not only values.

@@ -295,8 +295,8 @@ mod tests {
 
     /// The table is strictly sorted by class (the lookup is a binary search) and every class
     /// of Go's `funcs` whose `getFunction` is not ported has a block: a class missing here
-    /// would turn its boundary stub into a plain "not ported" error, which the router does
-    /// not fall back on (review of the expression rewriter, point 4).
+    /// would turn its boundary stub into a plain "not ported" error, which does
+    /// not name the block.
     #[test]
     fn class_blocks_sorted_and_complete() {
         for w in CLASS_BLOCKS.windows(2) {

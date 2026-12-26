@@ -3,15 +3,14 @@
 > 基线：tidb-rs `origin/main` 88f5c060（2026-12-10），对标 Go TiDB v8.5.8（commit 8b857efa2）。
 > 本文按代码里真实的 crate、类型和函数写；路径均相对 tidb-rs 仓库根目录。
 > 个别模块头注释（如 `planner/src/core/optimizer.rs`、`find_best_task.rs`）落后于代码。判断某个 Go 函数是否已移植，以 `// go:` 标记为准。
-> `architecture-diagram.html` 画的还是有原型引擎时的结构。
 
 ## 0. 总览：一个二进制
 
-代码是 `layers.toml` 中 rank 0–16 的分层 crate，逐块移植 Go v8.5.8，每个函数带 `// go: <Func> L1/L2` 标记。计入进度的唯一来源是 strict 模式下运行且结果与 Go 相同。
+代码是 `layers.toml` 中 rank 0–16 的分层 crate，逐块移植 Go v8.5.8，每个函数带 `// go: <Func> L1/L2` 标记。计入进度的唯一来源是 tidb-rs 执行且结果与 Go 相同的语句。
 
 唯一的服务进程是 `tidb-server`（入口在 `crates/server-bin/src/main.rs`）。做不了的语句返回 1235，并写明卡在哪个块。原型引擎已删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
 
-### 一条 SELECT 的完整路径（新栈）
+### 一条 SELECT 的完整路径
 
 ```
 TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_connection
@@ -101,9 +100,9 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 
 ## 8. 会话、上下文与可观测性
 
-- **Session（rank 15）**：协议无关、`Send`；`execute_stmt` 串起准入、事务上下文、参数、digest、编译执行；`StmtCheckpoint` 支持路由回滚；`external_read_ts` 支持影子读的固定读时间戳。
+- **Session（rank 15）**：协议无关、`Send`；`execute_stmt` 串起准入、事务上下文、参数、digest、编译执行；`external_read_ts` 支持影子读的固定读时间戳。
 - **会话布局（N2）**：`Session`（独占）→ `Arc<SessionShared>`（killer、tracker、process info）→ 语句开始时冻结的 `Arc<StmtCtx>`；worker 只拿 `ExecCtx`，从不接触 SessionVars。
-- **系统变量（N8）**：Go 顺序的静态注册表 + 函数指针 hook + `ArcSwap` 实例覆盖层，无动态注册。`SET GLOBAL` 经 `crates/systable` 的专用写入路径落到 `mysql.global_variables`。
+- **系统变量（N8）**：Go 顺序的静态注册表 + 函数指针 hook + `ArcSwap` 实例覆盖层，无动态注册。存放在 `mysql.global_variables` 里的变量，只读阶段的 `SET GLOBAL` 报 1235（`crates/systable` 的专用写入路径还没有接到会话上）；实例变量只改本进程。
 - **事务（`sessiontxn`）**：只读路径的隔离级别 provider（乐观、悲观 RR、RC、可串行化）、TSO 预取、autocommit MaxTS 点查。写路径未移植。
 - **权限（`crates/privilege`）**：MySQLPrivilege 缓存、认证。
 - **可观测性**：`execdetails`（EXPLAIN ANALYZE 运行时统计）、`observe`（plancodec、二进制计划、statements summary）、slow log、日志格式与 Go 逐字节一致（`check_log_parity.py`）、metrics 名称/标签/桶与 Go 相同（ADR 0006）。
@@ -142,4 +141,4 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 | B1–B5 | 不移植：静态分区、stats v1、cascades、代价模型 v1 |
 | ADR 0007/0008 | client-rust 替代 client-go；TiKV crate 只作测试预言机 |
 | ADR 0010 | 协议无关会话，为多协议/多方言留位置 |
-| 新能力 | 路由器（strict/fallback）、影子读 `COM_SHADOW_EXEC`、`/debug/route` |
+| 新能力 | 影子读 `COM_SHADOW_EXEC`、`/debug/route` |

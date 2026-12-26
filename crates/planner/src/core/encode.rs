@@ -452,7 +452,7 @@ impl PlanDigester {
 }
 
 /// getSelectPlan: the plan itself when it is a physical plan, the target of an Explain.
-/// Insert / Update / Delete (their `SelectPlan`) do not reach the new stack (read only);
+/// Insert / Update / Delete (their `SelectPlan`) are not planned (the node is read-only);
 /// `Simple` is not a physical plan in Go and has no select plan.
 // go: getSelectPlan L2 (Explain and Simple are kinds of the physical plan type here; no DML plans)
 fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {

@@ -2306,13 +2306,13 @@ impl ClientConn {
         self.last_packet.clear();
         self.last_packet.extend_from_slice(inner_frame);
 
-        let has_new_stack = self
+        let has_session = self
             .ctx
             .as_ref()
             .and_then(|c| c.as_tidb_session())
             .is_some();
-        if !has_new_stack {
-            let err = shadow_unsupported_error("requires new-stack session");
+        if !has_session {
+            let err = shadow_unsupported_error("requires a TiDB session");
             let m = error_to_wire_sql_error(&err);
             let mut sink = DigestPacketSink::new(header.expected.proto_mode);
             sink.record_error(m.code, format_sql_state(&m.state), &m.message);
@@ -2901,7 +2901,7 @@ impl ClientConn {
     }
 
     /// `context.WithValue(ctx, execdetails.StmtExecDetailKey, &stmtDetail)` (M-GOCTX): the
-    /// statement's `StmtExecDetails` as the new stack's session reads it (the slow log's
+    /// statement's `StmtExecDetails` as tidb-rs's session reads it (the slow log's
     /// `Write_sql_response_total`). Go shares one pointer between the context and the writer;
     /// here the value is copied to the session when the statement starts and again before its
     /// result set is closed.

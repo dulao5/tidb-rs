@@ -6,12 +6,12 @@
 //! The slow log rules (`tidb_slow_log_rules`: `PrepareSlowLogItemsForRules`, `Match`,
 //! `ShouldWriteSlowLog`, the effective rule fields) decide whether `LogSlowQuery` writes a
 //! statement's record when a rule is in effect; the rate limiter (`tidb_slow_log_max_per_sec`)
-//! is `GlobalSlowLogRateLimiter` of `tidb-sessionctx`. A rule on a field the new stack does
+//! is `GlobalSlowLogRateLimiter` of `tidb-sessionctx`. A rule on a field tidb-rs does
 //! not collect is rejected by a `SET` on tidb-rs; when one is in effect anyway (set on a Go
 //! TiDB and loaded from the cluster), a statement it would judge stops before it executes
 //! ([`check_slow_log_rules_boundary`], D14.2 spec §5.4).
 //!
-//! The fields the new stack does not collect are not written and are listed in the
+//! The fields tidb-rs does not collect are not written and are listed in the
 //! record's `Blocked_fields` line (D14.2 spec §5.4); each is marked where Go reads the value.
 
 use std::collections::{BTreeSet, HashSet};
@@ -141,13 +141,12 @@ fn update_all_rule_fields(global_rules: &GlobalSlowLogRules, se_vars: &mut Sessi
 
 /// Stops a statement before it executes when a slow log rule in effect for its session (the
 /// session's own rules, the global rules of its connection or of the cluster) names a field
-/// the new stack does not collect: the rule would be matched against a value Go has and
-/// tidb-rs does not. In fallback mode the prototype runs the statement, nothing of it having
-/// run here; in strict mode it returns 1235. The conditions are `LogSlowQuery`'s under which
-/// the rules are used, with what is known before execution (no `WRITE_SLOW_LOG` hint, the
-/// slow log enabled or the debug level). The uncollected fields and what each misses are the
-/// blocked-by markers of `check_slow_log_rule_fields_collected` (D14.2).
-// glue: the boundary of slow log rules on uncollected fields, checked where the router can fall back
+/// tidb-rs does not collect: the rule would be matched against a value Go has and
+/// tidb-rs does not. The statement returns 1235, nothing of it having run. The conditions are
+/// `LogSlowQuery`'s under which the rules are used, with what is known before execution (no
+/// `WRITE_SLOW_LOG` hint, the slow log enabled or the debug level). The uncollected fields and
+/// what each misses are the blocked-by markers of `check_slow_log_rule_fields_collected` (D14.2).
+// glue: the boundary of slow log rules on uncollected fields, checked before the statement has an effect
 pub(crate) fn check_slow_log_rules_boundary(sctx: &dyn SessionContext) -> Result<(), Error> {
     let se_vars = sctx.get_session_vars();
     if se_vars.stmt_ctx().stmt_hints.write_slow_log {

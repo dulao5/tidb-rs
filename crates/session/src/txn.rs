@@ -134,13 +134,6 @@ impl TxnFuture {
         let _ = self.pipelined;
         self.store.begin(&options).await
     }
-
-    /// The TSO request still in flight (VS1 plan §4.6 item 2: the router may hand it over
-    /// to the PoC).
-    // glue: VS1 plan §4.6 item 2
-    pub fn into_ts_future(self) -> TxnTsFuture {
-        self.future
-    }
 }
 
 /// LazyTxn wraps kv.Transaction to provide a new kv.Transaction.

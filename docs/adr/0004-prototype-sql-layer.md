@@ -1,6 +1,7 @@
 # ADR 0004: Prototype SQL layer (planner, executors, sessions)
 
-- Status: proposed (2026-10-26)
+- Status: superseded (2026-12-27). The prototype this record describes is deleted (#1627); every
+  statement runs on the engine ported from Go. Kept as history.
 - Context: ADR 0001 (scope, correctness requirements), ADR 0003 (schema loading). Code:
   `crates/sql` (IR, name resolution, ranges, plans, result metadata), `crates/executor` (root
   executors), `crates/session` (`SessionFactory`/`SessionHandler`), `crates/server` (`--pd`).

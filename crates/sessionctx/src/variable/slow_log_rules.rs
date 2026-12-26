@@ -4,7 +4,7 @@
 //! Parsing of `tidb_slow_log_rules` (D05.2 T7). The `Setter` / `Match` side of
 //! `SlowLogRuleFieldAccessors` evaluates rules against a finished statement and belongs to
 //! the slow log writer (D14.2, `super::slow_log`); only `Parse` is here, with the check that
-//! rejects a rule on a field the new stack does not collect (D14.2 spec §5.4).
+//! rejects a rule on a field tidb-rs does not collect (D14.2 spec §5.4).
 //!
 //! Deviation (M-MAPORDER, L2): Go builds the conditions of a rule by ranging over a map and
 //! `ParseGlobalSlowLogRules` joins the per-connection rule sets by ranging over a map, so
@@ -222,8 +222,8 @@ pub fn parse_slow_log_field_value(field_name: &str, value: &str) -> Result<Thres
     }
 }
 
-/// The `SET` check of `tidb_slow_log_rules` (D14.2 spec §5.4): a value naming a field the new
-/// stack does not collect is rejected with `blocked` (1235). A value that does not parse is
+/// The `SET` check of `tidb_slow_log_rules` (D14.2 spec §5.4): a value naming a field tidb-rs
+/// does not collect is rejected with `blocked` (1235). A value that does not parse is
 /// accepted here, so the `SetSession` / `SetGlobal` hook returns Go's parse error.
 // glue: the SET check of tidb_slow_log_rules, run by SysVar::validate
 pub fn check_slow_log_rules_value_collected(val: &str, scope: ScopeFlag) -> Result<(), Error> {
@@ -243,7 +243,7 @@ pub fn check_slow_log_rules_value_collected(val: &str, scope: ScopeFlag) -> Resu
 static LAST_WARNED_UNCOLLECTED_RULES: parking_lot::Mutex<Option<String>> =
     parking_lot::Mutex::new(None);
 
-/// Warns once when rules naming a field the new stack does not collect take effect: a value
+/// Warns once when rules naming a field tidb-rs does not collect take effect: a value
 /// set on a Go TiDB and loaded from the cluster (a new session's global variables, the sysvar
 /// cache rebuild), which the relaxed validation accepts as Go does (a `SET` on tidb-rs
 /// rejects it, D14.2 spec §5.4). From then on every statement the rules judge stops before it
@@ -272,7 +272,7 @@ pub fn warn_uncollected_slow_log_rules<'a>(
     );
 }
 
-/// Rejects a rule set naming a field the new stack does not collect with `blocked` (error
+/// Rejects a rule set naming a field tidb-rs does not collect with `blocked` (error
 /// 1235), the first such field in name order: the `SET` check and the executor's boundary
 /// before a statement runs.
 // glue: the uncollected rule fields (D14.2 spec §5.4): the SET check and the statement boundary
@@ -280,7 +280,7 @@ pub fn check_slow_log_rule_fields_collected<'a>(
     fields: impl IntoIterator<Item = &'a String>,
 ) -> Result<(), Error> {
     // All slow-log rule fields supported by Go (`Parse_time`, `KV_total`, `PD_total`, `Mem_max`,
-    // `Disk_max`, etc.) are now collected by the new stack (D14.2 spec §5.4).
+    // `Disk_max`, etc.) are now collected by tidb-rs (D14.2 spec §5.4).
     let _ = fields;
     Ok(())
 }

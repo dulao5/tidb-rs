@@ -1423,8 +1423,8 @@ pub fn logical_optimize(ctx: &mut PlanCtx<'_>, flag: u64, logic: PlanId) -> Resu
 
 /// DefaultDisabledLogicalRulesList indicates the logical rules which should be banned.
 ///
-/// Go fills it from `mysql.opt_rule_blacklist` when the domain loads (D06.5); the new
-/// stack does not load that table yet, so the list is empty (recorded in the spec).
+/// Go fills it from `mysql.opt_rule_blacklist` when the domain loads (D06.5); tidb-rs
+/// does not load that table yet, so the list is empty (recorded in the spec).
 pub static DEFAULT_DISABLED_LOGICAL_RULES_LIST: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 

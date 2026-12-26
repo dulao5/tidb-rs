@@ -1,6 +1,6 @@
 //! go-file: pkg/session/session.go
 //!
-//! The session (Go `session`): statement execution of the new stack (VS1-14 part 1; spec
+//! The session (Go `session`): statement execution of tidb-rs (VS1-14 part 1; spec
 //! `specs/D05.3-session/spec.md`). It takes statements as AST (ADR 0010 §4.2: parsing is
 //! the protocol adapter's), runs them with the executor framework (D12.0) and the
 //! transaction context providers (D05.4), and answers questions about its state.
@@ -394,7 +394,7 @@ pub struct Session {
     /// on its own statement (spec §2.3).
     next_seq: u64,
     /// Statements whose executors were built and opened (`ExecStmt.Exec` / `PointGet`
-    /// called): the router checks that no fallback happens after that (VS1 plan §4.3).
+    /// called). A statement that is refused does not change it (VS1 plan §4.3).
     executed_stmts: u64,
     dialect: Dialect,
     /// The start timestamps the connection's reads are using (`/tidb/server/minstartts`).
@@ -2739,10 +2739,10 @@ impl SessCtx {
     /// hook (so e.g. `tidb_enable_prepared_plan_cache` is on as in Go). The bootstrap
     /// branch (`sessionctx.Initing`) does not apply: the new session never bootstraps.
     /// The session cache is the domain's (`GetSessionCache`), handed over by the session's
-    /// `GlobalVarAccessor` (the PoC router's reads the loader's sysvar cache of
+    /// `GlobalVarAccessor` (the server's reads the loader's sysvar cache of
     /// `mysql.global_variables`, D06.5 spec §8); an accessor without one gets
     /// [`session_cache`]'s stand-in. An error (the cache was never built) leaves the session
-    /// unloaded, and the router keeps it on the PoC.
+    /// unloaded, and the statement fails.
     // go: session.loadCommonGlobalVariablesIfNeeded L2 (domain.GetSessionCache through the accessor, D06.5 spec §8.2)
     #[allow(clippy::collapsible_if)] // Go's nested ifs
     fn load_common_global_variables_if_needed(&mut self) -> Result<(), Error> {
@@ -2778,8 +2778,7 @@ impl SessCtx {
 }
 
 /// Copies the global values of the session variables from `vars.global_vars_accessor` into
-/// `vars`, running each variable's `SetSession` hook (used by `Session` and prototype
-/// `SessionVars` caches).
+/// `vars`, running each variable's `SetSession` hook (used by `Session`).
 // glue: shared core of Session::load_common_global_variables_if_needed
 #[allow(clippy::collapsible_if)] // Go's nested ifs
 pub fn load_common_global_variables(vars: &mut SessionVars) -> Result<(), Error> {
@@ -2823,8 +2822,8 @@ pub fn load_common_global_variables(vars: &mut SessionVars) -> Result<(), Error>
 /// unit tests' accessors): the session values of every variable that is not skipped at
 /// init, as the domain's `rebuildSysVarCache` builds them from `mysql.global_variables` (a
 /// variable without a row keeps its default); a global variable's value comes from the
-/// session's `GlobalVarAccessor`, and a session-only variable has its default. The PoC
-/// router's accessor hands over the real cache ([`GlobalVarAccessor::session_cache`]).
+/// session's `GlobalVarAccessor`, and a session-only variable has its default. The
+/// server's accessor hands over the real cache ([`GlobalVarAccessor::session_cache`]).
 // glue: stand-in for Domain.GetSessionCache (accessors without the domain's sysvar cache, D06.5 spec §8.2)
 fn session_cache(vars: &SessionVars) -> Result<HashMap<String, String>, Error> {
     let mut cache = HashMap::new();
@@ -3871,7 +3870,7 @@ impl SessionCore {
 
     /// `HasDirtyContent`: Go looks for the table's keys in the transaction's membuffer; a
     /// read-only (or no, or pipelined) transaction has none, so the answer is false for every
-    /// table. A transaction that wrote is not on the new stack (writes run on the PoC) and
+    /// table. No transaction here writes (the node is read-only) and
     /// the Rust transaction has no membuffer yet, so the check is then unknown (`None`, a
     /// boundary of the plan builder).
     // go: pkg/session/txn.go session.HasDirtyContent L2 (only the no-write answer: the membuffer is not in the Rust transaction)
@@ -5673,7 +5672,7 @@ pub fn is_end_txn_stmt(stmt: &ast::Stmt, vars: &SessionVars) -> Result<bool, Err
 }
 
 /// The crucial operations Go logs (DDL, user and privilege statements) are not in the Rust
-/// AST and never reach the new stack: every statement is a general query.
+/// AST: every statement is a general query.
 // go: logStmt L2 (the crucial statements are not in the Rust AST)
 fn log_stmt(exec_stmt: &ExecStmt, s: &mut SessionCore) {
     // log-skip: logStmt:4322 crucial DDL/user/privilege statements are not in the Rust AST
@@ -6015,10 +6014,9 @@ impl Session {
         &mut self.core.sctx.vars
     }
 
-    /// `loadCommonGlobalVariablesIfNeeded` for a caller that opens the session (the VS1
-    /// router loads the global values when the connection opens, so that its step-0 check
-    /// compares with the values Go's session has after its first statement).
-    // glue: session.loadCommonGlobalVariablesIfNeeded for the router
+    /// `loadCommonGlobalVariablesIfNeeded` for a caller that opens the session (the
+    /// connection loads the global values when it opens).
+    // glue: session.loadCommonGlobalVariablesIfNeeded for the connection
     pub fn load_common_global_variables_if_needed(&mut self) -> Result<(), Error> {
         self.core.sctx.load_common_global_variables_if_needed()
     }
@@ -6623,7 +6621,7 @@ impl Session {
         Err(tidb_kv::error::ErrLockExpire.clone())
     }
 
-    /// The domain's InfoSchema (VS1-17 feeds it from the PoC domain's sync loop).
+    /// The domain's InfoSchema (its sync loop feeds it).
     // glue: stand-in for the domain's InfoSchema (D06.5, VS1-17)
     pub fn set_domain_info_schema(&mut self, is: InfoSchemaRef) {
         self.core.sctx.domain_is = is;
@@ -7477,10 +7475,10 @@ impl Session {
                     {
                         // Retry planning once with the statement's shared read TS resolved.
                         // Re-planning re-evaluates any dual subquery planned before the first KV
-                        // subquery; this stays semantically identical to Go because the router
-                        // precheck keeps side-effecting expressions (`@var := ...`, `sleep`,
-                        // `get_lock`/`release_lock`/`release_all_locks`, `nextval`) in subqueries
-                        // and `@@tidb_current_ts`+subquery off the new stack.
+                        // subquery; this stays semantically identical to Go because
+                        // `check_retry_safe_subqueries` refuses side-effecting expressions
+                        // (`@var := ...`, `sleep`, `get_lock`/`release_lock`/`release_all_locks`,
+                        // `nextval`) in subqueries and `@@tidb_current_ts`+subquery.
                         subquery_read_ts_resolved = true;
                         let ts = match self.core.get_stmt_read_ts().await {
                             Ok(ts) => ts,
@@ -7816,8 +7814,7 @@ impl Session {
 
     /// Finishes the statement whose record set was dropped before `close` (spec §2.3): the
     /// session side of Go's `execStmtResult.Close` (`finishStmt`, then
-    /// `ExecStmt.CloseRecordSet`). Called before the next statement and by the router
-    /// before it takes a checkpoint.
+    /// `ExecStmt.CloseRecordSet`). Called before the next statement.
     // glue: spec §2.3 (Go's deferred rs.Close of the protocol layer)
     pub async fn finish_unfinished_stmt(&mut self) {
         let Some(run) = self.running.as_ref() else {
@@ -7867,8 +7864,7 @@ impl Session {
     ///
     /// The statement itself is prepared by `executor.NewPrepareExec` (D12.12), which builds
     /// the plan-cache statement (`PlanCacheStmt`, D13.1). When a statement hits an unsupported
-    /// boundary (e.g. a write-only feature), the router restores the session (spec §6.2) and the
-    /// PoC owns the statement.
+    /// boundary (e.g. a write-only feature), the session state is restored (spec §6.2).
     ///
     /// The prepare dedup cache (`tidb_enable_cache_prepare_stmt`) keeps `PlanCacheStmt`s for
     /// reuse: it is a cache of the plan cache's objects and is counted with the plan-cache
@@ -8696,7 +8692,7 @@ impl Session {
         self.core.sctx.external_read.begin_stmt();
         self.core.sctx.last_executed_plan = None;
         // `COM_STMT_EXECUTE` does not parse SQL: clear any stale `duration_parse` left by an
-        // earlier statement that bypassed `FinishExecuteStmt` (e.g., PoC-handled `SET` or error).
+        // earlier statement that bypassed `FinishExecuteStmt` (e.g., an error).
         self.core.sctx.vars.duration_parse = 0;
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
@@ -9037,7 +9033,7 @@ pub(crate) async fn run_stmt(
 
 /// `runStmt`: executes the compiled statement; a statement with rows stays in the session
 /// until its result is closed (spec §2.3).
-// go: runStmt L2 (no DDL / pipelined DML / EXPLAIN ANALYZE DML / LOAD DATA branches: the new stack runs SELECT)
+// go: runStmt L2 (no DDL / pipelined DML / EXPLAIN ANALYZE DML / LOAD DATA branches: writes are not ported)
 pub(crate) async fn run_stmt_with_raw_span(
     se: &mut Session,
     s: ExecStmt,
@@ -9062,7 +9058,7 @@ async fn run_stmt_inner(
     se.core
         .sctx
         .set_value(QueryString, Box::new(s.origin_text().to_owned()));
-    // The new stack runs no DDL (ast.DDLNode).
+    // tidb-rs runs no DDL (ast.DDLNode).
     se.core.sctx.clear_value(LastExecuteDDL);
 
     // Save origTxnCtx here to avoid it reset in the transaction retry.
