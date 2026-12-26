@@ -30,6 +30,7 @@ use tidb_planner::core::physical_plans::{PhysicalIndexScan, PhysicalTableScan, P
 use tidb_planner::util::byitem::ByItems;
 use tidb_planner::util::handle_cols::HandleCols;
 use tidb_sessionctx::ranger::Range;
+use tidb_store::distsql::shared_dag::SharedDag;
 use tidb_store::distsql::{
     RequestBuilder, SelectResult, index_ranges_to_kv_ranges, new_sorted_select_results,
     split_ranges_across_int64_boundary, table_handle_ranges_to_kv_ranges,
@@ -143,8 +144,8 @@ struct IndexMergeShared {
     has_runtime_stats: bool,
     table: TableRef,
     descs: Vec<bool>,
-    dag_pbs: Vec<tipb::DagRequest>,
-    table_request: tipb::DagRequest,
+    dag_pbs: Vec<SharedDag>,
+    table_request: SharedDag,
     columns: tidb_model::ColInfos,
     partial_plans: Vec<Vec<Plan>>,
     tbl_plans: Vec<Plan>,
@@ -266,12 +267,12 @@ pub struct IndexMergeReaderExecutor {
     pub indexes: Vec<Option<Arc<IndexInfo>>>,
     pub descs: Vec<bool>,
     pub ranges: Vec<Vec<Range>>,
-    pub dag_pbs: Vec<tipb::DagRequest>,
+    pub dag_pbs: Vec<SharedDag>,
     pub start_ts: u64,
     pub txn_scope: String,
     pub read_replica_scope: String,
     pub is_staleness: bool,
-    pub table_request: tipb::DagRequest,
+    pub table_request: SharedDag,
     pub columns: tidb_model::ColInfos,
     pub partial_plans: Vec<Vec<Plan>>,
     pub tbl_plans: Vec<Plan>,
@@ -319,12 +320,12 @@ impl IndexMergeReaderExecutor {
         table: TableRef,
         indexes: Vec<Option<Arc<IndexInfo>>>,
         descs: Vec<bool>,
-        dag_pbs: Vec<tipb::DagRequest>,
+        dag_pbs: Vec<SharedDag>,
         start_ts: u64,
         txn_scope: String,
         read_replica_scope: String,
         is_staleness: bool,
-        table_request: tipb::DagRequest,
+        table_request: SharedDag,
         columns: impl Into<tidb_model::ColInfos>,
         partial_plans: Vec<Vec<Plan>>,
         tbl_plans: Vec<Plan>,
@@ -462,12 +463,13 @@ impl IndexMergeReaderExecutor {
                 .unwrap_or(false)
             {
                 let execs = construct_list_based_dist_exec(&pb_ctx, &self.partial_plans[i])?;
-                self.dag_pbs[i].set_executors(execs.into());
+                self.dag_pbs[i].update(|dag| dag.set_executors(execs.into()));
             }
         }
         if self.is_cor_col_in_table_filter {
             let execs = construct_list_based_dist_exec(&pb_ctx, &self.tbl_plans)?;
-            self.table_request.set_executors(execs.into());
+            self.table_request
+                .update(|dag| dag.set_executors(execs.into()));
         }
 
         // 3. Reset or create MemoryTracker and attach to statement tracker.
@@ -615,7 +617,7 @@ impl IndexMergeReaderExecutor {
         let mut local_dag_pbs = self.dag_pbs.clone();
         if self.base.stats.runtime_stats().is_some() {
             for dag in &mut local_dag_pbs {
-                dag.set_collect_execution_summaries(true);
+                dag.collect_execution_summaries();
             }
         }
 
@@ -2499,12 +2501,12 @@ mod tests {
             tbl,
             vec![Some(Arc::clone(&indices[0])), Some(Arc::clone(&indices[1]))],
             vec![false, false],
-            vec![dag0, dag1],
+            vec![dag0.into(), dag1.into()],
             42,
             "global".to_owned(),
             "global".to_owned(),
             false,
-            tbl_req,
+            tbl_req.into(),
             cols,
             vec![vec![p0], vec![p1]],
             vec![ts_plan],

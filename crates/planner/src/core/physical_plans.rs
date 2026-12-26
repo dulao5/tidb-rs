@@ -55,6 +55,7 @@ use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::stmtctx::{StatementContext, UsedStatsInfoForTable};
 use tidb_statistics::HistColl;
+use tidb_store::distsql::shared_dag::DagSlot;
 use tidb_types::CowVec;
 use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::{Datum, EmptyDatumSize};
@@ -149,6 +150,8 @@ pub struct PhysicalTableReader {
 
     /// Used by partition table.
     pub plan_part_info: Option<Arc<PhysPlanPartInfo>>,
+    /// The pushed-down plans as the DAG request of an earlier execution (not in Go).
+    pub dag: DagSlot,
     // TableScanAndPartitionInfos (MPP only) is not carried, see the module doc.
 }
 
@@ -169,6 +172,7 @@ impl PhysicalTableReader {
             read_req_type: self.read_req_type,
             is_common_handle: self.is_common_handle,
             plan_part_info: self.plan_part_info.clone(),
+            dag: self.dag.share(),
         }
     }
 
@@ -441,6 +445,8 @@ pub struct PhysicalIndexReader {
 
     /// Used by partition table.
     pub plan_part_info: Option<Arc<PhysPlanPartInfo>>,
+    /// The pushed-down plans as the DAG request of an earlier execution (not in Go).
+    pub dag: DagSlot,
 }
 
 impl PhysicalIndexReader {
@@ -458,6 +464,7 @@ impl PhysicalIndexReader {
             index_plans,
             output_columns: self.output_columns.clone(),
             plan_part_info: self.plan_part_info.clone(),
+            dag: self.dag.share(),
         }
     }
 
@@ -590,6 +597,7 @@ impl PhysicalPlan for PhysicalIndexReader {
             index_plans,
             output_columns: CowVec::from(output_columns),
             plan_part_info: None,
+            dag: DagSlot::default(),
         };
         Ok(Arc::new(cloned))
     }
@@ -677,6 +685,10 @@ pub struct PhysicalIndexLookUpReader {
 
     /// keepOrder is true, if sort data by index.
     pub keep_order: bool,
+    /// [`Self::index_plans`] as the DAG request of an earlier execution (not in Go).
+    pub index_dag: DagSlot,
+    /// [`Self::table_plans`] as the DAG request of an earlier execution (not in Go).
+    pub table_dag: DagSlot,
 }
 
 impl Clone for PhysicalIndexLookUpReader {
@@ -697,6 +709,8 @@ impl Clone for PhysicalIndexLookUpReader {
             plan_part_info: self.plan_part_info.clone(),
             expected_cnt: self.expected_cnt,
             keep_order: self.keep_order,
+            index_dag: self.index_dag.clone(),
+            table_dag: self.table_dag.clone(),
         }
     }
 }
@@ -726,6 +740,8 @@ impl PhysicalIndexLookUpReader {
             plan_part_info: self.plan_part_info.clone(),
             expected_cnt: self.expected_cnt,
             keep_order: self.keep_order,
+            index_dag: self.index_dag.share(),
+            table_dag: self.table_dag.share(),
         }
     }
 
@@ -957,6 +973,8 @@ impl PhysicalPlan for PhysicalIndexLookUpReader {
             plan_part_info: None,
             expected_cnt: 0,
             keep_order: false,
+            index_dag: DagSlot::default(),
+            table_dag: DagSlot::default(),
         };
         Ok(Arc::new(cloned))
     }

@@ -36,6 +36,7 @@ use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::ranger::context::RangerContext;
+use tidb_store::distsql::shared_dag::SharedDag;
 use tidb_store::distsql::{
     RequestBuilder, SelectResult, new_sorted_select_results, select_with_runtime_stats,
     split_ranges_across_int64_boundary,
@@ -249,7 +250,7 @@ pub struct TableReaderExecutor {
     /// Go's `[]kv.KeyRange` shares its keys with the requests it was appended from; the port
     /// keeps the requests' shared partitions in order, so appending copies no key.
     pub kv_ranges: Vec<Arc<Vec<KeyRange>>>,
-    pub dag_pb: tipb::DagRequest,
+    pub dag_pb: SharedDag,
     pub start_ts: u64,
     pub txn_scope: String,
     pub read_replica_scope: String,
@@ -336,10 +337,11 @@ impl TableReaderExecutor {
                 .as_ref()
                 .expect("TableReaderExecutor.table_plan");
             let mut execs = construct_tree_based_dist_exec(&pb_ctx, table_plan)?;
-            self.dag_pb.set_root_executor(execs.remove(0));
+            self.dag_pb
+                .update(|dag| dag.set_root_executor(execs.remove(0)));
         } else {
             let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
-            self.dag_pb.set_executors(execs.into());
+            self.dag_pb.update(|dag| dag.set_executors(execs.into()));
         }
         Ok(())
     }
@@ -369,7 +371,7 @@ impl TableReaderExecutor {
 
         self.rewrite_dag_pb_for_cor_col(&ctx.eval_state)?;
         if self.ctx.dctx.runtime_stats_coll.is_some() {
-            self.dag_pb.set_collect_execution_summaries(true);
+            self.dag_pb.collect_execution_summaries();
         }
         if self.cor_col_in_access {
             let ts = self.plans[0]
@@ -671,12 +673,13 @@ impl TableReaderExecutor {
             .build_key_range_separately(&self.ctx.dctx, ranges)?;
         let mut kv_reqs = Vec::with_capacity(kv_ranges.len());
         for (i, kv_range) in kv_ranges.into_iter().enumerate() {
-            let root_exec = if self.dag_pb.has_root_executor() {
-                Some(self.dag_pb.mut_root_executor())
+            if self.dag_pb.has_root_executor() {
+                self.dag_pb.update(|dag| {
+                    update_executor_table_id(ctx, Some(dag.mut_root_executor()), true, &[pids[i]])
+                })?;
             } else {
-                None
-            };
-            update_executor_table_id(ctx, root_exec, true, &[pids[i]])?;
+                update_executor_table_id(ctx, None, true, &[pids[i]])?;
+            }
             let mut builder = RequestBuilder::default();
             builder
                 .set_key_ranges(kv_range)
@@ -1302,7 +1305,7 @@ mod tests {
             grouped_ranges: Vec::new(),
             group_by_col_idxs: Vec::new(),
             kv_ranges: Vec::new(),
-            dag_pb: tipb::DagRequest::default(),
+            dag_pb: SharedDag::default(),
             start_ts: 42,
             txn_scope: "global".to_owned(),
             read_replica_scope: "global".to_owned(),

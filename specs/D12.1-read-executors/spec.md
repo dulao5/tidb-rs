@@ -510,6 +510,12 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 11. **`tableResultHandler.nextRaw` 的上下文取消原因归一化**（`table_reader.go:686-702`、`analyze_utils.go:112`）：在 `M-GOCTX` 下保留 `next_raw` 方法并归一化取消错误（第 2A 部分常规 SQL 只走 `next_chunk`，`next_raw` 供后续 `ANALYZE` / `CHECKSUM` 调用）。
 12. **`GetSelectResultConcurrency` 对 2C 限流无差异**：按维护者决定，D07.3（#410）已将 `distsql::select*` 改为 `async fn` 并即时构造 `CopIterator`，因此 2C `fetchHandlesRolling` 在首次 `Next` 之前读到的并发度与 Go 100% 一致，不改变发往 TiKV 的请求数量与时机。
 13. **索引回表的 worker 按需启动，小语句不离开消费者的 task**（`distsql.go:737-812,814,1147`）：Go 在首次 `Next` 时启动 1 个 `indexWorker` 和全部 `indexLookupConcurrency` 个 `tableWorker`；Rust 只在有任务且已启动的 worker 都忙时才再启动一个（上限相同），索引 worker 和第一个表 worker 先由 `Next` 自己 poll，出现第二个表 worker 或 `Next` 返回一个满 chunk 时移到池里（N3 §3.1 第 3 条的例外）。批次划分、顺序、错误和 `EXPLAIN ANALYZE` 的并发度显示不变。
+14. **缓存计划的 DAG 请求只组装一次**（`internal/builder/builder_utils.go:58-94`、`request_builder.go:163-200`；tidb-rs 自有优化，不是 Go 移植）：Go 每次执行都重新组装并序列化 `tipb.DAGRequest`。Rust 的 `PhysicalTableReader` / `PhysicalIndexReader` / `PhysicalIndexLookUpReader` 各有一个存放位置（`DagSlot`），第一次执行后留下请求和它的字节，之后的执行直接使用；发给 TiKV 的字节不变，用户不可见。
+    - **谁能共用**：只有计划缓存重建扫描范围时得到的计划（`clone_with_table_plan` / `clone_with_index_plan`）沿用同一个位置；其他任何复制得到空的位置。
+    - **什么不留下**：请求里除了列引用还有别的表达式（常量、参数、函数），或扫描的列带有默认值。常量可能是参数，默认值的转换与会话有关；函数能否下推会随 `mysql.expr_pushdown_blacklist` 重新加载而变，Go 每次执行都会检查。TiFlash、集群内存表、下推到 TiKV 的回表和 IndexMerge 也不使用。
+    - **什么时候不用**：每次执行先算出当前会话的设置（时区、flags、除法精度、是否收集执行统计、编码方式、输出列、fast scan、聚合的 shuffle 批大小）和索引扫描的 `unique`（由范围决定），与留下的请求不同就重新组装。先留下的不被替换，避免设置不同的会话互相覆盖。
+    - **核对**：带调试断言的构建在每次使用时另外组装一份，逐字节比较。
+    - **内存**：每个缓存计划多一份请求和它的字节，与列数成正比，暂不计入计划缓存的内存统计。
 
 ---
 
