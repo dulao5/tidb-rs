@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use tidb_runtime::place::{command_ended, command_started};
+use tidb_runtime::place::{command_ended, command_started, follow_advice};
 use tidb_runtime::{Runtime, RuntimeConfig, Topology, checkpoint};
 
 fn pinned(threads: usize) -> Runtime {
@@ -314,5 +314,109 @@ fn a_moved_connection_can_be_stopped() {
             dropped.load(Ordering::SeqCst),
             "the moved part outlived the runtime"
         );
+    }
+}
+
+/// 1 ms of work without a pause: with a few such connections a thread is always busy.
+async fn short_command() {
+    command_started();
+    let end = Instant::now() + Duration::from_millis(1);
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+    tokio::task::yield_now().await;
+    command_ended().await;
+}
+
+/// Six busy connections start on one of two threads. One of them moves, and then both threads are
+/// always busy, so that the others stay.
+#[test]
+fn a_connection_leaves_a_busy_thread() {
+    let rt = pinned(2);
+    let pool = rt.pool().clone();
+    rt.block_on(async move {
+        let first = pool.connection_runtimes()[0].clone();
+        let end = Instant::now() + Duration::from_secs(2);
+        let conns: Vec<_> = (0..6)
+            .map(|_| {
+                pool.spawn_connection_on(&first, "test-leave", async move {
+                    let mut here = thread_name();
+                    assert_eq!(here, "tidb-rs-conn-0");
+                    let mut moves = 0;
+                    while Instant::now() < end {
+                        short_command().await;
+                        assert_eq!(thread_name(), here);
+                        if follow_advice().await {
+                            assert_ne!(thread_name(), here);
+                            here = thread_name();
+                            moves += 1;
+                        }
+                    }
+                    (here, moves)
+                })
+            })
+            .collect();
+        let (mut on_second, mut moves) = (0, 0);
+        for c in conns {
+            let (here, n) = c.await.unwrap();
+            on_second += usize::from(here == "tidb-rs-conn-1");
+            moves += n;
+        }
+        assert!((1..=4).contains(&on_second), "{on_second} of 6 moved");
+        assert!(moves <= 6, "{moves} moves in 2 s");
+    });
+}
+
+/// Aborting a connection that has moved, or shutting down, stops it, and its long commands still
+/// go to the pool and come back to the new thread.
+#[test]
+fn a_connection_on_another_thread_can_be_stopped() {
+    for abort in [true, false] {
+        let rt = pinned(2);
+        let pool = rt.pool().clone();
+        let first = pool.connection_runtimes()[0].clone();
+        let (tx, moved) = mpsc::channel();
+        // Whichever moves first goes on with the checks; the others keep the thread busy.
+        let conns: Vec<_> = (0..6)
+            .map(|i| {
+                let dropped: Arc<AtomicBool> = Arc::default();
+                let d = SetOnDrop(dropped.clone());
+                let tx = tx.clone();
+                let conn = pool.spawn_connection_on(&first, "test-stop-moved", async move {
+                    let _d = d;
+                    loop {
+                        short_command().await;
+                        if follow_advice().await {
+                            break;
+                        }
+                    }
+                    assert_eq!(thread_name(), "tidb-rs-conn-1");
+                    command_started();
+                    long_work().await;
+                    assert!(!thread_name().starts_with("tidb-rs-conn"));
+                    command_ended().await;
+                    assert_eq!(thread_name(), "tidb-rs-conn-1");
+                    let _ = tx.send(i);
+                    std::future::pending::<()>().await;
+                });
+                (conn, dropped)
+            })
+            .collect();
+        #[allow(clippy::disallowed_methods, reason = "a test, outside any runtime")]
+        let i = moved
+            .recv_timeout(Duration::from_secs(30))
+            .expect("a connection moved");
+        let (conn, dropped) = &conns[i];
+        assert!(!dropped.load(Ordering::SeqCst));
+        if abort {
+            conn.abort();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !dropped.load(Ordering::SeqCst) {
+                assert!(Instant::now() < end, "the moved connection goes on");
+                std::thread::yield_now();
+            }
+        }
+        drop(rt);
+        assert!(conns.iter().all(|(_, d)| d.load(Ordering::SeqCst)));
     }
 }

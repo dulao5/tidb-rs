@@ -43,6 +43,7 @@ use crate::err::{
     ErrNewAbortingConnection, ErrNotSupportedAuthMode, ErrSecureTransportRequired,
     ErrServerShutdown,
 };
+use crate::movable_socket::SocketMover;
 use crate::packetio::{PacketIO, is_eof_error};
 use crate::parse::{self, Response41};
 use crate::resultset::ResultSet as TiDBResultSet;
@@ -122,6 +123,8 @@ impl Drop for DispatchGuard {
 pub struct ClientConn {
     pub(crate) pkt: Option<PacketIO>,
     buf_read_conn: Option<Arc<BufferedReadConn>>,
+    /// Lets the socket follow the connection to another thread.
+    pub(crate) socket_mover: Option<SocketMover>,
     pub(crate) server: Option<Arc<Server>>,
     capability: u32,
     pub(crate) connection_id: u64,
@@ -435,6 +438,7 @@ impl ClientConn {
         Self {
             pkt: None,
             buf_read_conn: None,
+            socket_mover: None,
             server: None,
             capability: 0,
             connection_id,
@@ -1781,6 +1785,11 @@ impl ClientConn {
             loop {
                 // The last command's response is out: a long one may have left the thread.
                 tidb_runtime::place::command_ended().await;
+                if let Some(mover) = &self.socket_mover
+                    && tidb_runtime::place::follow_advice().await
+                {
+                    mover.move_to(tokio::runtime::Handle::current());
+                }
                 self.sync_conn_control_fast();
                 if self
                     .server

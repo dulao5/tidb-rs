@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | [`pool`] | 3.1 第 2 条, 3.2 | The one data-plane tokio runtime in three topologies (Steal / NoSteal / Pinned) and the [`ExecPool`] handle: `spawn`, `spawn_with_recover` |
 //! | [`control`] | 3.6 (#474 R-5) | Dedicated 2-thread [`ControlRuntime`] (`tidb-rs-ctrl`) for control-plane tasks |
-//! | [`place`] | 3.1 第 2 条 | `Pinned`: long commands leave the connection's thread |
+//! | [`place`] | 3.1 第 2 条 | `Pinned`: long commands leave the connection's thread; connections leave busy threads |
 //! | [`slice`] | 3.1 第 5 条, 3.6 | Per-task poll instrumentation: CPU-slice accounting, poll-stall detection, the time-sliced [`checkpoint`] |
 //! | [`admission`] | 3.6 Q1 | Statement admission: Go `util.TokenLimiter` (`token-limit`) |
 //! | [`store_window`] | 3.6 Q2 | Per-store in-flight window and Go/client-go `tidb_store_limit` |
@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admission;
+mod balance;
 pub mod blocking;
 pub mod cancel;
 pub mod channel;

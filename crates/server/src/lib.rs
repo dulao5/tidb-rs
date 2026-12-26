@@ -36,6 +36,7 @@ pub mod dump;
 pub mod err;
 pub mod http_status;
 pub mod metrics;
+mod movable_socket;
 pub mod packetio;
 pub mod params;
 pub mod parse;

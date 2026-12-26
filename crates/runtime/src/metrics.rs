@@ -205,6 +205,20 @@ static BLOCK_IN_PLACE: LazyLock<HistogramVec> = LazyLock::new(|| {
     )
 });
 
+static CONNECTION_REBALANCES: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "connection_rebalances_total",
+                "Connections that moved from a busy connection thread to a less busy one",
+            )
+            .namespace("tidb_rs")
+            .subsystem("runtime"),
+        )
+        .expect("valid metric"),
+    )
+});
+
 static CONNECTION_MOVES: LazyLock<IntCounter> = LazyLock::new(|| {
     register(
         IntCounter::with_opts(
@@ -341,6 +355,11 @@ pub(crate) fn connection_moved() {
 }
 
 // glue: metric
+pub(crate) fn connection_rebalanced() {
+    CONNECTION_REBALANCES.inc();
+}
+
+// glue: metric
 pub(crate) fn panic() {
     PANICS.inc();
 }
@@ -374,5 +393,6 @@ pub fn init() {
     LazyLock::force(&TASKS);
     LazyLock::force(&BLOCK_IN_PLACE);
     LazyLock::force(&CONNECTION_MOVES);
+    LazyLock::force(&CONNECTION_REBALANCES);
     LazyLock::force(&PANICS);
 }

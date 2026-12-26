@@ -827,6 +827,7 @@ impl Server {
     pub fn new_conn(self: &Arc<Self>, stream: AcceptedStream) -> ClientConn {
         let conn_id = self.session_mgr.next_conn_id();
         let pp_enabled = !self.cfg.proxy_protocol.networks.is_empty();
+        let mut socket_mover = None;
         let buf_conn = match stream {
             AcceptedStream::Tcp {
                 stream: tcp_stream,
@@ -856,7 +857,8 @@ impl Server {
                     .map(|a| a.to_string())
                     .unwrap_or_default();
                 let addr_slot = ProxyAddrSlot::new(remote, local);
-                let (r, w) = tcp_stream.into_split();
+                let (r, w, mover) = crate::movable_socket::split(tcp_stream);
+                socket_mover = Some(mover);
                 let reader: crate::buffered_read_conn::DynRead = match proxy_policy {
                     Some(policy) => Box::new(LazyProxyProtocolReader::new(
                         Box::new(r),
@@ -884,7 +886,8 @@ impl Server {
                     .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned()))
                     .unwrap_or_default();
                 let addr_slot = ProxyAddrSlot::new(String::new(), local);
-                let (r, w) = unix_stream.into_split();
+                let (r, w, mover) = crate::movable_socket::split(unix_stream);
+                socket_mover = Some(mover);
                 let reader: crate::buffered_read_conn::DynRead = match proxy_policy {
                     Some(policy) => Box::new(LazyProxyProtocolReader::new(
                         Box::new(r),
@@ -906,6 +909,7 @@ impl Server {
 
         let mut cc = ClientConn::with_server(conn_id, Arc::clone(self), buf_conn);
         cc.set_pp_enabled(pp_enabled);
+        cc.socket_mover = socket_mover;
         let ctrl = ConnControl::new(conn_id);
         cc.attach_conn_control(ctrl);
         tidb_metrics::connection_opened();

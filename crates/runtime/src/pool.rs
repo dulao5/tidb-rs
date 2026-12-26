@@ -35,6 +35,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
+use crate::balance::Balancer;
 use crate::blocking::BlockingPool;
 use crate::metrics;
 use crate::place::Movable;
@@ -185,8 +186,9 @@ struct Inner {
     /// one in `handles`.
     shared: Option<Handle>,
     /// `Pinned`: where the connections run; else empty (they run on `handles`).
-    connection_handles: Vec<Handle>,
+    connection_handles: Arc<[Handle]>,
     connections: Arc<ConnectionTasks>,
+    balancer: Arc<Balancer>,
     next: AtomicUsize,
     slice: SliceConfig,
     topology: Topology,
@@ -215,6 +217,7 @@ impl ConnectionTasks {
     fn spawn<F>(
         self: &Arc<Self>,
         on: &Handle,
+        threads: Arc<[Handle]>,
         pool: &Handle,
         place: Arc<Place>,
         fut: F,
@@ -236,7 +239,7 @@ impl ConnectionTasks {
             tasks: self.clone(),
             id,
         };
-        let task = Movable::new(fut, place, ended, pool.clone());
+        let task = Movable::new(fut, place, ended, threads, pool.clone());
         // Not under the lock: a runtime that has shut down drops the task right here.
         let h = on.spawn(task);
         let mut s = self.state.lock();
@@ -394,6 +397,10 @@ impl Runtime {
                     cfg.slice,
                     cfg.topology,
                 );
+                if pinned.len() > 1 {
+                    let threads = pinned.iter().map(|rt| rt.handle().clone()).collect();
+                    rt.spawn(pool.inner.balancer.clone().run(threads));
+                }
                 Ok(Runtime {
                     pool,
                     steal: Some(rt),
@@ -532,7 +539,8 @@ impl ExecPool {
                 id,
                 handles,
                 shared,
-                connection_handles,
+                balancer: Arc::new(Balancer::new(connection_handles.len())),
+                connection_handles: connection_handles.into(),
                 connections: Arc::default(),
                 next: AtomicUsize::new(0),
                 slice,
@@ -627,10 +635,17 @@ impl ExecPool {
     {
         let cfg = self.inner.slice;
         if self.inner.topology == Topology::Pinned {
-            let place = Arc::<Place>::default();
+            let threads = self.inner.connection_handles.clone();
+            let home = threads.iter().position(|h| h.id() == runtime.id());
+            let place = Arc::new(Place::new(
+                home.unwrap_or_default(),
+                self.inner.balancer.clone(),
+            ));
             let fut = slice::instrument(name, cfg, Some(place.clone()), fut);
             let pool = self.pick();
-            self.inner.connections.spawn(runtime, pool, place, fut)
+            self.inner
+                .connections
+                .spawn(runtime, threads, pool, place, fut)
         } else {
             runtime.spawn(slice::instrument(name, cfg, None, fut))
         }
