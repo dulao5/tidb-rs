@@ -143,7 +143,11 @@ Go 的内侧 worker 在执行中对每个 task 调 `BuildExecutorForIndexJoin`�
 
 ### 4.4 task、通道与所有权（`M-GO`、`M-CH`、`M-WG`）
 
-goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），用 D12.6 的方式计数（`WaitGroup` + drop guard）并登记 `AbortHandle`。
+goroutine → `HomeTasks` 的 task（N3 §3.1 第 3 条的例外，不是 Go 移植），用 D12.6 的方式计数（`WaitGroup` + drop guard）：
+
+- **先在 `Next` 里运行**：外侧 worker 和第一个内侧 worker 由 `Next` 在等结果时顺便 poll，不另起 task，省掉跨线程唤醒。`Close` 等 worker 结束时也这样 poll。
+- **活多了就移到池里**：一个 task 超过 128 行外侧行时、需要第二个内侧 worker 时，或 `Next` 装满一个 chunk、要交给上层处理时，全部移到 `ExecPool`（没有池时在当前 runtime 上），之后与 Go 一样并行。128 行这一条是实测加上的：没有它时，外侧 worker 要和第一个大 task 轮流运行，读下一批就晚了，5,000 行的 join 延迟多出 9%–20%。128（代码里的 `MAX_ROWS_AT_HOME`）是可以再调的经验值，与外侧批大小从小到大的增长方式有关；改了增长方式就要重新测。
+- **内侧 worker 按需启动**：Go 一开始就起 N 个；这里由外侧 worker 在发 task 之前判断，已启动的都在忙才再起一个，上限仍是 N。内侧 worker 的结构（tracker、复制的区间）仍在 `startWorkers` 里一次建好 N 个，所以内存记账和超配额报错的时刻与 Go 相同。
 
 **IndexLookUpJoin**
 
@@ -155,9 +159,9 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 | `task.doneCh`（容量 1） | `oneshot`；外侧 worker 出错或 panic 时直接放好结果再发给 `resultCh` |
 | worker 的 ctx 与 `cancelFunc` | `watch`（`FinishCh`），`Close` 发出；worker 在 Go `select ctx.Done()` 的位置检查 |
 | `Finished *atomic.Value` | `Arc<AtomicBool>`，也作为 `IndexRangesToKVRangesWithInterruptSignal` 的中断信号 |
-| `WorkerWg` | `WaitGroup` 与每个 task 的 `JoinHandle` |
+| `WorkerWg` | `WaitGroup` 与 `HomeTasks::join` |
 
-外侧子执行器随外侧 worker 的 task 移交，task 结束时作为返回值交回，`Close` 等到后放回再由 `BaseExecutor.Close` 关闭（同 D12.6 §4.4）。内侧执行器属于 task（`task.inner_exec`），按 Go 在 `fetchInnerResults` 的 defer 位置关闭（drop guard）。
+外侧子执行器随外侧 worker 的 task 移交，task 结束时通过 `oneshot` 交回，`Close` 等到后放回再由 `BaseExecutor.Close` 关闭（同 D12.6 §4.4）。内侧执行器属于 task（`task.inner_exec`），按 Go 在 `fetchInnerResults` 的 defer 位置关闭（drop guard）。
 
 **IndexNestedLoopHashJoin**
 
@@ -174,10 +178,10 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 
 - `IndexLookUpJoin.Close`：发出取消、await 所有 task（Go 的 `WorkerWg.Wait`；Rust 还要取回外侧子执行器），丢弃当前 task（其中的内侧执行器若还开着，先关闭）、tracker，`Finished`、`prepared` 置假，`BaseExecutor.Close`，延迟注册统计。
 - `IndexNestedLoopHashJoin.Close`：发出取消；排空 `resultCh` / `taskCh` 直到关闭（等 waiter，也就等所有 worker）；await 所有 task；丢弃资源通道；其余同上。
-- **`Drop`**（Rust 独有，N3 §3.5）：没有 `Close` 就被丢弃时，发出取消、abort 所有 task。worker 持有的内侧执行器随 task 被丢弃（它们自己的 `Drop` 中止各自的读）。abort 不等 task 结束（正在另一个线程上执行的 task 要到下一个等待点才停，被取消的 future 稍后才在运行时上丢弃，例如内侧 worker 的 `handleTask` 清零 guard 这时才把自己的 tracker 清零），这时脱离 tracker 可能让语句 tracker 永久留下错误的余额（`Tracker::remove` 先断开再减去子 tracker 的字节，记账先加子 tracker 再读父 tracker）。所以执行器 tracker 的最终清零与脱离由执行器和每个 task 共享的 `FinalDetach`（胶水，`final_detach.rs`）完成：执行器把它放在最后一个字段，外侧 worker 和每个内侧 worker 在 future（或交回的值）丢弃之后才放下自己的份额，最后一个放下的执行它，此时已没有 task 能再记账（#781，与 hash join、sort 的 #776 相同）。index hash join 的守卫放在它自己的最后一个字段（在内嵌的 `IndexLookUpJoin` 之后）；它被丢弃时先把内嵌执行器的 tracker 交给自己的守卫，内嵌执行器不再自己清零脱离。
+- **`Drop`**（Rust 独有，N3 §3.5）：没有 `Close` 就被丢弃时，发出取消，直接丢弃还在 `Next` 里运行的 worker，abort 已移到池里的 task。worker 持有的内侧执行器随 task 被丢弃（它们自己的 `Drop` 中止各自的读）。abort 不等 task 结束（正在另一个线程上执行的 task 要到下一个等待点才停，被取消的 future 稍后才在运行时上丢弃，例如内侧 worker 的 `handleTask` 清零 guard 这时才把自己的 tracker 清零），这时脱离 tracker 可能让语句 tracker 永久留下错误的余额（`Tracker::remove` 先断开再减去子 tracker 的字节，记账先加子 tracker 再读父 tracker）。所以执行器 tracker 的最终清零与脱离由执行器和每个 task 共享的 `FinalDetach`（胶水，`final_detach.rs`）完成：执行器把它放在最后一个字段，外侧 worker 和每个内侧 worker 在 future（或交回的值）丢弃之后才放下自己的份额，最后一个放下的执行它，此时已没有 task 能再记账（#781，与 hash join、sort 的 #776 相同）。index hash join 的守卫放在它自己的最后一个字段（在内嵌的 `IndexLookUpJoin` 之后）；它被丢弃时先把内嵌执行器的 tracker 交给自己的守卫，内嵌执行器不再自己清零脱离。
 - **`Close` 与守卫**：`IndexLookUpJoin.Close` 照 Go（`index_lookup_join.go` 的 `e.memTracker = nil`）丢掉 tracker 但不脱离它：task 都已等到，守卫不执行就放下（`leave_attached`），之后丢弃执行器也不脱离这个 tracker，与改动前相同；每次 `Open` 建新的 tracker 和新的守卫。`IndexNestedLoopHashJoin.Close` 不脱离 tracker（与 Go 相同），`Open` 复用同一个 tracker（`Reset` 后重新挂上）和同一个守卫，执行器之后被丢弃时由守卫清零脱离，也与改动前相同。
 - 任何一个 task 不能完成（runtime 关闭）时，`Close` 在其他步骤做完后返回该错误（同 D12.6）。
-- **`startWorkers` 中途出错**（评审第 1 轮）：外侧 worker 先起（外侧子执行器随它移进 task），之后建某个内侧 worker 出错（例如超过内存配额，Go 在 `Consume` 中 panic）。Go 的语句仍会 `Close` 这个执行器：取消、等外侧 goroutine、`BaseExecutor.Close` 关闭子执行器。Rust 在这条错误路径上也保存运行状态（已起的 task 与通道），`Close` 照常取回子执行器并关闭它，正好一次。两种执行器都这样，测试 `inner_worker_creation_failure_still_closes_the_outer_child`。
+- **`startWorkers` 中途出错**：Go 先起外侧 worker，再建内侧 worker；建某个内侧 worker 时可能超过内存配额（在 `Consume` 中 panic），之后由 `Close` 取消并等待外侧 goroutine、关闭子执行器。Rust 先建好全部内侧 worker，再起外侧 worker，所以出错时还没有 task，外侧子执行器仍在执行器里，由 `Close` 关闭，正好一次。用户看到的错误相同；区别只是外侧子执行器这时还没有开始读。测试 `inner_worker_creation_failure_still_closes_the_outer_child`。
 
 ### 4.6 panic、错误与 `defer`（`M-PANIC`、`M-DEFER`）
 
@@ -208,7 +212,7 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 - `crates/executor/src/join/index_join_tests.rs`（25 个；#770 用一个新测试替换了原来固定 Go 行为的测试，仍是 25 个；#781 加 8 个，#792 加 2 个，共 35 个）：
   - Core：`hash_join_core_in_order_resumes_at_full_chunks`、`hash_join_core_unordered_resumes_at_full_chunks`（结果 chunk 满时返回 `Full`，下次从断点继续，结果与按定义算出的相同）、`hash_join_core_semi_join_outputs_each_outer_row_once`。
   - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。评审第 1 轮加：`inner_worker_creation_failure_still_closes_the_outer_child`（第二个内侧 worker 超过内存配额，`Close` 关闭外侧子执行器正好一次，§4.5）、`inner_panic_releases_the_inner_worker_memory`（§4.6）。
-  - tracker 的最终清零与脱离（#781，§4.5，三种外壳：`IndexLookUpJoin`、无序与有序的 index hash join）：`drop_at_every_await_zeroes_memory_and_preserves_killer`（在每个等待点丢弃语句）、`dropped_while_the_outer_worker_is_inside_a_poll_detaches_after_it` 与 `dropped_while_an_inner_worker_is_inside_a_poll_detaches_after_it`（被丢弃时某个 task 正卡在一次 poll 里，tracker 要等它的 future 丢弃后才脱离）、`every_task_holds_a_share_of_the_final_detach`（task 都停住时守卫的份额正好是 1 + 外侧 worker + 内侧 worker 数）、`dropped_before_its_tasks_start_detaches_after_its_fields`、`dropped_on_an_error_or_early_return_detaches_after_its_last_task`（外侧出错、内侧出错、读到第一块就返回，都不调 `Close`）、`close_then_drop`、`reopen_after_close_keeps_the_tracker_attached`（`Close` 后再 `Open`：index hash join 复用同一个 tracker 和守卫，换新守卫会让旧守卫立刻执行，把刚挂上的 tracker 又脱离）。
+  - tracker 的最终清零与脱离（#781，§4.5，三种外壳：`IndexLookUpJoin`、无序与有序的 index hash join）：`drop_at_every_await_zeroes_memory_and_preserves_killer`（在每个等待点丢弃语句）、`dropped_while_the_outer_worker_is_inside_a_poll_detaches_after_it` 与 `dropped_while_an_inner_worker_is_inside_a_poll_detaches_after_it`（被丢弃时某个 task 正卡在一次 poll 里，tracker 要等它的 future 丢弃后才脱离）、`every_task_holds_a_share_of_the_final_detach`（task 都停住时守卫的份额与已启动的 task 数正好对上，内侧 worker 启动前后各查一次）、`dropped_before_its_tasks_start_detaches_after_its_fields`、`dropped_on_an_error_or_early_return_detaches_after_its_last_task`（外侧出错、内侧出错、读到第一块就返回，都不调 `Close`）、`close_then_drop`、`reopen_after_close_keeps_the_tracker_attached`（`Close` 后再 `Open`：index hash join 复用同一个 tracker 和守卫，换新守卫会让旧守卫立刻执行，把刚挂上的 tracker 又脱离）。
   - 查找键（评审第 1 轮，`lookup_keys` 模块，每个测试都用变异验证过：把对应分支改坏时失败）：转换后值不同不查找（DOUBLE 1.5 → BIGINT）、溢出与 NULL 与外侧过滤不查找且不报错（BIGINT 300 → TINYINT）、YEAR 越界（`ErrWarnDataOutOfRange`）不查找、ENUM / SET 的截断不是错误（其他类型是）、查找键只含索引列而哈希键含全部 join key、按 key 排序去重（含不区分大小写的排序规则）、`compareRow`、前缀索引列的查找键截到前缀长度、查找表跳过 NULL join key、index hash join 哈希命中后再比较 key（哈希冲突不连接）。
   - 被外侧过滤拒绝的外侧行算作未匹配（#770，裁定 R53）：`outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。没有 join key 与有 join key 两种情况，inner / left outer / semi / anti semi 四种 joiner，`IndexLookUpJoin` 与有序、无序的 index hash join（并发 1 与 2、批大小 25000 与 1，外侧 2 行一块）。外侧过滤 `v > 5` 拒绝 (1,1) 与 (3,2)，其中 (1,1) 的 key 在内侧有行：left outer join 给它们补 NULL，anti semi join 输出它们，inner 与 semi join 不输出。没有 join key 的计划规划器能产生（`indexJoinPathBuild` 在下一列有引用外侧列的比较条件时接受 0 个 join key，`index_join_path.go:268-286`），例如 `tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5`（索引 `ti1(a, b)`）。去掉修正时这个测试失败（被拒绝的行与每个内侧行连接，即 Go v8.5.8 的结果，§6 第 14 条）。left outer semi 两种 joiner 是 D12.6 的边界桩（VS-Subquery），本测试不覆盖。
   - 内侧 task 各阶段之间的让出点（#792，§4.2）：`inner_worker_yields_before_each_phase_of_a_task`（在时间片为 0 的 `ExecPool` 任务里跑 `IndexLookUpJoin` 内侧 worker 的 `handleTask`，数它的 poll：lookup contents 在第 2 次 poll、内侧读表执行器在第 3 次 poll 建，读完并关闭内侧执行器的那次 poll 之后还有一次 poll 才建 lookup map；时间片用不完时整个 task 只有 1 次 poll，让出点不额外挂起）、`both_shells_are_correct_when_every_yield_point_suspends`（两种外壳、三种顺序、四种 joiner、多个 task 与内侧 worker，worker 跑在时间片为 0 的 `ExecPool` 上，每个让出点都挂起；结果、外侧顺序与内存都与不让出时相同）。其余测试跑在普通 tokio runtime 上，checkpoint 在那里不让出。
@@ -256,6 +260,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
 14. **被外侧过滤拒绝的外侧行在 `IndexLookUpJoin` 中算作未匹配**（`index_lookup_join.go:366-376` `lookUpMatchedInners`、:276-332 `Next`）：Go v8.5.8 中被拒绝的行没有查找键（`constructDatumLookupKey` :645-647 返回 nil），编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与每个内侧行连接，而不是补 NULL（LEFT）或算作未匹配（semi / anti semi / inner）。已在 v8.5.8 上复现：`tj1(id pk,a,b,c)` 行 (1,1,0,1)、(2,1,0,10)、(3,1,5,2)、(4,1,5,20)，`ti1(id pk,a,b,v, key ab(a,b))` 行 (1,1,3,100)、(2,1,7,200)、(3,2,9,300)，`SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5` 中 tj1 的 1、3 两行没有补 NULL。正确结果是 tj1 1、3 补 NULL，tj1 2 连接 ti1 1、2，tj1 4 连接 ti1 2；Go 的 `IndexNestedLoopHashJoin`（`buildHashTableForOuterResult` :644-646 跳过被拒绝的行）与 `HashJoin` 给出正确结果。tidb-rs 在 `look_up_matched_inners` 中对被拒绝的行不查找（没有匹配的内侧行），由 `on_miss_match` 补 NULL 或算作未匹配，与 index hash join 相同；其余操作顺序照 Go。有 join key 时内侧编码键不会为空，结果不变。见 #770（`upstream-pitfall`、`go-bug-fixed`），裁定 R53（宪章第九条 3：在 v8.5.8 上复现的结果错误，Go 的另一条路径正确；负责人 2026-12-08 批准），测试 `outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。
 15. **内侧 task 各阶段之间的让出点**（§4.2，#792；`index_lookup_join.go` :552-575 `handleTask`、:722 `fetchInnerResults`，`index_lookup_hash_join.go` :679-771 `handleTask`，`builder.go` :4701 `buildTableReaderForIndexJoin`、:4968 `buildIndexReaderForIndexJoin`、:5030 `buildIndexLookUpReaderForIndexJoin`）：Go 里这些阶段在一个 goroutine 里连着跑，长时间运行的 goroutine 由 Go 的调度器抢占；Rust 没有抢占，外壳在阶段之间放让出点，本次 poll 用完时间片才让出。只影响调度，不做额外的 KILL 或内存检查，结果与错误不变。
+16. **小 join 的 worker 先在 `Next` 里运行，内侧 worker 按需启动**（§4.4，N3 §3.1 第 3 条的例外，负责人 2026-12-26 确认；Go `index_lookup_join.go` 与 `index_lookup_hash_join.go` 的 `startWorkers` 一开始就为每个 worker 起 goroutine）：结果、顺序、错误和内存记账不变。调用方在两次 `Next` 之间不会停着未移走的活：只要返回了整块的行，worker 就已移到池里。测试 `a_small_join_stays_in_the_callers_task`（不超过 128 行的一个 task 全程在调用方的 task 里，更大的 task 或多个 task 时在池里）。
 
 ## 7. 已决定的点
 

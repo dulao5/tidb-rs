@@ -7,8 +7,8 @@
 //! `index_lookup_hash_join_core.rs`.
 //!
 //! Mapping (spec §4.5):
-//! - goroutines are tasks on the statement's `ExecPool` (or the current runtime), counted in
-//!   a `WaitGroup` (Go's `WorkerWg`); `Close` awaits them, `Drop` aborts them. Go's
+//! - goroutines are tasks counted in a `WaitGroup` (Go's `WorkerWg`); `Close` awaits them,
+//!   `Drop` aborts them. They start inside `Next` and one by one, as in `IndexLookUpJoin`. Go's
 //!   `wait4JoinWorkers` closes `resultCh` / `taskCh` after the workers end: here the
 //!   channels close when the last worker drops its sender.
 //! - `util.WithRecovery(run, e.finishJoinWorkers)` is `catch_unwind_future` and
@@ -35,23 +35,24 @@ use tidb_base::terror;
 use tidb_chunk::chunk::Chunk;
 use tidb_memory::tracker::new_tracker;
 use tidb_planner::logicalop::logical_join::JoinType;
-use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinHandle};
+use tidb_runtime::WaitGroup;
+use tidb_runtime::home_tasks::HomeTasks;
+use tokio::sync::{mpsc, oneshot, watch};
 
-use super::hash_join_v1::run_in;
 use super::index_lookup_hash_join_core::{
     IndexHashJoinInnerCore, IndexHashJoinTask, JoinStep, JoinTaskRefs, maxRowsPerFetch,
     new_index_hash_join_inner_core, new_index_hash_join_task, numResChkHold,
 };
 use super::index_lookup_join::{
-    IndexLookUpJoin, InnerWorker, OuterWorker, ReleaseWorkerMemory, context_canceled,
-    yield_between_phases,
+    IndexLookUpJoin, InnerWorker, OuterChildBack, OuterWorker, ReleaseWorkerMemory,
+    context_canceled, yield_between_phases,
 };
 use super::index_lookup_join_core::{IndexLookUpJoinRuntimeStats, LookUpJoinTask};
 use super::joiner::{Joiner, joiner_type};
 use crate::exec::ExecCtx;
-use crate::final_detach::{FinalDetach, Owned, OwnedTask};
+use crate::final_detach::{FinalDetach, Owned, OwnedTask, hand_back};
 use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
+use crate::lazy_workers::{LazyWorkers, TasksInHand};
 use crate::sortexec::sort_util::{FinishCh, new_finish_ch};
 
 /// indexHashJoinResult: a result chunk (or an error) and the channel the chunk goes back to.
@@ -100,24 +101,60 @@ impl PanicErr {
     }
 }
 
-/// The abort handles of an execution's tasks.
-type TaskAborts = Arc<parking_lot::Mutex<Vec<AbortHandle>>>;
+/// The joiners of the inner workers that have ended, each with the worker's share of the final
+/// detach.
+type JoinersBack = Arc<parking_lot::Mutex<Vec<Owned<Box<dyn Joiner>>>>>;
 
-/// The tasks of one execution: `Close` takes and awaits them; dropping them aborts them.
-/// Each task hands its value back with its share of the final detach ([`Owned`]).
-#[derive(Default)]
-struct HashJoinTasks {
-    outer: Option<JoinHandle<Owned<Box<dyn Executor>>>>,
-    inners: Vec<JoinHandle<Owned<Box<dyn Joiner>>>>,
-    aborts: TaskAborts,
+/// Starts the inner workers for the outer worker, see [`LazyWorkers`].
+struct InnerWorkerStarter {
+    workers: LazyWorkers,
+    /// Made up front like Go's, so that a memory quota error comes at the same time. Those left
+    /// over keep `resultCh` open until the outer worker ends.
+    idle: std::vec::IntoIter<IndexHashJoinInnerWorker>,
+    task_ch: SharedTaskCh,
+    ctx: ExecCtx,
+    ctx_with_cancel: FinishCh,
+    cancel_func: Arc<watch::Sender<bool>>,
+    finisher: FinishJoinWorkers,
+    share: Option<Arc<FinalDetach>>,
+    worker_wg: Arc<WaitGroup>,
+    joiners: JoinersBack,
 }
 
-impl Drop for HashJoinTasks {
-    // glue: N3 3.5 (the executor dropped without Close: its tasks are aborted)
-    fn drop(&mut self) {
-        for h in self.aborts.lock().iter() {
-            h.abort();
-        }
+impl InnerWorkerStarter {
+    /// To be called before each task (of `outer_rows` rows) is sent to the inner workers.
+    // glue: go util.WithRecovery(func() { e.newInnerWorker(...).run(...) }, ...) for one worker, when a task needs it (rs-native)
+    fn before_send(&mut self, outer_rows: usize) {
+        let Self {
+            workers,
+            idle,
+            task_ch,
+            ctx,
+            ctx_with_cancel,
+            cancel_func,
+            finisher,
+            share,
+            worker_wg,
+            joiners,
+        } = self;
+        workers.before_task_of(outer_rows);
+        workers.before_send("index hash join inner worker", |_, tasks_in_hand| {
+            let worker = inner_worker_run(
+                idle.next().expect("one worker for each of the limit"),
+                Arc::clone(task_ch),
+                ctx.clone(),
+                ctx_with_cancel.clone(),
+                Arc::clone(cancel_func),
+                finisher.clone(),
+                tasks_in_hand,
+            );
+            let joiners = Arc::clone(joiners);
+            hand_back(
+                worker_wg,
+                OwnedTask::new(worker, share.clone()),
+                move |joiner| joiners.lock().push(joiner),
+            )
+        });
     }
 }
 
@@ -132,7 +169,10 @@ struct RunState {
     join_chk_resource_ch: Vec<mpsc::Sender<Chunk>>,
     /// `e.ctxWithCancel`.
     ctx_with_cancel: FinishCh,
-    tasks: HashJoinTasks,
+    /// `Close` awaits them; dropping them aborts them (N3 §3.5).
+    workers: HomeTasks,
+    outer_child: OuterChildBack,
+    joiners: JoinersBack,
 }
 
 /// IndexNestedLoopHashJoin employs one outer worker and N inner workers to
@@ -210,7 +250,7 @@ impl FinishJoinWorkers {
     /// the workers' context is cancelled (Go cancels first: the main thread can see the
     /// cancel before the error and return `context canceled`; spec §5). `WorkerWg.Done` is
     /// the task's `WaitGroup` guard.
-    // go: IndexNestedLoopHashJoin.finishJoinWorkers L2 (panicErr is set before the cancel, see the comment; WorkerWg.Done is run_in's guard [M-PANIC, M-WG])
+    // go: IndexNestedLoopHashJoin.finishJoinWorkers L2 (panicErr is set before the cancel, see the comment; WorkerWg.Done is hand_back's guard [M-PANIC, M-WG])
     async fn finish(&self, r: Option<Error>) {
         let Some(err) = r else {
             return;
@@ -274,7 +314,7 @@ async fn with_recovery<T>(
 }
 
 impl IndexNestedLoopHashJoin {
-    // go: IndexNestedLoopHashJoin.startWorkers L2 (tasks on the ExecPool, each with a share of the final detach; wait4JoinWorkers is the drop of the workers' senders; the joiners move into the workers [M-GO, M-CH, M-GOCTX])
+    // go: IndexNestedLoopHashJoin.startWorkers L2 (HomeTasks, each with a share of the final detach; the inner workers are made here and started by the outer worker; wait4JoinWorkers is the drop of the workers' senders; the joiners move into the workers [M-GO, M-CH, M-GOCTX])
     // go: IndexNestedLoopHashJoin.wait4JoinWorkers L2 (folded into startWorkers: Go waits for the workers and closes resultCh / taskCh; here the channels close when the workers drop their senders [M-WG, M-CH])
     fn start_workers(&mut self, ctx: &ExecCtx, init_batch_size: usize) -> Result<(), Error> {
         if ctx.pool.is_none() && tokio::runtime::Handle::try_current().is_err() {
@@ -313,29 +353,6 @@ impl IndexNestedLoopHashJoin {
             result_ch: result_tx.clone(),
             task_ch: task_tx.clone(),
         };
-        let mut tasks = HashJoinTasks::default();
-
-        let ow = self.new_outer_worker(init_batch_size)?;
-        let share = self.final_detach.clone();
-        let outer = run_in(
-            ctx,
-            &self.lookup.worker_wg,
-            "index hash join outer worker",
-            OwnedTask::new(
-                outer_worker_run(
-                    ow,
-                    ctx.clone(),
-                    inner_tx,
-                    task_tx,
-                    ctx_with_cancel.clone(),
-                    finisher.clone(),
-                ),
-                share.clone(),
-            ),
-        );
-        tasks.aborts.lock().push(outer.abort_handle());
-        tasks.outer = Some(outer);
-
         let mut join_chk_resource_ch = Vec::with_capacity(concurrency);
         let mut resource_rx = Vec::with_capacity(concurrency);
         for _ in 0..concurrency {
@@ -357,58 +374,70 @@ impl IndexNestedLoopHashJoin {
             joiners.push(self.lookup.core.joiner.clone_joiner());
         }
         let mut joiners = joiners.into_iter();
-        let mut res = Ok(());
+        let mut inner_workers = Vec::with_capacity(concurrency);
         for (worker_id, rx) in resource_rx.into_iter().enumerate() {
             let mut joiner = joiners.next().expect("one joiner per worker");
             joiner.set_eval_state(ctx.eval_state.clone());
-            let iw = match self.new_inner_worker(
+            // Go's newInnerWorker panics here on the memory quota, with its outer worker already started.
+            // Here nothing has started yet, so there is nothing to cancel.
+            inner_workers.push(self.new_inner_worker(
                 ctx,
                 joiner,
                 rx,
                 join_chk_resource_ch[worker_id].clone(),
                 result_tx.clone(),
-            ) {
-                Ok(iw) => iw,
-                Err(err) => {
-                    res = Err(err);
-                    break;
-                }
-            };
-            let h = run_in(
-                ctx,
-                &self.lookup.worker_wg,
-                "index hash join inner worker",
-                OwnedTask::new(
-                    inner_worker_run(
-                        iw,
-                        Arc::clone(&inner_rx),
-                        ctx.clone(),
-                        ctx_with_cancel.clone(),
-                        Arc::clone(&cancel_func),
-                        finisher.clone(),
-                    ),
-                    share.clone(),
-                ),
-            );
-            tasks.aborts.lock().push(h.abort_handle());
-            tasks.inners.push(h);
+            )?);
         }
         // The workers hold the senders: the channels close when they end (wait4JoinWorkers).
-        drop(finisher);
         drop(result_tx);
-        // Go's newInnerWorker panics (the memory quota) after the outer worker has started;
-        // Close still cancels it, waits for it and closes the outer child. The run state is
-        // kept on that error too, so that Close takes the child back from the outer worker's
-        // task and closes it.
+
+        let ow = self.new_outer_worker(init_batch_size)?;
+        let share = self.final_detach.clone();
+        let workers = HomeTasks::new(ctx.pool.clone());
+        let joiners_back = JoinersBack::default();
+        let inner_starter = InnerWorkerStarter {
+            workers: LazyWorkers::new(inner_workers.len(), workers.starter()),
+            idle: inner_workers.into_iter(),
+            task_ch: inner_rx,
+            ctx: ctx.clone(),
+            ctx_with_cancel: ctx_with_cancel.clone(),
+            cancel_func,
+            finisher: finisher.clone(),
+            share: share.clone(),
+            worker_wg: Arc::clone(&self.lookup.worker_wg),
+            joiners: Arc::clone(&joiners_back),
+        };
+        let (child_tx, outer_child) = oneshot::channel();
+        let outer = outer_worker_run(
+            ow,
+            ctx.clone(),
+            inner_tx,
+            inner_starter,
+            task_tx,
+            ctx_with_cancel.clone(),
+            finisher,
+        );
+        workers.start(
+            "index hash join outer worker",
+            hand_back(
+                &self.lookup.worker_wg,
+                OwnedTask::new(outer, share),
+                |child| {
+                    let _ = child_tx.send(child);
+                },
+            ),
+        );
         self.run = Some(RunState {
             result_ch: result_rx,
             task_ch: task_rx,
             cur_task: None,
             join_chk_resource_ch,
             ctx_with_cancel,
-            tasks,
+            workers,
+            outer_child,
+            joiners: joiners_back,
         });
-        res
+        Ok(())
     }
 
     /// The outer worker over the outer child (moved into its task).
@@ -482,7 +511,7 @@ impl IndexNestedLoopHashJoin {
         };
         tokio::select! {
             biased;
-            t = task_ch.recv() => match t {
+            t = run.workers.run(task_ch.recv()) => match t {
                 Some(t) => {
                     run.cur_task = Some(t);
                     false
@@ -547,8 +576,12 @@ impl IndexNestedLoopHashJoin {
             }
             let result = match cur_task.result_ch.as_mut() {
                 Some(ch) => {
-                    Self::get_result_from_channel(&self.panic_err, &mut run.ctx_with_cancel, ch)
-                        .await?
+                    let result = Self::get_result_from_channel(
+                        &self.panic_err,
+                        &mut run.ctx_with_cancel,
+                        ch,
+                    );
+                    run.workers.run(result).await?
                 }
                 None => None,
             };
@@ -565,7 +598,9 @@ impl IndexNestedLoopHashJoin {
         let run = self.run.as_mut().expect("startWorkers made the run state");
         let result = match run.result_ch.as_mut() {
             Some(ch) => {
-                Self::get_result_from_channel(&self.panic_err, &mut run.ctx_with_cancel, ch).await?
+                let result =
+                    Self::get_result_from_channel(&self.panic_err, &mut run.ctx_with_cancel, ch);
+                run.workers.run(result).await?
             }
             None => None,
         };
@@ -594,12 +629,19 @@ async fn outer_worker_run(
     mut ow: IndexHashJoinOuterWorker,
     ctx: ExecCtx,
     inner_ch: mpsc::Sender<HashJoinTask>,
+    mut inner_workers: InnerWorkerStarter,
     task_ch: Option<mpsc::Sender<OrderedTask>>,
     mut ctx_with_cancel: FinishCh,
     finisher: FinishJoinWorkers,
 ) -> Box<dyn Executor> {
     with_recovery(
-        ow.run(&ctx, inner_ch, task_ch, &mut ctx_with_cancel),
+        ow.run(
+            &ctx,
+            inner_ch,
+            &mut inner_workers,
+            task_ch,
+            &mut ctx_with_cancel,
+        ),
         &finisher,
     )
     .await;
@@ -612,6 +654,7 @@ impl IndexHashJoinOuterWorker {
         &mut self,
         ctx: &ExecCtx,
         inner_ch: mpsc::Sender<HashJoinTask>,
+        inner_workers: &mut InnerWorkerStarter,
         task_ch: Option<mpsc::Sender<OrderedTask>>,
         ctx_with_cancel: &mut FinishCh,
     ) {
@@ -640,6 +683,7 @@ impl IndexHashJoinOuterWorker {
                             push_task_to_chan(ctx_with_cancel, ordered, task_ch).await;
                         }
                     }
+                    inner_workers.before_send(0);
                     push_task_to_chan(ctx_with_cancel, task, &inner_ch).await;
                     return;
                 }
@@ -647,6 +691,11 @@ impl IndexHashJoinOuterWorker {
             let Some((task, ordered)) = task else {
                 return;
             };
+            inner_workers.before_send(
+                task.data
+                    .as_ref()
+                    .map_or(0, |data| data.lookup.outer_result.len()),
+            );
             if push_task_to_chan(ctx_with_cancel, task, &inner_ch).await {
                 return;
             }
@@ -721,9 +770,16 @@ async fn inner_worker_run(
     ctx_with_cancel: FinishCh,
     cancel_func: Arc<watch::Sender<bool>>,
     finisher: FinishJoinWorkers,
+    tasks_in_hand: TasksInHand,
 ) -> Box<dyn Joiner> {
     with_recovery(
-        iw.run(&ctx, &task_ch, ctx_with_cancel, &cancel_func),
+        iw.run(
+            &ctx,
+            &task_ch,
+            ctx_with_cancel,
+            &cancel_func,
+            &tasks_in_hand,
+        ),
         &finisher,
     )
     .await;
@@ -738,6 +794,7 @@ impl IndexHashJoinInnerWorker {
         task_ch: &SharedTaskCh,
         mut ctx_with_cancel: FinishCh,
         cancel_func: &watch::Sender<bool>,
+        tasks_in_hand: &TasksInHand,
     ) {
         let mut task: Option<HashJoinTask> = None;
         let (mut join_result, ok) = self.get_new_join_result(&mut ctx_with_cancel).await;
@@ -787,6 +844,7 @@ impl IndexHashJoinInnerWorker {
                 .handle_task(ctx, &mut ctx_with_cancel, &mut t, &mut join_result, dest)
                 .await;
             task = Some(t);
+            tasks_in_hand.finish_one();
             if let Err(err) = err
                 && !keep_outer_order
             {
@@ -1296,9 +1354,17 @@ impl Executor for IndexNestedLoopHashJoin {
         }
         req.reset();
         if self.keep_outer_order {
-            return self.run_in_order(req).await;
+            self.run_in_order(req).await?;
+        } else {
+            self.run_unordered(req).await?;
         }
-        self.run_unordered(req).await
+        if req.is_full()
+            && let Some(run) = &self.run
+        {
+            // The workers go on while the caller uses these rows.
+            run.workers.send_away();
+        }
+        Ok(())
     }
 
     /// Close implements the IndexNestedLoopHashJoin Executor interface.
@@ -1310,39 +1376,25 @@ impl Executor for IndexNestedLoopHashJoin {
         if let Some(cancel) = &self.cancel_func {
             cancel.send_replace(true);
         }
-        let mut join_err = None;
+        let mut joined = Ok(());
         if let Some(mut run) = self.run.take() {
             if let Some(ch) = run.result_ch.as_mut() {
-                tidb_runtime::channel::clear(ch).await;
+                run.workers.run(tidb_runtime::channel::clear(ch)).await;
             }
             run.result_ch = None;
             run.cur_task = None;
             if let Some(ch) = run.task_ch.as_mut() {
-                tidb_runtime::channel::clear(ch).await;
+                run.workers.run(tidb_runtime::channel::clear(ch)).await;
             }
             run.task_ch = None;
             run.join_chk_resource_ch.clear();
             // The executor keeps its own share of the final detach while it takes the values
             // back.
-            let mut tasks = std::mem::take(&mut run.tasks);
-            if let Some(h) = tasks.outer.take() {
-                match h.await.map(Owned::into_value) {
-                    Ok(child) => self.lookup.base.base.meta.set_all_children(vec![child]),
-                    Err(e) => {
-                        join_err.get_or_insert(join_error(e));
-                    }
-                }
-            }
-            let mut joiners = Vec::with_capacity(tasks.inners.len());
-            for h in tasks.inners.drain(..) {
-                match h.await.map(Owned::into_value) {
-                    Ok(j) => joiners.push(j),
-                    Err(e) => {
-                        join_err.get_or_insert(join_error(e));
-                    }
-                }
-            }
-            self.joiners = joiners;
+            joined = self.lookup.join_workers(run.workers, run.outer_child).await;
+            self.joiners = std::mem::take(&mut *run.joiners.lock())
+                .into_iter()
+                .map(Owned::into_value)
+                .collect();
         }
         self.lookup.worker_wg.wait().await;
         self.lookup.finished.store(false, Ordering::SeqCst);
@@ -1357,19 +1409,8 @@ impl Executor for IndexNestedLoopHashJoin {
                 Box::new(stats.snapshot()),
             );
         }
-        match join_err {
-            Some(err) => Err(err),
-            None => closed,
-        }
+        joined.and(closed)
     }
-}
-
-/// The error of a task that did not complete.
-// glue: tokio JoinError as an error
-fn join_error(e: tokio::task::JoinError) -> Error {
-    Error::plain(format!(
-        "a task of the index hash join did not complete: {e}"
-    ))
 }
 
 impl IndexNestedLoopHashJoin {
@@ -1413,10 +1454,19 @@ impl Drop for IndexNestedLoopHashJoin {
 
 #[cfg(test)]
 impl IndexNestedLoopHashJoin {
-    /// The tasks not yet awaited (0 after `Close`).
+    /// The tasks that have not ended (0 after `Close`).
     // glue: test accessor
     pub(crate) fn pending_tasks_for_test(&self) -> usize {
-        self.run.as_ref().map_or(0, |r| r.tasks.aborts.lock().len())
+        self.lookup.worker_wg.count() as usize
+    }
+
+    /// What the first `Next` does before it waits, with the workers on the pool: where they are
+    /// when there is work for several of them.
+    // glue: test accessor
+    pub(crate) fn start_workers_away_for_test(&mut self, ctx: &ExecCtx, rows: usize) {
+        self.start_workers(ctx, rows).unwrap();
+        self.prepared = true;
+        self.run.as_ref().unwrap().workers.send_away();
     }
 
     /// The shares of the guard of the final zero-and-detach (0 before the first `Open`): the

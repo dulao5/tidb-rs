@@ -39,6 +39,7 @@ use std::task::{Context, Poll};
 use tidb_base::Error;
 use tidb_memory::TrackedAlloc;
 use tidb_memory::tracker::Tracker;
+use tidb_runtime::{DoneGuard, WaitGroup};
 
 /// The final zero-and-detach of an executor's trackers: the last flush of its `TrackedAlloc`
 /// (if it has one), then for each tracker in order `replace_bytes_used(0)` and
@@ -151,6 +152,22 @@ impl<F: Future> Future for OwnedTask<F> {
             value,
             _share: self.share.take(),
         })
+    }
+}
+
+/// The task of a worker that hands a value back when it ends: `give` gets the value with its
+/// share. Counted in `wg` until it ends, or is dropped.
+// glue: go f() with wg.Add / wg.Done (M-GO, M-WG)
+pub(crate) fn hand_back<T, F: Future<Output = T>, G: FnOnce(Owned<T>)>(
+    wg: &Arc<WaitGroup>,
+    task: OwnedTask<F>,
+    give: G,
+) -> impl Future<Output = ()> + use<T, F, G> {
+    wg.add(1);
+    let done = DoneGuard(Arc::clone(wg));
+    async move {
+        let _done = done;
+        give(task.await);
     }
 }
 

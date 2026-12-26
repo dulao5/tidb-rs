@@ -69,6 +69,8 @@ struct Flags {
     dropped: Arc<AtomicBool>,
     /// What the executor sees of the join's tracker when it is dropped.
     drop_watch: Arc<DropWatch>,
+    /// Whether a `Next` ran in a task of the pool, rather than in the test's own.
+    on_pool: Arc<AtomicBool>,
 }
 
 /// A child returning one of its chunks per `Next`, then empty chunks; it fails at batch
@@ -109,6 +111,10 @@ impl Executor for Source {
         Ok(())
     }
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        // A test's own future is not a task.
+        if tokio::task::try_id().is_some() {
+            self.flags.on_pool.store(true, Ordering::SeqCst);
+        }
         if let Some((at, gate)) = &self.gate
             && *at == self.ptr + 1
         {
@@ -365,8 +371,8 @@ struct Case {
     inner_panic_at: Option<usize>,
     /// No join key (a join on the inner side's own conditions only).
     no_join_keys: bool,
-    /// A gate at the first `Next` of the outer child.
-    outer_gate: Option<Arc<Gate>>,
+    /// A gate at a `Next` (counted from 1) of the outer child.
+    outer_gate: Option<(usize, Arc<Gate>)>,
 }
 
 impl Case {
@@ -544,7 +550,7 @@ fn build_lookup_join(sctx: &MockSession, case: &Case) -> Built<IndexLookUpJoin> 
         .flat_map(|c| chunks(&[c]))
         .collect();
     let mut outer = source(sctx, outer_batches, case.outer_err_at, 1);
-    outer.gate = case.outer_gate.clone().map(|g| (1, g));
+    outer.gate = case.outer_gate.clone();
     let outer_flags = outer.flags.clone();
     let inner = Arc::new(MockInner {
         base: parking_lot::Mutex::new(
@@ -866,11 +872,23 @@ async fn hash_join_every_joiner_in_both_orders() {
                 b.e.close().await.unwrap();
                 assert!(b.outer.closed.load(Ordering::SeqCst), "{what}");
                 assert_eq!(b.e.pending_tasks_for_test(), 0, "{what}");
-                assert_eq!(
-                    b.e.joiners.len(),
-                    concurrency,
-                    "{what}: the joiners came back"
+                // Only the workers that were started hand their joiner back.
+                assert!(
+                    (1..=concurrency).contains(&b.e.joiners.len()),
+                    "{what}: {} joiners came back",
+                    b.e.joiners.len()
                 );
+                // A new run, as under an Apply: with these joiners and new ones.
+                b.e.open(&ctx).await.unwrap();
+                let (rows, err) = run(&ctx, &mut b.e).await;
+                assert!(err.is_none(), "{what}, again: {err:?}");
+                assert_result(
+                    &rows,
+                    &expected,
+                    keep_outer_order,
+                    &format!("{what}, again"),
+                );
+                b.e.close().await.unwrap();
             }
         }
     }
@@ -1172,8 +1190,8 @@ async fn killed_statement_returns_the_kill_error() {
 }
 
 /// The memory quota exceeded while the second inner worker is made (Go's `newInnerWorker`
-/// panics in `Consume`), after the outer worker has started with the outer child: `Next`
-/// returns the error and `Close` still takes the child back and closes it, once.
+/// panics in `Consume`): the outer worker has not started, `Next` returns the error and `Close`
+/// closes the outer child, once.
 #[tokio::test]
 async fn inner_worker_creation_failure_still_closes_the_outer_child() {
     let range = Range {
@@ -1200,8 +1218,6 @@ async fn inner_worker_creation_failure_still_closes_the_outer_child() {
     let mut case = Case::new(JoinType::InnerJoin);
     case.concurrency = 3;
     for which in 0..3 {
-        // A current-thread runtime: the spawned outer worker does not run before
-        // startWorkers returns, so the inner worker's creation is what fails.
         let sctx = mk_session();
         let ctx = exec_ctx(&sctx);
         let (outer, err, pending) = if which == 0 {
@@ -1893,6 +1909,15 @@ impl Join {
             Join::Hash(e) => e.pending_tasks_for_test(),
         }
     }
+
+    /// Starts the workers on the pool, as when there is work for several of them: a test that
+    /// blocks a worker's thread must not block the caller's.
+    fn start_workers_away(&mut self, ctx: &ExecCtx) {
+        match self {
+            Join::Lookup(e) => e.start_workers_away_for_test(ctx, 1024),
+            Join::Hash(e) => e.start_workers_away_for_test(ctx, 1024),
+        }
+    }
 }
 
 fn build_shell(sctx: &MockSession, case: &Case, shell: Shell) -> Built<Join> {
@@ -2086,7 +2111,7 @@ async fn dropped_while_a_task_is_inside_a_poll(shell: Shell, blocked: Blocked) {
     let mut case = Case::new(JoinType::InnerJoin);
     case.concurrency = 2;
     if let Blocked::OuterWorker = blocked {
-        case.outer_gate = Some(Arc::clone(&gate));
+        case.outer_gate = Some((1, Arc::clone(&gate)));
     }
     let b = build_shell(&sctx, &case, shell);
     if let Blocked::InnerWorker = blocked {
@@ -2099,7 +2124,8 @@ async fn dropped_while_a_task_is_inside_a_poll(shell: Shell, blocked: Blocked) {
     let mem = e.mem_tracker();
     outer.drop_watch.watch(&stmt, &mem);
     let _open_gate = OpenOnDrop(Arc::clone(&gate));
-    // `Next` starts the tasks and waits for a result; the blocked task stops at the gate.
+    e.start_workers_away(&ctx);
+    // `Next` waits for a result; the blocked task stops at the gate.
     // The statement is cancelled there: its future, with the executor, is dropped.
     let stmt_task = tokio::spawn(async move {
         let mut chk = exec::new_first_chunk(e.exec());
@@ -2164,42 +2190,94 @@ async fn dropped_while_an_inner_worker_is_inside_a_poll_detaches_after_it() {
 }
 
 /// Every task holds a share of the guard of the final zero-and-detach while it lives (and,
-/// once it has ended, in its value until `Close` takes it back). With every task parked
-/// (the outer worker blocks in the outer child's first `Next`, so the inner workers wait for
-/// a task and nothing can end), the shares are counted exactly: a task kind that did not
-/// take its share is caught.
+/// once it has ended, in its value until `Close` takes it back). With every task parked, the
+/// shares are counted exactly: a task kind that did not take its share is caught. The outer
+/// worker blocks in the outer child, first before it has sent a task, when no inner worker has
+/// started, then after one task of two chunks, which one inner worker took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_task_holds_a_share_of_the_final_detach() {
-    const WORKERS: usize = 3;
     for shell in SHELLS {
-        let what = format!("{shell:?}");
-        let sctx = session();
-        let ctx = exec_ctx(&sctx);
-        let gate = Arc::new(Gate::default());
-        let mut case = many_tasks_case();
-        case.concurrency = WORKERS;
-        case.outer_gate = Some(Arc::clone(&gate));
-        let mut e = build_shell(&sctx, &case, shell).e;
-        let gone = e.last_owner_gone();
-        exec::open(&ctx, e.exec()).await.unwrap();
-        let mem = e.mem_tracker();
-        assert_eq!(e.shares(), 1, "{what}: shares before `Next`");
-        let _open_gate = OpenOnDrop(Arc::clone(&gate));
-        start_tasks(&ctx, &mut e).await;
-        gate.wait_entered().await;
-        assert_eq!(e.pending_tasks(), 1 + WORKERS, "{what}: tasks started");
-        let executor = 1;
-        let outer_worker = 1;
-        let inner_workers = WORKERS;
-        assert_eq!(
-            e.shares(),
-            executor + outer_worker + inner_workers,
-            "{what}: a task kind does not hold its share"
-        );
-        gate.open();
-        drop(e);
-        wait_last_owner_gone(gone).await;
-        assert_zeroed_and_detached(&sctx, &mem, &what);
+        for (gate_at, inner_workers) in [(1, 0), (3, 1)] {
+            let what = format!("{shell:?} gate_at={gate_at}");
+            let sctx = session();
+            let ctx = exec_ctx(&sctx);
+            let gate = Arc::new(Gate::default());
+            let mut case = many_tasks_case();
+            case.outer_gate = Some((gate_at, Arc::clone(&gate)));
+            let mut e = build_shell(&sctx, &case, shell).e;
+            let gone = e.last_owner_gone();
+            exec::open(&ctx, e.exec()).await.unwrap();
+            let mem = e.mem_tracker();
+            assert_eq!(e.shares(), 1, "{what}: shares before `Next`");
+            let _open_gate = OpenOnDrop(Arc::clone(&gate));
+            e.start_workers_away(&ctx);
+            gate.wait_entered().await;
+            let outer_worker = 1;
+            assert_eq!(
+                e.pending_tasks(),
+                outer_worker + inner_workers,
+                "{what}: tasks started"
+            );
+            let executor = 1;
+            // For the inner workers that the outer worker may start.
+            let starter = 1;
+            assert_eq!(
+                e.shares(),
+                executor + outer_worker + starter + inner_workers,
+                "{what}: a task kind does not hold its share"
+            );
+            gate.open();
+            drop(e);
+            wait_last_owner_gone(gone).await;
+            assert_zeroed_and_detached(&sctx, &mem, &what);
+        }
+    }
+}
+
+/// A join with a few outer rows runs in the caller's own task; with work for several inner
+/// workers, or one large task, they run on the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_join_stays_in_the_callers_task() {
+    let one_task = |rows: i64| {
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.outer = (0..rows).map(|i| (Some(i % 100), i)).collect();
+        case
+    };
+    for shell in SHELLS {
+        for (name, case, pool) in [
+            ("a few rows", Case::new(JoinType::InnerJoin), false),
+            ("the largest small task", one_task(128), false),
+            ("a large task", one_task(129), true),
+            ("many tasks", many_tasks_case(), true),
+        ] {
+            let what = format!("{shell:?}, {name}");
+            let sctx = session();
+            let ctx = exec_ctx(&sctx);
+            let expected = case.expected();
+            let mut b = build_shell(&sctx, &case, shell);
+            exec::open(&ctx, b.e.exec()).await.unwrap();
+            let (rows, err) = run(&ctx, b.e.exec()).await;
+            assert!(err.is_none(), "{what}: {err:?}");
+            exec::close(b.e.exec()).await.unwrap();
+            assert_result(&rows, &expected, false, &what);
+            assert_eq!(b.e.pending_tasks(), 0, "{what}");
+            assert!(b.outer.closed.load(Ordering::SeqCst), "{what}");
+            let inner_on_pool = b
+                .inner
+                .built
+                .lock()
+                .iter()
+                .any(|f| f.on_pool.load(Ordering::SeqCst));
+            assert_eq!(inner_on_pool, pool, "{what}: inner side");
+            // The outer child of one large task is read to its end in one poll, still at home.
+            if name != "a large task" {
+                assert_eq!(
+                    b.outer.on_pool.load(Ordering::SeqCst),
+                    pool,
+                    "{what}: outer side"
+                );
+            }
+        }
     }
 }
 
@@ -2642,7 +2720,7 @@ fn build_merge_join(
         .flat_map(|c| chunks(&[c]))
         .collect();
     let mut outer = source(sctx, outer_batches, case.outer_err_at, 1);
-    outer.gate = case.outer_gate.clone().map(|g| (1, g));
+    outer.gate = case.outer_gate.clone();
     let outer_flags = outer.flags.clone();
 
     let mut inner_rows = case.inner.clone();

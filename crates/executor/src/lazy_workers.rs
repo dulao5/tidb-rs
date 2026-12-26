@@ -20,6 +20,11 @@ impl TasksInHand {
     }
 }
 
+/// The largest task that is handled in the consumer's task. The wake-ups that this saves are some
+/// tens of microseconds, about what the rows of such a task cost. A tuned value,
+/// not a limit of the design: measure again when the growth of the batch size changes.
+const MAX_ROWS_AT_HOME: usize = 128;
+
 /// Starts up to `limit` workers, each at the time a task finds all started ones busy. Belongs to
 /// the single producer of the tasks.
 ///
@@ -39,6 +44,15 @@ impl LazyWorkers {
             started: 0,
             in_hand: TasksInHand::default(),
             starter,
+        }
+    }
+
+    /// To be called before [`Self::before_send`] for a task of `rows` rows. If handling it takes
+    /// long, the workers go to the pool: the producer would otherwise not get to the next task
+    /// meanwhile, since at home it runs in turn with the worker.
+    pub(crate) fn before_task_of(&self, rows: usize) {
+        if rows > MAX_ROWS_AT_HOME {
+            self.starter.send_away();
         }
     }
 
