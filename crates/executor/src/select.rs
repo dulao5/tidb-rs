@@ -1428,7 +1428,9 @@ pub async fn eval_subquery_first_row(
             let row_res = match exec::open(&exec_ctx, executor.as_mut()).await {
                 Err(err) => Err(err),
                 Ok(()) => {
-                    // log-skip: select.go:631 UpdateProcessInfo is a no-op (SessionContext::set_process_info is not wired)
+                    // Before executing the sub-query, we need update the processinfo to make the
+                    // progress bar more accurate, because the sub-query may take a long time.
+                    sctx.update_process_info();
                     let mut chk = exec::try_new_cache_chunk(executor.as_ref());
                     match exec::next(&exec_ctx, executor.as_mut(), &mut chk).await {
                         Err(err) => Err(err),

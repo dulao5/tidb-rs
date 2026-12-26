@@ -11431,6 +11431,50 @@ fn runtime_trace_inner_sql_and_prepared_trace_parity() {
     assert!(!s.vars().in_restricted_sql);
 }
 
+/// While planning runs a subquery, the process list shows the start time of the transaction, as
+/// it does later for the statement. The subquery fails here, so nothing else sets it.
+#[test]
+fn a_subquery_run_by_planning_shows_the_transaction_in_the_process_list() {
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 10, "one");
+    put_row(&store, 110, 2, 20, "two");
+    let sql = "SELECT a FROM t2 WHERE a = (SELECT id FROM sbtest1)";
+    let multi_thread = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let current_thread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Planning waits for the subquery on the first runtime and is repeated on the second.
+    for rt in [multi_thread, current_thread] {
+        let mut s = session(&store);
+        s.set_domain_info_schema(join_info_schema());
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().current_db = "test".to_owned();
+        s.set_process_info(
+            sql,
+            std::time::SystemTime::now(),
+            tidb_base::mysql::ComQuery,
+            0,
+        );
+        assert_eq!(s.show_process().unwrap().cur_txn_start_ts, 0);
+
+        let err = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .err()
+            .expect("more than one row");
+        assert_eq!(tidb_base::terror::to_sql_error(&err).code, 1242, "{err}");
+        let start_ts = s.vars().state.txn_ctx.start_ts;
+        let shown = s.show_process().unwrap();
+        assert_ne!(shown.cur_txn_start_ts, 0);
+        assert_eq!(shown.cur_txn_start_ts, start_ts);
+        assert_eq!(shown.info, sql);
+    }
+}
+
 #[test]
 fn trace_plan_uncorrelated_scalar_subquery_resolves_read_ts() {
     use std::io::Read as _;
