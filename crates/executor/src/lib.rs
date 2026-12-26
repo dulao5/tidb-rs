@@ -71,6 +71,7 @@ pub mod inspection_summary;
 pub mod internal;
 pub mod join;
 pub mod keydecoder;
+mod lazy_workers;
 pub mod mem_reader;
 pub mod memtable_reader;
 pub mod metrics;

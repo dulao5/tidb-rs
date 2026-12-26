@@ -277,8 +277,7 @@ pub fn index_look_up_executor_detach_opened(
     new_exec.finished_tx = e.finished_tx.take();
     new_exec.result_rx = e.result_rx.take();
     new_exec.result_curr = e.result_curr.take();
-    new_exec.idx_worker_handle = e.idx_worker_handle.take();
-    new_exec.tbl_worker_handles = std::mem::take(&mut e.tbl_worker_handles);
+    new_exec.workers = std::mem::take(&mut e.workers);
     new_exec.worker_started = std::mem::take(&mut e.worker_started);
     new_exec.stats = e.stats.take();
     Some(Box::new(new_exec))
@@ -314,8 +313,7 @@ fn index_look_up_executor_detach_struct(e: &IndexLookUpExecutor) -> IndexLookUpE
         finished_tx: None,
         result_rx: None,
         result_curr: None,
-        idx_worker_handle: None,
-        tbl_worker_handles: Vec::new(),
+        workers: Default::default(),
         mem_tracker: e.mem_tracker.as_ref().map(Arc::clone),
         check_index_value: e.check_index_value.clone(),
         grouped_kv_ranges: e.grouped_kv_ranges.clone(),

@@ -27,6 +27,7 @@ pub mod blocking;
 pub mod cancel;
 pub mod channel;
 pub mod control;
+pub mod home_tasks;
 pub mod local;
 pub mod metrics;
 pub mod place;
