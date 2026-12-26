@@ -5,7 +5,7 @@
 //!   row > 5 streaming violation, `mismatch_cols`, `mismatch_warnings`, `mismatch_err`,
 //!   `mismatch_err_msg`, `mismatch_shape`, `tie_or_order_diff`, `both_error`).
 //! - Classification matrix (§4.4 #5): `nondeterministic_func`, `nondeterministic_limit`,
-//!   `unsupported` (`blocked-by:*`, `N11 D11`), `ruled:R44` & `rulings.toml` approved vs
+//!   `unsupported` (`blocked-by:*`), `ruled:R44` & `rulings.toml` approved vs
 //!   pending-owner, `skipped_gc`, `skipped_schema_drift`, `skipped_schema_lag`,
 //!   `mismatch_plan_kv_under_zero_ts`, `match_unpinned` / `mismatch_unpinned_maxts`.
 //! - End-to-end streaming `RowOrderMonitor` inside `ClientConn::write_chunks_with_cancel` catching
@@ -517,7 +517,7 @@ fn classification_matrix_nondeterministic_rulings_unsupported_skipped_and_unpinn
         "mismatch_rows"
     );
 
-    // 3) 1235 unsupported: blocked-by:*, N11 D11 (tidb_rc_read_check_ts); any other 1235 is an error
+    // 3) 1235 unsupported: blocked-by:*; any other 1235 is an error
     let make_1235_input = |sql: &str, err: Error| {
         let msg = err.get_msg();
         let act_err = WireDigest {
@@ -551,7 +551,7 @@ fn classification_matrix_nondeterministic_rulings_unsupported_skipped_and_unpinn
     let d11_err = tidb_sessiontxn::isolation::err_rc_read_check_ts_not_supported();
     let cls_d11 = cmp.classify(&make_1235_input("SELECT 1 FROM t", d11_err));
     assert_eq!(cls_d11.verdict, "unsupported");
-    assert_eq!(cls_d11.blocked_by.as_deref(), Some("rc_read_check_ts"));
+    assert_eq!(cls_d11.blocked_by.as_deref(), Some("D07.1"));
 
     // 4) R44 (`tidb_replica_read='learner'`) -> ruled:R44 (not `unsupported`)
     let r44_err = dbterror::ClassVariable

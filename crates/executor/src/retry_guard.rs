@@ -20,21 +20,10 @@
 //! any subquery is not affected: it runs in the executor, after every retry.
 
 use tidb_base::Error;
-use tidb_base::dbterror::plannererrors::ErrNotSupportedYet;
+use tidb_base::blocked::blocked;
 use tidb_parser::ast;
 
-/// The end of every refusal text of [`check_retry_safe_subqueries`] (each names "a subquery").
-const REFUSAL_TAIL: &str = " on tidb-rs";
-
-/// Whether `err` is a refusal of [`check_retry_safe_subqueries`]: a statement Go runs, which
-/// shadow execution counts as unsupported, not as a mismatch.
-// glue: classifier of the retry guard's 1235 (shadow verdicts)
-pub fn is_retry_unsafe_error(err: &Error) -> bool {
-    err.code() == tidb_base::errno::ErrNotSupportedYet as isize
-        && String::from_utf8_lossy(&err.get_msg()).contains(&format!("a subquery{REFUSAL_TAIL}"))
-}
-
-/// The 1235 error for a statement whose subqueries are not safe to plan more than once, or
+/// The refusal of a statement whose subqueries are not safe to plan more than once, or
 /// `None`. Only statements with a subquery can be refused, so callers may skip the walk when
 /// the statement has none.
 // glue: compile-retry safety of uncorrelated subqueries (#1633)
@@ -48,8 +37,7 @@ pub fn check_retry_safe_subqueries(stmt: &ast::Stmt) -> Result<(), Error> {
         }
         None => return Ok(()),
     };
-    Err(ErrNotSupportedYet
-        .gen_with_stack_by_args(tidb_base::go_args![format!("{what}{REFUSAL_TAIL}")]))
+    Err(blocked("D05.3", &format!("{what} on tidb-rs")))
 }
 
 #[derive(Default)]
@@ -295,27 +283,11 @@ impl Walker {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_retry_safe_subqueries, is_retry_unsafe_error};
+    use super::check_retry_safe_subqueries;
 
-    #[test]
-    fn classifies_its_own_refusals_only() {
-        for sql in [
-            "SELECT (SELECT SLEEP(0))",
-            "SELECT (SELECT @v := 1)",
-            "SELECT @@tidb_current_ts, (SELECT 1)",
-        ] {
-            let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
-            let err = check_retry_safe_subqueries(&parsed.stmts[0]).unwrap_err();
-            assert!(is_retry_unsafe_error(&err), "{sql}: {err}");
-        }
-        let other = tidb_base::dbterror::plannererrors::ErrNotSupportedYet
-            .gen_with_stack_by_args(tidb_base::go_args!["something else"]);
-        assert!(!is_retry_unsafe_error(&other));
-    }
-
-    fn check(sql: &str) -> Result<(), String> {
+    fn check(sql: &str) -> Result<(), tidb_base::Error> {
         let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
-        check_retry_safe_subqueries(&parsed.stmts[0]).map_err(|e| e.to_string())
+        check_retry_safe_subqueries(&parsed.stmts[0])
     }
 
     #[test]
@@ -377,11 +349,15 @@ mod tests {
             ),
         ] {
             let err = check(sql).expect_err(sql);
-            assert!(
-                err.contains(&format!("'{what} on tidb-rs'")),
-                "{sql}: {err}"
+            assert_eq!(err.code(), 1235, "{sql}");
+            assert_eq!(
+                String::from_utf8_lossy(&err.get_msg()),
+                format!(
+                    "This version of TiDB doesn't yet support '{what} on tidb-rs (blocked-by:D05.3)'"
+                ),
+                "{sql}"
             );
-            assert!(err.contains("1235"), "{sql}: {err}");
+            assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D05.3"), "{sql}");
         }
     }
 

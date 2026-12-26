@@ -38,7 +38,7 @@
 | `N8` | 系统变量注册表例外 |
 | `N9` | 统一语句执行记录（`StmtExecRecord`）与可观测性例外 |
 | `N11` | 集群成员、Schema 同步、读时间戳与显式只读事务例外 |
-| `N11 D11` | `N11` 第 11 号暂定边界：`tidb_rc_read_check_ts = ON` 明确返回 `1235`（非 `blocked-by:` 桩错） |
+| `N11 D11` | `N11` 第 11 号暂定边界：`tidb_rc_read_check_ts = ON` 明确返回 `1235`（`blocked-by:D07.1`） |
 | `N13` | 共享元数据不可变规则例外 |
 | `VS2` | 第二条纵向切片（`sysbench oltp_read_only` 全量严格模式端到端） |
 | `VS2-01` | `VS2` 第 1 项：将主库物理建表与主键/唯一键元数据（`Schema::Keys`）接入规划层 |
@@ -409,9 +409,9 @@ Go `pkg/executor/adapter.go:1681-1711` 在 `FinishExecuteStmt`（`:1609`）调�
    - **零 TS 非法 KV 读**：若 `external_ts == 0` 且 `tidb-rs` 规划包含 TiKV 读算子（§3.2 #1）→ 直接记录 **`mismatch_plan_kv_under_zero_ts`**（绝不静默发 `ts=0` 到 TiKV）；
    - **`9006` 与 Schema 漂移/滞后**：若 `tidb-rs` 报错 `9006` (`ErrGCTooEarly`) → **`skipped_gc`**；若 DDL 导致旧版本不可用 → **`skipped_schema_drift`**；若 `0 < external_ts < i64::MAX as u64` 且 `external_ts > synced_ts` 并命中 `1054`/`1146`/`1049` → **`skipped_schema_lag`**；
    - **未实现 `1235`（容差 `T1`、`N11 D11`、`R44`）与偏差台账 `rulings.toml`**：
-     - 若 `tidb-rs` 返回 `1235` 且命中 **`tidb_base::blocked::blocked_by(&err).is_some()`**（`crates/base/src/blocked.rs:39-48`）、或命中 `tools/ab/prototype-not-supported.txt`（容差 `T1`）、或命中非 `blocked-by:` 的既定暂行不支持 `1235`（如 `crates/sessiontxn/src/isolation/readcommitted.rs:88-94` `err_rc_read_check_ts_not_supported` 即 **`N11 D11`**），而主库 Go 执行成功（或按 `result-comparison.md` §4 `#510` Go 也返不同文案 `1235`）→ 判为 **`unsupported`**（记录 `blocked_by` 或对应原因标签，递增 `tidbrs_shadow_unsupported_total`），绝不计为 `mismatch`；
+     - 若 `tidb-rs` 返回 `1235` 且命中 **`tidb_base::blocked::blocked_by(&err).is_some()`**（`crates/base/src/blocked.rs:39-48`）（容差 `T1`；`N11 D11` 的拒绝也带这个标记），而主库 Go 执行成功（或按 `result-comparison.md` §4 `#510` Go 也返不同文案 `1235`）→ 判为 **`unsupported`**（记录 `blocked_by` 或对应原因标签，递增 `tidbrs_shadow_unsupported_total`），绝不计为 `mismatch`；
      - 若任意错误/结果差异命中 `docs/testing/rulings.toml` 中由负责人已批准的台账裁定（例如 `R44` 的 `tidb_replica_read = 'learner'` 返回 `1235`、`R29`–`R32` 权限差异等）→ 归类为 **`ruled:<id>`**（对齐 `result-comparison.md` §1 & §8：计入台账覆盖并附差异详情，**不计作 `match`** 也不算未裁定红灯）；
-     - 其余未在 `blocked-by:` / `T1` / `N11 D11` / `rulings.toml` 之列的 `1235`（如移植自 Go 的 `ErrNotSupportedYet` 分支在 Go 成功时误触发）或普通运行错（如意外 `1054`/`1146`/panic）→ 判 **`mismatch_err`**；
+     - 其余未在 `blocked-by:` / `rulings.toml` 之列的 `1235`（如移植自 Go 的 `ErrNotSupportedYet` 分支在 Go 成功时误触发）或普通运行错（如意外 `1054`/`1146`/panic）→ 判 **`mismatch_err`**；
    - **两边均报错（严格三元组比对，对齐 `result-comparison.md` §4）**：
      - 仅当 `err_code == expected_err_code && sql_state == expected_sql_state && err_msg_digest == expected_err_digest` 三项**全部相同**时，判为 **`both_error`**；
      - 若 `err_code` 与 `sql_state` 相同但 **`err_msg_digest != expected_err_digest`**（且未命中 `rulings.toml`）→ 判 **`mismatch_err_msg`**（绝不能因为只有错误码相同就判 `both_error`！）；

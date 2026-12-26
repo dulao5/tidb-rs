@@ -240,11 +240,10 @@ impl SetExecutor {
                     tidb_sessionctx::variable::ScopeGlobal,
                 );
                 validated?;
-                return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedYet
-                    .gen_with_stack_by_args(vec![Arg::from(format!(
-                        "SET GLOBAL {} on tidb-rs",
-                        sys_var.name
-                    ))]));
+                return Err(tidb_base::blocked::blocked(
+                    "X",
+                    &format!("SET GLOBAL {} on tidb-rs", sys_var.name),
+                ));
             }
             sctx.set_global_sys_var(name, &val_str)?;
             // Audit plugin hooks and DXF `TiDBServiceScope` `InitMetaSession` are omitted on the
