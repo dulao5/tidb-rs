@@ -6,7 +6,7 @@
 //! (`SessionContext::get_plan_ctx`, whose expression context is the session's
 //! `sessionexpr`), D05.3 spec §9. Where the plan is not ready yet (physical optimization
 //! stops at the statistics derivation / FindBestTask boundaries, D10.6 / D10.2), `Optimize`
-//! returns the boundary error and the session falls back to the PoC before anything ran
+//! returns the boundary error and the statement is refused before anything ran
 //! (VS1 plan §4.3).
 
 use std::sync::Arc;
@@ -772,7 +772,7 @@ impl Compiler {
 /// than the specific threshold, we'll set it to lowPriority when sending it to the
 /// coprocessor.
 ///
-/// The new stack's plans are physical or `Execute` (no `Insert`, `Delete`, `Update`: the
+/// The plans here are physical or `Execute` (no `Insert`, `Delete`, `Update`: the
 /// write path).
 // go: needLowerPriority L1
 fn need_lower_priority(p: &OptimizedPlan) -> bool {

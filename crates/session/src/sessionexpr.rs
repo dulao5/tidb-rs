@@ -11,8 +11,8 @@
 //! `GetPlanCtx`, once per statement), in the three layers of N2 §3.1:
 //!
 //! - the scalar session variables the context reads (SQL mode, current database, charset,
-//!   `max_allowed_packet`, ...): a snapshot taken when the view is built. Nothing on the new
-//!   stack changes them while a statement runs (N2 §3.2; `SET_VAR` hints, which would, are
+//!   `max_allowed_packet`, ...): a snapshot taken when the view is built. Nothing on tidb-rs
+//!   changes them while a statement runs (N2 §3.2; `SET_VAR` hints, which would, are
 //!   a boundary of the hint parser, D02.2);
 //! - what Go changes while the statement runs and reads back through the session: the
 //!   parameter values of an EXECUTE (`SessionVars.PlanCacheParams`, set by the plan cache's

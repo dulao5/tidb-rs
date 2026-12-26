@@ -630,7 +630,7 @@ fn autocommit_read_prefetches_tso_and_ends_idle() {
     assert_eq!(store.requests.load(SeqCst), 1);
 }
 
-/// VS1 plan §4.3: the executed-statement count (the router's "an executor opened" check)
+/// VS1 plan §4.3: the executed-statement count (whether an executor opened)
 /// moves only after the executor was built and opened. A builder error before opening an
 /// executor (here a non-executable `NominalSort` plan returning `ErrUnknownPlan`) must not
 /// increment `executed_stmts`.
@@ -849,7 +849,7 @@ fn dropped_result_is_finished_before_the_next_statement() {
     assert_eq!(s.vars().last_query_info.start_ts, 10);
     assert_eq!(store.log.lock().as_slice(), ["begin 10"]);
 
-    // Same with an explicit call, as the router does before a checkpoint.
+    // Same with an explicit call.
     let stmt = compile(&mut s, "SELECT a FROM t", 5);
     block_on(s.core.get_stmt_read_ts()).unwrap();
     let rs = block_on(run_stmt(&mut s, stmt)).unwrap().expect("rows");
@@ -1132,14 +1132,14 @@ fn lazy_txn_states() {
 
 // ---------------------------------------------------------------- §4.6 checkpoint
 
-/// The privilege errors of a join come from the plan build on the new stack and are
+/// The privilege errors of a join come from the plan build on tidb-rs and are
 /// returned, not a fallback (`specs/D09.3-join-build/spec.md` §6.4): 1143 for a USING column
 /// (both sides are registered), 1143 for `_tidb_rowid` of a joined table (ruling R32), 1142
 /// for a table without read access, and 1142 for a table placed after a joined subtree even
 /// when a column of the subtree is denied too (ruling R30 over the whole statement). The
 /// session is idle afterwards and keeps no warning.
 #[test]
-fn join_privilege_errors_come_from_the_new_stack() {
+fn join_privilege_errors_come_from_the_plan_build() {
     use tidb_base::mysql::{PrivilegeType, SelectPriv};
     use tidb_parser::auth::UserIdentity;
     use tidb_privilege::{ColumnsPrivRecord, Handle, MySQLPrivilege, UserPrivileges, UserRecord};
@@ -1523,7 +1523,7 @@ fn prepare_stmt_runs_the_prepare_executor() {
 // ---------------------------------------------------------------- metadata lock, MaxTS
 
 /// An InfoSchema (version 1) with `test.sbtest1 (id BIGINT PRIMARY KEY, c CHAR)`, the table
-/// resident in the cache (as the router's tests build it).
+/// resident in the cache.
 fn sbtest_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
     sbtest_info_schema_at(1)
 }
@@ -2181,8 +2181,7 @@ fn prepared_point_get_after_a_schema_change_takes_the_short_path() {
 
 /// `IsSafeToReusePointGetExecutor`'s three conditions one by one: a stale read, a session
 /// outside an autocommit transaction, and a prepared statement of another schema version
-/// each answer false (stale reads do not reach `Compile` on the new stack yet: the
-/// preprocessor's stale-read branch is a boundary stub).
+/// each answer false (set here directly, without a stale read).
 #[test]
 fn is_safe_to_reuse_point_get_executor_checks_three_conditions() {
     use tidb_planner::core::plan_cache::is_safe_to_reuse_point_get_executor as safe;
@@ -2251,13 +2250,13 @@ fn text_protocol_point_select_runs_to_the_end() {
     assert!(s.is_idle(), "{}", s.state_snapshot());
 }
 
-/// The outcome the router takes for a fallback (VS1 plan §4.3): the statement ends with a
+/// A refusal before the statement has an effect (VS1 plan §4.3): the statement ends with a
 /// boundary stub's error and the executed-statement count did not move (no executor opened).
-/// Any other error (such as a 1105 "cannot find the reference" from `ResolveIndices`) would
-/// reach the client instead of falling back. Returns the stub's block.
-fn assert_falls_back<T>(s: &Session, what: &str, before: u64, r: Result<T, Error>) -> String {
+/// Any other error (such as a 1105 "cannot find the reference" from `ResolveIndices`) is a
+/// bug. Returns the stub's block.
+fn assert_refused<T>(s: &Session, what: &str, before: u64, r: Result<T, Error>) -> String {
     let e = match r {
-        Ok(_) => panic!("{what}: ran on the new stack, expected a fallback"),
+        Ok(_) => panic!("{what}: ran, expected a refusal"),
         Err(e) => e,
     };
     let Some(block) = blocked(&e) else {
@@ -2268,12 +2267,12 @@ fn assert_falls_back<T>(s: &Session, what: &str, before: u64, r: Result<T, Error
     block.to_owned()
 }
 
-/// Range scans and `ORDER BY ... LIMIT` over the sbtest table now execute end-to-end on the
-/// new stack (D12.1 Part 2A `TableReaderExecutor` + D07.3 `distsql` + D12.2/D12.5 root
+/// Range scans and `ORDER BY ... LIMIT` over the sbtest table now execute end-to-end on
+/// tidb-rs (D12.1 Part 2A `TableReaderExecutor` + D07.3 `distsql` + D12.2/D12.5 root
 /// operators) over the in-memory coprocessor `MockStore`, both as text queries and as
 /// prepared statements (including plan cache hits on the second EXECUTE).
 #[test]
-fn range_and_order_by_limit_queries_run_on_new_stack() {
+fn range_and_order_by_limit_queries_run_to_the_end() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2359,7 +2358,7 @@ fn range_and_order_by_limit_queries_run_on_new_stack() {
         }
         s.drop_prepared_stmt(info.stmt_id).unwrap();
     }
-    // Parameter marker in LIMIT executes on the new stack.
+    // Parameter marker in LIMIT executes on tidb-rs.
     let sql = "SELECT c FROM sbtest1 ORDER BY id LIMIT ?";
     let info = block_on(s.prepare_stmt(sql)).unwrap();
     for round in 1..=2 {
@@ -2384,8 +2383,8 @@ fn range_and_order_by_limit_queries_run_on_new_stack() {
 }
 
 /// What an EXECUTE of a prepared statement did: the rows `(id, c)` it returned when it ran
-/// to the end on the new stack, or the block of the boundary stub it fell back at (checked
-/// with [`assert_falls_back`]: no executor opened, the session idle); with
+/// to the end on tidb-rs, or the block of the boundary stub that refused it (checked
+/// with [`assert_refused`]: no executor opened, the session idle); with
 /// `FoundInPlanCache`.
 fn execute_id_c_rows(
     s: &mut Session,
@@ -2399,7 +2398,7 @@ fn execute_id_c_rows(
     let mut rs = match r {
         Ok(rs) => rs.expect("a result set"),
         Err(e) => {
-            let block = assert_falls_back::<()>(s, what, before, Err(e));
+            let block = assert_refused::<()>(s, what, before, Err(e));
             return (Err(block), found);
         }
     };
@@ -2427,8 +2426,8 @@ fn execute_id_c_rows(
 /// returned one row). The table has the rows 1..=10 (`c` = "c<id>"). Each statement runs
 /// twice with different values: the first EXECUTE optimizes (a plan cache miss), the second
 /// meets the cached plan where it is cacheable (a hit, its ranges rebuilt for the new
-/// values). Each EXECUTE either returns exactly the rows Go returns or falls back before any
-/// executor opened, at the stub pinned here (the router then runs it on Go TiDB): it never
+/// values). Each EXECUTE either returns exactly the rows Go returns or is refused before any
+/// executor opened, at the stub pinned here: it never
 /// returns other rows.
 #[test]
 fn prepared_statement_markers_read_their_own_parameters() {
@@ -2447,7 +2446,7 @@ fn prepared_statement_markers_read_their_own_parameters() {
     type Round = (Vec<Datum>, Vec<(i64, String)>, Option<&'static str>, bool);
     let cases: Vec<(&str, Vec<Round>)> = vec![
         // A table range scan [3, 7], then [2, 9] (Go: TableReader > TableRangeScan); both now
-        // run end-to-end on the new stack, and the second is a plan cache hit.
+        // run end-to-end on tidb-rs, and the second is a plan cache hit.
         (
             "SELECT id, c FROM sbtest1 WHERE id BETWEEN ? AND ?",
             vec![
@@ -2471,7 +2470,7 @@ fn prepared_statement_markers_read_their_own_parameters() {
             ],
         ),
         // Two equal conditions on the handle: the same value is a point get of that row,
-        // run to the end on the new stack; different values are an empty range (Go: a
+        // run to the end on tidb-rs; different values are an empty range (Go: a
         // TableDual, not cached), now run by the basic executors (D12.2) and read as no rows.
         // With every marker reading the first parameter, the second EXECUTE returned the row 5.
         (
@@ -2553,7 +2552,7 @@ fn execute_reads_the_parameters_through_the_session_expression_context() {
                 assert_eq!(s.executed_stmts(), 0, "{text}");
             }
             // With TableReaderExecutor (D12.1 Part 2A), `SELECT c FROM sbtest1 WHERE id > ?`
-            // runs to completion on the new stack (empty table here, so 0 rows).
+            // runs to completion on tidb-rs (empty table here, so 0 rows).
             Ok(rs) => {
                 let mut rs = rs.expect("rows");
                 let mut chk = rs.new_chunk().unwrap();
@@ -2760,7 +2759,7 @@ const PHYSICAL_BOUNDARIES: [&str; 5] = ["D10.6", "D10.2", "D10.9", "D10.5", "D12
 /// With the plan replayer capture on (Go's default once the session loaded the global
 /// values), the column statistics usage records the statistics of the visited tables in
 /// `StmtCtx.TableStats` (`recordTableRuntimeStats`: the pseudo table, as Go's nil statistics
-/// handle gives) and the statement goes on: without a capture task (the new stack loads
+/// handle gives) and the statement goes on: without a capture task (tidb-rs loads
 /// none) neither the planner nor the capture check of `Exec` stops it, and a non-point
 /// EXECUTE is planned to the end and stops when `Exec` builds the table reader executor
 /// (D12.1), before any executor opened.
@@ -6248,14 +6247,14 @@ fn reset_context_of_stmt_oom_action_cancel_log_and_lowercase() {
     tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
 }
 
-/// Must-Fix #1, #2 & Should-Fix #3 on the new stack:
+/// Must-Fix #1, #2 & Should-Fix #3 on tidb-rs:
 /// - Production `prepare_txn_ctx` populates `TransactionContext.create_time` and exposes it via
 ///   `ProcessInfo.cur_txn_create_time` (including when idle in an open transaction).
 /// - Compiled table-scan plans populate `ProcessInfo.stats_info` via `collect_plan_stats_version`.
 /// - Binary `COM_STMT_EXECUTE` starts `ProcessInfo` with empty SQL before planning and updates to
 ///   unpacked SQL at execution start (resetting `pi.time` so planning time is not charged).
 #[test]
-fn new_stack_txn_create_time_stats_info_and_binary_exec_process_info() {
+fn txn_create_time_stats_info_and_binary_exec_process_info() {
     use std::time::{Duration, SystemTime};
     use tidb_types::datum::new_int_datum;
 
@@ -7141,7 +7140,7 @@ mod table_sample_results;
 mod window_results;
 
 /// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
-/// sides are read in key order, D10.3) and now runs end-to-end on the new stack (D12.8
+/// sides are read in key order, D10.3) and now runs end-to-end on tidb-rs (D12.8
 /// merge join executor over two `TableReaderExecutor`s, the second child built while the
 /// first already shares the statement context), for an inner and a left outer join.
 #[test]
@@ -7233,9 +7232,9 @@ const GO_SELECT_LITERAL_DIGEST: &str =
 const GO_SELECT_LITERAL_PLAN_DIGEST: &str =
     "4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf";
 
-/// A statement that finishes on the new stack is summarized (`ExecStmt.SummaryStmt`, called
-/// by `FinishExecuteStmt`), and `information_schema.statements_summary` reads it back on the
-/// new stack: the result columns have Go's names and types (`stmtSummaryCols`,
+/// A statement that finishes on tidb-rs is summarized (`ExecStmt.SummaryStmt`, called
+/// by `FinishExecuteStmt`), and `information_schema.statements_summary` reads it back:
+/// the result columns have Go's names and types (`stmtSummaryCols`,
 /// `pkg/infoschema/tables.go:1310-1401`), the row has the statement's type, its lower-cased
 /// schema, its normalized text and digest, its execution count, its first sampled text and
 /// the plan digest Go computes for the same statement (read from a v8.5.8 server).
@@ -7741,7 +7740,7 @@ fn commit_summary_samples_the_previous_statement() {
     );
 }
 
-/// The `PLAN` column of a statement that finished on the new stack: the summary samples the
+/// The `PLAN` column of a statement that finished on tidb-rs: the summary samples the
 /// encoded plan (`ExecStmt.GetEncodedPlan`, `EncodeFlatPlan` of the flattened plan, with the
 /// runtime columns of the statement's runtime stats) and the reader decodes it
 /// (`plancodec.DecodePlan`). The value read back is compared whole with the decoding of the
@@ -7838,7 +7837,7 @@ fn plan_column_is_read_back_from_statements_summary() {
     );
 }
 
-/// The `BINARY_PLAN` column of a statement that finished on the new stack, with
+/// The `BINARY_PLAN` column of a statement that finished on tidb-rs, with
 /// `tidb_generate_binary_plan` on: the summary samples the binary plan
 /// (`ExecStmt.GetBinaryPlan`, `BinaryPlanStrFromFlatPlan` of the flattened plan, with the
 /// runtime info of the statement's runtime stats) and the reader returns it as is. The value
@@ -7994,7 +7993,7 @@ fn ru_summary_columns_succeed_after_d152() {
     block_on(rs.close(&mut s)).unwrap();
 }
 
-/// New-stack statements populate `PLAN_HINT` in `information_schema.statements_summary` (with
+/// Statements populate `PLAN_HINT` in `information_schema.statements_summary` (with
 /// non-NULL `""` for hintless statements like `SELECT 1`), and `EXPLAIN [ANALYZE] FORMAT='hint'`
 /// returns the single-column `hint` row matching Go v8.5.8 (D14.2 spec §6).
 #[test]
@@ -10244,7 +10243,7 @@ fn csd1_metrics_tables_and_tidb_servers_info_sql_e2e() {
     );
 }
 
-/// Session-scope system-variable `SET`, `SET NAMES` and `SET CHARACTER SET` run on the new stack
+/// Session-scope system-variable `SET`, `SET NAMES` and `SET CHARACTER SET` run on tidb-rs
 /// (`SetExecutor.setSysVariable` / `setCharset` / `getVarValue`, `pkg/executor/set.go`);
 /// `SET GLOBAL`, `tidb_snapshot` and `tx_read_ts` stop at the planner boundary before open.
 #[test]
@@ -10442,7 +10441,7 @@ fn session_system_variable_set() {
     // A removed variable is parsed and ignored with GLOBAL too.
     exec(&mut s, "SET GLOBAL tidb_enable_streaming = 1").unwrap();
 
-    // D05.4 stale/historical read SET statements now run on the new stack.
+    // D05.4 stale/historical read SET statements now run on tidb-rs.
     exec(&mut s, "SET tidb_snapshot = ''").unwrap();
     assert_eq!(sys(&s, "tidb_snapshot"), "");
     exec(&mut s, "SET tidb_read_staleness = -5").unwrap();
@@ -15262,7 +15261,7 @@ async fn set_role_end_to_end_privileges_current_role_show_grants_and_errors() {
         vec!["`r1`@`%`"]
     );
 
-    // PREPARE / EXECUTE SET ROLE works on the new stack.
+    // PREPARE / EXECUTE SET ROLE works.
     query_strings(&mut s, "PREPARE p_role FROM 'SET ROLE r2'")
         .await
         .unwrap();
@@ -16482,9 +16481,9 @@ async fn d0916_explain_for_connection_end_to_end_matches_go() {
 }
 
 /// D02.1 M1 end-to-end session regression:
-/// 1. `SET tidb_cloud_storage_uri = 's3://...?access-key=...&secret-access-key=...'` fails on the
-///    new stack with error 1229 (GLOBAL-only variable), and even on this error path ProcessInfo,
-///    `PrevStmt`, and `statements_summary` record Go's redacted `SecureText()` with no secret keys.
+/// 1. `SET tidb_cloud_storage_uri = 's3://...?access-key=...&secret-access-key=...'` fails with
+///    error 1229 (GLOBAL-only variable), and even on this error path ProcessInfo, `PrevStmt`, and
+///    `statements_summary` record Go's redacted `SecureText()` with no secret keys.
 /// 2. Ordinary session-scope `SET` records Go's restored text in ProcessInfo and `PrevStmt`.
 #[test]
 fn d021_set_stmt_redacts_cloud_storage_uri_on_error_and_restores_ordinary_set() {

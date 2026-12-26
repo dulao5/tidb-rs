@@ -1,4 +1,4 @@
-//! Joins and the batch point get run through the session on the new stack: the rows, the
+//! Joins and the batch point get run through the session on tidb-rs: the rows, the
 //! result columns and the EXPLAIN text of each statement are what Go v8.5.8 returns.
 //!
 //! The tables are Go's after
@@ -421,7 +421,7 @@ fn sorted(rows: &[&[&str]]) -> Vec<Vec<String>> {
 
 /// Inner, left outer and right outer joins of each physical join kind (merge join, hash
 /// join, index hash join, index join) and a batch point get: the rows and the result columns
-/// of Go v8.5.8. Each statement runs on the new stack (no fallback) and leaves the session
+/// of Go v8.5.8. Each statement runs on tidb-rs (no fallback) and leaves the session
 /// idle.
 #[test]
 fn joins_return_go_rows_and_columns() {
@@ -2143,8 +2143,7 @@ fn last_sql_use_alloc_after_join() {
             "{sql} without SetAlloc"
         );
     }
-    // SET tidb_enable_reuse_chunk = OFF (the SET statement itself is not on the new stack in
-    // this test session).
+    // SET tidb_enable_reuse_chunk = OFF (set directly).
     s.vars_mut()
         .set_system_var("tidb_enable_reuse_chunk", "OFF")
         .unwrap();

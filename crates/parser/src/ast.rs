@@ -35,7 +35,7 @@ impl FromNode for AuthRoleIdentity {
     }
 }
 
-/// glue: poc — hand-written stand-in for `model.CIStr` used by the PoC AST; the faithful
+/// glue: hand-written stand-in for `model.CIStr` used by the hand-written AST; the faithful
 /// port is [`crate::model::CIStr`] (D02.3). Replaced when the AST nodes are ported.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CIStr {

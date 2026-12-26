@@ -99,7 +99,7 @@ fn slow_log_field_accessors_are_complete() {
 }
 
 /// `TestPrepareAndCompleteSlowLogItemsForRules`, without the memory and disk trackers (the
-/// statement trackers are not on the new stack: their setters list the fields as blocked).
+/// statement trackers are not on tidb-rs: their setters list the fields as blocked).
 #[test]
 fn prepare_and_complete_slow_log_items_for_rules() {
     let mut s = session();

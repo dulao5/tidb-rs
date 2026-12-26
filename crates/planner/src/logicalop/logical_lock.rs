@@ -136,10 +136,8 @@ impl LogicalPlan for LogicalLock {
     /// and its `SelectLockExec` collects the row keys and locks them in the transaction
     /// (executor/select.go:243-290, `doLockKeys`), i.e. pessimistic locks / lock records written
     /// to TiKV; `FOR SHARE` in noop mode goes the same way (preprocess.go:1195-1230). The
-    /// read-only node never runs a locking read: the router rejects the locking clause before
-    /// the new stack, and inside a read-only transaction it is 1792
-    /// (`validate_statement_in_txn`); only `EXECUTE` of a prepared locking read and a locking
-    /// derived table or view reach this boundary.
+    /// read-only node never runs a locking read: it stops here (inside a read-only transaction it
+    /// is 1792, `validate_statement_in_txn`).
     // glue: stub of LogicalLock.ExhaustPhysicalPlans, blocked-by:X (write path: the PhysicalLock / SelectLockExec of SELECT ... FOR UPDATE / FOR SHARE locks keys in the transaction)
     fn exhaust_physical_plans(
         &mut self,

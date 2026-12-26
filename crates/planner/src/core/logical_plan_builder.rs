@@ -703,7 +703,7 @@ fn column_name_of(name: &FieldName) -> ast::ColumnName {
 /// the HAVING / ORDER BY resolver and the ONLY_FULL_GROUP_BY walk, which would resolve that
 /// column first: a statement with `VALUES(col)` stops at the rewriter's boundary
 /// (`blocked-by:D09.15`, INSERT ... ON DUPLICATE KEY UPDATE only) instead of, for an unknown
-/// column, Go's error, and the router's fallback then gives Go's answer.
+/// column, Go's error.
 // glue: the child order of each ast node's Accept (the Rust AST has no visitor, D02.2)
 fn expr_children(e: &Expr) -> Vec<&Expr> {
     match e {

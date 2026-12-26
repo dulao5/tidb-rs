@@ -170,7 +170,7 @@ fn pessimistic_rc_read_check_ts_is_rejected() {
     tidb_sessionctx::variable::tidb_vars::EnableRCReadCheckTS.store(false, SeqCst);
     assert_eq!(err.code(), 1235);
     assert!(String::from_utf8_lossy(&err.get_msg()).contains("tidb_rc_read_check_ts"));
-    // A real error, not a boundary stub: the router must not fall back to the PoC.
+    // A real error, not a boundary stub.
     assert_eq!(tidb_base::blocked::blocked_by(&err), None);
     // Outside a transaction Go does not use RCCheckTS either.
     s.end_txn();

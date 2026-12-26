@@ -2774,7 +2774,7 @@ pub fn unported_stmt_name(kind: &str) -> String {
 }
 
 /// GetStmtLabel generates a label for a statement. Go first takes a label put in the context
-/// (`stmtLabelKey`), which no caller on the new stack sets. Unported statements (primarily
+/// (`stmtLabelKey`), which no caller on tidb-rs sets. Unported statements (primarily
 /// DML/DDL write path, plus a small set of unported non-DML statements) hit this temporary stub.
 // go: GetStmtLabel L2 (no context label; an unported statement is blocked-by:D09.15)
 pub fn get_stmt_label(node: &tidb_parser::ast::Stmt) -> Result<String, Error> {

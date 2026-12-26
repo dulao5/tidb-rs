@@ -76,7 +76,7 @@ impl Default for SliceConfig {
 /// N3 3.1 第 5 条). Cheap to clone; an atomic add per poll.
 ///
 /// It sums the polls' **wall** time: on an oversubscribed machine that includes time the
-/// thread was preempted. Fine for the PoC; Top SQL / resource control will need thread CPU
+/// thread was preempted. Top SQL / resource control will need thread CPU
 /// time (see [`crate::stall`]) or a correction.
 #[derive(Debug, Clone, Default)]
 pub struct CpuRecorder(Arc<AtomicU64>);

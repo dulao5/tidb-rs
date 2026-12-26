@@ -51,7 +51,7 @@ use crate::{PhysicalKind, PhysicalPlanRef, make_mut_plan, map_children};
 /// Returns the statement's own root (the cached root itself when nothing changed), or
 /// `None` when the cached plan cannot be used (Go's `false`: the cache is off for this
 /// statement, or the rebuild failed, with Go's warning). A boundary stub reached by the
-/// rebuild is returned as an error (the statement stops, as everywhere in the new stack).
+/// rebuild is returned as an error (the statement stops, as everywhere in tidb-rs).
 // go: RebuildPlan4CachedPlan L2 (path copying instead of rewriting a clone, A3 spec §3.2)
 pub fn rebuild_plan4_cached_plan(
     ctx: &mut PlanCtx<'_>,

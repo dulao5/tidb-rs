@@ -288,8 +288,8 @@ fn v_tidb_read_consistency(
 
 /// `init_connect` must parse as SQL (`parser.New().ParseSQL` with the session's SQL mode and
 /// parser config). The faithful parser driver is block D02.2; until then this uses the
-/// PoC parser of tidb-parser, which accepts the same grammar (parser.y port) with `sql_mode`.
-// go-part: defaultSysVars (sysvar.go:L635 InitConnect.Validation closure) L2 (PoC parse entry point until D02.2)
+/// parser of tidb-parser, which accepts the same grammar (parser.y port) with `sql_mode`.
+// go-part: defaultSysVars (sysvar.go:L635 InitConnect.Validation closure) L2 (parse entry point of tidb-parser until D02.2)
 fn v_init_connect(
     vars: &mut SessionVars,
     normalized_value: &str,

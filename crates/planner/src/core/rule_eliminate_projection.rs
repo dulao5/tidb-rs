@@ -103,9 +103,9 @@ pub fn can_projection_be_eliminated_strict(p: &PhysicalProjection) -> bool {
 }
 
 /// `doPhysicalProjectionElimination`. `StmtCtx.ColRefFromUpdatePlan` is filled by the
-/// UPDATE plan builder (the write path, which the new stack does not build): it is empty
+/// UPDATE plan builder (the write path, which tidb-rs does not build): it is empty
 /// for every statement here, so its check never keeps a projection.
-// go: doPhysicalProjectionElimination L2 (ColRefFromUpdatePlan is empty: no UPDATE on the new stack)
+// go: doPhysicalProjectionElimination L2 (ColRefFromUpdatePlan is empty: no UPDATE on tidb-rs)
 pub fn do_physical_projection_elimination(mut p: PhysicalPlanRef) -> PhysicalPlanRef {
     map_children(&mut p, do_physical_projection_elimination);
 

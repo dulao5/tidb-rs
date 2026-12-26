@@ -4,10 +4,8 @@
 //!
 //! A temporary boundary stub (`blocked-by:<block>`) returns [`blocked`]: an error with
 //! MySQL code 1235 (`ER_NOT_SUPPORTED_YET`), so a client that sees it gets TiDB's "not
-//! supported" answer, and with the RFC code text `blocked-by:<block>`, so the VS1 router can
-//! tell it from the errors ported from Go ([`blocked_by`]) and send the statement to the PoC
-//! before any executor was opened. Ported Go errors are returned to the client as they are;
-//! only this error triggers a fallback.
+//! supported" answer, and with the RFC code text `blocked-by:<block>`, so that it can be
+//! told from the errors ported from Go ([`blocked_by`]): the statement is one Go TiDB runs.
 
 use crate::errors::{self, Error, IntoErrCode, mysql_error_code, rfc_code_text};
 use crate::mysql::ErrNotSupportedYet;

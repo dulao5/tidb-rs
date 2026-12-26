@@ -1,4 +1,4 @@
-//! The slow log of statements that finish on the new stack (`ExecStmt.LogSlowQuery`, the slow
+//! The slow log of statements that finish on tidb-rs (`ExecStmt.LogSlowQuery`, the slow
 //! log writer of D14.2, the statements summary and slow log block).
 //!
 //! Dedicated integration test binary: the tests install the process-wide logger with a
@@ -170,7 +170,7 @@ fn parse(sql: &str) -> tidb_parser::ast::Stmt {
         .remove(0)
 }
 
-/// Runs `sql` on the new stack, reads its rows and closes its result; the number of rows.
+/// Runs `sql` on tidb-rs, reads its rows and closes its result; the number of rows.
 fn run(s: &mut Session, sql: &str) -> usize {
     futures::executor::block_on(async {
         let mut rs = s
@@ -334,7 +334,7 @@ fn literal_select_session_with_globals(globals: Box<dyn GlobalVarAccessor>) -> S
     s
 }
 
-/// A SELECT that finishes on the new stack with `tidb_slow_log_threshold = 0` writes one
+/// A SELECT that finishes on tidb-rs with `tidb_slow_log_threshold = 0` writes one
 /// record through the slow query logger (`LogSlowQuery` from `FinishExecuteStmt`, when its
 /// result closes). The record is compared whole with Go's `SlowLogFormat` text for the
 /// statement, the values that vary per run masked; the uncollected fields are not written
@@ -360,7 +360,7 @@ fn slow_log_entry_is_written_with_threshold_zero() {
 }
 
 /// A statement that stops at a boundary stub (here `VALUES(a)`, D09.15, DML expression
-/// rewriter) is not slow-logged: in fallback mode the prototype runs it again.
+/// rewriter) is not slow-logged: nothing of it ran.
 #[test]
 fn blocked_statement_is_not_slow_logged() {
     let _serial = serial();
@@ -610,7 +610,7 @@ fn cursor_fetch_writes_a_record_with_more_results() {
     );
 }
 
-/// Runs `sql`, a statement without a record set (here `COMMIT`), on the new stack.
+/// Runs `sql`, a statement without a record set (here `COMMIT`), on tidb-rs.
 fn run_no_result(s: &mut Session, sql: &str) {
     let rs = futures::executor::block_on(s.execute_stmt(parse(sql), sql))
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -1445,7 +1445,7 @@ fn mem_max_and_disk_max_slow_log_rules_filter_statements() {
     );
 }
 
-/// `USE <db>` executes on the new stack via `SimpleExec::execute_use`:
+/// `USE <db>` executes on tidb-rs via `SimpleExec::execute_use`:
 /// - sets `current_db`, `collation_database` / `character_set_database`, and
 ///   `current_db_changed = (dbname != prev_db)`;
 /// - when `USE` itself is slow-logged (`slow_threshold = 0`), its own record emits

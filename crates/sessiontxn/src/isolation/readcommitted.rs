@@ -79,8 +79,7 @@ pub fn new_pessimistic_rc_txn_context_provider(
 
 /// The error of a statement that would read with `tidb_rc_read_check_ts` (N11 D11):
 /// TiDB's 1235 "not supported" error, returned to the client. It is not a boundary stub
-/// (`tidb_base::blocked`): the VS1 router must not send the statement to the PoC, which
-/// would read at the reused ts without the check.
+/// (`tidb_base::blocked`).
 ///
 /// Provisional: N11 D11 is pending the owner's decision (#146); the alternative is to
 /// implement the check once client-rust supports `RcCheckTs` reads.

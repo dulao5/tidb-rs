@@ -506,10 +506,10 @@ pub struct ExecStmt {
     pub output_names: NameSlice,
     pub ps_stmt: Option<PlanCacheStmtRef>,
     pub ti: Arc<TelemetryInfo>,
-    /// The statement's executor was built and opened (not in Go). The VS1 router (plan
-    /// §4.3) may fall back to the PoC only before this: a builder that returns a boundary
-    /// stub (`Blocked`) is a normal fallback, a `Blocked` after it is a bug.
-    // glue: VS1 plan §4.3 (router check)
+    /// The statement's executor was built and opened (not in Go). A statement that
+    /// needs an unported part is refused before this: a builder that returns a boundary stub
+    /// (`Blocked`) is a normal refusal, a `Blocked` after it is a bug.
+    // glue: VS1 plan §4.3 (a refusal comes before the statement has an effect)
     pub executor_opened: bool,
     /// Per-statement client-go `util.ExecDetails` accumulator captured from the session
     /// when execution begins (Go's `a.GoCtx.Value(util.ExecDetailsKey)`), so slow logging
@@ -622,7 +622,7 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function).
         self.check_plan_replayer_capture(sctx)?;
-        // A slow log rule on a field the new stack does not collect: checked before anything
+        // A slow log rule on a field tidb-rs does not collect: checked before anything
         // runs.
         check_slow_log_rules_boundary(sctx)?;
         let start_ts = sctx.get_stmt_read_ts().await?;
@@ -836,8 +836,8 @@ impl ExecStmt {
     ) -> Result<Option<RecordSet>, Error> {
         self.kv_exec_details = sctx.kv_exec_details_handle();
         self.ru_details = sctx.ru_details_handle();
-        // The Analyze plan is delegated to Go TiDB (constitution §4.3); no plan of the new
-        // stack is one.
+        // The Analyze plan is delegated to Go TiDB (constitution §4.3); no plan of tidb-rs
+        // is one.
         if sctx
             .get_session_vars()
             .stmt_ctx()
@@ -894,7 +894,7 @@ impl ExecStmt {
         // a.checkPlanReplayerCapture of FinishExecuteStmt, before anything runs (see the
         // function); it reads the plan digest computed above, as in Go.
         self.check_plan_replayer_capture(sctx)?;
-        // A slow log rule on a field the new stack does not collect: checked before anything
+        // A slow log rule on a field tidb-rs does not collect: checked before anything
         // runs.
         check_slow_log_rules_boundary(sctx)?;
 
@@ -960,7 +960,7 @@ impl ExecStmt {
             Err(err) => {
                 // PrepareExec does zero I/O in `open`; inner SQL parsing and planning run in
                 // `next`. If it stops before registering a statement (`id == 0`), clear
-                // `executor_opened` so the router takes its clean pre-open Blocked path and
+                // `executor_opened` so the refusal counts as one before `open` and
                 // retry loops do not double-count executed statements.
                 if let Some(prep) = e.as_prepare_mut()
                     && prep.id == 0
@@ -997,8 +997,7 @@ impl ExecStmt {
     }
 
     /// The statement text of the Execute plan (`executePlan.Stmt.Text()`) is the binary
-    /// protocol's EXECUTE node, which has no text (Go's is empty too): the router sends no
-    /// text-protocol EXECUTE to the new stack.
+    /// protocol's EXECUTE node, which has no text (Go's is empty too).
     // go: ExecStmt.inheritContextFromExecuteStmt L1
     fn inherit_context_from_execute_stmt(&mut self, sctx: &mut dyn SessionContext) {
         if let Some(execute_plan) = self.execute_plan.take() {
@@ -1014,11 +1013,10 @@ impl ExecStmt {
         }
     }
 
-    /// `ast.SensitiveStmtNode.SecureText()` for sensitive statement variants that can reach the
-    /// new stack (`Stmt::Set`, matching Go's `SetStmt.SecureText`, `pkg/parser/ast/misc.go:1142`).
+    /// `ast.SensitiveStmtNode.SecureText()` for sensitive statement variants that can be
+    /// executed (`Stmt::Set`, matching Go's `SetStmt.SecureText`, `pkg/parser/ast/misc.go:1142`).
     /// Other Go `SensitiveStmtNode` types (`CREATE/ALTER USER`, `SET PASSWORD`, `GRANT`,
-    /// `IMPORT INTO`, `BACKUP/RESTORE`) are write/ACL/BRIE statements rejected before the new
-    /// stack.
+    /// `IMPORT INTO`, `BACKUP/RESTORE`) are write/ACL/BRIE statements, which are refused.
     // glue: ast.SensitiveStmtNode.SecureText dispatch for ExecStmt
     fn sensitive_secure_text(&self) -> Option<String> {
         match self.stmt_node.as_deref() {
@@ -1485,10 +1483,9 @@ impl ExecStmt {
             Self::stmt_ctx_mut(sctx).set_plan(Some(plan));
         }
         // `LogSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
-        // glue: a statement that stops at a boundary stub (`blocked`) is not finished on the
-        // new stack: in fallback mode the prototype runs it again, so recording it here would
-        // count a failure that never happened (or write its slow log twice), and keying the
-        // next COMMIT to it (the PrevStmtDigest written by `summary_stmt`) would be wrong.
+        // glue: a statement that stops at a boundary stub (`blocked`) did not run: Go runs
+        // it, so recording it here would count a failure Go does not have, and keying the next
+        // COMMIT to it (the PrevStmtDigest written by `summary_stmt`) would be wrong.
         let stopped_at_boundary = err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some());
         if !stopped_at_boundary {
             // Zero-syscall tail-credit & seal before slow log / statement summary read
@@ -1590,12 +1587,11 @@ impl ExecStmt {
     /// Go runs it in `FinishExecuteStmt`, after the statement ran, and sends a dump task when
     /// a capture task matches. Here `Exec` and `PointGet` run it before the executor is built
     /// or the start ts is read: a statement that would be captured then stops at the
-    /// boundary of the capture while the router can still fall back (nothing has run, the
-    /// session state is unchanged). Without a plan replayer handle (not ported: the new stack
-    /// has none) or without a task it does nothing, so the decision is the same in both
-    /// places. The internal source type check (`InternalTxnStats`) is not needed: internal
-    /// statements are restricted SQL, which does not reach the new stack.
-    // go: ExecStmt.checkPlanReplayerCapture L2 (run before execution so that its boundary can fall back; the dump task's start ts is not known there)
+    /// boundary of the capture before it has an effect (nothing has run, the session state is
+    /// unchanged). Without a plan replayer handle (not ported: tidb-rs has none) or without a task
+    /// it does nothing, so the decision is the same in both places. The internal source type check
+    /// (`InternalTxnStats`) is not needed: internal statements are restricted SQL.
+    // go: ExecStmt.checkPlanReplayerCapture L2 (run before execution so that its boundary refuses the statement before it has an effect; the dump task's start ts is not known there)
     fn check_plan_replayer_capture(&self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
         let se = sctx;
         if !se.get_session_vars().in_restricted_sql
@@ -1678,7 +1674,7 @@ impl ExecStmt {
     }
 
     /// LogSlowQuery is used to print the slow query in the log files.
-    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; the process-time histogram is the prototype's)
+    // go: ExecStmt.LogSlowQuery L2 (no runtime/trace; no process-time histogram)
     pub fn log_slow_query(
         &self,
         sctx: &mut dyn SessionContext,
@@ -1833,7 +1829,7 @@ impl ExecStmt {
     }
 
     /// SummaryStmt collects statements for information_schema.statements_summary
-    /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
+    /// (D14.2 spec §3.2). The inputs tidb-rs does not collect are left out of
     /// `StmtExecInfo` (spec §3.4).
     // go: ExecStmt.SummaryStmt L2 (no RU/CPU inputs, spec §3.4; dispatches through stmtsummary::v2)
     pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
@@ -1861,7 +1857,7 @@ impl ExecStmt {
         if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
             match self.stmt_label() {
                 Ok(label) => sctx.get_session_vars().stmt_ctx().set_stmt_type(label),
-                // An unported statement fails before it executes on the new stack (Exec
+                // An unported statement fails before it executes (Exec
                 // labels it first): nothing of it ran here to summarize.
                 Err(_) => return,
             }
@@ -2342,8 +2338,8 @@ impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
 
 /// IsFastPlan exports for testing.
 ///
-/// Go's `*plannercore.Set` (SET statements) is also a fast plan; it is not a plan of the new
-/// stack (SET runs on the PoC, VS1 plan §4.1).
+/// Go's `*plannercore.Set` (SET statements) is also a fast plan; it is not a physical plan
+/// here.
 // go: IsFastPlan L1
 pub fn is_fast_plan(p: &Plan) -> bool {
     let mut p = p;

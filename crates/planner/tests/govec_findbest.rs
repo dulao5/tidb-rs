@@ -1524,9 +1524,7 @@ fn best_plan_is_owned_alone_after_the_memo() {
 }
 
 /// `tidb_cost_model_version = 1`: the cost model v1 is not ported (exception B5); a SELECT
-/// the new stack would plan stops at the cost model boundary in FindBestTask's cost
-/// comparison, so the router falls back to the prototype (router test
-/// `select_with_cost_model_v1_falls_back_to_the_prototype`).
+/// stops at the cost model boundary in FindBestTask's cost comparison.
 #[test]
 fn select_with_cost_model_v1_is_the_cost_model_boundary() {
     let tables = spike_tables();

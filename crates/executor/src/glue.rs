@@ -9,7 +9,7 @@
 //!   VS1-10); moves to the planner when D09.0 lands.
 //! - [`PlanCacheStmt`]: `plannercore.PlanCacheStmt` (D13.1) of the planner; `ExecStmt.PointGet`
 //!   reads its cached point get executor.
-//! - [`Plan`]: Go's `base.Plan`. The new stack only builds physical plans in VS1 (no
+//! - [`Plan`]: Go's `base.Plan`. tidb-rs only builds physical plans in VS1 (no
 //!   `Execute`, `Set`, `Simple`, ... plans), so it is the physical plan.
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ use tidb_sessionctx::variable::session_state::PlanReplayerTaskKey;
 
 use crate::internal::exec::executor::Executor;
 
-/// `infoschema.InfoSchema` (the new stack only knows v2, VS1 plan §4.1).
+/// `infoschema.InfoSchema` (tidb-rs only knows v2, VS1 plan §4.1).
 pub type InfoSchemaRef = Arc<tidb_infoschema::InfoSchemaV2>;
 
 /// Go's `base.Plan` (see the module comment).
