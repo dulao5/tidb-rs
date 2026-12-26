@@ -21,7 +21,8 @@ impl TasksInHand {
 }
 
 /// The largest task that is handled in the consumer's task. The wake-ups that this saves are some
-/// tens of microseconds, about what the rows of such a task cost.
+/// tens of microseconds, about what the rows of such a task cost. A tuned value,
+/// not a limit of the design: measure again when the growth of the batch size changes.
 const MAX_ROWS_AT_HOME: usize = 128;
 
 /// Starts up to `limit` workers, each at the time a task finds all started ones busy. Belongs to

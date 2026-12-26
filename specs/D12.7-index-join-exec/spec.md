@@ -146,7 +146,7 @@ Go 的内侧 worker 在执行中对每个 task 调 `BuildExecutorForIndexJoin`�
 goroutine → `HomeTasks` 的 task（N3 §3.1 第 3 条的例外，不是 Go 移植），用 D12.6 的方式计数（`WaitGroup` + drop guard）：
 
 - **先在 `Next` 里运行**：外侧 worker 和第一个内侧 worker 由 `Next` 在等结果时顺便 poll，不另起 task，省掉跨线程唤醒。`Close` 等 worker 结束时也这样 poll。
-- **活多了就移到池里**：一个 task 超过 128 行外侧行时、需要第二个内侧 worker 时，或 `Next` 装满一个 chunk、要交给上层处理时，全部移到 `ExecPool`（没有池时在当前 runtime 上），之后与 Go 一样并行。128 行这一条是实测加上的：没有它时，外侧 worker 要和第一个大 task 轮流运行，读下一批就晚了，5,000 行的 join 延迟多出 9%–20%。
+- **活多了就移到池里**：一个 task 超过 128 行外侧行时、需要第二个内侧 worker 时，或 `Next` 装满一个 chunk、要交给上层处理时，全部移到 `ExecPool`（没有池时在当前 runtime 上），之后与 Go 一样并行。128 行这一条是实测加上的：没有它时，外侧 worker 要和第一个大 task 轮流运行，读下一批就晚了，5,000 行的 join 延迟多出 9%–20%。128（代码里的 `MAX_ROWS_AT_HOME`）是可以再调的经验值，与外侧批大小从小到大的增长方式有关；改了增长方式就要重新测。
 - **内侧 worker 按需启动**：Go 一开始就起 N 个；这里由外侧 worker 在发 task 之前判断，已启动的都在忙才再起一个，上限仍是 N。内侧 worker 的结构（tracker、复制的区间）仍在 `startWorkers` 里一次建好 N 个，所以内存记账和超配额报错的时刻与 Go 相同。
 
 **IndexLookUpJoin**

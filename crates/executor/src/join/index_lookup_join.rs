@@ -295,8 +295,8 @@ impl IndexLookUpJoin {
         self.cancel = Some(cancel_tx);
         let (inner_tx, inner_rx) = mpsc::channel::<InnerItem>(concurrency.max(1));
         let inner_rx: SharedInnerCh = Arc::new(tokio::sync::Mutex::new(inner_rx));
-        // Go's newInnerWorker panics here on the memory quota; its outer worker, already started,
-        // is then cancelled by Close.
+        // Go's newInnerWorker panics here on the memory quota, with its outer worker already started.
+        // Here nothing has started yet, so there is nothing to cancel.
         let inner_workers = (0..concurrency.max(1))
             .map(|_| self.new_inner_worker(ctx))
             .collect::<Result<Vec<_>, _>>()?;

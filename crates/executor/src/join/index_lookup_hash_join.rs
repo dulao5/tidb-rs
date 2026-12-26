@@ -378,8 +378,8 @@ impl IndexNestedLoopHashJoin {
         for (worker_id, rx) in resource_rx.into_iter().enumerate() {
             let mut joiner = joiners.next().expect("one joiner per worker");
             joiner.set_eval_state(ctx.eval_state.clone());
-            // Go's newInnerWorker panics here on the memory quota; its outer worker, already
-            // started, is then cancelled by Close.
+            // Go's newInnerWorker panics here on the memory quota, with its outer worker already started.
+            // Here nothing has started yet, so there is nothing to cancel.
             inner_workers.push(self.new_inner_worker(
                 ctx,
                 joiner,
