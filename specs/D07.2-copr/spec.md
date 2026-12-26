@@ -67,7 +67,7 @@ Go `make(chan *copResponse, 2 或 18)`；移植用容量相同的 `tokio::sync::
 4. **`eventCb`**（`trxevents`，锁事件回调）：只在 worker 的锁处理中使用，随第 2 部分加入 `copTask` 和 `buildCopTaskOpt`。
 
 5. **上游的坑**（照搬，未向上游报告）：`isSmallTask` 中 `&&` 优先于 `||`，带 batched task 的任务在 row count hint ≤ 64（含 0 和 -1）时都算小任务；`KeyRanges.RefAt` 越过 `mid` 时返回可能为 nil 的 `last`。见 #216。
-6. **小任务不启动 worker task**（`copIterator.open`）：Go 只有 1 个任务时用 liteWorker，在消费者里直接发请求；Rust 在任务不超过 4 个且都是小任务（`isSmallTask`）时，worker 和任务发送者都由 `Next` 自己 poll，请求的并发度不变。任务再多或有大任务时与 Go 相同（N3 §3.1 第 3 条的例外）。
+6. **小任务不启动 worker task**（`copIterator.open`）：Go 只有 1 个任务时用 liteWorker，在消费者里直接发请求；Rust 在任务不超过 4 个且都是小任务（`isSmallTask`）时，worker 和任务发送者都由 `Next` 自己 poll，请求的并发度不变。因此 2–4 个小任务的请求在第一次 `Next` 时才发出，Go 在 `open` 时就发出（只有 liteWorker 等 `Next`）：打开后过一阵才读的 reader（例如先建哈希表再读的 join 另一侧）会晚一次往返，结果不变。任务再多或有大任务时与 Go 相同（N3 §3.1 第 3 条的例外）。
 
 ## 5. 验收（第 1 部分）
 

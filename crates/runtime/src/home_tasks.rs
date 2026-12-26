@@ -29,9 +29,16 @@ enum Slot {
 }
 
 #[derive(Default)]
+struct Slots {
+    list: Vec<Slot>,
+    /// The [`HomeTasks`] is gone: nothing is started any more.
+    closed: bool,
+}
+
+#[derive(Default)]
 struct Inner {
     pool: Option<ExecPool>,
-    slots: Mutex<Vec<Slot>>,
+    slots: Mutex<Slots>,
     /// Tasks at home that have not ended.
     home: AtomicUsize,
     /// New tasks go to the pool, and those at home follow after the current poll.
@@ -48,13 +55,19 @@ impl Inner {
     }
 
     fn start(&self, name: &'static str, task: Task) {
+        // Held over the spawn, so that the drop of the `HomeTasks` finds every handle.
+        let mut slots = self.slots.lock();
+        if slots.closed {
+            drop(slots);
+            return;
+        }
         let slot = if self.away.load(Ordering::Acquire) {
             Slot::Away(self.spawn(name, task))
         } else {
             self.home.fetch_add(1, Ordering::Relaxed);
             Slot::Home(name, Some(task))
         };
-        self.slots.lock().push(slot);
+        slots.list.push(slot);
     }
 
     /// Polls every task at home once, also those that the polled ones start.
@@ -65,7 +78,7 @@ impl Inner {
         let mut i = 0;
         loop {
             // Polled without the lock: a task may start another one.
-            let task = match self.slots.lock().get_mut(i) {
+            let task = match self.slots.lock().list.get_mut(i) {
                 None => break,
                 Some(Slot::Home(_, task)) => task.take(),
                 Some(Slot::Away(_)) => None,
@@ -73,7 +86,7 @@ impl Inner {
             if let Some(mut task) = task {
                 if task.as_mut().poll(cx).is_ready() {
                     self.home.fetch_sub(1, Ordering::Relaxed);
-                } else if let Slot::Home(_, slot) = &mut self.slots.lock()[i] {
+                } else if let Slot::Home(_, slot) = &mut self.slots.lock().list[i] {
                     *slot = Some(task);
                 }
             }
@@ -85,7 +98,7 @@ impl Inner {
     }
 
     fn move_out(&self) {
-        for slot in self.slots.lock().iter_mut() {
+        for slot in &mut self.slots.lock().list {
             if let Slot::Home(name, task) = slot
                 && let Some(task) = task.take()
             {
@@ -155,11 +168,11 @@ impl HomeTasks {
                 return Poll::Pending;
             }
             let mut slots = self.0.slots.lock();
-            while let Some(slot) = slots.last_mut() {
+            while let Some(slot) = slots.list.last_mut() {
                 if let Slot::Away(handle) = slot {
                     let _ = ready!(Pin::new(handle).poll(cx));
                 }
-                slots.pop();
+                slots.list.pop();
             }
             Poll::Ready(())
         })
@@ -171,7 +184,11 @@ impl Drop for HomeTasks {
     // glue: N3 3.5 (dropped without Close)
     fn drop(&mut self) {
         // Dropped without the lock, which a starter in them may take.
-        let slots = std::mem::take(&mut *self.0.slots.lock());
+        let slots = {
+            let mut slots = self.0.slots.lock();
+            slots.closed = true;
+            std::mem::take(&mut slots.list)
+        };
         for slot in slots {
             if let Slot::Away(handle) = slot {
                 handle.abort();
@@ -181,7 +198,8 @@ impl Drop for HomeTasks {
 }
 
 impl HomeTaskStarter {
-    /// See [`HomeTasks::start`]. Nothing is started after the [`HomeTasks`] is gone.
+    /// See [`HomeTasks::start`]. Nothing is started after the [`HomeTasks`] is gone. Not for a
+    /// destructor in a task: a pool that shuts down drops a task under the lock taken here.
     // glue: go f() from a worker
     pub fn start(&self, name: &'static str, task: impl Future<Output = ()> + Send + 'static) {
         if let Some(inner) = self.0.upgrade() {
@@ -297,6 +315,44 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// The drop aborts a task, and that task starts another one while it ends.
+    #[tokio::test]
+    async fn nothing_is_started_after_the_drop() {
+        struct StartsOnDrop(HomeTaskStarter, mpsc::Sender<()>);
+        impl Drop for StartsOnDrop {
+            fn drop(&mut self) {
+                let own = self.1.clone();
+                self.0.start("late", async move {
+                    let _own = own;
+                    std::future::pending::<()>().await;
+                });
+            }
+        }
+        for away in [false, true] {
+            in_task(async move {
+                let (tx, mut rx) = mpsc::channel::<()>(1);
+                let home = HomeTasks::default();
+                // Keeps what the starter needs alive past the drop, as a task that upgraded its
+                // starter just before does.
+                let inner = Arc::clone(&home.0);
+                let last = StartsOnDrop(home.starter(), tx);
+                home.start("t", async move {
+                    let _last = last;
+                    std::future::pending::<()>().await;
+                });
+                if away {
+                    home.send_away();
+                    tokio::task::yield_now().await;
+                }
+                drop(home);
+                // Every sender is gone: the late task was not started.
+                assert_eq!(rx.recv().await, None);
+                assert!(inner.slots.lock().list.is_empty());
+            })
+            .await;
+        }
     }
 
     #[tokio::test]
