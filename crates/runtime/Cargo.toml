@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # A recovered panic whose payload is a tidb error (Go `panic(err)`) keeps its text.
 tidb-base = { workspace = true }
+# The idle scheduling class for the statement threads (`RuntimeConfig::idle_statements`).
+tidb-thread-class = { workspace = true }
 # The one runtime of the process (N3 3.1); tikv-client is on tokio too.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 # Go sync.Mutex / RWMutex (mapping rule M-LOCK).
