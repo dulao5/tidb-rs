@@ -598,6 +598,16 @@ mod tests {
         s
     }
 
+    /// The lines about connection `conn`: the logger belongs to the process, so tests running at
+    /// the same time write to it too.
+    fn lines_of(conn: u64, sink: &tidb_log::MemorySink) -> String {
+        let text = String::from_utf8(sink.take()).unwrap();
+        let conn = format!("[conn={conn}]");
+        text.split_inclusive('\n')
+            .filter(|l| l.contains(&conn))
+            .collect()
+    }
+
     static LOG_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     #[test]
@@ -646,7 +656,7 @@ mod tests {
             }),
         };
         log_expensive_query(Duration::from_nanos(10_043_440_202), &sample1_info);
-        let line1 = String::from_utf8(sink.take()).unwrap();
+        let line1 = lines_of(2097176, &sink);
         let go_sample1 = "[2026/11/27 01:25:30.249 +00:00] [WARN] [expensivequery.go:153] \
             [expensive_query] [cost_time=10.043440202s] [cop_time=0.000204207s] \
             [request_count=1] [num_cop_tasks=1] [process_avg_time=0s] [process_p90_time=0s] \
@@ -676,7 +686,7 @@ mod tests {
             ..ProcessInfoForLog::default()
         };
         log_on_query_exceed_mem_quota(2097198, Duration::from_nanos(197_248), Some(&sample2_info));
-        let line2 = String::from_utf8(sink.take()).unwrap();
+        let line2 = lines_of(2097198, &sink);
         let go_sample2 = "[2026/11/27 01:22:45.887 +00:00] [WARN] [expensivequery.go:153] \
             [\"memory exceeds quota\"] [cost_time=0.000197248s] [conn=2097198] [user=root] \
             [txn_start_ts=0] [mem_max=\"2032 Bytes (1.98 KB)\"] \
@@ -693,7 +703,9 @@ mod tests {
         tidb_log::set_level("error").unwrap();
         log_expensive_query(Duration::from_secs(10), &sample1_info);
         log_on_query_exceed_mem_quota(2097198, Duration::from_secs(10), Some(&sample2_info));
-        assert!(sink.snapshot().is_empty());
+        let text = String::from_utf8(sink.take()).unwrap();
+        assert!(!text.contains("[conn=2097176]"), "{text}");
+        assert!(!text.contains("[conn=2097198]"), "{text}");
         tidb_log::set_level("info").unwrap();
     }
 
