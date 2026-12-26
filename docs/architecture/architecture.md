@@ -2,17 +2,14 @@
 
 > 基线：tidb-rs `origin/main` 88f5c060（2026-12-10），对标 Go TiDB v8.5.8（commit 8b857efa2）。
 > 本文按代码里真实的 crate、类型和函数写；路径均相对 tidb-rs 仓库根目录。
-> 注意：`README.md` 的“已实现/未实现”清单描述的是冻结的 PoC，已经过时；个别模块头注释（如 `planner/src/core/optimizer.rs`、`find_best_task.rs`）也落后于代码。判断某个 Go 函数是否已移植，以 `// go:` 标记为准。
+> 个别模块头注释（如 `planner/src/core/optimizer.rs`、`find_best_task.rs`）落后于代码。判断某个 Go 函数是否已移植，以 `// go:` 标记为准。
+> `architecture-diagram.html` 画的还是有原型引擎时的结构。
 
-## 0. 总览：一个二进制，两套栈
+## 0. 总览：一个二进制
 
-| | 旧栈（PoC，冻结） | 新栈（逐块移植 Go v8.5.8） |
-|---|---|---|
-| crate | `crates/poc/*`、`mysql-protocol`、`sql`（ADR 0004 的 IR）、`meta`、`distsql` | `layers.toml` 中 rank 0–16 的分层 crate |
-| 状态 | 只修崩溃和正确性问题（Rule 13，2026-12-01） | 每个函数带 `// go: <Func> L1/L2` 标记 |
-| 作用 | 已停用，等待删除（#1627） | 计入进度的唯一来源：strict 模式下运行且结果与 Go 相同 |
+代码是 `layers.toml` 中 rank 0–16 的分层 crate，逐块移植 Go v8.5.8，每个函数带 `// go: <Func> L1/L2` 标记。计入进度的唯一来源是 strict 模式下运行且结果与 Go 相同。
 
-唯一的服务进程是 `tidb-server`（入口在 `crates/poc/server/src/main.rs`）。所有语句都走新栈；新栈做不了就返回 1235，并写明卡在哪个块。PoC 引擎不再回答任何语句，正在删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
+唯一的服务进程是 `tidb-server`（入口在 `crates/poc/server/src/main.rs`）。做不了的语句返回 1235，并写明卡在哪个块。原型引擎已删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
 
 ### 一条 SELECT 的完整路径（新栈）
 
@@ -20,13 +17,12 @@
 TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_connection
   └ ClientConn::handshake → open_session_and_do_auth → IDriver::open_ctx
   └ ClientConn::run → dispatch → dispatch_com_query → handle_query_bytes（tidb_parser::parse）
-      └ Router::query（poc/session/src/router）: 会话条件 → schema 检查 → 选栈
-          └ TiDBContext::execute_stmt（server/src/driver_tidb.rs）
-              └ Session::execute_stmt（session/src/session.rs）
-                  prepare_txn_ctx(TSO future) → reset_context_of_stmt → Compiler::compile
-                    └ optimize_stmt：try_fast_plan（PointGet）或
-                      logical_optimize → physical_optimize(FindBestTask) → post_optimize
-                  ExecStmt::exec → build_executor → open
+      └ TiDBContext::execute_stmt（server/src/driver_tidb.rs）
+          └ Session::execute_stmt（session/src/session.rs）
+              schema 检查 → prepare_txn_ctx(TSO future) → reset_context_of_stmt → Compiler::compile
+                └ optimize_stmt：try_fast_plan（PointGet）或
+                  logical_optimize → physical_optimize(FindBestTask) → post_optimize
+              ExecStmt::exec → build_executor → open
   └ write_result_set → write_column_info → write_chunks
       每个 chunk：ResultSet::next → Executor::next → TableReader → distsql select_result
                  → copr worker → client-rust CopSender → TiKV（Go chunk 格式解码）
@@ -68,7 +64,7 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 
 - 语法从 Go `parser.y` 机械转换（`tools/parser-port`），`build.rs` 用 cfgrammar/lrtable 生成 LR(1) 自动机（5,683 状态），并校验与 goyacc 的自动机同构；词法器手写。
 - 3,235 条产生式，625 个已手工移植的语义动作（`tools/parser-port/check_handport.py`），其余产生式生成占位 `Node`。
-- AST 目前只对 SELECT、集合运算、BEGIN/COMMIT/ROLLBACK、USE、SET、SHOW、SET SESSION_STATES、PREPARE/EXECUTE/DEALLOCATE、KILL、EXPLAIN 有真实变体；其他语句是 `Unported`，因此 DML/DDL 被拒绝或交给 PoC。
+- AST 目前只对 SELECT、集合运算、BEGIN/COMMIT/ROLLBACK、USE、SET、SHOW、SET SESSION_STATES、PREPARE/EXECUTE/DEALLOCATE、KILL、EXPLAIN 有真实变体；其他语句是 `Unported`，因此 DML/DDL 被拒绝。
 - `digester.rs` 是 Go `NormalizeDigest` 的 L1 移植，SQL digest 与 Go 一致。
 - 元数据模型 `crates/model`（D06.1）由 tracker 的 `govec/cmd/rsgen` 从 Go 反射生成结构体，方法手工移植；`crates/types` 提供 Datum、MyDecimal、Time/Duration、JSON（A4）、vector、collation。
 
