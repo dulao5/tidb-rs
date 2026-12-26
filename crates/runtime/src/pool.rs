@@ -189,6 +189,7 @@ struct Inner {
     connection_handles: Arc<[Handle]>,
     connections: Arc<ConnectionTasks>,
     balancer: Arc<Balancer>,
+    threads: Arc<crate::overflow::Threads>,
     next: AtomicUsize,
     slice: SliceConfig,
     topology: Topology,
@@ -335,6 +336,32 @@ fn idle_multi_thread(
         .build()
 }
 
+/// PROTOTYPE hooks of `overflow`.
+fn tracked(
+    workers: usize,
+    name: String,
+    threads: &Arc<crate::overflow::Threads>,
+    conn: Option<usize>,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    if !threads.on() {
+        return multi_thread(workers, name);
+    }
+    let (a, b, c) = (threads.clone(), threads.clone(), threads.clone());
+    multi_thread_builder(workers, name)
+        .on_thread_start(move || {
+            if let Some(i) = conn {
+                a.started(i);
+            }
+        })
+        .on_thread_park(move || {
+            crate::local::flush_thread();
+            crate::topsql_cpu::flush_current_thread_if_nonempty();
+            b.park(conn);
+        })
+        .on_thread_unpark(move || c.unpark(conn))
+        .build()
+}
+
 // glue: N3 3.1 runtime construction
 fn multi_thread_builder(workers: usize, thread_name: String) -> tokio::runtime::Builder {
     let mut b = tokio::runtime::Builder::new_multi_thread();
@@ -376,11 +403,16 @@ impl Runtime {
         }
         match cfg.topology {
             Topology::Steal | Topology::Pinned => {
-                let rt = multi_thread(n, cfg.thread_name.clone())?;
+                let threads = crate::overflow::Threads::new(n);
+                let rt = if cfg.topology == Topology::Pinned {
+                    tracked(n, cfg.thread_name.clone(), &threads, None)?
+                } else {
+                    multi_thread(n, cfg.thread_name.clone())?
+                };
                 let mut pinned = Vec::new();
                 if cfg.topology == Topology::Pinned {
                     for i in 0..n {
-                        pinned.push(multi_thread(1, format!("tidb-rs-conn-{i}"))?);
+                        pinned.push(tracked(1, format!("tidb-rs-conn-{i}"), &threads, Some(i))?);
                     }
                 }
                 let idle = if cfg.idle_statements {
@@ -396,6 +428,7 @@ impl Runtime {
                     pinned.iter().map(|rt| rt.handle().clone()).collect(),
                     cfg.slice,
                     cfg.topology,
+                    threads,
                 );
                 if pinned.len() > 1 {
                     let threads = pinned.iter().map(|rt| rt.handle().clone()).collect();
@@ -435,7 +468,15 @@ impl Runtime {
                         })?;
                     threads.push((tx, t));
                 }
-                let pool = ExecPool::new(id, handles, None, Vec::new(), cfg.slice, cfg.topology);
+                let pool = ExecPool::new(
+                    id,
+                    handles,
+                    None,
+                    Vec::new(),
+                    cfg.slice,
+                    cfg.topology,
+                    crate::overflow::Threads::new(1),
+                );
                 Ok(Runtime {
                     pool,
                     steal: None,
@@ -533,6 +574,7 @@ impl ExecPool {
         connection_handles: Vec<Handle>,
         slice: SliceConfig,
         topology: Topology,
+        threads: Arc<crate::overflow::Threads>,
     ) -> ExecPool {
         ExecPool {
             inner: Arc::new(Inner {
@@ -542,6 +584,7 @@ impl ExecPool {
                 balancer: Arc::new(Balancer::new(connection_handles.len())),
                 connection_handles: connection_handles.into(),
                 connections: Arc::default(),
+                threads,
                 next: AtomicUsize::new(0),
                 slice,
                 topology,
@@ -643,6 +686,19 @@ impl ExecPool {
             ));
             let fut = slice::instrument(name, cfg, Some(place.clone()), fut);
             let pool = self.pick();
+            if self.inner.threads.on() {
+                let shared = self.shared_runtime().clone();
+                let fut = crate::overflow::Overflow::new(
+                    fut,
+                    place.clone(),
+                    self.inner.threads.clone(),
+                    shared,
+                );
+                return self
+                    .inner
+                    .connections
+                    .spawn(runtime, threads, pool, place, fut);
+            }
             self.inner
                 .connections
                 .spawn(runtime, threads, pool, place, fut)

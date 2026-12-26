@@ -42,6 +42,8 @@ pub(crate) struct Place {
     /// The connection thread to which the future belongs. When it differs from the one where it
     /// runs, the future moves there after the current poll.
     home: AtomicUsize,
+    /// Where it runs.
+    lives: AtomicUsize,
     balancer: Arc<Balancer>,
 }
 
@@ -52,8 +54,21 @@ impl Place {
             away: AtomicBool::new(false),
             want_away: AtomicBool::new(false),
             home: AtomicUsize::new(home),
+            lives: AtomicUsize::new(home),
             balancer,
         }
+    }
+    pub(crate) fn home(&self) -> usize {
+        self.lives.load(Ordering::Relaxed)
+    }
+    pub(crate) fn leaves(&self, _lives: usize) -> bool {
+        self.home.load(Ordering::Relaxed) != self.lives.load(Ordering::Relaxed)
+    }
+    pub(crate) fn is_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
+    }
+    pub(crate) fn wants_away(&self) -> bool {
+        self.want_away.load(Ordering::Relaxed)
     }
 }
 
@@ -238,6 +253,9 @@ impl<F: Future, G> Unpin for Resident<F, G> {}
 impl<F: Future, G> Resident<F, G> {
     // glue: connection placement
     fn new(conn: Connection<F, G>, pool: Handle) -> Resident<F, G> {
+        conn.place
+            .lives
+            .store(conn.place.home.load(Ordering::Relaxed), Ordering::Relaxed);
         Resident {
             thread: conn.place.home.load(Ordering::Relaxed),
             at: Where::Home(conn),
@@ -256,14 +274,17 @@ where
 
     // glue: connection placement
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Stay<F, G>> {
+        let thread = self.thread;
         loop {
             match &mut self.at {
                 Where::Home(conn) => {
-                    if let Poll::Ready(v) = conn.fut.as_mut().poll(cx) {
+                    let leaves = conn.place.want_away.load(Ordering::Relaxed)
+                        || conn.place.home.load(Ordering::Relaxed) != thread;
+                    if !leaves && let Poll::Ready(v) = conn.fut.as_mut().poll(cx) {
                         return Poll::Ready(Stay::Done(v));
                     }
                     let away = conn.place.want_away.load(Ordering::Relaxed);
-                    let elsewhere = conn.place.home.load(Ordering::Relaxed) != self.thread;
+                    let elsewhere = conn.place.home.load(Ordering::Relaxed) != thread;
                     if !away && !elsewhere {
                         return Poll::Pending;
                     }
