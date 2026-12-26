@@ -8,9 +8,8 @@
 //!
 //! VS1-14 part 1 (`specs/D05.3-session/spec.md`): `ExecuteStmt` / `runStmt` /
 //! `finishStmt` ([`session`], [`tidb`]), the lazy transaction ([`txn`]), the transaction
-//! manager ([`txnmanager`]) over the sessiontxn providers (D05.4), the result of a statement
-//! with rows ([`exec_result`]), and the statement checkpoint of the router ([`checkpoint`],
-//! VS1 plan §4.6). Part 2 (VS1-14b): the prepared-statement entry points (`PrepareStmt`,
+//! manager ([`txnmanager`]) over the sessiontxn providers (D05.4) and the result of a statement
+//! with rows ([`exec_result`]). Part 2 (VS1-14b): the prepared-statement entry points (`PrepareStmt`,
 //! `ExecutePreparedStmt`, `DropPreparedStmt`); what they prepare and execute is the
 //! plan-cache statement of prepared-statement planning (VS1-15), a boundary stub until then.
 //!
@@ -26,7 +25,6 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod bootstrap;
-pub mod checkpoint;
 pub mod cluster_globals;
 pub mod exec_result;
 pub mod expensive_query;
@@ -41,7 +39,6 @@ pub mod tidb;
 pub mod txn;
 pub mod txnmanager;
 
-pub use checkpoint::StmtCheckpoint;
 pub use exec_result::{ExecStmtResult, TryDetachOutcome};
 pub use external_read_ts::{
     ExternalReadClassification, ExternalReadConfig, ExternalReadReport,

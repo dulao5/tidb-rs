@@ -15,7 +15,7 @@ use tidb_systable::sysvar_cache::SysVarCache;
 
 /// The global values of system variables for the new session (Go's `GlobalVarAccessor`,
 /// which the session itself implements over the domain's sysvar cache): the loader's
-/// [`SysVarCache`] of `mysql.global_variables` (`poc_domain::sysvar_loader`, D06.5 spec §8),
+/// [`SysVarCache`] of `mysql.global_variables` (`tidb_domain::sysvar_sync`, D06.5 spec §8),
 /// so that the session sees the `SET GLOBAL`s made on Go TiDB.
 pub struct ClusterGlobals {
     cache: Arc<SysVarCache>,
@@ -58,13 +58,6 @@ impl ClusterGlobals {
     pub fn with_domain_opt(mut self, domain: Option<Arc<tidb_domain::Domain>>) -> Self {
         self.domain = domain;
         self
-    }
-
-    /// The accessor over a cache built from an empty `mysql.global_variables`: every variable
-    /// has its compiled default (the off-mode plan-cache decision before the cache is first built,
-    /// and the unit tests).
-    pub fn compiled_defaults() -> ClusterGlobals {
-        ClusterGlobals::new(compiled_defaults_cache())
     }
 
     /// The error of a read while the cache was never built (the loader has not read

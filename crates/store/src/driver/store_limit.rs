@@ -5,7 +5,7 @@
 //! `StoreLimiter` (per-client scope, no process global). This module bridges
 //! [`tidb_sessionctx::variable::hook_state::StoreLimit`] and
 //! [`tidb_sessionctx::variable::hook_state::SetStoreLimit`] to every live [`TransactionClient`]
-//! constructed in `tidb-store` and `poc-kv`:
+//! constructed in `tidb-store`:
 //!
 //! - Every production `TransactionClient` (and every `KVStore` / `ClientRustStore` wrapping one)
 //!   registers a `Weak<TransactionClient>` here.

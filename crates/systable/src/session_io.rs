@@ -3,8 +3,7 @@
 //!
 //! The session and domain functions of block D06.7 that read and write the system tables
 //! and notify the other instances, over the caller's I/O ([`SysTableStore`], [`Notifier`]):
-//! the TiKV transactions, etcd and PD clients live in the legacy `poc-domain` until D06.5 /
-//! D07.1 (D05.2 spec §6.2).
+//! the TiKV transactions, etcd and PD clients live in the caller (D05.2 spec §6.2).
 //!
 //! Go runs `REPLACE` / `SELECT` through the restricted SQL executor; here the writes are
 //! [`replace::replace_row`] and the reads a unique-index point read, inside an optimistic

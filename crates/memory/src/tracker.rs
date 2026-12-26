@@ -421,9 +421,9 @@ impl Tracker {
     }
 
     /// Detaches the tracker from its parent and clears any bound actions without resetting
-    /// the session root's `SqlKiller` (used when rolling back a statement checkpoint to a
-    /// fallback path so an in-flight KILL signal is preserved).
-    // glue: detach without resetting in-flight SqlKiller (Router fallback checkpoint restore)
+    /// the session root's `SqlKiller` (a KILL that arrives while a statement ends or is refused is
+    /// kept).
+    // glue: detach without resetting in-flight SqlKiller
     pub fn detach_without_resetting_killer(self: &Arc<Self>) -> Result<(), Error> {
         self.detach_inner(false)
     }

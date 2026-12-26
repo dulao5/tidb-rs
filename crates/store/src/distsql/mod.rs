@@ -5,8 +5,7 @@
 //! `SelectWithRuntimeStats`, `SetEncodeType`, `selectResult`, `sortedSelectResults`,
 //! `selectResultIter` / `selRespChannelIter`, and `selectResultRuntimeStats`).
 //!
-//! Formal code lives in `tidb-store::distsql` (N0 rank 11) so the `--new-stack=off` PoC
-//! crate `tidb-distsql` (`crates/distsql/`) stays untouched (D07.3 spec §1.4).
+//! It is a module of `tidb-store` (N0 rank 11), not a crate of its own (D07.3 spec §1.4).
 
 pub mod request_builder;
 pub mod select_result;

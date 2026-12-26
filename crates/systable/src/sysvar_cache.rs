@@ -84,7 +84,7 @@ impl SysVarCache {
     /// A hook error is logged by Go and does not stop the rebuild: the errors are returned
     /// for the caller to log.
     ///
-    /// `ctx` is `None` for the read-only node's loader (`poc-domain`'s `sysvar_loader`):
+    /// `ctx` is `None` for the read-only node's loader (`tidb_domain::sysvar_sync`):
     /// the two maps are built but no SetGlobal hook runs, because seven hooks call
     /// callbacks that Go's domain, DDL and executor register and nothing registers here
     /// (two of them write: `SwitchMDL` to the meta, `SetExternalTimestamp` to PD). The

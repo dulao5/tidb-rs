@@ -366,7 +366,7 @@ pub fn init() {
     LazyLock::force(&STORE_SCHEDULE_WAIT);
     // Do NOT eagerly register `STORE_LIMIT_TOKEN_ERROR` here: `tikv_client::metrics::register()`
     // is the canonical owner of `tidb_tikvclient_get_store_limit_token_error` in production (#1602).
-    // Calling `LazyLock::force` here before `poc_kv::register_client_metrics()` would shadow
+    // Calling `LazyLock::force` here before `tikv_client::metrics::register()` would shadow
     // `client-rust`'s counter with `tidb-runtime`'s unused instance via `AlreadyReg`.
     LazyLock::force(&POLL_STALLS);
     LazyLock::force(&POLL_STALL_DURATION);

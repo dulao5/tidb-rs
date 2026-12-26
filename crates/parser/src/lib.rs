@@ -811,7 +811,7 @@ pub fn parse_error_class(err: &ParseError) -> tidb_base::terror::ErrClass {
 
 /// Formats a [`ParseError`] into a normalized [`tidb_base::Error`] of its class
 /// ([`parse_error_class`]).
-// glue: shared ParseError -> tidb_base::Error converter for tidb-server and poc-session
+// glue: shared ParseError -> tidb_base::Error converter for tidb-server
 pub fn format_parse_error(sql: &str, err: &ParseError) -> tidb_base::Error {
     let (code, msg) = format_parse_error_parts(sql, err);
     parse_error_class(err).synthesize(code, msg)

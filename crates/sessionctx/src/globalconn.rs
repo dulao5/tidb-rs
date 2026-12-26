@@ -1,9 +1,8 @@
 //! go-file: pkg/util/globalconn/globalconn.go
 //!
 //! Global Connection ID layout (`GCID`) and `ParseConnID` (`D00.3` file placed in
-//! `tidb-sessionctx` rank 7 so `tidb-executor` (`SimpleExec`), `tidb-server`
-//! (`ConnIdAllocator` / `ServerSessionManager`), and `poc-session` share it without
-//! layering cycles).
+//! `tidb-sessionctx` rank 7 so `tidb-executor` (`SimpleExec`) and `tidb-server`
+//! (`ConnIdAllocator` / `ServerSessionManager`) share it without layering cycles).
 
 use tidb_base::{Error, errors};
 

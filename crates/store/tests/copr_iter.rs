@@ -342,7 +342,7 @@ impl ClientHelper for Helper {
     }
 }
 
-/// The store handed to `new_store`: shares the mock with the helpers.
+/// The store handed to `new_store_with_cache`: shares the mock with the helpers.
 struct Shared(Arc<MockStore>);
 
 impl TiKVRegionCache for Shared {

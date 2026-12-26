@@ -46,10 +46,6 @@ pub const GENERAL: &str = "general";
 /// The `db` label: Go only fills it with `status.record-db-label = true` (default false).
 const NO_DB: &str = "";
 
-/// Go's slow-query threshold (`instance.tidb_slow_log_threshold`, default 300 ms): statements
-/// at least this long are observed in `tidb_server_slow_query_process_duration_seconds`.
-pub const SLOW_THRESHOLD: Duration = Duration::from_millis(300);
-
 fn exp_buckets(start: f64, factor: f64, count: usize) -> Vec<f64> {
     exponential_buckets(start, factor, count).expect("valid buckets")
 }
@@ -185,25 +181,6 @@ pub fn command_label(cmd: u8) -> &'static str {
         0x1a => "StmtReset",
         0x1b => "SetOption",
         n => &NUMBERS[usize::from(n)],
-    }
-}
-
-/// The `type` of `tidb_server_execute_error_total` for a MySQL error code (Go
-/// `metrics.ExecuteErrorToLabel`: the `class:code` RFC code of a `terror.Error`, `unknown`
-/// for other errors). Codes whose Go error class is unambiguous for the statements this node
-/// runs get Go's label; the rest are `unknown`.
-pub fn error_label(code: u16) -> &'static str {
-    match code {
-        // parser.ErrParse
-        1064 => "parser:1064",
-        // infoschema.ErrTableNotExists / ErrDatabaseNotExists
-        1146 => "schema:1146",
-        1049 => "schema:1049",
-        // plannererrors.ErrUnknownColumn / ErrNoDB / ErrNonUniq
-        1054 => "planner:1054",
-        1046 => "planner:1046",
-        1052 => "planner:1052",
-        _ => "unknown",
     }
 }
 
@@ -741,10 +718,6 @@ pub(crate) static TRANSACTION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|
         &["txn_mode", "type", "scope"],
     )
 });
-static TXN_OPTIMISTIC_COMMIT: LazyLock<Histogram> =
-    LazyLock::new(|| TRANSACTION_DURATION.with_label_values(&["optimistic", "commit", GENERAL]));
-static TXN_OPTIMISTIC_ABORT: LazyLock<Histogram> =
-    LazyLock::new(|| TRANSACTION_DURATION.with_label_values(&["optimistic", "abort", GENERAL]));
 
 pub(crate) static STATEMENT_PER_TRANSACTION: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
@@ -1794,10 +1767,6 @@ pub fn connection_opened() {
     CONNECTIONS_DEFAULT.inc();
 }
 
-pub fn connection_closed() {
-    CONNECTIONS_DEFAULT.dec();
-}
-
 /// Increment `tidb_server_connections{resource_group}`.
 pub fn connection_inc(resource_group: &str) {
     if resource_group.is_empty() || resource_group == DEFAULT_RESOURCE_GROUP {
@@ -2172,8 +2141,6 @@ pub fn init_session_metrics_vars() {
     LazyLock::force(&COMPILE_INTERNAL);
     LazyLock::force(&EXECUTE_GENERAL);
     LazyLock::force(&EXECUTE_INTERNAL);
-    LazyLock::force(&TXN_OPTIMISTIC_COMMIT);
-    LazyLock::force(&TXN_OPTIMISTIC_ABORT);
     for pessimistic in [false, true] {
         for (end_idx, tp) in [(0, "commit"), (1, "rollback"), (2, "abort")] {
             for internal in [false, true] {
@@ -2192,23 +2159,6 @@ pub fn init_session_metrics_vars() {
     LazyLock::force(&STATEMENT_PER_TRANSACTION_CHILDREN);
 }
 
-pub fn compile_duration(d: Duration) {
-    COMPILE_GENERAL.observe(d.as_secs_f64());
-}
-
-pub fn execute_duration(d: Duration) {
-    EXECUTE_GENERAL.observe(d.as_secs_f64());
-}
-
-/// An autocommit transaction (one that took a start timestamp) ended.
-pub fn transaction(d: Duration, committed: bool) {
-    if committed {
-        TXN_OPTIMISTIC_COMMIT.observe(d.as_secs_f64());
-    } else {
-        TXN_OPTIMISTIC_ABORT.observe(d.as_secs_f64());
-    }
-}
-
 /// How a transaction ended (the `type` label of `tidb_session_transaction_duration_seconds`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnEnd {
@@ -2220,13 +2170,8 @@ pub enum TxnEnd {
     Abort,
 }
 
-/// An explicit or `autocommit = 0` transaction that took a start timestamp ended, labelled
-/// by `TxnCtx.IsPessimistic` and how it ended.
-pub fn transaction_ended(d: Duration, pessimistic: bool, end: TxnEnd) {
-    transaction_ended_scoped(d, pessimistic, end, false);
-}
-
-/// Scoped variant of [`transaction_ended`] distinguishing `"internal"` vs `"general"` sessions
+/// An explicit or `autocommit = 0` transaction that took a start timestamp ended, labelled by
+/// `TxnCtx.IsPessimistic`, how it ended, and `"internal"` vs `"general"` sessions
 /// (Go `TransactionDuration{Pessimistic,Optimistic}{Commit,Rollback,Abort}{Internal,General}`).
 pub fn transaction_ended_scoped(d: Duration, pessimistic: bool, end: TxnEnd, internal: bool) {
     let end_idx = match end {
@@ -2269,12 +2214,6 @@ pub fn slow_query_process(total_secs: f64, internal: bool) {
     SLOW_QUERY_PROCESS_CHILDREN[usize::from(internal)].observe(total_secs);
 }
 
-/// The prototype engine's own observation of a statement that took at least
-/// [`SLOW_THRESHOLD`]; the running server uses [`slow_query_process`].
-pub fn slow_query(total: Duration) {
-    SLOW_QUERY_PROCESS_CHILDREN[0].observe(total.as_secs_f64());
-}
-
 /// A statement was written to the slow log: observes the coprocessor process and wait times
 /// of its execution details (Go `ExecStmt.LogSlowQuery`, `pkg/executor/adapter.go:1826-1835`:
 /// `TotalCopProcHistogram` / `TotalCopWaitHistogram`, `sql_type` = `internal` for restricted
@@ -2292,12 +2231,6 @@ pub fn slow_query_cop_wait(process_secs: f64, wait_secs: f64, internal: bool) {
 /// is in seconds (Go `time.Since(start).Seconds()`).
 pub fn txn_cmd_duration(cmd: TxnCmd, internal: bool, secs: f64) {
     TXN_CMD_CHILDREN[cmd as usize][usize::from(internal)].observe(secs);
-}
-
-/// A prepared statement was executed without a cached plan (Go `plan_cache.go`:
-/// `GetPlanCacheMissCounter`; the PoC has no plan cache, so every PoC `EXECUTE` is one).
-pub fn plan_cache_miss_prepared() {
-    PLAN_CACHE_MISS_PREPARED.inc();
 }
 
 /// Current value of `tidb_server_plan_cache_total{type="non-prepared"}`.

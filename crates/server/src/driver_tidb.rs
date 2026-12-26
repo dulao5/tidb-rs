@@ -752,7 +752,7 @@ pub fn is_read_only_or_blocked_prepare_error(err: &Error) -> bool {
         || err.code() == errno::ErrOptionPreventsStatement as isize
 }
 
-/// Deferred-error placeholder stored in `TiDBContext.stmts` (and `PocSessionCtx.stmts`) when
+/// Deferred-error placeholder stored in `TiDBContext.stmts` when
 /// `SET SESSION_STATES` encounters a prepared DML or not-yet-ported statement on a read-only
 /// node. Preserves the original `stmt_id` and `param_types`, logs a `WARN`, and always fails
 /// loudly with `deferred_err` if executed.
@@ -967,7 +967,7 @@ pub struct TiDBContext {
 
 impl TiDBContext {
     /// Wraps an already-constructed `tidb_session::Session` directly without creating a second one.
-    // glue: allows poc-session::NewSession to own a single Session inside TiDBContext
+    // glue: the caller builds the session
     pub fn from_session(session: Session) -> Self {
         Self {
             session,
@@ -1126,15 +1126,7 @@ impl TiDBContext {
                 }
             };
         }
-        // Only sync when an outer wrapper (such as `PocSessionCtx`, which owns the wire `stmts`
-        // map over an embedded `TiDBContext`) has not already populated the snapshot.
-        let sync_session_states = stmt_may_encode_session_states(&node)
-            && self
-                .session
-                .vars()
-                .state
-                .server_encoded_prepared_stmts
-                .is_none();
+        let sync_session_states = stmt_may_encode_session_states(&node);
         if sync_session_states {
             self.sync_binary_prepared_stmts_for_session_states(None);
         }
@@ -1252,17 +1244,9 @@ impl TiDBContext {
         self.stmts.get(&stmt_id).map(|s| s.as_ref())
     }
 
-    /// Returns all currently registered binary prepared statement IDs in ascending order.
-    // glue: accessor for PocSessionCtx thin SET SESSION_STATES bridge
-    pub fn prepared_stmt_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self.stmts.keys().copied().collect();
-        ids.sort_unstable();
-        ids
-    }
-
     /// If `stmt_id` is a deferred-error tombstone recorded during `SET SESSION_STATES`, returns
     /// its deferred error.
-    // glue: accessor for PocSessionCtx thin SET SESSION_STATES bridge
+    // glue: accessor
     pub fn tombstone_error(&self, stmt_id: u32) -> Option<Error> {
         self.session
             .vars()
@@ -1339,8 +1323,8 @@ impl TiDBContext {
     }
 
     /// Canonical implementation of `TiDBContext.EncodeSessionStates`, shared by direct
-    /// [`TiDBContext::encode_session_states`], binary-executed `SHOW SESSION_STATES` (where the
-    /// executing statement is temporarily checked out of `stmts`), and `PocSessionCtx`.
+    /// [`TiDBContext::encode_session_states`] and binary-executed `SHOW SESSION_STATES` (where the
+    /// executing statement is temporarily checked out of `stmts`).
     // glue: shared server-layer implementation for TiDBContext.EncodeSessionStates
     pub fn encode_session_states_for(
         session_vars: &tidb_sessionctx::variable::session::SessionVars,
@@ -1394,20 +1378,9 @@ impl TiDBContext {
             let prepared_stmt_info = match prepared_stmts.get_mut(&id) {
                 Some(info) => info,
                 None => {
-                    if let Some(stmt_db) = stmt.fallback_stmt_db() {
-                        prepared_stmts
-                            .entry(id)
-                            .or_insert_with(|| PreparedStmtInfo {
-                                name: String::new(),
-                                stmt_text: stmt.sql().to_owned(),
-                                stmt_db: stmt_db.to_owned(),
-                                param_types: Vec::new(),
-                            })
-                    } else {
-                        return Err(tidb_base::errors::new(format!(
-                            "prepared statement {id} not found"
-                        )));
-                    }
+                    return Err(tidb_base::errors::new(format!(
+                        "prepared statement {id} not found"
+                    )));
                 }
             };
             // Bound params are sent by COM_STMT_SEND_LONG_DATA, the proxy can wait for COM_STMT_EXECUTE.
