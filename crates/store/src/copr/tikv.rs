@@ -391,25 +391,21 @@ pub trait TiKVStore: TiKVRegionCache {
 /// client-go `util.RequestSource.GetRequestSource`.
 // go-l3: ADR-0008 client-go util RequestSource.GetRequestSource
 pub fn get_request_source(r: &tidb_kv::context::RequestSource) -> String {
-    let mut source = "unknown".to_string();
-    let mut origin = "external";
-    if r.request_source_type.is_empty() && r.explicit_request_source_type.is_empty() {
-        return source;
+    let (kind, explicit) = (&r.request_source_type, &r.explicit_request_source_type);
+    if kind.is_empty() && explicit.is_empty() {
+        return "unknown".to_owned();
     }
-    if r.request_source_internal {
-        origin = "internal";
+    let origin = if r.request_source_internal {
+        "internal"
+    } else {
+        "external"
+    };
+    let kind = if kind.is_empty() { "unknown" } else { kind };
+    if explicit.is_empty() || *explicit == r.request_source_type {
+        [origin, kind].join("_")
+    } else {
+        [origin, kind, explicit].join("_")
     }
-    let mut label_list = vec![origin.to_string()];
-    if !r.request_source_type.is_empty() {
-        source = r.request_source_type.clone();
-    }
-    label_list.push(source);
-    if !r.explicit_request_source_type.is_empty()
-        && r.explicit_request_source_type != r.request_source_type
-    {
-        label_list.push(r.explicit_request_source_type.clone());
-    }
-    label_list.join("_")
 }
 
 /// client-go `util.IsInternalRequest`.
@@ -422,7 +418,8 @@ pub fn is_internal_request(source: &str) -> bool {
 /// not internal, whatever its `request_source_internal` says.
 // go-l3: ADR-0008 client-go util IsRequestSourceInternal
 pub fn is_request_source_internal(r: &tidb_kv::context::RequestSource) -> bool {
-    is_internal_request(&get_request_source(r))
+    r.request_source_internal
+        && !(r.request_source_type.is_empty() && r.explicit_request_source_type.is_empty())
 }
 
 /// client-go `TimeDetail.MergeFromTimeDetail`.
@@ -471,4 +468,30 @@ pub enum EndpointType {
     TiFlash,
     TiDB,
     TiFlashCompute,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_source_joins_the_types_that_are_set() {
+        for (internal, kind, explicit, source) in [
+            (false, "", "", "unknown"),
+            (true, "", "", "unknown"),
+            (false, "Select", "", "external_Select"),
+            (true, "stats", "", "internal_stats"),
+            (false, "Select", "Select", "external_Select"),
+            (false, "Select", "lightning", "external_Select_lightning"),
+            (true, "", "br", "internal_unknown_br"),
+        ] {
+            let r = tidb_kv::context::RequestSource {
+                request_source_internal: internal,
+                request_source_type: kind.to_owned(),
+                explicit_request_source_type: explicit.to_owned(),
+            };
+            assert_eq!(get_request_source(&r), source);
+            assert_eq!(is_request_source_internal(&r), is_internal_request(source));
+        }
+    }
 }
