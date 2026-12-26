@@ -267,8 +267,11 @@ tidb-server = { path = "crates/server" }
 # plan (`client-rust#164`-`#166`, 3e351f04, tidb-rs#1680), less work per request
 # (`client-rust#167`), and each batch on the least loaded connection to the store
 # (`client-rust#168`, `#169`, 6ef94dd4); coprocessor requests on client-go's request sender and
-# replica selector, with the statistics of each request (`client-rust#175`, 12edfd67).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "12edfd67d2605a9ca5e53c65bab022f119aa2bf8", default-features = false, features = ["client-go-metrics"] }
+# replica selector, with the statistics of each request (`client-rust#175`, 12edfd67),
+# and the same for point gets, batch gets, scans and lock resolution (`client-rust#177`-`#180`),
+# without locks around resource groups, store liveness and backoff (`client-rust#176`, `#181`)
+# and without the older read path (`client-rust#182`, e01c6a75).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "e01c6a758785f17df067a9f03e760022cabb6e1d", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
