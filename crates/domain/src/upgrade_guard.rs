@@ -138,7 +138,7 @@ pub enum BootstrapSource {
     Meta,
     DomainTidbTable,
     SysVarLoader,
-    PocSession,
+    ServerStart,
 }
 
 impl BootstrapSource {
@@ -148,7 +148,7 @@ impl BootstrapSource {
             Self::Meta => 0,
             Self::DomainTidbTable => 1,
             Self::SysVarLoader => 2,
-            Self::PocSession => 3,
+            Self::ServerStart => 3,
         }
     }
 }

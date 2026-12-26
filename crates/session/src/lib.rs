@@ -25,6 +25,7 @@
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
+pub mod bootstrap;
 pub mod checkpoint;
 pub mod cluster_globals;
 pub mod exec_result;

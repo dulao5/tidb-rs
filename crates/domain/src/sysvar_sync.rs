@@ -589,6 +589,50 @@ fn tag_sysvar_decode_error(table: &str, err: Error) -> Error {
     }
 }
 
+/// The rows of `mysql.tidb` (variable name to value, a NULL value read as "") at a fresh TSO,
+/// for the server start. A read that fails for a transient reason, such as one stalled TiKV, is
+/// retried so that it does not end the start.
+// glue: the scan behind BootstrapSession's mysql.tidb reads
+pub async fn load_mysql_tidb(store: &dyn Storage) -> Result<HashMap<String, String>, Error> {
+    load_mysql_tidb_with_policy(store, &MetaReadPolicy::default(), DEFAULT_SCHEMA_LEASE).await
+}
+
+// glue: load_mysql_tidb under the given retry policy
+async fn load_mysql_tidb_with_policy(
+    store: &dyn Storage,
+    policy: &MetaReadPolicy,
+    schema_lease: Duration,
+) -> Result<HashMap<String, String>, Error> {
+    let source = tidb_kv::option::InternalTxnSysVar;
+    policy
+        .retry_budgeted(
+            schema_lease,
+            None,
+            SystableLoadError::is_retryable,
+            || async {
+                let ver = store
+                    .current_version(GlobalTxnScope)
+                    .await
+                    .map_err(SystableLoadError::Retryable)?;
+                let tables =
+                    load_mysql_table_infos_filtered(store, ver, &["tidb"], policy, source).await?;
+                let Some(tbl) = tables.get("tidb") else {
+                    return Err(SystableLoadError::NonRetryable(tidb_base::errors::new(
+                        "mysql.tidb not found in the cluster's metadata",
+                    )));
+                };
+                let rows = scan_table_records(store, ver, tbl.id, policy, source)
+                    .await
+                    .map_err(SystableLoadError::Retryable)?;
+                decode_global_variables(tbl, &rows).map_err(|e| {
+                    SystableLoadError::NonRetryable(tag_sysvar_decode_error("tidb", e))
+                })
+            },
+        )
+        .await
+        .map_err(SystableLoadError::into_error)
+}
+
 /// Scans `mysql.global_variables`, `mysql.tidb` (`tidb_gc_*`), the meta `mMetaDataLock` key,
 /// and checks whether `mysql.tidb_ddl_job` has any running DDL jobs — all at a single fresh TSO,
 /// tagged with `PriorityHigh`, internal `RequestSource`, tiered read timeouts, and bounded retry
@@ -1915,61 +1959,124 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn sysvar_cluster_fetch_applies_priority_source_tiered_timeouts_and_retry() {
-        use tidb_base::mysql::TypeVarchar;
-        use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+    fn system_table(id: i64, name: &str, cols: &[&str]) -> tidb_model::TableInfo {
         use tidb_parser::model::CIStr;
-        use tidb_parser::types::FieldType;
-        use tidb_types::datum::new_string_datum;
+        tidb_model::TableInfo {
+            id,
+            name: CIStr::new(name),
+            columns: Some(
+                (0..)
+                    .zip(cols)
+                    .map(|(offset, name)| {
+                        Arc::new(tidb_model::ColumnInfo {
+                            id: offset as i64 + 1,
+                            name: CIStr::new(name),
+                            offset,
+                            field_type: tidb_parser::types::FieldType::new(
+                                tidb_base::mysql::TypeVarchar,
+                            ),
+                            state: tidb_model::StatePublic,
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+            ),
+            state: tidb_model::StatePublic,
+            version: 5,
+            ..Default::default()
+        }
+    }
 
-        let col = |id: i64, offset: isize, name: &str| {
-            let ft = FieldType::new(TypeVarchar);
-            Arc::new(ColumnInfo {
-                id,
-                name: CIStr::new(name),
-                offset,
-                field_type: ft,
-                state: StatePublic,
-                ..Default::default()
-            })
-        };
-        let gv_tbl = TableInfo {
-            id: 21,
-            name: CIStr::new("global_variables"),
-            columns: Some(vec![
-                col(1, 0, "VARIABLE_NAME"),
-                col(2, 1, "VARIABLE_VALUE"),
-            ]),
-            state: StatePublic,
-            version: 5,
-            ..Default::default()
-        };
-        let ddl_tbl = TableInfo {
-            id: 22,
-            name: CIStr::new("tidb_ddl_job"),
-            columns: Some(vec![col(1, 0, "job_meta")]),
-            state: StatePublic,
-            version: 5,
-            ..Default::default()
-        };
-        let row_key = tidb_tablecodec::tablecodec::encode_row_key_with_handle(
-            21,
-            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(1)),
+    /// Record `handle` of a (`VARIABLE_NAME`, `VARIABLE_VALUE`) table.
+    fn variable_row(
+        table_id: i64,
+        handle: i64,
+        name: &str,
+        value: Option<&str>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        use tidb_types::datum::{Datum, new_string_datum};
+        let key = tidb_tablecodec::tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(handle)),
         );
         let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
         enc.enable = true;
-        let row_val = tidb_tablecodec::tablecodec::encode_row(
+        let row = tidb_tablecodec::tablecodec::encode_row(
             Some(&tidb_base::gostd::time::utc()),
             &[
-                new_string_datum("sql_mode".to_owned()),
-                new_string_datum("STRICT_ALL_TABLES".to_owned()),
+                new_string_datum(name.to_owned()),
+                value.map_or_else(Datum::default, |v| new_string_datum(v.to_owned())),
             ],
             &[1, 2],
             None,
             Some(&mut enc),
         )
         .unwrap();
+        (key.0, row)
+    }
+
+    /// The server start's read of `mysql.tidb`: a transient failure is retried at a new TSO, a
+    /// NULL value is "", an absent row stays absent, and a missing table fails at once.
+    #[tokio::test]
+    async fn mysql_tidb_read_retries_and_keeps_null_apart_from_a_missing_row() {
+        let data = Arc::new(Mutex::new(BTreeMap::new()));
+        let store = RecordingSysVarStorage {
+            data: Arc::clone(&data),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            transient_failures_left: Arc::new(AtomicUsize::new(1)),
+            ddl_job_prefix: Vec::new(),
+            ts_calls: AtomicUsize::new(0),
+        };
+        let encoder = new_structure(
+            store.get_snapshot(new_version(1)) as Arc<dyn Retriever>,
+            b"m",
+        );
+        let table_key = encoder.encode_hash_data_key(
+            &meta::db_key_of(tidb_systable::session_io::MYSQL_DB_ID),
+            &meta::table_key_of(23),
+        );
+        let tbl = system_table(23, "tidb", &["VARIABLE_NAME", "VARIABLE_VALUE", "COMMENT"]);
+        {
+            let mut map = data.lock();
+            map.insert(table_key.clone(), tbl.marshal_json().unwrap().into_bytes());
+            map.extend([
+                variable_row(23, 1, "system_tz", Some("UTC")),
+                variable_row(23, 2, "new_collation_enabled", None),
+            ]);
+        }
+        let policy = MetaReadPolicy {
+            retry_backoffs: vec![Duration::from_millis(1); 3],
+            jitter_percent: 0,
+            ..MetaReadPolicy::default()
+        };
+        let lease = Duration::from_secs(15);
+
+        let got = load_mysql_tidb_with_policy(&store, &policy, lease)
+            .await
+            .unwrap();
+        assert_eq!(store.ts_calls.load(SeqCst), 2);
+        let get = |name: &str| got.get(name).map(String::as_str);
+        assert_eq!(get("system_tz"), Some("UTC"));
+        assert_eq!(get("new_collation_enabled"), Some(""));
+        assert_eq!(get("tidb_server_version"), None);
+
+        data.lock().remove(&table_key);
+        store.ts_calls.store(0, SeqCst);
+        let err = load_mysql_tidb_with_policy(&store, &policy, lease)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "mysql.tidb not found in the cluster's metadata"
+        );
+        assert_eq!(store.ts_calls.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sysvar_cluster_fetch_applies_priority_source_tiered_timeouts_and_retry() {
+        let gv_tbl = system_table(21, "global_variables", &["VARIABLE_NAME", "VARIABLE_VALUE"]);
+        let ddl_tbl = system_table(22, "tidb_ddl_job", &["job_meta"]);
+        let (row_key, row_val) = variable_row(21, 1, "sql_mode", Some("STRICT_ALL_TABLES"));
         let ddl_row_key = tidb_tablecodec::tablecodec::encode_row_key_with_handle(
             22,
             &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(1)),
@@ -1998,7 +2105,7 @@ mod tests {
                 encoder.encode_hash_data_key(&db_key, &meta::table_key_of(22)),
                 ddl_tbl.marshal_json().unwrap().into_bytes(),
             );
-            map.insert(row_key.0, row_val);
+            map.insert(row_key, row_val);
             map.insert(ddl_row_key.0, vec![2]);
             map.insert(
                 encoder.encode_string_data_key(b"metadataLock"),

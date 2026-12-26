@@ -56,6 +56,15 @@ fn mysql_cmd(port: &str, sql: &str) -> Command {
     cmd
 }
 
+/// `new_collation_enabled` of the cluster behind `kv`.
+async fn new_collation_enabled(kv: &KvClient) -> bool {
+    tidb_session::bootstrap::BootstrapParameters::read(&kv.store_driver().unwrap())
+        .await
+        .unwrap()
+        .load_collation_parameter()
+        .unwrap()
+}
+
 fn go_sql(port: &str, sql: &str) -> String {
     let out = mysql_cmd(port, sql).output().expect("run mysql client");
     assert!(
@@ -208,7 +217,7 @@ async fn setup_with_inner(
     );
     let kv = KvClient::connect(vec![pd.clone()]).await.unwrap();
     let schema = SchemaCache::new(kv.clone());
-    let new_collation = poc_session::detect_new_collation(&kv).await.unwrap();
+    let new_collation = new_collation_enabled(&kv).await;
     let dag = DagContext {
         new_collation_enabled: new_collation,
         ..DagContext::select_utc()
