@@ -5859,6 +5859,7 @@ fn no_steal_subquery_bridge_runs_async_memtable_and_kv_without_blocking_worker()
             stall_threshold: Duration::from_secs(60),
             ..tidb_runtime::slice::SliceConfig::default()
         },
+        ..RuntimeConfig::default()
     })
     .expect("build 1-worker no-steal runtime");
     let (inner_store, _) = sysbench_cached_session();
@@ -6028,6 +6029,7 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
             stall_threshold: Duration::from_secs(60),
             ..tidb_runtime::slice::SliceConfig::default()
         },
+        ..RuntimeConfig::default()
     })
     .expect("build 1-worker no-steal runtime");
     let pool = rt.pool();
@@ -6792,6 +6794,7 @@ fn no_steal_stats_syncload_does_not_block_worker() {
                 stall_threshold: Duration::from_secs(60),
                 ..SliceConfig::default()
             },
+            ..RuntimeConfig::default()
         })
         .expect("build 1-worker Runtime");
         let pool = data_rt.pool().clone();
@@ -7090,6 +7093,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
                 stall_threshold: Duration::from_secs(60),
                 ..SliceConfig::default()
             },
+            ..RuntimeConfig::default()
         })
         .expect("build 1-worker Runtime");
         let pool = rt.pool();
