@@ -255,6 +255,10 @@ pub trait SessionContext: Send {
     /// `processinfoSetter.SetProcessInfo` when the session is one (Go type-asserts it).
     // glue: interface method processinfoSetter.SetProcessInfo (D05.3)
     fn set_process_info(&mut self, sql: &str, t: SystemTime, command: u8, max_execution_time: u64);
+    /// `processinfoSetter.UpdateProcessInfo`, called by [`crate::select::eval_subquery_first_row`].
+    /// Go does nothing when the context is not a `processinfoSetter`; so does the default.
+    // glue: interface method processinfoSetter.UpdateProcessInfo (D05.3)
+    fn update_process_info(&mut self) {}
     /// `sessiontxn.AdviseOptimizeWithPlanAndThenWarmUp(sctx, plan)`: the MaxTS decision of an
     /// autocommit point get (`OptimisticTxnContextProvider.AdviseOptimizeWithPlan`) and the
     /// TSO prefetch.

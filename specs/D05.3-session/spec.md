@@ -41,7 +41,7 @@ VS1-14 在 D05.3 中的 129 个函数去掉第 2 部分的 5 个，剩 124 个�
 | `GetBuildPBCtx` | D10.9 | `BuildPBContext` 随 `ToPB` |
 | `GetTableCtx` | D06.4 | `tblctx`，写路径之外只有 D06.4 第 2 部分用 |
 | `GetDomain`、`getSnapshotInfoSchema` | D06.5 | domain；`tidb_snapshot` 的语句由路由器交给 PoC |
-| `SetProcessInfo`、`ShowProcess`、`UpdateProcessInfo` | D00.3 | `util.ProcessInfo`（SHOW PROCESSLIST 仍由 PoC 回答）；会话只记下 SQL、命令、时间与 `max_execution_time`，供以后接上 |
+| `SetProcessInfo`、`ShowProcess`、`UpdateProcessInfo` | D00.3 | `util.ProcessInfo`，`SHOW PROCESSLIST` 读它。`UpdateProcessInfo` 由规划阶段执行的子查询调用（`executor/select.go:631`），子查询执行期间就能看到事务开始时间 |
 | `GetSessionManager`、`SetSessionManager` | D03.1 | server 的会话管理器 |
 | `SetCollation` | D02.2 | `charset.GetCharsetInfoByID` |
 | `InitMetricsVars`、`init` | D14.1 | 会话指标 |
