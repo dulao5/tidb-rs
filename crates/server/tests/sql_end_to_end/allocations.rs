@@ -87,5 +87,8 @@ async fn a_cached_prepared_select() {
         let each = (ALLOCATIONS.get() - before) / u64::from(EXECUTIONS);
         println!("{plan}: {each} allocations");
         assert!(each <= limit, "{plan}: {each} allocations, limit {limit}");
+        // Only this thread's allocations are counted: far fewer means that the statement runs in
+        // another thread now and the limit checks nothing.
+        assert!(each >= limit / 2, "{plan}: only {each} allocations");
     }
 }

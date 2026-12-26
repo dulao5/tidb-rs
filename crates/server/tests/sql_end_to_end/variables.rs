@@ -608,6 +608,9 @@ async fn a_prepared_set_of_user_variables() {
 
 /// With `tidb_enable_noop_variables` off on the cluster, SHOW leaves out the variables that do
 /// nothing, and reading one warns.
+///
+/// This changes a value of the whole process: it must stay the only test here that writes
+/// `tidb_enable_noop_variables`.
 #[tokio::test]
 async fn noop_variables() {
     use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
