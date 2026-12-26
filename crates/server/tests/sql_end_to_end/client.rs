@@ -227,6 +227,8 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connects to tidb-rs, or with `E2E_GO_TIDB` to that server, where it creates the table
+    /// `test.e2e` if there is none.
     pub async fn new() -> Self {
         match std::env::var("E2E_GO_TIDB") {
             Ok(addr) => Self::connect_go(&addr).await,
