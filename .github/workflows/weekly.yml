@@ -102,7 +102,7 @@ jobs:
         run: cargo build --release --locked -p tidb-ab
       - name: Build tidb-rs (release)
         if: needs.plan.outputs.mode == 'nightly'
-        run: cargo build --release --locked -p poc-server
+        run: cargo build --release --locked -p tidb-server-bin
       # The weekly build tests the binary to ship: the profile-guided one (tools/pgo/README.md).
       - name: Tools for the training (tiup, MySQL client, llvm-profdata)
         if: needs.plan.outputs.mode == 'weekly'

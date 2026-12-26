@@ -9,7 +9,7 @@
 
 代码是 `layers.toml` 中 rank 0–16 的分层 crate，逐块移植 Go v8.5.8，每个函数带 `// go: <Func> L1/L2` 标记。计入进度的唯一来源是 strict 模式下运行且结果与 Go 相同。
 
-唯一的服务进程是 `tidb-server`（入口在 `crates/poc/server/src/main.rs`）。做不了的语句返回 1235，并写明卡在哪个块。原型引擎已删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
+唯一的服务进程是 `tidb-server`（入口在 `crates/server-bin/src/main.rs`）。做不了的语句返回 1235，并写明卡在哪个块。原型引擎已删除（#1627）。`--new-stack=strict` 仍可写，不起作用；`off` 和 `fallback` 启动时被拒绝。
 
 ### 一条 SELECT 的完整路径（新栈）
 
@@ -31,7 +31,7 @@ TCP accept ── Server::on_conn (server/src/server.rs) ── ExecPool::spawn_
 
 ## 1. 服务器框架
 
-**启动**（`crates/poc/server/src/main.rs::main`）依次：解析参数与 TiDB 配置（与 Go `cmd/tidb-server` 一致，含 `--config-strict`）→ 日志与 metrics → 数据面运行时 `tidb_runtime::Runtime`（Steal 或 NoSteal 拓扑）→ 准入 `Admission`（Go 的 token-limit）→ 控制面运行时 `ControlRuntime`（独立 2 线程，承载 status 端口、PD TSO、etcd、schema/权限/sysvar 同步循环，保证重 SQL 不会饿死 lease 续约）→ TLS → `ServerSessionManager` → 启动 domain 并等首次 stats 加载 → 绑定监听。
+**启动**（`crates/server-bin/src/main.rs::main`）依次：解析参数与 TiDB 配置（与 Go `cmd/tidb-server` 一致，含 `--config-strict`）→ 日志与 metrics → 数据面运行时 `tidb_runtime::Runtime`（Steal 或 NoSteal 拓扑）→ 准入 `Admission`（Go 的 token-limit）→ 控制面运行时 `ControlRuntime`（独立 2 线程，承载 status 端口、PD TSO、etcd、schema/权限/sysvar 同步循环，保证重 SQL 不会饿死 lease 续约）→ TLS → `ServerSessionManager` → 启动 domain 并等首次 stats 加载 → 绑定监听。
 
 **连接生命周期**：`crates/server/src/server.rs` 移植了 Go 的 `NewServer / Run / onConn / DrainClients / KillAllConnections`，支持 TCP、Unix socket、PROXY protocol v1/v2。关停顺序与 Go 相同：`/status` 先返回 500 → 等待 → 关 status → 关监听 → 排空连接（15s）→ 强杀（1s）→ 关 domain。连接循环里的 panic 用 `panic_guard::catch_unwind_future` 截住（Rule 12）。连接 ID 用全局 32/64 位分配（`conn_id.rs`），KILL 支持跨节点。
 

@@ -11,7 +11,7 @@ scripts/playground.sh start
 scripts/sysbench-prepare.sh -t 1 -s 100000 -r 8
 
 # 2. tidb-rs on 27001 (status port 10081)
-cargo run --release -p poc-server -- -P 27001 --pd 127.0.0.1:25379 --auto-tls=false
+cargo run --release -p tidb-server-bin -- -P 27001 --pd 127.0.0.1:25379 --auto-tls=false
 
 # 3. Build lockgen (Go 1.25) and run the comparison
 (cd tools/ab/locks && go build -o /tmp/lockgen ./lockgen)

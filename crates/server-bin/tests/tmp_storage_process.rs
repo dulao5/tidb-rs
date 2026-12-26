@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::process::Command;
 
 #[test]
-fn poc_server_binary_exits_nonzero_on_excessive_tmp_storage_quota() {
+fn tidb_server_binary_exits_nonzero_on_excessive_tmp_storage_quota() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -53,7 +53,7 @@ fn poc_server_binary_exits_nonzero_on_excessive_tmp_storage_quota() {
 }
 
 #[test]
-fn poc_server_binary_rejects_occupied_tmp_storage_dir_lock() {
+fn tidb_server_binary_rejects_occupied_tmp_storage_dir_lock() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

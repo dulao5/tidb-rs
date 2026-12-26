@@ -132,7 +132,7 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 
 ### 7.2 结构性负债
 
-- **原型引擎已删除**（#1627）：`crates/poc` 只剩服务进程的入口 `poc-server`（二进制 `tidb-server`），所有语句都由移植的引擎执行。剩下的工作：把入口移出 `crates/poc`；更新注释和文档里过时的说法。
+- **原型引擎已删除**（#1627）：服务进程的入口在 `crates/server-bin`（二进制 `tidb-server`），所有语句都由移植的引擎执行。剩下的工作：更新注释和文档里过时的说法。
 - **代码中的边界桩 365 处**（`check_stub_ratchet.py` 统计的 `blocked-by` 调用点；与 tracker `stubs.tsv` 的登记数 266 口径不同）：按块前几名为 D02.2 解析器运行时 43、D01.10 落盘 28、X 27、D06.4 缓存表/临时表 26、D05.4 stale read 23、D13.1 plan cache 22、D09.14 逻辑算子 17、D08.9 杂项函数 14。
 - **README 和部分模块头注释过时**（描述的是 PoC 时代），需要更新。
 - **`go-bug-kept` 标签 issue 55 个未关闭（共 57 个，2026-12-10）**：照抄的 Go bug（TiDB/TiKV 求值差异、窗口类型推导、两个基数估计 bug、运行时统计合并错误等），基线升级或单独决策时处理。

@@ -55,7 +55,7 @@
   - **`D10.11`（`crates/planner/src/core/{logical_plan_builder,memtable_predicate_extractor,planbuilder,explain,physical_plans}.rs`）**：7 个缺失提取器、`extractTimeRange`（同时消除 `find_coarse_time_range` 既有 `D10.11` stub）、`PhysicalMemTable::explain_info` 透传 `&PlanCtx` 与 `ClusterTable` 规划路由；
   - **`D10.9`（`crates/planner/src/core/pb_to_plan.rs`）+ `D12.1`（`crates/executor/src/coprocessor.rs`）**：归属独立切片 `CSD8b`，实现远端 TiDB `MemTable` DAG 反序列化（`TableScan`/`Selection`/`Agg`/`TopN`/`Limit`）与 `CoprocessorDAGHandler`（含 `dagReq.User` 权限绑定、`ConstructTimeZone`、`TypeChunk`/`TypeDefault` 编码）；
   - **`D03.2`（`crates/server/src/{diagnostics,coprocessor}.rs`）**：归属独立切片 `CSD7b` 与 `CSD8c`，实现真实服务端 `Diagnostics` 与 `Coprocessor` 处理器。
-- **Rule 13（`crates/poc/` 冻结与现状契约保护）**：严禁向 `crates/poc/` 添加新业务逻辑。须特别说明：**`crates/poc/server/src/rpc.rs` 并非空桩，而是当前 Go TiDB 节点已实时依赖的 status 端口 gRPC 契约**（含 gzip/identity 解码、4 MiB 报文上限及 grpc-go 报错文本、未知方法 `Unimplemented` grpc-go 文本、跨节点 `TypeKill`、`TypeBroadcastQuery`，以及 `encode_type` 与执行摘要回传）。所有新增客户端与服务端处理器均实现在 `crates/store` / `crates/planner` / `crates/executor` / `crates/server`；`CSD7b` 与 `CSD8c` **保持 `rpc.rs` 传输层与 `Kill`/`Broadcast` 原样不动，仅将产出空行的 3 处分支**（`rpc.rs:287,315` `coprocessor_with_mgr` 的 `build_unary_response(&dag, Vec::new())`、`rpc.rs:560-561` `server_info` 的 `ServerInfoResponse {}`、`rpc.rs:265` `search_log` 的 `reply(&[])`，及 `status.rs:582-598` `StatusInfo` 只读句柄透传）以最小委托替换为 `crates/server` 真实实现，并以既有 `rpc.rs` / `status.rs` 全部测试作为必过回归门禁（同时记录现状已知缺口：在 `CSD7b`/`CSD8c` 合入前，Go 协调节点向 `tidb-rs` 查询上述表会静默收到 0 行）。
+- **Rule 13（`crates/poc/` 冻结与现状契约保护）**：严禁向 `crates/poc/` 添加新业务逻辑。须特别说明：**`crates/server-bin/src/rpc.rs` 并非空桩，而是当前 Go TiDB 节点已实时依赖的 status 端口 gRPC 契约**（含 gzip/identity 解码、4 MiB 报文上限及 grpc-go 报错文本、未知方法 `Unimplemented` grpc-go 文本、跨节点 `TypeKill`、`TypeBroadcastQuery`，以及 `encode_type` 与执行摘要回传）。所有新增客户端与服务端处理器均实现在 `crates/store` / `crates/planner` / `crates/executor` / `crates/server`；`CSD7b` 与 `CSD8c` **保持 `rpc.rs` 传输层与 `Kill`/`Broadcast` 原样不动，仅将产出空行的 3 处分支**（`rpc.rs:287,315` `coprocessor_with_mgr` 的 `build_unary_response(&dag, Vec::new())`、`rpc.rs:560-561` `server_info` 的 `ServerInfoResponse {}`、`rpc.rs:265` `search_log` 的 `reply(&[])`，及 `status.rs:582-598` `StatusInfo` 只读句柄透传）以最小委托替换为 `crates/server` 真实实现，并以既有 `rpc.rs` / `status.rs` 全部测试作为必过回归门禁（同时记录现状已知缺口：在 `CSD7b`/`CSD8c` 合入前，Go 协调节点向 `tidb-rs` 查询上述表会静默收到 0 行）。
 - **N2 架构**：`Executor::open` / `retrieve` 不持有 `&mut dyn SessionContext`，全部预检（权限/参数/未移植表拦截）与上下文捕获在 `build_mem_table` / `build_table_reader_inner`（`open()` 之前）完成，确保零 `bug_blocked_after_open`。
 
 ---
@@ -207,7 +207,7 @@
 - **表注册防 panic**：新增本地 `CLUSTER_*` 源表时同步核验 `TABLE_ID_MAP` 与 `is_unported_information_schema_table`（`memtables.rs:2338-2432`）。
 - **每片 Ready 前必过门禁**：`scripts/converge.py`（本片 D12.13 及触及辅助块 0 extra / 0 dup / 0 error）、7 项 `scripts/check_*.py`、`cargo fmt $(tools/first-party.sh) -- --check`、受影响 crate 单测 + `govec`（`arm64`+`amd64` 0 diff）、`clippy --no-deps --tests -- -D warnings`、本地 patched TiKV + Go TiDB v8.5.8 混合集群 Strict E2E（**EXPLAIN、Plan Digest、权限与结果行 0 diff**）。
   - **`CSD7b` / `CSD8a` / `CSD8c` 专项 E2E 与回归门禁**：
-    - `CSD7b` & `CSD8c` 必须通过既有 `crates/poc/server/src/{rpc,status}.rs` 全部单测/集测回归（确保 gzip/4MiB/Kill/Broadcast/执行摘要零退化）；
+    - `CSD7b` & `CSD8c` 必须通过既有 `crates/server-bin/src/{rpc,status}.rs` 全部单测/集测回归（确保 gzip/4MiB/Kill/Broadcast/执行摘要零退化）；
     - `CSD7b` & `CSD8c` 混合集群 E2E 必须**双向实测**：① Go 协调节点向 `tidb-rs` 节点查 `CLUSTER_{PROCESSLIST,LOAD,LOG,CONFIG}`；② `tidb-rs` 协调节点向 Go 节点查上述表；
     - `CSD8a` & `CSD8c` 必须包含**停掉一个 TiDB 节点的故障 E2E 用例**，验证 `handleTiDBSendReqErr` 输出 `9002`/`1105` warning 且存活节点的行照常返回。
 
@@ -270,7 +270,7 @@
 - `D07.2`：`pkg/store/copr`（Coprocessor 请求构建与 `kv.TiDB` 跨节点派发）
 - `D10.9`：`pkg/planner/core/pb_to_plan.go`（远端 TiDB `PBPlanBuilder`）
 - `D12.1`：`pkg/executor/coprocessor.go`（远端 TiDB `CoprocessorDAGHandler`）
-- `D14.1`：`tidb-server` 新栈服务端（替代 `crates/poc/server`）
+- `D14.1`：`tidb-server` 新栈服务端（替代 `crates/server-bin`）
 - `DEF.MPP`：TiFlash / MPP 延后范围（`tiflash_manager.go`、`CollectTiFlashStatus`、`BatchCop`）
 - `X`：永久范围外（`pkg/statistics/handle/usage/indexusage`、`pkg/ddl/label` 写路径）
 

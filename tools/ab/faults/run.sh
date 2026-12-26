@@ -14,7 +14,7 @@
 # was skipped or failed to inject its fault; 0 otherwise.
 # Requires: tiup, mysql client, python3-pymysql; passwordless sudo for slow_tikv / net_cut.
 set -euo pipefail
-# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+# The environment variable overrides --new-stack (crates/server-bin/src/main.rs).
 unset TIDB_RS_NEW_STACK
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -47,7 +47,7 @@ if [ -n "${FAULTS_TIKV_INFO:-}" ]; then
 fi
 
 if [ -z "$bin" ]; then
-    (cd "$root" && cargo build --release --locked -p poc-server)
+    (cd "$root" && cargo build --release --locked -p tidb-server-bin)
     bin="$root/target/release/tidb-server"
 fi
 out="$root/target/faults"

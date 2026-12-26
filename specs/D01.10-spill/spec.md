@@ -1,8 +1,8 @@
 # D01.10 会话内存追踪接线、落盘容器与算子落盘（spec）
 
-状态：待 Lucky（`du-lucky-agent`）复审（`2026-12-16`，已按首轮审阅意见与维护者确认方向修订；Maya 已确认 §6.3 全部 4 项设计决定）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`poc-server` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：Maya 已确认（详见 §6.3「维护者已定」与同目录 [tasks.md](./tasks.md)）。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
+状态：待 Lucky（`du-lucky-agent`）复审（`2026-12-16`，已按首轮审阅意见与维护者确认方向修订；Maya 已确认 §6.3 全部 4 项设计决定）。审阅人：Lucky（`du-lucky-agent`）；协调人批准（`CLAUDE.md` Rule 20，涉及跨 `tidb-memory`、`tidb-chunk`、`tidb-executor`、`tidb-session`、`tidb-server-bin` 架构边界、并发模型 `N3`（异步并发运行时例外）/ 内存模型 `A1`（按实际分配记账与动作链例外）与临时偏差裁定 `R51`（HashJoin v1 内存超限暂不落盘返回 `8175`）/ `R55`（MergeJoin 内表超限暂不落盘返回 `8175`）/ `R64`（CTE 存储超限暂不落盘返回 `8175`）回收）：Maya 已确认（详见 §6.3「维护者已定」与同目录 [tasks.md](./tasks.md)）。关联 issue：`#344`（会话内存追踪与落盘）、`#605`（`GROUP BY` 超内存配额返回 `8175`）、`#609`（B2 底层 `SpillFile` 流解耦架构决议）。
 
-所属 crate：`tidb-base`、`tidb-memory`、`tidb-chunk`、`tidb-sessionctx`、`tidb-executor`、`tidb-session`、`poc-server`（以及可选后续 Part 9 涉及的 `tidb-server`；并在 `crates/poc/session` 路由器白名单同步已有会话参数）。
+所属 crate：`tidb-base`、`tidb-memory`、`tidb-chunk`、`tidb-sessionctx`、`tidb-executor`、`tidb-session`、`tidb-server-bin`（以及可选后续 Part 9 涉及的 `tidb-server`；并在 `crates/poc/session` 路由器白名单同步已有会话参数）。
 
 基线与块归属：TiDB `v8.5.8`（`8b857efa2`），Go 源码路径默认相对于 `pkg/`（入口与二进制文件以全路径给出）。遵循 `CLAUDE.md` Rule 15，**本任务不新开任何 tracker 块**；全部分步切片严格归入既有未关闭/收尾块：`D01.10`（落盘容器与磁盘 chunk）、`D01.7`（Chunk 与列存：`blocks_done.tsv:11` 登记 `316/330`，其中另 `14` 个延后函数归 `D01.10` 承担；注 `func_blocks.tsv` 共列 `331` 行）、`D00.3`（通用工具，按需整文件移植）、`D12.2`（基础执行算子，含语句驱动 `select.go` 全局磁盘追踪接线）、`D12.3`（聚合执行器框架，Part C 并行落盘恢复）、`D12.4`（聚合函数实现，Part S 序列化/反序列化）、`D12.5`（排序与 TopN 执行器）、`D12.6`（HashJoin v1）、`D12.8`（MergeJoin）、`D12.10`（Apply、CTE、Shuffle 与 Expand）、`D05.3`（会话执行主流程）与 `D03.1`（连接、协议与服务端游标）。
 
@@ -17,7 +17,7 @@
 | 层次 | 已有实现与位置 | 已覆盖能力 |
 |---|---|---|
 | `tidb-memory`（`D15.1`（内存统计与配额，例外 A1）已收口，`#![deny(unsafe_code)]`） | `crates/memory/src/{tracker,action,alloc,sqlkiller,meminfo,memstats,cgroup}.rs` | `Tracker` 树（`attach_to`、`detach`、`consume`、`record`、`checkpoint`、`replace_bytes_used`、`closed_children`）、硬/软限额（`0.8`）、`ActionOnExceed` / `BaseOOMAction` / `PanicOnExceed`（`8175`）/ `LogOnExceed`（`8001`）/ `re_arrange_fallback`、`DefPanicPriority`（`0`）..`DefRateLimitPriority`（`4`）、`TrackedAlloc`、`SqlKiller`、`MemUsageTop1Tracker` |
-| 实例级 OOM 与监控 | `crates/session/src/server_memory_limit.rs:33-150`、`crates/poc/server/src/main.rs` | `ServerMemoryLimitHandle`（超过 `tidb_server_memory_limit` 时向 top-1 会话发 `8176` 并于 60s 后强制结束）、`GLOBAL_MEMORY_OPS_HISTORY_MANAGER`（50 槽环形记录） |
+| 实例级 OOM 与监控 | `crates/session/src/server_memory_limit.rs:33-150`、`crates/server-bin/src/main.rs` | `ServerMemoryLimitHandle`（超过 `tidb_server_memory_limit` 时向 top-1 会话发 `8176` 并于 60s 后强制结束）、`GLOBAL_MEMORY_OPS_HISTORY_MANAGER`（50 槽环形记录） |
 | 会话级 root 与系统变量 | `crates/sessionctx/src/variable/session.rs:236-255,477-592,983-1040`、`sysvar_data.rs:407,423,537,653,655,757,779` | `SessionVars.mem_root`（`LabelForSession`，`DefTiDBMemQuotaQuery`）与 `disk_root`；可复用 `PanicOnExceed`/`LogOnExceed`；`READONLY_MEMORY_GLOBAL_SYSVARS` 含 `tidb_mem_oom_action`、`tidb_enable_tmp_storage_on_oom`、`tidb_server_memory_limit` 等 9 项全局变量原子同步 |
 | 语句级绑定 | `crates/executor/src/select.rs:715-757`（`reset_context_of_stmt`）、`crates/executor/src/exec.rs:25-27` | `sc.mem_tracker` 已 `attach_to(&vars.mem_root)`；`sc.disk_tracker` 在 `EnableTmpStorageOnOOM` 开启时 `attach_to(&vars.disk_root)`；`ExecCtx` 持有 `stmt: Arc<StatementContext>` |
 | `EXPLAIN ANALYZE` 内存/磁盘列 | `crates/planner/src/core/common_plans.rs:887-948` | `get_runtime_info` 与 `getRuntimeInfoStr` 已通过 `sc.{mem,disk}_tracker` 与 `closed_child_max_consumed` 输出 `memory` 和 `disk` 列 |
@@ -36,7 +36,7 @@
 
 | 维度 | 缺口明细 |
 |---|---|
-| 全局磁盘配额、目录锁与服务端启动/关停 | `pkg/util/disk/tempDir.go`（5 个函数）、`pkg/util/disk/tracker.go` 类型/构造别名、`pkg/util/sys/storage/sys_{posix,windows,other}.go`（3 个函数）、`select.go` 中的 `GLOBAL_DISK_USAGE_TRACKER` + `GlobalPanicOnExceed`（`"Out Of Quota For Local Temporary Space!"`）及 `vars.disk_root.attach_to(&GLOBAL_DISK_USAGE_TRACKER)`；`crates/poc/server/src/main.rs` 缺失 `--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` CLI 参数、启动 `InitializeTempDir` + `checkTempStorageQuota` 校验以及停机 `CleanUp()` |
+| 全局磁盘配额、目录锁与服务端启动/关停 | `pkg/util/disk/tempDir.go`（5 个函数）、`pkg/util/disk/tracker.go` 类型/构造别名、`pkg/util/sys/storage/sys_{posix,windows,other}.go`（3 个函数）、`select.go` 中的 `GLOBAL_DISK_USAGE_TRACKER` + `GlobalPanicOnExceed`（`"Out Of Quota For Local Temporary Space!"`）及 `vars.disk_root.attach_to(&GLOBAL_DISK_USAGE_TRACKER)`；`crates/server-bin/src/main.rs` 缺失 `--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` CLI 参数、启动 `InitializeTempDir` + `checkTempStorageQuota` 校验以及停机 `CleanUp()` |
 | `#609 B2` 底层 `SpillFile` 与校验/加密流 | `pkg/util/checksum/checksum.go`（10 个函数，1024B 校验块）、`pkg/util/encrypt/aes_layer.go`（13 个函数，1024B AES-128-CTR 流与 `CtrCipher`）、`pkg/util/chunk/chunk_util.go` 的 `diskFileReaderWriter`（5 个函数，隶属 `D01.7`）、`pkg/util/chunk/row_in_disk.go` 的 `ReaderWithCache` |
 | `D01.10` 落盘容器与迭代器 | `DataInDiskByChunks`（`chunk_in_disk.go` 剩余 18 个函数，消除 `chunk_in_disk.rs` 2 处桩）、`DataInDiskByRows`（`row_in_disk.go` 21 个函数）、`RowContainer` 落盘 + `SortedRowContainer` + `SpillDiskAction`/`SortAndSpillDiskAction`（`row_container.go` 29 个函数，消除 `row_container.rs` 1 处桩）、`rowContainerReader`（`row_container_reader.go` 8 个函数）、`iterator4RowContainer`（`iterator.go` 9 个函数，隶属 `D01.7`） |
 | 序列化工具与并行聚合落盘函数 | `pkg/util/serialization/{common_util,serialization_util,deserialization_util}.go`（`D00.3` 49 个函数）与 `pkg/executor/aggfuncs/*` 剩余 `162` 个 `D12.4`（聚合函数实现）Part S 函数 |
@@ -160,9 +160,9 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 | `checksum`、`encrypt`、`SpillFile` / `diskFileReaderWriter`（`#609 B2`、`D00.3`、`D01.7`）与 `RowContainer` 卸载接线 | `tidb-chunk`（rank `3`） | `Cargo.lock` 已含 `crc32fast = "1.5.3"`、`aes = "0.8.4"`、`cipher = "0.4.4"`、`tempfile = "3.27.0"`、`getrandom`/`rand` 及 `tokio`；`encrypt` 使用 `aes::Aes128` + 15 行大端计数异或块函数实现 AES-128-CTR（与 Go `cipher.NewCTR` 逐字节一致，无需引入 `ctr` crate）；**Part 4** 增依赖同层下级 `tidb-runtime`（rank `1 < 3`）与 `tokio` 以持有 `(BlockingPool, tokio::runtime::Handle)` | `#![deny(unsafe_code)]`，`0` `unsafe` |
 | `serialization`（`D00.3` 49 个函数） | `tidb-chunk`（rank `3`） | 因 `deserialization_util.go:33` 的 `PosAndBuf::reset` 必须接收 `&chunk::Column`，`tidb-chunk`（rank 3）是能同时见到 `tidb-types` 与 `Column` 的最底层 crate | `#![deny(unsafe_code)]`；Go 原版的 `unsafe.Pointer` 读写全部改为安全小端字节序（`to_le_bytes`/`from_le_bytes`） |
 | `GlobalDiskUsageTracker`、`GlobalPanicOnExceed`、`ExecCtx::{session_mem_tracker, blocking_pool, blocking_handle}` | `tidb-executor`（rank `14`）+ `tidb-memory`（`Tracker::get_parent` 公开）+ `tidb-runtime`（`ExecPool::blocking`） | 仅依赖既有下层 crate | `#![deny(unsafe_code)]` |
-| `--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` CLI 与停机清理 | `poc-server`（`crates/poc/server/src/main.rs`，`#![forbid(unsafe_code)]`） | 复用 `tidb-memory::disk` 与 `tidb-executor::select` | `#![forbid(unsafe_code)]` |
+| `--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` CLI 与停机清理 | `tidb-server-bin`（`crates/server-bin/src/main.rs`，`#![forbid(unsafe_code)]`） | 复用 `tidb-memory::disk` 与 `tidb-executor::select` | `#![forbid(unsafe_code)]` |
 
-### 3.2 临时目录管理（`tidb-memory::disk`）与 `poc-server` 启动/关停
+### 3.2 临时目录管理（`tidb-memory::disk`）与 `tidb-server-bin` 启动/关停
 
 1. **`disk::temp_dir`（对齐 Go `pkg/util/disk/tempDir.go:42-127`）**：
    - `CheckAndInitTempDir()`：使用并发单次门控（`OnceCell` / `Mutex` 防并发重入初始化，等价 Go `singleflight`）：当配置 `temp_storage_path` 存在则直接返回，否则记录 INFO 日志（精确消息 `"Tmp-storage-path not found. Try to initialize TempDir."`）并调用 `InitializeTempDir()`。
@@ -171,7 +171,7 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
    - `CheckAndCreateDir(path)`：目录不存在时以 `0750` 递归创建。
 2. **磁盘容量探测（`tidb-memory::sys_storage`，对齐 Go `pkg/util/sys/storage/sys_posix.go:22-30`）**：
    - 调用 `nix::sys::statfs::statfs(path)`（使用 `nix = "0.29"` `"fs"` 特性，覆盖 Linux 与 macOS），按 `(stat.blocks_available() as u64).saturating_mul(stat.block_size() as u64)` 计算非特权用户可用字节容量，与 Go `syscall.Statfs` 的 `stat.Bavail * uint64(stat.Bsize)` 精确对齐 `L1`（Windows 保留条件编译标准实现或兼容性占位，保证全平台编译）。
-3. **`poc-server`（`crates/poc/server/src/main.rs`）**：
+3. **`tidb-server-bin`（`crates/server-bin/src/main.rs`）**：
    - 新增 CLI 参数（`Args` 结构体，并遵循 `is_cli` 覆盖配置文件优先级；核实 Go `cmd/tidb-server/main.go:218,551-553` 与 `crates/base/src/config/types_gen.rs:27-29`：`temp_dir` 与 `temp_storage_path` 在 Go 中是两个独立配置项，互不为别名）：
      - `--temp-dir`（精确对齐 Go `cmd/tidb-server/main.go:218,551-553`，仅覆写 `cfg.temp_dir`，默认 `"/tmp/tidb"`，与 OOM 落盘目录无关）
      - `--tmp-storage-path`（与 Go TOML 配置项 `tmp-storage-path` 同名，仅覆写 `cfg.temp_storage_path` 后再经 `update_temp_storage_path()` 规范化；**在 `clap` `--help` 输出及使用文档中明确标注为 `tidb-rs` 独有的 CLI 扩展参数**，Go `tidb-server` 仅通过 TOML 配置该项）
@@ -319,7 +319,7 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 
 | Part | 名称与核心范围 | 归属既有块 | 新移植 Go 函数数 | 消除 `stubs.tsv` | 消除 `stub_ratchet`（`28` 基线） | 预估改动量（不含向量） |
 |---|---|---|---|--:|--:|--:|
-| **Part 1（`SP1`）** | `BlockingPool::try_spawn_blocking` + `disk::tempDir`/`tracker` + `sys_storage` + `checksum` + `encrypt` + `SpillFile`（`#609 B2`）+ `GlobalDiskUsageTracker` + `poc-server` CLI/启停接线 + `ExecCtx::{session_mem_tracker, blocking_pool}` | `D00.3`（31）、`D01.7`（5）、`D12.2`、`D05.3`、`D03.1` | **36**（`D00.3` 31 + `D01.7` 5） | 0 | 0（`28 -> 28`） | ~1,500 行 |
+| **Part 1（`SP1`）** | `BlockingPool::try_spawn_blocking` + `disk::tempDir`/`tracker` + `sys_storage` + `checksum` + `encrypt` + `SpillFile`（`#609 B2`）+ `GlobalDiskUsageTracker` + `tidb-server-bin` CLI/启停接线 + `ExecCtx::{session_mem_tracker, blocking_pool}` | `D00.3`（31）、`D01.7`（5）、`D12.2`、`D05.3`、`D03.1` | **36**（`D00.3` 31 + `D01.7` 5） | 0 | 0（`28 -> 28`） | ~1,500 行 |
 | **Part 2（`SP2`）** | `DataInDiskByChunks` 全量读写 + `unparallel HashAggExec` 接入 `session_mem_tracker` 闭环 + 路由器 `SYNCED_SYSVARS` / `IGNORED_SYSVARS` 并发与落盘开关同步 | `D01.10`（18）、`D12.3` | **18**（`D01.10`） | **2** | **2**（`28 -> 26`） | ~950 行 |
 | **Part 3（`SP3`）** | `DataInDiskByRows`（双文件行式落盘、顺序 chunk 与随机 row 读回、`ReaderWithCache`） | `D01.10`（21） | **21**（`D01.10`） | 0 | 0（`26 -> 26`） | ~900 行 |
 | **Part 4（`SP4`）** | `RowContainer` 写/只读双阶段落盘（含 `generation: u64` 世代校验与 `try_spawn_blocking` 后台卸载）+ `SortedRowContainer` + `SpillDiskAction` / `SortAndSpillDiskAction` + `rowContainerReader` + `iterator4RowContainer` | `D01.10`（37）、`D01.7`（9） | **46**（`D01.10` 37 + `D01.7` 9） | **1** | **1**（`26 -> 25`） | ~1,600 行 |
@@ -336,7 +336,7 @@ StmtCtx.mem_tracker [LabelForSQLText]                    StmtCtx.disk_tracker [L
 
 ```mermaid
 flowchart LR
-  P1["Part 1 (SP1): BlockingPool::try_spawn_blocking / disk / sys_storage / checksum / encrypt / SpillFile / poc-server / ExecCtx"]
+  P1["Part 1 (SP1): BlockingPool::try_spawn_blocking / disk / sys_storage / checksum / encrypt / SpillFile / tidb-server-bin / ExecCtx"]
   P2["Part 2 (SP2): DataInDiskByChunks + Unparallel HashAgg Spill + Router Sync"]
   P3["Part 3 (SP3): DataInDiskByRows + ReaderWithCache"]
   P4["Part 4 (SP4): RowContainer Spill (Write+ReadOnly try_spawn_blocking+generation) / SortedRowContainer / rowContainerReader / iterator4RowContainer"]
@@ -376,7 +376,7 @@ flowchart LR
   - `crates/chunk/Cargo.toml`（引入 workspace 既有的 `crc32fast`、`aes`、`cipher`、`tempfile`）、`crates/chunk/src/lib.rs`
   - `crates/chunk/src/checksum.rs`、`crates/chunk/src/encrypt.rs`、`crates/chunk/src/chunk_util.rs`（实现 `#609 B2` `SpillFile` / `diskFileReaderWriter`，实现 `std::io::Write` 统一累加唯一 `logical_len`）
   - `crates/runtime/src/blocking.rs`（新增同步非阻塞入口 `pub fn try_spawn_blocking<F, R>(&self, handle: &tokio::runtime::Handle, kind: BlockingKind, f: F) -> Result<tokio::task::JoinHandle<R>, F> where F: FnOnce() -> R + Send + 'static, R: Send + 'static`，内部以 `self.category(kind).sem.clone().try_acquire_owned()` 非阻塞申请许可，成功时按 `crates/runtime/src/blocking.rs:124-140` 完全一致的规范记录 `c.metrics.acquired(start)` 并将 `Slot` 持至 `handle.spawn_blocking(...)` 闭包正常返回或 panic 展开；256 槽许可满时立即返回 `Err(f)` 交回闭包）、`crates/runtime/src/pool.rs`（在 `ExecPool` 内持有全局共享 `BlockingPool` 并提供 `pub fn blocking(&self) -> &BlockingPool`）、`crates/executor/src/exec.rs`（`ExecCtx::session_mem_tracker(&self) -> Option<Arc<Tracker>>`、`ExecCtx::blocking_pool(&self) -> Option<&BlockingPool>` 及辅助方法 `blocking_handle(&self) -> Option<(BlockingPool, tokio::runtime::Handle)>`，基于 `self.blocking_pool().cloned().zip(tokio::runtime::Handle::try_current().ok())`）、`crates/executor/src/select.rs`（`GLOBAL_DISK_USAGE_TRACKER`、`GlobalPanicOnExceed`、在 `reset_context_of_stmt` 将 `vars.disk_root` attach 到 `GLOBAL_DISK_USAGE_TRACKER`）
-  - `crates/poc/server/src/main.rs`（`--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` 参数——后两项在 `--help` 与文档中显式标为 `tidb-rs` 独有 CLI 扩展、启动目录初始化、容量检查、`GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit` 与停机 `CleanUp`）
+  - `crates/server-bin/src/main.rs`（`--temp-dir` / `--tmp-storage-path` / `--tmp-storage-quota` 参数——后两项在 `--help` 与文档中显式标为 `tidb-rs` 独有 CLI 扩展、启动目录初始化、容量检查、`GLOBAL_DISK_USAGE_TRACKER.set_bytes_limit` 与停机 `CleanUp`）
 - **移植 Go 函数（36 个）**：
   - `D00.3`（31 个）：`disk/tempDir.go`（`CheckAndInitTempDir`、`checkTempDirExist`、`InitializeTempDir`、`CleanUp`、`CheckAndCreateDir` = 5）；`sys/storage/sys_{posix,windows,other}.go`（`GetTargetDirectoryCapacity` 3）；`checksum/checksum.go`（`NewWriter`、`Writer.{AvailableSize,Write,Buffered,Flush,GetCache,GetCacheDataOffset,Close}`、`NewReader`、`Reader.ReadAt` = 10）；`encrypt/aes_layer.go`（`NewCtrCipher`、`NewCtrCipherWithBlockSize`、`CtrCipher.stream`、`NewWriter`、`Writer.{AvailableSize,Write,Buffered,Flush,GetCache,GetCacheDataOffset,Close}`、`NewReader`、`Reader.ReadAt` = 13）。
   - `D01.7`（5 个）：`chunk_util.go`（`diskFileReaderWriter.{initWithFileName,getReader,getSectionReader,getWriter,write}`）。
@@ -386,7 +386,7 @@ flowchart LR
   2. `disk.rs`：临时目录权限 `0750`、同目录第二实例被 `_dir.lock` 拒绝并打准确 ERROR 日志、`InitializeTempDir` 保留 `_dir.lock`/`record` 并异步删其余陈旧文件、`CleanUp` 释放锁；
   3. `SpillFile`：文件权限 `0600`、`Drop`（含错误路径与提早丢弃）后文件物理消失且 `DiskTracker` 字节归零、`GLOBAL_DISK_USAGE_TRACKER` 超限精准返回 `"Out Of Quota For Local Temporary Space!"`；
   4. `BlockingPool::try_spawn_blocking`：有空闲许可时非阻塞派发任务并在完成或 panic 展开时正确释放 `Slot` 计数与许可；并发占满全部 `spill` 许可后同步立即返回 `Err(f)` 且不阻塞调用线程；
-  5. `poc-server` 带过小 `--tmp-storage-quota` 与隔离 `--tmp-storage-path` 的启动测试/二进制校验。
+  5. `tidb-server-bin` 带过小 `--tmp-storage-quota` 与隔离 `--tmp-storage-path` 的启动测试/二进制校验。
 
 #### Part 2（`SP2`）：`DataInDiskByChunks`（`D01.10`）、单线程 `HashAggExec` 落盘与路由器 4 项开关同步
 
@@ -556,7 +556,7 @@ flowchart LR
 
 ## 5. E2E 验证与验收标准
 
-Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part 2、5a、5b、7、8）均须通过完整端到端 SQL 验证**（以 `poc-server` 与本地 `TiDB v8.5.8` 实例并排对比，同时支持 `--runtime-topology=steal` 与 `no-steal`）。
+Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part 2、5a、5b、7、8）均须通过完整端到端 SQL 验证**（以 `tidb-server-bin` 与本地 `TiDB v8.5.8` 实例并排对比，同时支持 `--runtime-topology=steal` 与 `no-steal`）。
 
 ### 5.1 必须覆盖的 8 类 E2E 场景（跨全部 6 类算子，双拓扑）
 
@@ -574,9 +574,9 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
 | **8. 只读阶段容器落盘与竞态压测（Part 8）** | 配置 `tidb_mem_quota_query` 使（a）`HashJoinV1` 构建侧未超配额、探查期/`chk_buf`/上游父 `SortExec` 超配额；（b）`CTE` `res_tbl` 物化期未超配额、下游多消费/父算子超配额；（c）`MergeJoin` 多小键分组（每组调 `rc.reset()`）+ 外部 tracker 在 `Topology::Steal` 下高频重复触发 `action()` | （a）（b）两类查询均由 `SpillDiskAction::action` 在只读阶段通过 `BlockingPool::try_spawn_blocking` 非阻塞后台落盘构建侧 / `res_tbl` 并释放内存，**不在 `tidb-rs` 错报 `8175`，在 `steal` 与 `no-steal` 下均成功返回与 Go `v8.5.8` 一致结果**且零工作线程 poll-stall，`EXPLAIN ANALYZE disk > 0`；（c）断言**零错行**、临时目录 **0 残留文件**、结束 `disk_tracker == 0` 且 `mem_tracker == 0` |
 
 **场景 2 / 3 全局 OOM 系统变量在 E2E 中的准确切换机制**：
-- `tidb_enable_tmp_storage_on_oom`（`crates/sessionctx/src/variable/sysvar_data.rs:423`）与 `tidb_mem_oom_action`（`sysvar_data.rs:407`）均属 `ScopeGlobal` 全局只读内存变量；按 `specs/exceptions/P0-decisions.md` `D27`（P5 之前直接向 `poc-server` 发 `SET GLOBAL` 报“不支持”）。
-- 二者登记于 `READONLY_MEMORY_GLOBAL_SYSVARS`（`crates/sessionctx/src/variable/session.rs:983-993`）：进程启动时由 `crates/poc/server/src/main.rs:1788` 加载默认/配置初值，集群运行时由 `poc_domain::SysVarSync`（`crates/poc/server/src/main.rs:869`、`crates/poc/domain/src/sysvar_loader.rs:156, 361-378, 437-445, 734`）监听 etcd `SYS_VAR_CACHE_KEY`（`"/tidb/sysvars"`）变更（通常亚秒级生效）并以 `SYS_VAR_CACHE_PERIOD = 30s`（`crates/systable/src/session_io.rs:35, 308`）兜底轮询 `mysql.global_variables`，执行 `sync_readonly_memory_globals` 同步刷新过程内原子值 `EnableTmpStorageOnOOM` 与 `OOMAction`。
-- 因此：**（a）在并排集群 E2E（Go `v8.5.8` + `poc-server`）中**，测试框架通过向**配对 Go TiDB 节点**执行 `SET GLOBAL tidb_enable_tmp_storage_on_oom = ...` / `SET GLOBAL tidb_mem_oom_action = ...` 写入 `mysql.global_variables` 并触发 `/tidb/sysvars` etcd 通知，随后在 `poc-server` 轮询 `SHOW GLOBAL VARIABLES LIKE 'tidb_%oom%'` 看到更新（叠加短暂确认等待以确保 `SysVarSync::rebuild` 在 `L361` 之后于 `L376` 执行完原子同步）再发起被测查询，测试完成后恢复默认；**（b）在进程内集成单测/独立进程验证中**，可直接调用 `sync_readonly_memory_globals` 或以专用全局配置重载启动测试实例实现零网络毫秒级切换。
+- `tidb_enable_tmp_storage_on_oom`（`crates/sessionctx/src/variable/sysvar_data.rs:423`）与 `tidb_mem_oom_action`（`sysvar_data.rs:407`）均属 `ScopeGlobal` 全局只读内存变量；按 `specs/exceptions/P0-decisions.md` `D27`（P5 之前直接向 `tidb-server-bin` 发 `SET GLOBAL` 报“不支持”）。
+- 二者登记于 `READONLY_MEMORY_GLOBAL_SYSVARS`（`crates/sessionctx/src/variable/session.rs:983-993`）：进程启动时由 `crates/server-bin/src/main.rs:1788` 加载默认/配置初值，集群运行时由 `poc_domain::SysVarSync`（`crates/server-bin/src/main.rs:869`、`crates/poc/domain/src/sysvar_loader.rs:156, 361-378, 437-445, 734`）监听 etcd `SYS_VAR_CACHE_KEY`（`"/tidb/sysvars"`）变更（通常亚秒级生效）并以 `SYS_VAR_CACHE_PERIOD = 30s`（`crates/systable/src/session_io.rs:35, 308`）兜底轮询 `mysql.global_variables`，执行 `sync_readonly_memory_globals` 同步刷新过程内原子值 `EnableTmpStorageOnOOM` 与 `OOMAction`。
+- 因此：**（a）在并排集群 E2E（Go `v8.5.8` + `tidb-server-bin`）中**，测试框架通过向**配对 Go TiDB 节点**执行 `SET GLOBAL tidb_enable_tmp_storage_on_oom = ...` / `SET GLOBAL tidb_mem_oom_action = ...` 写入 `mysql.global_variables` 并触发 `/tidb/sysvars` etcd 通知，随后在 `tidb-server-bin` 轮询 `SHOW GLOBAL VARIABLES LIKE 'tidb_%oom%'` 看到更新（叠加短暂确认等待以确保 `SysVarSync::rebuild` 在 `L361` 之后于 `L376` 执行完原子同步）再发起被测查询，测试完成后恢复默认；**（b）在进程内集成单测/独立进程验证中**，可直接调用 `sync_readonly_memory_globals` 或以专用全局配置重载启动测试实例实现零网络毫秒级切换。
 
 ### 5.2 路由器系统变量白名单要求
 
@@ -624,7 +624,7 @@ Part 1–8 在完成各自单测外，**每当对应执行器落盘上线（Part
      - `VAR_POP`/`VAR_SAMP`/`STDDEV_POP`/`STDDEV_SAMP`、`APPROX_COUNT_DISTINCT`、`APPROX_PERCENTILE`、`VECTOR` `MAX`/`MIN` 因仅继承 `baseAggFunc` 空序列化实现（`aggfuncs.go:230-235`），并行落盘时产生 **静默丢行（`actRows=0`, `disk=0 Bytes`）**；`VECTOR` `FIRST_ROW`/`ANY_VALUE` 触发 **1105 越界 panic（`index out of range [0] with length 0`）**（`#1248`）。
      - `JSON_ARRAYAGG(NULL)` 因 `SerializeInterface`（`pkg/util/serialization/serialization_util.go:205-207`）未处理 `nil` 而触发 panic，经 `recoveryHashAgg`（`pkg/executor/aggregate/agg_util.go:90-94`）报 **1105 (`Agg spill encounters an unexpected interface type!`)**（`#1249`）。
    - **结论（`go-bug-fixed`）**：在 **Part 7** 中为上述全部聚合函数补齐真实的 partial-result 序列化/反序列化，并在 `tidb_chunk::serialization` 增加 `NilType = 9` / `SerializableInterface::Nil` 支持 `JSON_ARRAYAGG(NULL)` 与 `JSON_OBJECTAGG(k, NULL)` 正常落盘恢复，使并行落盘结果与内存结果逐行一致。
-2. **`poc-server` CLI 参数（已定）**
+2. **`tidb-server-bin` CLI 参数（已定）**
    - **核实结果**：Go `cmd/tidb-server/main.go:218,551-553` 的 `--temp-dir` 写的是独立字段 `cfg.TempDir`（默认 `"/tmp/tidb"`），与 OOM 落盘字段 `cfg.TempStoragePath`（TOML `tmp-storage-path`）与 `cfg.TempStorageQuota`（TOML `tmp-storage-quota`）**不是同一含义**，不设别名；且 Go 原版并未在 CLI 上暴露 `--tmp-storage-path` / `--tmp-storage-quota`。
    - **结论**：保留 `--temp-dir` 绑定 `cfg.temp_dir`（精确对齐 Go）；新增 `--tmp-storage-path` 与 `--tmp-storage-quota` 分别绑定 `cfg.temp_storage_path` 与 `cfg.temp_storage_quota`（与 Go TOML 配置项同名），不传时继承 TOML / `Defaults`，并**在 `clap` `--help` 文本及使用文档中明确标为 `tidb-rs` 独有的 CLI 扩展参数**。
 3. **`pkg/util/serialization`（`D00.3` 49 个函数）放入 `tidb-chunk`（已定）**

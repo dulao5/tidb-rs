@@ -95,7 +95,7 @@ tracker `data/func_blocks.tsv` 中 D07.3 共 **118 个函数**，分布在 3 个
 - `crates/distsql/src/decode.rs`：用 vendored TiKV crate `tidb_query_datatype` 解码 `TypeDefault` 响应与点查行值；
 - `crates/distsql/src/lib.rs`：通过 `poc-kv::KvSnapshot::coprocessor`（已在 D07.2 §7 切到正式 `tidb-store::copr`）发请求并一次性收齐全部行。
 
-被谁依赖（`grep -rn 'tidb-distsql' crates/` 核对）：`poc-executor`、`poc-session`、`poc-domain`、`poc-server`、`tidb-sql`——全部属于 `layers.toml` 中的 `[legacy]`（`tidb-query-smoke` 不依赖 `tidb-distsql`）。
+被谁依赖（`grep -rn 'tidb-distsql' crates/` 核对）：`poc-executor`、`poc-session`、`poc-domain`、`tidb-server-bin`、`tidb-sql`——全部属于 `layers.toml` 中的 `[legacy]`（`tidb-query-smoke` 不依赖 `tidb-distsql`）。
 
 **替换路径（严格遵守 port-block §2「新代码不进默认路径」与 N0 §5 第 3 条）**：
 

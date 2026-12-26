@@ -105,7 +105,7 @@ svg .nt{stroke:none}
 <p class="lede">进程内容器（C4 第 2 层）。协议适配层是唯一接触线协议的地方；路由器按 <code>--new-stack</code> 模式决定交给哪套栈。SQL 全部在 tokio 数据面池里跑，PD TSO、schema/权限/sysvar 同步放在独立的 2 线程控制面里，重查询再多也不会拖住 schema lease 续约。</p>
 <figure><div class="scroll">
 <svg viewBox="0 0 960 430" role="img" aria-label="tidb-server 进程内部：协议层、路由器、新栈与 PoC 栈、共享缓存、数据面与控制面两个运行时">
-<rect class="sf" x="10" y="10" width="940" height="410" rx="6"/><text x="26" y="34" class="h nt">tidb-server 进程（入口 crates/poc/server/src/main.rs）</text>
+<rect class="sf" x="10" y="10" width="940" height="410" rx="6"/><text x="26" y="34" class="h nt">tidb-server 进程（入口 crates/server-bin/src/main.rs）</text>
 <rect class="bx" x="30" y="56" width="280" height="80" rx="4"/><text x="170" y="84" text-anchor="middle" class="h">协议适配层（rank 16）</text><text x="170" y="104" text-anchor="middle" class="s">packetio · 握手/TLS · 命令分派</text><text x="170" y="122" text-anchor="middle" class="s">结果编码 DumpTextRow/BinaryRow</text>
 <rect class="bx" x="350" y="56" width="190" height="80" rx="4"/><text x="445" y="84" text-anchor="middle" class="h">路由器 Router</text><text x="445" y="104" text-anchor="middle" class="s">off / fallback / strict</text><text x="445" y="122" text-anchor="middle" class="s">/debug/route</text>
 <rect class="mt" x="590" y="46" width="340" height="104" rx="4"/><text x="760" y="72" text-anchor="middle" class="h nt">新栈（rank 0–15）</text><text x="760" y="94" text-anchor="middle" class="nt">session → planner → executor</text><text x="760" y="114" text-anchor="middle" class="nt">→ store（client-rust）</text><text x="760" y="136" text-anchor="middle" class="s nt">每个函数带 // go: 标记</text>

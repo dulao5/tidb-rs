@@ -40,7 +40,7 @@ pub struct OptimizeTraceConfig {
     pub status_port: u32,
     /// Optional directory override for tests (`None` uses `tidb_domain::optimize_trace::get_optimizer_trace_dir_name()`).
     pub dir_override: Option<PathBuf>,
-    /// Peer HTTP GET forwarder wired by the binary transport layer (`poc-server`).
+    /// Peer HTTP GET forwarder wired by the binary transport layer (`tidb-server-bin`).
     pub forward_get: Option<OptimizeTraceForwardFn>,
 }
 

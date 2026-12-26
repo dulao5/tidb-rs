@@ -78,9 +78,8 @@ def rust_files():
 
 
 def crate_of(rel):
-    parts = rel.split(os.sep)
-    # crates/<name>/... ; crates/poc/<name>/...
-    return "/".join(parts[1:3]) if parts[1] == "poc" else parts[1]
+    # crates/<name>/...
+    return rel.split(os.sep)[1]
 
 
 def impl_name(rest):

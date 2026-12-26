@@ -4,7 +4,7 @@
 //! Port of Go TiDB v8.5.8 `pkg/util/profile` (on-demand `D00.3` for `D06.6` `PERFORMANCE_SCHEMA`
 //! profile tables): pprof protobuf decoder (`parse_profile` + `check_valid`), flamegraph tree
 //! builder, Go `%.2g` percentage formatting, goroutine stack parser, and process-global local
-//! CPU / heap profiler hooks wired by `tidb-server` / `poc-server`.
+//! CPU / heap profiler hooks wired by `tidb-server` / `tidb-server-bin`.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -44,8 +44,8 @@ pub fn register_local_cpu_profiler(f: LocalCpuProfileFn) {
     *GLOBAL_LOCAL_CPU_PROFILER.write() = Some(f);
 }
 
-/// Registers the process-global local heap profiler callback (called by `poc-server` at startup).
-// glue: N0 callback registration from poc-server jemalloc profiler into tidb-executor::profile
+/// Registers the process-global local heap profiler callback (called by `tidb-server-bin` at startup).
+// glue: N0 callback registration from tidb-server-bin jemalloc profiler into tidb-executor::profile
 pub fn register_local_heap_profiler(f: LocalHeapProfileFn) {
     *GLOBAL_LOCAL_HEAP_PROFILER.write() = Some(f);
 }

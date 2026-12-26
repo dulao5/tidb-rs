@@ -104,13 +104,13 @@ target-dir = "<主 checkout>/target"
 - 在任何一个 worktree 里运行 `cargo clean`，都会清掉所有 worktree 的产物。只想清某个包时，用 `cargo clean -p <包>`。
 - 各 worktree 的路径不同，工作区内的 crate（包括 `third_party/` 下的路径依赖）在每个 worktree 第一次构建时仍会重编，crates.io 的依赖只编一次。
 
-### 增量重建基线（2026-11-21，Apple M4 Pro 12 核，dev profile，`cargo build --locked -p poc-server`）
+### 增量重建基线（2026-11-21，Apple M4 Pro 12 核，dev profile，`cargo build --locked -p tidb-server-bin`）
 
 | 场景 | 时间 | 重编的单元 |
 |---|---|---|
 | 新 worktree 第一次构建（共享目录已有主 checkout 的产物） | 18 s | 67 / 392 |
 | 没有改动 | 0.4 s | 0 |
-| 改 `crates/poc/server/src/main.rs`（最上层） | 1 s | 1 |
+| 改 `crates/server-bin/src/main.rs`（最上层） | 1 s | 1 |
 | 改 `crates/executor/src/lib.rs` | 1 s | 5 |
 | 改 `crates/expression/src/lib.rs` | 3 s | 13 |
 | 改 `crates/types/src/lib.rs`（最底层之一） | 4 s | 27 |

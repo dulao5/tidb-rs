@@ -87,7 +87,7 @@ IDs used in docs, issues, PRs and code comments, and where each is defined:
 ```
 crates/<crate>      crates of the server; ranks and allowed dependencies in layers.toml
                     (server 16, session 15, executor 14, planner 13, ...; see docs/architecture)
-crates/poc/server   the tidb-server entry point (`tidb-server --help`)
+crates/server-bin   the tidb-server entry point (`tidb-server --help`)
 crates/parser       SQL parser ported from TiDB's parser.y (see crates/parser/README.md)
 third_party/tikv    TiKV's tidb_query_* crates, vendored unmodified; used as test oracles
 tools/ab            A/B harness: same queries on Go TiDB and tidb-rs, compares rows, column

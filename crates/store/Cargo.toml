@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = []
 # Real etcd v3 client backend (`crates/store/src/etcd.rs`), enabled by cluster-connected
-# crates (`poc-server`, `tidb-domain/etcd`) so default CI stays `protoc`-free.
+# crates (`tidb-server-bin`, `tidb-domain/etcd`) so default CI stays `protoc`-free.
 etcd = ["dep:etcd-client"]
 
 [dependencies]

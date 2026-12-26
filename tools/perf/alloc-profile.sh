@@ -16,10 +16,10 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 
 build() {
-    local crate=$root/crates/poc/server
+    local crate=$root/crates/server-bin
     restore() {
-        git -C "$root" checkout -- crates/poc/server/src/main.rs crates/poc/server/Cargo.toml Cargo.lock
-        rm -f "$root/crates/poc/server/src/allocprof.rs"
+        git -C "$root" checkout -- crates/server-bin/src/main.rs crates/server-bin/Cargo.toml Cargo.lock
+        rm -f "$root/crates/server-bin/src/allocprof.rs"
     }
     trap restore EXIT
     cp "$root/tools/perf/allocprof.rs" "$crate/src/allocprof.rs"
@@ -39,7 +39,7 @@ s = s.replace("[dependencies]\n", "[dependencies]\nbacktrace = \"0.3\"\n", 1)
 open(p, "w").write(s)
 EOF
     (cd "$root" && CARGO_TARGET_DIR=$root/target/allocprof CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-        cargo build --release -p poc-server --bin tidb-server)
+        cargo build --release -p tidb-server-bin --bin tidb-server)
     # A new file, not an overwrite: macOS kills a binary whose signed pages changed in place.
     rm -f "$root/target/allocprof/tidb-server"
     cp "$root/target/allocprof/release/tidb-server" "$root/target/allocprof/tidb-server"

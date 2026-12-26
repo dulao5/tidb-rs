@@ -122,7 +122,7 @@ class RatchetTest(unittest.TestCase):
         body = 'async fn f() { std::thread::sleep(d); }\n'
         files = {
             "crates/executor/src/a.rs": body,
-            "crates/poc/server/src/b.rs": body,
+            "crates/server-bin/src/b.rs": body,
             "crates/executor/tests/c.rs": body,
             "crates/executor/src/x_tests.rs": body,
             "crates/executor/src/govec_x_test.rs": body,
@@ -133,7 +133,7 @@ class RatchetTest(unittest.TestCase):
                 with open(os.path.join(d, rel), "w") as f:
                     f.write(text)
             found = ab.hits(d, list(files))
-        self.assertEqual([(c, n) for c, _, n, _ in found], [("executor", 1), ("poc/server", 1)])
+        self.assertEqual([(c, n) for c, _, n, _ in found], [("executor", 1), ("server-bin", 1)])
 
     def test_only_down(self):
         base = {"executor": 2}
@@ -145,8 +145,8 @@ class RatchetTest(unittest.TestCase):
     def test_baseline_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "b.tsv")
-            ab.write_baseline({"executor": 2, "poc/server": 1}, p)
-            self.assertEqual(ab.read_baseline(p), {"executor": 2, "poc/server": 1})
+            ab.write_baseline({"executor": 2, "server-bin": 1}, p)
+            self.assertEqual(ab.read_baseline(p), {"executor": 2, "server-bin": 1})
 
     def test_every_clippy_toml_bans_the_blocking_primitives(self):
         # Clippy reads only the clippy.toml nearest to a crate: a crate-level file must repeat

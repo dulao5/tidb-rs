@@ -25,8 +25,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import converge  # noqa: E402
 
 
-# Not shipped code: throw-away spikes / PoCs, integration tests and benches.
-SKIP_RE = re.compile(r"(^|/)(spike|poc|tests|benches)/")
+# Not shipped code: throw-away spikes, integration tests and benches.
+SKIP_RE = re.compile(r"(^|/)(spike|tests|benches)/")
 GO_SRC = os.environ.get("GO_SRC", "")  # Go TiDB v8.5.8 source, for package-level vars
 
 

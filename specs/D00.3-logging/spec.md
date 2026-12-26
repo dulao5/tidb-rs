@@ -2,7 +2,7 @@
 
 状态：已定稿（仅设计规格，对应 `dulao5/tidb-rs#447`，经 Lucky 评审通过、负责人已于 2026-11-27 03:17Z 拍板 D1–D4；实现另开 issue；配套已按 `#448` 将审计插件钩子注释规则写入 `CLAUDE.md` §2 第 10 条）。
 
-块与依赖模块：主归属 **D00.3**（通用工具 `pkg/util/*` 中与日志和版本输出相关的文件：`pkg/util/logutil`、`pkg/util/printer`、`pkg/util/versioninfo`，按需整文件移植）；落地为新建正式 crate **`tidb-log`**（在 `N0`（crate 分层与无环依赖方向基础设计）中置于 rank 1），配合 **`tidb-base`**（D00.2 常量、错误码与配置，rank 0：补充错误堆栈格式与轻量门面接口）以及 **`tidb-server`**（D03.1 协议与服务端启动入口）/ `poc-server` 启动接线与全仓调用点回改。
+块与依赖模块：主归属 **D00.3**（通用工具 `pkg/util/*` 中与日志和版本输出相关的文件：`pkg/util/logutil`、`pkg/util/printer`、`pkg/util/versioninfo`，按需整文件移植）；落地为新建正式 crate **`tidb-log`**（在 `N0`（crate 分层与无环依赖方向基础设计）中置于 rank 1），配合 **`tidb-base`**（D00.2 常量、错误码与配置，rank 0：补充错误堆栈格式与轻量门面接口）以及 **`tidb-server`**（D03.1 协议与服务端启动入口）/ `tidb-server-bin` 启动接线与全仓调用点回改。
 
 引用与实测口径：
 
@@ -260,11 +260,11 @@
 | **rank 0** | `tidb-base`（已有，不改 rank） | 定义零新增外部依赖的结构化日志门面 `tidb_base::structured_log`（`LogLevel`、`LogTarget`、`LogField<'a>`、`StructuredLogger` trait、`OnceLock` 注册表、默认初始化前 stdout 单行回退，以及跨全层可用的结构化日志宏 `log_debug!`/`log_info!`/`log_warn!`/`log_error!`/`log_fatal!`）与 `tidb_base::panic_guard`；补充 `Error::has_stack()`、`Error::error_verbose()`、`Error::error_stack()`（保持 `gen_with_stack`/`fast_gen` 不脱敏以对齐 Go）；重构 `terror::{must_nil, call, log}`；提供 `LogConfig`（已有）与版本常量 | 零新增 `Cargo.lock` 依赖；无向上依赖 |
 | **rank 1** | **`tidb-log`**（新建 `crates/log`） | 承载 `D00.3` 日志与版本打印后端：`UnifiedTextEncoder`、`UnifiedJsonEncoder`（直接复用 `tidb_base::gostd::{time::duration_string, strconv::format_float}`）、轮转文件与可选缓冲/gzip/超时保护 sink、实现并注册 `StructuredLogger` + `log`/`tracing`/`slog_global` 三桥接适配器、运行时 `set_level` / `replace_logger` / `sync`、`ErrVerboseLogger`、`GeneralLogger` 与 `SlowQueryLogger` sink 预留、全局 `set_panic_hook`、`PrintTiDBInfo` / `GetTiDBInfo`（含 `build.rs` 版本注入） | 仅依赖 `tidb-base`（rank 0）及 `Cargo.lock` 中已有外部 crate（`log`、`tracing`、`tracing-subscriber`、`slog`、`slog-global`、`chrono`、`flate2`、`base64`、`serde_json`、`parking_lot`、`arc-swap`）；绝不依赖 `third_party/`；在 `layers.toml` 登记 `[crate.tidb-log] rank = 1 blocks = []` |
 | **rank 1..15** | 业务 crate（`tidb-memory`, `tidb-runtime`, `tidb-types`, `tidb-store`, `tidb-planner`, `tidb-executor`, `tidb-session` 等） | 全部 Go 移植日志点统一通过 rank-0 `tidb-base` 结构化日志宏发出（直接支持 `&tidb_base::Error`、`&[u8]`、`Duration` 与含空格字符串字面量键，因此 **rank 1 的 `tidb-memory` 与 `tidb-runtime` 无需依赖 `tidb-log`** 即可合法输出 `"connection ID"` 与 `"stack trace"`）；rank >= 7 需要 `LogContext`（`conn`/`session_alias`）、`GeneralLogger` 或 `replace_logger` 的 crate（如 `tidb-sessionctx`、`tidb-session`）可合法向下依赖 `tidb-log`（rank 1） | 100% 满足 `dep.rank < self.rank`（`scripts/check_layers.py`） |
-| **rank 16 / legacy** | `tidb-server` / `poc-server` | 启动时调用 `tidb_log::init_logger(...)`、`tidb_log::set_panic_hook()`、`tidb_log::print_tidb_info()`；接线 `POST /settings` `log_level`、优雅关闭 `sync()`、`general_log` 与 `log_wrappers` 脱敏回调 | 在进程入口完成统一注册 |
+| **rank 16 / legacy** | `tidb-server` / `tidb-server-bin` | 启动时调用 `tidb_log::init_logger(...)`、`tidb_log::set_panic_hook()`、`tidb_log::print_tidb_info()`；接线 `POST /settings` `log_level`、优雅关闭 `sync()`、`general_log` 与 `log_wrappers` 脱敏回调 | 在进程入口完成统一注册 |
 
 ### 3.3 统一核心与多门面直连路由架构
 
-当前 workspace（含外部与 vendored 依赖）存在三套外部/历史日志门面：`log`（15 个正式 crate + `poc-session` + `client-rust` 137 处）、`tracing`（`tidb-memory`、`tidb-runtime` + `poc-domain`/`poc-server`/`tidb-mysql-protocol`）、以及 `slog-global`（`third_party/tikv` 2 处 + `third_party/tikv-shims` 1 处）。
+当前 workspace（含外部与 vendored 依赖）存在三套外部/历史日志门面：`log`（15 个正式 crate + `poc-session` + `client-rust` 137 处）、`tracing`（`tidb-memory`、`tidb-runtime` + `poc-domain`/`tidb-server-bin`/`tidb-mysql-protocol`）、以及 `slog-global`（`third_party/tikv` 2 处 + `third_party/tikv-shims` 1 处）。
 
 - **备选方案对比**：
   - **否决方案 A（`tracing` 作为底层 + `tracing-log`）**：`tracing::*!` 宏语法严格要求标识符键（`$($k:ident).+`），无法表达 `"connection ID"` / `"stack trace"` / `"affected rows"` 等带空格键名，且 `tracing-log` 会丢失精确值类型与 `tidb_base::Error` 原始字节。
@@ -274,7 +274,7 @@
     2. **`log` 外部直连适配器（`log::set_logger`）**：供外部依赖（尤其是 `client-rust` 137 处 `log::*!`）及迁移过渡期的旧调用直达 `UnifiedLoggerCore`；仅使用 `Cargo.lock` 已有的 `log = "0.4"`（可选开启 `kv` 特性支持基本整型/浮点/布尔/字符串字段，不引入 `value-bag`）。
     3. **`tracing` 外部直连适配器（`tracing_subscriber::Layer`）**：`UnifiedTracingLayer` 捕获外部 crate 及 Batch 4 过渡期 legacy `poc-*` / `tidb-mysql-protocol` 的 `tracing::*!` 事件，按声明顺序抽取字段送入 `UnifiedLoggerCore`（并支持线程/任务局部 `LogContext` 绑定 `conn`/`session_alias` 与全局 `keyspaceName`）。Batch 1 中 `tidb-memory`（rank 1）与 `tidb-runtime`（rank 1）的 Go 移植日志点切换至 rank-0 `tidb-base` 结构化宏，彻底解除 `tracing` 对含空格键名的语法限制。
     4. **`slog_global` 外部直连适配器（`slog_global::set_global(BridgeDrain)`）**：极简 `BridgeDrain: slog::Drain` 反转 `OwnedKVList` 头插链表以对齐 Go 绑定字段正序，再写调用点 `record.kv()`，桥接 `third_party/tikv`（2 处）与 `third_party/tikv-shims`（1 处）。**关键规则：严禁调用 `slog_global::redirect_std_log(...)`**，防止与 `log::set_logger` 冲突或递归死循环。
-    5. **`log_wrappers::Value` 脱敏接线（`third_party/tikv-shims/log_wrappers/src/lib.rs`）**：`third_party/tikv-shims/` 属于本项目自建胶水层（不同于上游 vendored `third_party/tikv/`，遵循 `CLAUDE.md` 规则 7 不改 vendored 源码）；Batch 4 时仅在 `log_wrappers` 暴露零依赖脱敏读取原子/回调钩子，由进程入口 `tidb-server` / `poc-server` 注入 `tidb_base::errors::redact_log_enabled_load()`（`tidb-log` 自身绝不引入任何 `third_party/` 依赖，保持 `[third_party.users]` 零新增）。
+    5. **`log_wrappers::Value` 脱敏接线（`third_party/tikv-shims/log_wrappers/src/lib.rs`）**：`third_party/tikv-shims/` 属于本项目自建胶水层（不同于上游 vendored `third_party/tikv/`，遵循 `CLAUDE.md` 规则 7 不改 vendored 源码）；Batch 4 时仅在 `log_wrappers` 暴露零依赖脱敏读取原子/回调钩子，由进程入口 `tidb-server` / `tidb-server-bin` 注入 `tidb_base::errors::redact_log_enabled_load()`（`tidb-log` 自身绝不引入任何 `third_party/` 依赖，保持 `[third_party.users]` 零新增）。
 
 ### 3.4 完整配置键、CLI 参数与动态热更新对照表
 
@@ -332,8 +332,8 @@
      9. `"Check Table Before Drop"` = `false`（bool，读自 `config::CheckTableBeforeDrop`）
      - 注：与 Go 一致，`Store` **不出现在** `Welcome to TiDB.` 日志行内，仅出现在 `GetTiDBInfo()`（供 `-V` 与 `SELECT tidb_version()` 使用，`pkg/util/printer/printer.go:61-87` 输出 9 行键值对，其余 8 项同上；已按 §9.1 **D1 = A1** / `R35` 同步留空 `GoVersion:` 并加 `Rust Version:`）。
    - **清理当前 `tidb-rs` 多处版本口径割裂**：
-     - 目前存在：`crates/poc/domain/src/serverinfo.rs:16-50`（`8.0.11-TiDB-v8.5.8-tidb-rs-<7位>`）、`crates/mysql-protocol/src/constants.rs:161`（过期 `8.0.11-TiDB-v8.4.0-tidb-rs`）、`crates/base/src/mysql/const.rs:36-48`（未接线的 `v8.4.0-this-is-a-placeholder`）、`crates/poc/session/src/constant.rs:19-20` 与 `crates/sessionctx/src/variable/sysvar_data.rs:23,25` 不一致的 `version` / `version_comment`，以及 `crates/poc/server/src/main.rs:200-206`（`tidb_metrics::init`）与 `crates/metrics/src/lib.rs:520`（`tidb_server_info` 指标标签）。
-     - 实施 Batch 0 时统一由 `tidb-log` 提供的版本构建结果初始化 `tidb_base::mysql::{TiDBReleaseVersion, ServerVersion}`（默认 **`v8.5.8+tidb-rs.<7位hash>`** / **`8.0.11-TiDB-v8.5.8+tidb-rs.<7位hash>`**，已按 §9.1 **D1 = A1** / `R35` 拍板），同步更新 `crates/mysql-protocol/src/constants.rs:161`、`crates/poc/domain/src/serverinfo.rs`、`crates/sessionctx/src/variable/sysvar_data.rs:25`、`crates/poc/server/src/main.rs:200-206`（`tidb_metrics::init` -> `tidb_server_info`）与 `/status` JSON（`crates/poc/server/src/status.rs:219`）。
+     - 目前存在：`crates/poc/domain/src/serverinfo.rs:16-50`（`8.0.11-TiDB-v8.5.8-tidb-rs-<7位>`）、`crates/mysql-protocol/src/constants.rs:161`（过期 `8.0.11-TiDB-v8.4.0-tidb-rs`）、`crates/base/src/mysql/const.rs:36-48`（未接线的 `v8.4.0-this-is-a-placeholder`）、`crates/poc/session/src/constant.rs:19-20` 与 `crates/sessionctx/src/variable/sysvar_data.rs:23,25` 不一致的 `version` / `version_comment`，以及 `crates/server-bin/src/main.rs:200-206`（`tidb_metrics::init`）与 `crates/metrics/src/lib.rs:520`（`tidb_server_info` 指标标签）。
+     - 实施 Batch 0 时统一由 `tidb-log` 提供的版本构建结果初始化 `tidb_base::mysql::{TiDBReleaseVersion, ServerVersion}`（默认 **`v8.5.8+tidb-rs.<7位hash>`** / **`8.0.11-TiDB-v8.5.8+tidb-rs.<7位hash>`**，已按 §9.1 **D1 = A1** / `R35` 拍板），同步更新 `crates/mysql-protocol/src/constants.rs:161`、`crates/poc/domain/src/serverinfo.rs`、`crates/sessionctx/src/variable/sysvar_data.rs:25`、`crates/server-bin/src/main.rs:200-206`（`tidb_metrics::init` -> `tidb_server_info`）与 `/status` JSON（`crates/server-bin/src/status.rs:219`）。
 3. **Go v8.5.8 启动阶段实测黄金样本（`tidb-server --store=unistore`）**：
 
 ```text
@@ -362,7 +362,7 @@
 4. **Domain / SchemaSync 关闭**（`domain.go:1145,1320`）：Schema sync 后台循环退出输出 `INFO` `"loadSchemaInLoop exited."`（`domain.go:1145`），注销完成后输出 `INFO` `"domain closed"` `["take time"=...]`；
 5. **刷盘**：调用 `tidb_log::sync()` 退出。
 
-> **混部安全顺序差异说明（有意差异）**：`tidb-rs` 在 `crates/poc/server/src/main.rs` 中先按 Go 顺序在 `setting tidb-server to report unhealthy (shutting-down)` 之后立即关闭 status/RPC 服务并等待其 3 条关闭 `WARN` 输出完成（位于 `domain closed` 之前，与 Go 一致）；但随后有意先执行 `sync.shutdown()` 退出 etcd 注册（输出 `domain closed`），再进入 `Server::serve` 客户端排空（`start drain clients` → `all sessions quit in drain wait time` → `kill all connections.`），与 Go（先排空客户端再关闭 Domain）不同。原因：在混合集群中，让正在下线的 `tidb-rs` 节点第一时间从 etcd 注销，可避免其他 Go TiDB 节点的 DDL 最长空等 15 秒。排空期间正在执行的只读语句依然安全：每条语句在启动时已捕获不可变 `Arc<InfoSchemaV2>` 并在其 MVCC snapshot TS 上读数，当前只读节点不执行写/DDL；未来开放写路径后仍由 schema validator / lease 机制保护在途写入。
+> **混部安全顺序差异说明（有意差异）**：`tidb-rs` 在 `crates/server-bin/src/main.rs` 中先按 Go 顺序在 `setting tidb-server to report unhealthy (shutting-down)` 之后立即关闭 status/RPC 服务并等待其 3 条关闭 `WARN` 输出完成（位于 `domain closed` 之前，与 Go 一致）；但随后有意先执行 `sync.shutdown()` 退出 etcd 注册（输出 `domain closed`），再进入 `Server::serve` 客户端排空（`start drain clients` → `all sessions quit in drain wait time` → `kill all connections.`），与 Go（先排空客户端再关闭 Domain）不同。原因：在混合集群中，让正在下线的 `tidb-rs` 节点第一时间从 etcd 注销，可避免其他 Go TiDB 节点的 DDL 最长空等 15 秒。排空期间正在执行的只读语句依然安全：每条语句在启动时已捕获不可变 `Arc<InfoSchemaV2>` 并在其 MVCC snapshot TS 上读数，当前只读节点不执行写/DDL；未来开放写路径后仍由 schema validator / lease 机制保护在途写入。
 
 Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 条 `http_status.go` `WARN` 会穿插在 `unhealthy` 之后，并发顺序不固定）：
 
@@ -528,7 +528,7 @@ Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 
 3. **上下文 Logger 与 `ErrVerboseLogger` 绑定**：
    - Go 调用 `logutil.Logger(ctx)` 时，Rust 侧必须通过当前任务/会话的上下文 logger 携带 `conn` 与 `session_alias`（或 `category`），不得降级为全局裸 `log::*`；
    - Go 调用 `logutil.ErrVerboseLogger()` 时，Rust 侧必须走强制开启 `errorVerbose` 的入口，确保在全局默认 `disable-error-stack = true` 下仍输出调用栈。
-4. **`#448` 审计插件钩子注释（已生效）**：见 `CLAUDE.md` §2 第 10 条，凡在 `tidb-server`、`tidb-session`、`crates/poc/server` 移植碰到 Go 审计插件钩子处必须留 `// TODO(audit-plugin #448): ...`。
+4. **`#448` 审计插件钩子注释（已生效）**：见 `CLAUDE.md` §2 第 10 条，凡在 `tidb-server`、`tidb-session`、`crates/server-bin` 移植碰到 Go 审计插件钩子处必须留 `// TODO(audit-plugin #448): ...`。
 
 ---
 
@@ -560,7 +560,7 @@ Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 
 
 - **汇总**：
   - **分层正式 crate**：`log::*!` / `tracing::*!` 调用 **144** 处 + `crates/base/src/config/mod.rs` pre-logger `eprintln!`/`println!` **5** 处（合计 **149** 处非 `terror` 输出调用）+ `terror::{log, call, must_nil}` **25** 处；
-  - **legacy PoC 服务端/协议 crate（4 个）**：`poc-domain` 28 + `poc-server` 27 + `tidb-mysql-protocol` 14 + `poc-session` 6 = **75** 处（CLI 对比工具 `tools/ab` / `tidb-ab` 的 36 处终端 `print!` 属交互式 CLI 输出，不计入服务端日志基线）；
+  - **legacy PoC 服务端/协议 crate（4 个）**：`poc-domain` 28 + `tidb-server-bin` 27 + `tidb-mysql-protocol` 14 + `poc-session` 6 = **75** 处（CLI 对比工具 `tools/ab` / `tidb-ab` 的 36 处终端 `print!` 属交互式 CLI 输出，不计入服务端日志基线）；
   - **`client-rust` fork**：`src/` 内 **137** 处 `log::*!`；
   - **`third_party/`**：`third_party/tikv/tidb_query_datatype/src/codec/mysql/decimal.rs` **2** 处 + `third_party/tikv-shims/tikv_util/src/codec/bytes.rs:112` **1** 处（共 3 处 `slog-global` 调用，均经 `third_party/tikv-shims/tikv_util/src/log.rs` 转发），另含 `third_party/tikv-shims/log_wrappers/src/lib.rs` **1** 处脱敏占位。
 
@@ -577,7 +577,7 @@ Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 
 | 分层 (rank 11–12) | `tidb-store` / `tidb-sessiontxn` / `tidb-expr-pushdown` / `tidb-domain` | `log` | 17 / 4 / 5 / 9 | 0 / 0 / 0 / 0 | 0 | 14 / 4 / 5 / 7 | 1 / 0 / 1 / 1 |
 | 分层 (rank 13–16) | `tidb-planner` / `tidb-executor` / `tidb-session` / `tidb-server` | `log` | 12 / 22 / 16 / 4 | 1 / 1 / 0 / 0 | 0 | 11 / 20 / 14 / 4 | 2 / 3 / 2 / 0 |
 | **分层合计** | **19 个有输出的分层 crate** | `log` + `tracing` | **144** | **25** | **5** | **118 (+3)** | **12** |
-| Legacy PoC | `poc-domain` / `poc-server` / `tidb-mysql-protocol` / `poc-session` | `tracing` / `log` | 28 / 27 / 14 / 6 (**75**) | 0 | 0 | 3 / 1 / 0 / 4 (**8**) | 0 / 11 / 0 / 1 (**12**) |
+| Legacy PoC | `poc-domain` / `tidb-server-bin` / `tidb-mysql-protocol` / `poc-session` | `tracing` / `log` | 28 / 27 / 14 / 6 (**75**) | 0 | 0 | 3 / 1 / 0 / 4 (**8**) | 0 / 11 / 0 / 1 (**12**) |
 
 **归纳 6 类现存偏差**：
 1. **字段插值进消息字符串**：分层代码中 `118 / 144` 处（如 `crates/executor/src/consistency.rs:67`、`crates/session/src/session.rs:1172,1570`、`crates/store/src/copr/coprocessor.rs:2002`）。
@@ -585,17 +585,17 @@ Go v8.5.8 实测 `SIGTERM` 核心捕获片段（状态服务默认开启时，3 
 3. **键名或消息原文偏移**：如 `crates/memory/src/sqlkiller.rs:194` 把 `"connection ID"` 写成 `connection_id`、`crates/mysql-protocol/src/{conn,server}.rs` 自创英文消息而非 Go 原文。
 4. **`terror::must_nil` 级别偏差**：`crates/base/src/terror.rs:393` 使用 `log::error!` 而非 `[FATAL]`，且 `must_nil`/`call`/`log` 均未结构化。
 5. **已移植 Go 函数中的日志遗漏**：合并 `go-part:` 对比参照树，共检出 **73** 个已移植 Go 符号少于 Go 原文日志数量（累计差值 105 处），其中在 Rust 已有日志的 **10** 个核心函数内部存在 **21** 处明确分支遗漏（包括 `Domain.Reload`、`Domain.loadInfoSchema`、`ExecStmt.Exec`、`recordSet.Finish`、`ResetContextOfStmt`、`ColumnSubstituteImpl`、`tryLockMDLAndUpdateSchemaIfNecessary`、`session.doCommitWithRetry`、`autoCommitAfterStmt`、`InitMemoryHook`），其余多属未移植 `X` 边界或 Go 调试日志。
-6. **Rust 独有 `glue:` 日志**：如 `crates/executor/src/prepared.rs:86`、`crates/executor/src/projection.rs:766`、`crates/poc/server/src/main.rs` 11 处等，统一规范为结构体字段输出且杜绝多行 `\n` 拼接（例如 `main.rs:328` `"statement timing\n{}"` 必须改为单行结构化字段）。
+6. **Rust 独有 `glue:` 日志**：如 `crates/executor/src/prepared.rs:86`、`crates/executor/src/projection.rs:766`、`crates/server-bin/src/main.rs` 11 处等，统一规范为结构体字段输出且杜绝多行 `\n` 拼接（例如 `main.rs:328` `"statement timing\n{}"` 必须改为单行结构化字段）。
 
 ### 7.2 分批回改计划与验收标准
 
 | 批次 | 范围 | 主要交付物 | 验收标准 |
 |---|---|---|---|
-| **Batch 0：底座、规则与优先运维日志** | `tidb-base`、`tidb-log`（新建）、`CLAUDE.md`、`docs/porting/mappings.md`、`scripts/check_log_parity.py`、`poc-server`/`tidb-server` | 新建 `tidb-log`（编码器/轮转/`general_log`/panic hook/`build.rs` 版本注入）；补齐 `tidb-base` 堆栈/`terror`（保持 `gen_with_stack`/`fast_gen` 不脱敏以对齐 Go）；接入 CI 规则 A/B/C 与棘轮；率先上线启动横幅、优雅关闭序列、`command dispatched failed`（含 `parse SQL failed` / `compile SQL failed` / `parser::normalize` / 预处理参数）以及 `expensive_query`/OOM 格式化函数（`crates/session/src/expensive_query.rs`）；**说明**：(1) `expensive_query` 100ms 后台轮询与 OOM `set_log_hook` 生产接线依赖 `SessionManager`（D03.1）与 A1 `SessionVars.MemTracker`/`OOMAction`，拆入后续 issue `#464`；(2) `command dispatched failed` 的 `[err="[<class>:<code>]..."]` 及实时 `txn_mode`/`timestamp`/`status`/`redact_mode` 对齐仅在开启新执行栈（`NewStackMode`）时成立，默认 `NewStackMode::Off` 的 PoC 引擎路径无 `source_err` 前缀且会话字段使用兜底值 | `check_layers.py` 通过；`check_log_parity.py` 规则 A 归 0；编码器、error/stack/panic 及上述运维日志整行黄金测试全绿 |
+| **Batch 0：底座、规则与优先运维日志** | `tidb-base`、`tidb-log`（新建）、`CLAUDE.md`、`docs/porting/mappings.md`、`scripts/check_log_parity.py`、`tidb-server-bin`/`tidb-server` | 新建 `tidb-log`（编码器/轮转/`general_log`/panic hook/`build.rs` 版本注入）；补齐 `tidb-base` 堆栈/`terror`（保持 `gen_with_stack`/`fast_gen` 不脱敏以对齐 Go）；接入 CI 规则 A/B/C 与棘轮；率先上线启动横幅、优雅关闭序列、`command dispatched failed`（含 `parse SQL failed` / `compile SQL failed` / `parser::normalize` / 预处理参数）以及 `expensive_query`/OOM 格式化函数（`crates/session/src/expensive_query.rs`）；**说明**：(1) `expensive_query` 100ms 后台轮询与 OOM `set_log_hook` 生产接线依赖 `SessionManager`（D03.1）与 A1 `SessionVars.MemTracker`/`OOMAction`，拆入后续 issue `#464`；(2) `command dispatched failed` 的 `[err="[<class>:<code>]..."]` 及实时 `txn_mode`/`timestamp`/`status`/`redact_mode` 对齐仅在开启新执行栈（`NewStackMode`）时成立，默认 `NewStackMode::Off` 的 PoC 引擎路径无 `source_err` 前缀且会话字段使用兜底值 | `check_layers.py` 通过；`check_log_parity.py` 规则 A 归 0；编码器、error/stack/panic 及上述运维日志整行黄金测试全绿 |
 | **Batch 1：底层 crate**（rank 0–4） | `tidb-base`(10+5), `tidb-parser`(1), `tidb-memory`(9), `tidb-runtime`(3), `tidb-types`(11+9), `tidb-codec`(1+5) | 清零插值；`tidb-memory` 与 `tidb-runtime` 切换至 rank-0 `tidb-base` 结构化宏，修 `sqlkiller.rs` `"connection ID"`、`pool.rs` 补 `["stack trace"=...]` 并改用 `catch_unwind_capture`；回改全部 14 处 `terror::log` | 上述 crate 规则 A/B/C 零违规，下压 `log_parity_ratchet.tsv` |
 | **Batch 2：存储、KV 与元数据**（rank 5–12） | `tidb-kv`(6+1), `tidb-tablecodec`(0+2), `tidb-infoschema`(12+1), `tidb-statistics`(2), `tidb-store`(17), `tidb-sessiontxn`(4), `tidb-expr-pushdown`(5), `tidb-expression`(0+5), `tidb-domain`(9) | `coprocessor.rs` panic/慢 cop 结构化；`Domain.Reload` 等 2 处遗漏补齐；`X` 写路径分支标注 `// log-skip:` | 上述 crate 规则 B/C 零违规，下压棘轮基线 |
 | **Batch 3：规划、执行、会话与服务**（rank 13–16） | `tidb-planner`(12+1), `tidb-executor`(22+1), `tidb-session`(16), `tidb-server`(4) | `consistency.rs` 补 `[stack=...]`；`session.rs` `GENERAL_LOG` 迁入 `GeneralLogger` 与结构化字段；补 `compile SQL failed`/`run statement failed`/`command dispatched failed` 与遗漏分支 | 分层生产代码插值与未登记偏差清零（棘轮归 0） |
-| **Batch 4：Legacy PoC、`client-rust` 与 `third_party` 接线** | `poc-server`(27), `tidb-mysql-protocol`(14), `poc-domain`(28), `poc-session`(6), `client-rust`(137), `third_party/tikv-shims` | PoC 接入 `tidb-log`（替换 `tracing_subscriber::fmt`）；协议层对齐握手/关闭/panic 日志；`client-rust` 137 处改结构化 KV 并补 `"get timestamp too slow"` 等运维日志；`log_wrappers` 接入脱敏 | 全进程不再依赖 `tracing_subscriber::fmt`，端到端输出 100% 符合统一单行契约 |
+| **Batch 4：Legacy PoC、`client-rust` 与 `third_party` 接线** | `tidb-server-bin`(27), `tidb-mysql-protocol`(14), `poc-domain`(28), `poc-session`(6), `client-rust`(137), `third_party/tikv-shims` | PoC 接入 `tidb-log`（替换 `tracing_subscriber::fmt`）；协议层对齐握手/关闭/panic 日志；`client-rust` 137 处改结构化 KV 并补 `"get timestamp too slow"` 等运维日志；`log_wrappers` 接入脱敏 | 全进程不再依赖 `tracing_subscriber::fmt`，端到端输出 100% 符合统一单行契约 |
 
 ---
 

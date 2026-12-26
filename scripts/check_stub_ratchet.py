@@ -11,7 +11,7 @@ non-test Rust file under crates/ (not crates/spike, not tests/, tests.rs, *_test
 `// glue: ...` comment naming `blocked-by:<block>`, or a `blocked("<block>", ...)` call. Prose
 mentioning blocked-by in other comments is not a stub, nor is a `#[cfg(test)] mod` (the unit
 tests at the end of a file). An area is a crate directory
-(`crates/<name>` or `crates/poc/<name>`).
+(`crates/<name>`).
 
 The baseline (scripts/stub_ratchet.tsv) holds the count per area. The count may only go down:
 a PR that adds a stub over the baseline fails here (raising the baseline is a visible, reviewed

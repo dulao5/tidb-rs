@@ -2,7 +2,7 @@
 //!
 //! Each `TableInfo` / `ColumnInfo` / `IndexInfo` of the infoschema is one `Arc` allocation:
 //! `ArcInner<T>` = two reference counts (16 B) + `T`. The server's global allocator is
-//! jemalloc (`crates/poc/server/src/main.rs`, every platform), which rounds a request up to a
+//! jemalloc (`crates/server-bin/src/main.rs`, every platform), which rounds a request up to a
 //! size class: 16 B steps up to 128 B, then four classes per doubling (…, 256, 320, 384, 448,
 //! 512, 640, …). Shrinking a struct saves memory only when `ArcInner<T>` crosses into a lower
 //! class, and growing it by a single byte past a class boundary costs a whole class step on

@@ -199,7 +199,7 @@ pub fn with_control_handle(handle: tokio::runtime::Handle) -> DriverOption {
 }
 
 /// Configures `grpc_connection_count` per TiKV store for the data-plane client.
-// glue: L2 Rust connection-count option matching poc-server --tikv-connections
+// glue: L2 Rust connection-count option matching tidb-server-bin --tikv-connections
 pub fn with_tikv_connections(count: usize) -> DriverOption {
     Box::new(move |c: &mut TiKVDriver| {
         c.tikv_connections = Some(count.max(1));

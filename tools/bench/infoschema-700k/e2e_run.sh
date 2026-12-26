@@ -199,8 +199,8 @@ for eng in "${order_arr[@]}"; do
   [ "$eng" = "rust" ] && need_rust=1
 done
 if [ "$need_rust" = 1 ] && [ -z "$rust_bin" ]; then
-  echo "[E2E] Building tidb-rs (poc-server --release)..." >&2
-  rust_bin=$(cd "$root" && cargo build --release --locked -p poc-server --bin tidb-server --message-format=json |
+  echo "[E2E] Building tidb-rs (tidb-server-bin --release)..." >&2
+  rust_bin=$(cd "$root" && cargo build --release --locked -p tidb-server-bin --bin tidb-server --message-format=json |
     python3 -c 'import json,sys
 for l in sys.stdin:
     m = json.loads(l)

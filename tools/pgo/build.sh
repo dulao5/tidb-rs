@@ -46,7 +46,7 @@ mkdir -p "$out"
 build() {
     echo "== build: $1"
     RUSTFLAGS="${RUSTFLAGS:-} $1" CARGO_INCREMENTAL=0 \
-        cargo build ${jobs:+-j "$jobs"} --release --locked -p poc-server --target "$triple" --target-dir "$out"
+        cargo build ${jobs:+-j "$jobs"} --release --locked -p tidb-server-bin --target "$triple" --target-dir "$out"
 }
 
 if [ -z "$profile" ]; then

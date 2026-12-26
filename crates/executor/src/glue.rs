@@ -542,7 +542,7 @@ pub trait SessionContext: Send {
         crate::profile::global_local_cpu_profiler()
     }
     /// Local jemalloc heap profiler callback for `PERFORMANCE_SCHEMA.tidb_profile_memory` (`D06.6` S2, N0).
-    // glue: D06.6 S2 local heap profiler hook (defaults to process-global poc-server hook)
+    // glue: D06.6 S2 local heap profiler hook (defaults to process-global tidb-server-bin hook)
     fn local_heap_profiler(&self) -> Option<crate::profile::LocalHeapProfileFn> {
         crate::profile::global_local_heap_profiler()
     }

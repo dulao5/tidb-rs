@@ -588,8 +588,8 @@ build_both_engines() {
 
   # 3a. Build Rust tidb-rs release binary.
   if [ -z "$rust_bin" ]; then
-    log "Step 3a: Building Rust tidb-rs (poc-server --release --locked)..."
-    rust_bin=$(cd "$root" && cargo build --release --locked -p poc-server --bin tidb-server --message-format=json |
+    log "Step 3a: Building Rust tidb-rs (tidb-server-bin --release --locked)..."
+    rust_bin=$(cd "$root" && cargo build --release --locked -p tidb-server-bin --bin tidb-server --message-format=json |
       python3 -c 'import json,sys
 for l in sys.stdin:
     m = json.loads(l)
@@ -795,7 +795,7 @@ done
 if [ "$dry_run" = 1 ]; then
   log "DRY-RUN: planned execution:"
   [ "$skip_deps" = 0 ] && log "  - Install Ubuntu 24.04 apt packages, rustup toolchain, Go (from tidb-v8.5.8 go.mod), tiup pd/tikv:$tidb_tag"
-  [ "$skip_build" = 0 ] && log "  - Build Rust tidb-server (--release --locked -p poc-server) & Go tidb-server ($tidb_tag @ $tidb_commit)"
+  [ "$skip_build" = 0 ] && log "  - Build Rust tidb-server (--release --locked -p tidb-server-bin) & Go tidb-server ($tidb_tag @ $tidb_commit)"
   for t in "${tier_list[@]}"; do
     t=$(echo "$t" | xargs)
     [ -z "$t" ] && continue

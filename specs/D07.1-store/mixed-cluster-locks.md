@@ -73,7 +73,7 @@
 
 ```sh
 scripts/playground.sh start && scripts/sysbench-prepare.sh -t 1 -s 100000 -r 8
-cargo run --release -p poc-server -- -P 27001 --pd 127.0.0.1:25379 --auto-tls=false &
+cargo run --release -p tidb-server-bin -- -P 27001 --pd 127.0.0.1:25379 --auto-tls=false &
 (cd tools/ab/locks && go build -o /tmp/lockgen ./lockgen)
 tools/ab/locks/mixed_locks.py --lockgen /tmp/lockgen --json /tmp/locks.json
 ```

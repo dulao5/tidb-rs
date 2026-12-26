@@ -3,7 +3,7 @@
 //! Delegates TCP / Unix domain socket accept loops, HAProxy PROXY protocol v1/v2, `PeerHost`,
 //! `ClientConn::handshake()`, `register_conn()`, `ClientConn::run()`, `Server::close()`, and
 //! `Server::drain_clients(15s, 1s)` directly to `tidb_server::server::Server` while placing each
-//! accepted connection on `poc-server`'s `ExecPool`.
+//! accepted connection on `tidb-server-bin`'s `ExecPool`.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

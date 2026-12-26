@@ -323,7 +323,7 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_info",
         Wired {
-            prod_file: "poc/server/src/main.rs",
+            prod_file: "server-bin/src/main.rs",
             symbol: "init",
         },
     ),
@@ -344,7 +344,7 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_maxprocs",
         Wired {
-            prod_file: "poc/server/src/main.rs",
+            prod_file: "server-bin/src/main.rs",
             symbol: "init",
         },
     ),

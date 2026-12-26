@@ -35,7 +35,7 @@
 ```sh
 scripts/playground.sh start -t perf -o 25000
 scripts/sysbench-prepare.sh -P 29000 -t 1 -s 10000 -r 4
-cargo build --release -p poc-server --bin tidb-server
+cargo build --release -p tidb-server-bin --bin tidb-server
 tools/perf/point_select_gate.py --go 127.0.0.1:29000 --go-status 127.0.0.1:35080 \
     --rs-bin target/release/tidb-server --pd 127.0.0.1:27379
 # 只看分配：加 --allocs-only；Go 默认配置：--go-instance-cache off

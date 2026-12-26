@@ -3,7 +3,7 @@
 //! `load_info.go`, `hardware_info.go`, `system_info.go`, `search_log.go`).
 //!
 //! Produces pure-Rust `tidb_kv::diag::{DiagServerInfoItem, DiagLogMessage}` payloads so the
-//! status-port HTTP/2 gRPC handler (`crates/poc/server/src/rpc.rs`) can wire them without
+//! status-port HTTP/2 gRPC handler (`crates/server-bin/src/rpc.rs`) can wire them without
 //! duplicating system-introspection or log-scanning logic.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

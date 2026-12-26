@@ -1,7 +1,8 @@
-//! Read-only TiDB-compatible SQL node (prototype). See docs/adr/0001.
+//! The entry point of `tidb-server` (Go: `cmd/tidb-server`), a read-only TiDB-compatible SQL
+//! node. See docs/architecture/architecture.md.
 //!
 //! The MySQL protocol layer is wired to the SQL sessions of `tidb-session`, which read from the
-//! TiKV cluster behind `--pd` (see docs/adr/0004-prototype-sql-layer.md).
+//! TiKV cluster behind `--pd`.
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +35,7 @@ use tidb_prof_conf as _;
 #[derive(Debug, Parser)]
 #[command(
     name = "tidb-server",
-    about = "tidb-rs read-only SQL node (prototype)",
+    about = "tidb-rs read-only SQL node",
     disable_version_flag = true
 )]
 struct Args {

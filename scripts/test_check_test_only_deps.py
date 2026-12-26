@@ -45,11 +45,11 @@ class TestOnlyDeps(unittest.TestCase):
     def test_normal_dependency_on_the_oracle_crate_fails(self):
         oracle = pkg(ORACLE, "crates/expr-pushdown-oracle", [("tidb_query_expr", "dev", None)])
         planner = pkg("tidb-planner", "crates/planner", [(ORACLE, None, None)])
-        server = pkg("poc-server", "crates/poc/server", [("tidb-planner", None, None)])
+        server = pkg("tidb-server-bin", "crates/server-bin", [("tidb-planner", None, None)])
         errs = c.violations(meta(EXPR, oracle, planner, server))
         self.assertEqual(len(errs), 2)
-        self.assertIn(f"poc-server -> tidb-planner -> {ORACLE}", errs[0])
-        self.assertIn(f"tidb-planner -> {ORACLE}", errs[1])
+        self.assertIn(f": tidb-planner -> {ORACLE}", errs[0])
+        self.assertIn(f"tidb-server-bin -> tidb-planner -> {ORACLE}", errs[1])
 
     def test_dev_dependency_on_the_oracle_crate_is_allowed(self):
         # This script guards only the production build; check_layers.py forbids even this edge.
