@@ -11,9 +11,9 @@ process, tech debt and performance plan, with HTML diagrams), then
 
 ## Status
 
-One `tidb-server` binary carries two stacks:
+The `tidb-server` binary runs the ported stack:
 
-- **New stack** (`crates/*` ranked in `layers.toml`, ranks 0–16): ported block by block from Go
+- **The stack** (`crates/*` ranked in `layers.toml`, ranks 0–16): ported block by block from Go
   v8.5.8, every function marked `// go: <Func> L1|L2`. Covers the read path: MySQL protocol,
   session and system variables, parser, the logical and physical optimizer (cost model v2,
   cardinality, ranger, join reorder), executors (point get, table/index readers, IndexLookUp,
