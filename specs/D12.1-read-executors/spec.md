@@ -509,6 +509,7 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 10. **failpoint、Go runtime trace 与未移植的 D14.1 执行器指标**（`table_reader.go:230-235`、`distsql.go:856,1164,1210-1222,1615-1628,2216`、`builder.go:3830-3839,4379`）：failpoint 与 trace 不移植；D14.1 执行器指标缺失对运维可观测性可见，属 D14.1 临时缺口（待 D14.1 统一接入）。
 11. **`tableResultHandler.nextRaw` 的上下文取消原因归一化**（`table_reader.go:686-702`、`analyze_utils.go:112`）：在 `M-GOCTX` 下保留 `next_raw` 方法并归一化取消错误（第 2A 部分常规 SQL 只走 `next_chunk`，`next_raw` 供后续 `ANALYZE` / `CHECKSUM` 调用）。
 12. **`GetSelectResultConcurrency` 对 2C 限流无差异**：按维护者决定，D07.3（#410）已将 `distsql::select*` 改为 `async fn` 并即时构造 `CopIterator`，因此 2C `fetchHandlesRolling` 在首次 `Next` 之前读到的并发度与 Go 100% 一致，不改变发往 TiKV 的请求数量与时机。
+13. **索引回表的 worker 按需启动，小语句不离开消费者的 task**（`distsql.go:737-812,814,1147`）：Go 在首次 `Next` 时启动 1 个 `indexWorker` 和全部 `indexLookupConcurrency` 个 `tableWorker`；Rust 只在有任务且已启动的 worker 都忙时才再启动一个（上限相同），索引 worker 和第一个表 worker 先由 `Next` 自己 poll，出现第二个表 worker 或 `Next` 返回一个满 chunk 时移到池里（N3 §3.1 第 3 条的例外）。批次划分、顺序、错误和 `EXPLAIN ANALYZE` 的并发度显示不变。
 
 ---
 

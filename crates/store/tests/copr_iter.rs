@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tidb_base::errors::Error;
-use tidb_kv::kv::{ClientSendOption, ReqTypeDAG, Request, new_non_partitioned_key_ranges};
+use tidb_kv::kv::{
+    ClientSendOption, ReqTypeDAG, Request, new_non_paritioned_key_ranges_with_hint,
+    new_non_partitioned_key_ranges,
+};
 use tidb_kv::option::ReplicaReadType;
 use tidb_kv::{Key, KeyRange};
 use tidb_store::copr::coprocessor::{CopResponse, build_key_ranges};
@@ -1922,4 +1925,59 @@ async fn csd8a_tidb_cop_fanout_ddl_owner_and_send_err_warnings() {
     assert!(err3.to_string().contains("tidb region err"), "{err3}");
     assert_eq!(mock_err.region_miss_backoffs.load(Ordering::SeqCst), 0);
     it3.close().await.unwrap();
+}
+
+/// Up to four small tasks run in the task that calls `next`, with the concurrency they have in Go.
+/// More of them, or a large one, get tasks of their own.
+#[tokio::test]
+async fn a_few_small_tasks_are_sent_from_the_callers_task() {
+    let splits: [&[u8]; 4] = [b"b", b"c", b"d", b"e"];
+    for (keys, hint, at_home) in [
+        (2, 1, true),
+        (4, 1, true),
+        (5, 1, false),
+        (2, 100_000, false),
+    ] {
+        for keep_order in [false, true] {
+            let senders = Arc::new(Mutex::new(Vec::new()));
+            let mut mock = MockStore::new(&splits, {
+                let senders = senders.clone();
+                move |m, req, region| {
+                    senders.lock().unwrap().push(tokio::task::id());
+                    echo(m, req, region)
+                }
+            });
+            mock.send_delay = Some(Duration::from_millis(20));
+            let mock = Arc::new(mock);
+            let ranges = (0..keys)
+                .flat_map(|i| [vec![b'a' + i, b'1'], vec![b'a' + i, b'2']])
+                .collect::<Vec<_>>();
+            let ranges: Vec<&[u8]> = ranges.iter().map(Vec::as_slice).collect();
+            let req = Request {
+                key_ranges: Some(new_non_paritioned_key_ranges_with_hint(
+                    build_key_ranges(&ranges),
+                    Some(vec![hint; keys as usize]),
+                )),
+                concurrency: 15,
+                keep_order,
+                ..request(&[])
+            };
+            let (me, got) = tokio::spawn({
+                let mock = mock.clone();
+                async move { (tokio::task::id(), run(mock, req).await.unwrap()) }
+            })
+            .await
+            .unwrap();
+            let senders = senders.lock().unwrap();
+            assert_eq!((got.len(), senders.len()), (keys as usize, keys as usize));
+            assert!(
+                senders.iter().all(|id| (*id == me) == at_home),
+                "{keys} tasks of {hint} rows"
+            );
+            if keys == 4 {
+                // Go's extra concurrency for four small tasks.
+                assert_eq!(mock.max_in_flight.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
 }

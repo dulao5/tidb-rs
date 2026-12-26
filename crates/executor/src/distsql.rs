@@ -45,6 +45,7 @@ use tidb_planner::core::physical_plans::{PhysicalIndexScan, PushedDownLimit};
 use tidb_planner::ranger::detacher::detach_simple_cond_and_build_range_for_index;
 use tidb_planner::util::byitem::ByItems;
 use tidb_runtime::channel as runtime_channel;
+use tidb_runtime::home_tasks::HomeTasks;
 use tidb_runtime::slice::CheckpointStride;
 use tidb_sessionctx::distsql_ctx::DistSQLContext;
 use tidb_sessionctx::exprctx::ExprContextRef;
@@ -76,6 +77,7 @@ use crate::internal::exec::executor::{
     ExecutorStats, new_executor_meta,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
+use crate::lazy_workers::{LazyWorkers, TasksInHand};
 use crate::sortexec::sort_util::get_recover_error;
 use crate::table_reader::{
     SelectResultHook, TableReaderExecutor, TableReaderExecutorContext, kv_ctx_from_dctx_with_span,
@@ -1361,8 +1363,8 @@ pub struct IndexLookUpExecutor {
     pub(crate) finished_tx: Option<watch::Sender<bool>>,
     pub(crate) result_rx: Option<mpsc::Receiver<ResultTaskHandle>>,
     pub(crate) result_curr: Option<LookupTableTaskResult>,
-    pub(crate) idx_worker_handle: Option<JoinHandle<()>>,
-    pub(crate) tbl_worker_handles: Vec<JoinHandle<()>>,
+    /// The index worker and the table workers, which it starts as it needs them.
+    pub(crate) workers: HomeTasks,
 
     pub mem_tracker: Option<Arc<Tracker>>,
     pub check_index_value: Option<CheckIndexValue>,
@@ -1400,12 +1402,8 @@ impl Drop for IndexLookUpExecutor {
         if let Some(tx) = self.finished_tx.take() {
             let _ = tx.send(true);
         }
-        if let Some(handle) = self.idx_worker_handle.take() {
-            handle.abort();
-        }
-        for handle in self.tbl_worker_handles.drain(..) {
-            handle.abort();
-        }
+        // Drops or aborts the workers.
+        self.workers = HomeTasks::default();
         self.result_rx = None;
         self.result_curr = None;
     }
@@ -1578,8 +1576,7 @@ impl IndexLookUpExecutor {
         self.result_curr = None;
         self.finished_tx = None;
         self.result_rx = None;
-        self.idx_worker_handle = None;
-        self.tbl_worker_handles.clear();
+        self.workers = HomeTasks::default();
         Ok(())
     }
 
@@ -1665,16 +1662,27 @@ impl IndexLookUpExecutor {
             select_result_hook: self.select_result_hook.clone(),
         });
 
+        self.workers = HomeTasks::new(ctx.pool.clone());
+        let table_workers = TableWorkerStarter {
+            workers: LazyWorkers::new(
+                shared.ctx.index_lookup_concurrency.max(1) as usize,
+                self.workers.starter(),
+            ),
+            exec_ctx: ctx.clone(),
+            shared: Arc::clone(&shared),
+            work_rx: Arc::new(AsyncMutex::new(work_rx)),
+            finished_rx: finished_rx.clone(),
+        };
         self.start_index_worker(
             ctx,
-            Arc::clone(&shared),
+            shared,
             kv_ranges,
             work_tx,
+            table_workers,
             result_tx,
-            finished_rx.clone(),
+            finished_rx,
             init_batch_size as isize,
         )?;
-        self.start_table_worker(ctx, shared, work_rx, finished_rx);
 
         self.finished_tx = Some(finished_tx);
         self.result_rx = Some(result_rx);
@@ -1690,6 +1698,7 @@ impl IndexLookUpExecutor {
         shared: Arc<IndexLookUpShared>,
         kv_ranges: Vec<Vec<KeyRange>>,
         work_tx: mpsc::Sender<LookupTableWorkTask>,
+        table_workers: TableWorkerStarter,
         result_tx: mpsc::Sender<ResultTaskHandle>,
         mut finished_rx: watch::Receiver<bool>,
         init_batch_size: isize,
@@ -1722,7 +1731,7 @@ impl IndexLookUpExecutor {
         let need_merge = shared.keep_order && need_merge_sort(&shared.by_items, kv_ranges.len());
 
         let index_exec_ctx = ctx.clone();
-        let handle = spawn_lookup_worker(ctx, "IndexLookUpIndexWorker", async move {
+        self.workers.start("IndexLookUpIndexWorker", async move {
             let panic_result_tx = result_tx.clone();
             let mut panic_finished_rx = finished_rx.clone();
             let worker_fut = async move {
@@ -1733,6 +1742,7 @@ impl IndexLookUpExecutor {
                     exec_ctx: index_exec_ctx,
                     shared: Arc::clone(&shared),
                     work_tx: Some(work_tx),
+                    table_workers,
                     result_tx: Some(result_tx),
                     finished_rx: finished_rx.clone(),
                     keep_order: shared.keep_order,
@@ -1948,39 +1958,7 @@ impl IndexLookUpExecutor {
             }
         });
 
-        self.idx_worker_handle = Some(handle);
         Ok(())
-    }
-
-    // go: IndexLookUpExecutor.startTableWorker L2 (spawns async tasks sharing Arc<tokio::sync::Mutex<mpsc::Receiver>>; no trace region, M-GO, M-CH)
-    fn start_table_worker(
-        &mut self,
-        ctx: &ExecCtx,
-        shared: Arc<IndexLookUpShared>,
-        work_rx: mpsc::Receiver<LookupTableWorkTask>,
-        finished_rx: watch::Receiver<bool>,
-    ) {
-        let lookup_concurrency_limit = shared.ctx.index_lookup_concurrency.max(1) as usize;
-        let shared_work_rx = Arc::new(AsyncMutex::new(work_rx));
-        self.tbl_worker_handles = Vec::with_capacity(lookup_concurrency_limit);
-        for worker_id in 0..lookup_concurrency_limit {
-            let worker_tracker = new_tracker(worker_id as isize, -1);
-            let _ = worker_tracker.attach_to(&shared.mem_tracker);
-            let mut worker = TableWorker {
-                shared: Arc::clone(&shared),
-                work_rx: Arc::clone(&shared_work_rx),
-                finished_rx: finished_rx.clone(),
-                keep_order: shared.keep_order,
-                handle_idx: shared.handle_idx.clone(),
-                mem_tracker: worker_tracker,
-                check_index_value: shared.check_index_value.clone(),
-            };
-            let exec_ctx = ctx.clone();
-            let handle = spawn_lookup_worker(ctx, "IndexLookUpTableWorker", async move {
-                worker.pick_and_exec_task(&exec_ctx).await;
-            });
-            self.tbl_worker_handles.push(handle);
-        }
     }
 
     /// Close implements Exec Close interface.
@@ -2043,15 +2021,7 @@ impl IndexLookUpExecutor {
         if let Some(mut rx) = self.result_rx.take() {
             runtime_channel::clear(&mut rx).await;
         }
-        // Await handles without removing them until complete so Drop still aborts if Close is cancelled.
-        if let Some(handle) = self.idx_worker_handle.as_mut() {
-            let _ = handle.await;
-            self.idx_worker_handle = None;
-        }
-        while let Some(handle) = self.tbl_worker_handles.last_mut() {
-            let _ = handle.await;
-            self.tbl_worker_handles.pop();
-        }
+        self.workers.join().await;
         self.worker_started = false;
         self.result_curr = None;
         Ok(())
@@ -2082,6 +2052,8 @@ impl IndexLookUpExecutor {
                 }
                 result_task.cursor += num_to_append;
                 if req.is_full() {
+                    // The workers go on while the caller uses these rows.
+                    self.workers.send_away();
                     return Ok(());
                 }
             }
@@ -2100,11 +2072,11 @@ impl IndexLookUpExecutor {
         let Some(rx) = self.result_rx.as_mut() else {
             return Ok(None);
         };
-        let Some(done_rx) = rx.recv().await else {
+        let Some(done_rx) = self.workers.run(rx.recv()).await else {
             return Ok(None);
         };
         let mut index_fetched_instant = enable_stats.then(Instant::now);
-        let task_res = match done_rx.await {
+        let task_res = match self.workers.run(done_rx).await {
             Ok(res) => res?,
             Err(_) => {
                 if self.finished_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
@@ -2389,6 +2361,7 @@ struct IndexWorker {
     exec_ctx: ExecCtx,
     shared: Arc<IndexLookUpShared>,
     work_tx: Option<mpsc::Sender<LookupTableWorkTask>>,
+    table_workers: TableWorkerStarter,
     result_tx: Option<mpsc::Sender<ResultTaskHandle>>,
     finished_rx: watch::Receiver<bool>,
     keep_order: bool,
@@ -2714,6 +2687,9 @@ impl IndexWorker {
             }
         }
 
+        if table_pair.is_some() {
+            self.table_workers.before_send();
+        }
         if let Some((work_task, done_rx)) = table_pair
             && let (Some(work_tx), Some(result_tx)) = (&self.work_tx, &self.result_tx)
         {
@@ -3020,9 +2996,49 @@ impl IndexWorker {
 // tableWorker & consistency check
 // ============================================================================
 
+/// Starts the table workers. Go starts all of them together with the index worker; here the index
+/// worker starts one when it has a task and the started ones are busy (rs-native).
+struct TableWorkerStarter {
+    workers: LazyWorkers,
+    exec_ctx: ExecCtx,
+    shared: Arc<IndexLookUpShared>,
+    work_rx: Arc<AsyncMutex<mpsc::Receiver<LookupTableWorkTask>>>,
+    finished_rx: watch::Receiver<bool>,
+}
+
+impl TableWorkerStarter {
+    // go: IndexLookUpExecutor.startTableWorker L2 (one worker at a time, when a task needs it; async tasks sharing Arc<tokio::sync::Mutex<mpsc::Receiver>>; no trace region, M-GO, M-CH)
+    fn before_send(&mut self) {
+        let Self {
+            workers,
+            exec_ctx,
+            shared,
+            work_rx,
+            finished_rx,
+        } = self;
+        workers.before_send("IndexLookUpTableWorker", |worker_id, tasks_in_hand| {
+            let worker_tracker = new_tracker(worker_id as isize, -1);
+            let _ = worker_tracker.attach_to(&shared.mem_tracker);
+            let mut worker = TableWorker {
+                shared: Arc::clone(shared),
+                work_rx: Arc::clone(work_rx),
+                tasks_in_hand,
+                finished_rx: finished_rx.clone(),
+                keep_order: shared.keep_order,
+                handle_idx: shared.handle_idx.clone(),
+                mem_tracker: worker_tracker,
+                check_index_value: shared.check_index_value.clone(),
+            };
+            let worker_ctx = exec_ctx.clone();
+            async move { worker.pick_and_exec_task(&worker_ctx).await }
+        });
+    }
+}
+
 struct TableWorker {
     shared: Arc<IndexLookUpShared>,
     work_rx: Arc<AsyncMutex<mpsc::Receiver<LookupTableWorkTask>>>,
+    tasks_in_hand: TasksInHand,
     finished_rx: watch::Receiver<bool>,
     keep_order: bool,
     handle_idx: Vec<usize>,
@@ -3080,6 +3096,7 @@ impl TableWorker {
                             .fetch_add(start_time.elapsed().as_nanos() as i64, Ordering::Relaxed);
                         stats.table_task_num.fetch_add(1, Ordering::Relaxed);
                     }
+                    self.tasks_in_hand.finish_one();
                     let _ = done_tx.send(res);
                 }
                 Err((payload, bt)) => {

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tidb_base::gofmt::Arg;
 use tidb_memory::tracker::Tracker;
+use tidb_runtime::home_tasks::HomeTasks;
 
 use tidb_base::errors::Error;
 use tidb_base::gostd::math;
@@ -1252,7 +1253,7 @@ impl<S: TiKVStore> CopClient<S> {
             send_rate: Arc::new(send_rate),
             resp_chan: None,
             keep_order,
-            handles: Vec::new(),
+            workers: HomeTasks::default(),
             action_on_exceed,
             build_task_elapsed: elapsed,
         })
@@ -1303,7 +1304,7 @@ pub struct CopIterator<S: TiKVStore> {
     resp_chan: Option<mpsc::Receiver<RespMsg>>,
     keep_order: bool,
     /// Go's `wg`: the workers and the task sender (M-WG).
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    workers: HomeTasks,
     action_on_exceed: Arc<RateLimitAction>,
     build_task_elapsed: Duration,
 }
@@ -1351,19 +1352,9 @@ pub(crate) struct CopTaskResult {
     remains: Vec<CopTask>,
 }
 
-/// Spawns a task on the store's ExecPool (M-GO), on the current tokio runtime without one
-/// (tests).
-// glue: go f() on the N3 ExecPool
-fn spawn<S: TiKVStore>(
-    store: &Store<S>,
-    name: &'static str,
-    fut: impl std::future::Future<Output = ()> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    match &store.pool {
-        Some(pool) => pool.spawn(name, fut),
-        None => tokio::spawn(fut),
-    }
-}
+/// Up to this many small tasks are handled in the task that waits for their responses: polling
+/// them there costs less than the wake-ups between threads. (Go does so for one task: liteWorker.)
+const HOME_TASKS: usize = 4;
 
 impl<S: TiKVStore> CopIterator<S> {
     /// open starts workers and sender goroutines.
@@ -1410,6 +1401,10 @@ impl<S: TiKVStore> CopIterator<S> {
             .iter_mut()
             .map(|t| t.resp_chan.as_mut().and_then(|c| c.rx.take()))
             .collect();
+        self.workers = HomeTasks::new(self.shared.store.pool.clone());
+        if self.tasks.len() > HOME_TASKS || !self.tasks.iter().all(is_small_task) {
+            self.workers.send_away();
+        }
         // Start it.concurrency number of workers to handle cop requests.
         for i in 0..(self.concurrency + self.small_task_concurrency) {
             let mut ch = task_rx.clone();
@@ -1420,10 +1415,7 @@ impl<S: TiKVStore> CopIterator<S> {
             }
             let mut worker = new_cop_iterator_worker(self, Some(ch));
             worker.resp_chan = resp_tx.clone();
-            let h = spawn(&self.shared.store, "copIteratorWorker", async move {
-                worker.run().await
-            });
-            self.handles.push(h);
+            self.workers.start("copIteratorWorker", worker.run());
         }
         drop(resp_tx);
         let sender = CopIteratorTaskSender {
@@ -1433,8 +1425,7 @@ impl<S: TiKVStore> CopIterator<S> {
             finish: self.shared.finish.clone(),
             send_rate: self.send_rate.clone(),
         };
-        let h = spawn(&self.shared.store, "copIteratorTaskSender", sender.run());
-        self.handles.push(h);
+        self.workers.start("copIteratorTaskSender", sender.run());
         // `it.tasks` keeps one slot per task for `Next` (keep order) and `GetTasks`.
         self.curr = 0;
     }
@@ -1471,7 +1462,7 @@ impl<S: TiKVStore> CopIterator<S> {
                             sig,
                         ));
                     }
-                    r = rx.recv() => r.map(RespMsg::Resp),
+                    r = self.workers.run(rx.recv()) => r.map(RespMsg::Resp),
                     _ = finish.wait_for(|d| *d) => return Ok((None, false, true)),
                 }
             }
@@ -1495,7 +1486,7 @@ impl<S: TiKVStore> CopIterator<S> {
                             sig,
                         ));
                     }
-                    r = rx.recv() => r,
+                    r = self.workers.run(rx.recv()) => r,
                     _ = finish.wait_for(|d| *d) => return Ok((None, false, true)),
                 }
             }
@@ -1768,9 +1759,7 @@ impl<S: TiKVStore> CopIterator<S> {
         // `rpcCancel.CancelAll()`: the workers stop at their next send or finish check; an
         // RPC in flight completes (no per-RPC canceller in client-rust, spec §6).
         self.action_on_exceed.close();
-        for h in self.handles.drain(..) {
-            let _ = h.await;
-        }
+        self.workers.join().await;
         if let Some(checker) = &self.shared.req.runaway_checker {
             // Runaway checker tracks processed keys per coprocessor iterator (`coprocessor.go:970-973`).
             checker.reset_total_processed_keys();
@@ -1793,9 +1782,7 @@ impl<S: TiKVStore> Drop for CopIterator<S> {
         {
             let _ = self.finish_tx.send(true);
         }
-        for h in self.handles.drain(..) {
-            h.abort();
-        }
+        self.workers = HomeTasks::default();
         self.action_on_exceed.close();
     }
 }
