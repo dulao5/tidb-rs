@@ -18,11 +18,9 @@ use clap::CommandFactory;
 use clap::FromArgMatches;
 use clap::Parser;
 use clap::parser::ValueSource;
-use poc_kv::KvClient;
+use tidb_base::mysql::{AuthCachingSha2Password, AuthNativePassword};
 use tidb_domain::{ClusterDomainConfig, Domain, ServerInfo};
-use tidb_mysql_protocol::ServerConfig;
-use tidb_mysql_protocol::constants::auth_plugin;
-use tidb_mysql_protocol::tls::{self, TlsConfig};
+use tidb_session::bootstrap::BootstrapParameters;
 use tidb_session::cluster_globals::ClusterGlobals;
 use tidb_sessionctx::session_mgr::SessionManager;
 
@@ -87,8 +85,8 @@ struct Args {
     password: String,
     /// Auth plugin advertised in the handshake (TiDB's default_authentication_plugin).
     /// Clients answering with another plugin are switched to mysql_native_password.
-    #[arg(long, default_value = auth_plugin::MYSQL_NATIVE_PASSWORD,
-          value_parser = [auth_plugin::MYSQL_NATIVE_PASSWORD, auth_plugin::CACHING_SHA2_PASSWORD])]
+    #[arg(long, default_value = AuthNativePassword,
+          value_parser = [AuthNativePassword, AuthCachingSha2Password])]
     default_auth_plugin: String,
     /// Generate a self-signed certificate at startup when --ssl-cert/--ssl-key are not given
     /// (TiDB's security.auto-tls, default false per D03.1-D3(a) / R41 / #473).
@@ -109,10 +107,6 @@ struct Args {
     /// gRPC connections to each TiKV store (TiDB: tikv-client.grpc-connection-count).
     #[arg(long, default_value_t = 4)]
     tikv_connections: usize,
-    /// Log per-statement phase timings (average microseconds by statement shape) every SECS
-    /// seconds; 0 (the default) disables collection.
-    #[arg(long, value_name = "SECS", default_value_t = 0)]
-    stmt_timing: u64,
     /// Join TiDB's schema sync (ADR 0005): register in PD's etcd as a TiDB server, keep the
     /// schema loaded in the background and follow the metadata-lock protocol, so statements
     /// use the in-memory schema and autocommit point gets read at MaxTS. The DDL owner then
@@ -608,7 +602,7 @@ fn main() {
     let effective_status_port =
         u16::try_from(tidb_cfg.status.status_port).unwrap_or(args.status_port);
     status::register_local_profilers();
-    let (addr, effective_socket) = if args.protocol_engine == "server" {
+    let (addr, effective_socket) =
         match resolve_server_listen_targets(&effective_host, effective_port, &tidb_cfg.socket) {
             Ok(pair) => pair,
             Err(err_str) => {
@@ -621,23 +615,7 @@ fn main() {
                 let _ = tidb_log::sync();
                 std::process::exit(1);
             }
-        }
-    } else {
-        match format!("{effective_host}:{effective_port}").parse::<SocketAddr>() {
-            Ok(a) => (Some(a), None),
-            Err(e) => {
-                let err_str = e.to_string();
-                tidb_base::log_error!(
-                    "invalid listen address",
-                    "host" => effective_host.as_str(),
-                    "port" => u64::from(effective_port),
-                    "error" => err_str.as_str(),
-                );
-                let _ = tidb_log::sync();
-                std::process::exit(2);
-            }
-        }
-    };
+        };
     let new_stack_env = std::env::var("TIDB_RS_NEW_STACK").unwrap_or_default();
     if !new_stack_env.is_empty()
         && let Err(e) = new_stack_value(&new_stack_env)
@@ -658,27 +636,7 @@ fn main() {
             );
         }
     }
-    if let Err(e) = poc_kv::point_get_store_driver_from_env() {
-        tidb_base::log_error!("invalid TIDB_RS_POINT_GET", "error" => e.as_str());
-        let _ = tidb_log::sync();
-        std::process::exit(2);
-    }
-    let poc_tls = if args.protocol_engine == "server" {
-        None
-    } else {
-        match tls_config(&args) {
-            Ok(tls) => tls,
-            Err(e) => {
-                // Like TiDB: invalid configured certificates halt startup rather than silently
-                // downgrading connections.
-                let err_str = e.to_string();
-                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
-                let _ = tidb_log::sync();
-                std::process::exit(2);
-            }
-        }
-    };
-    let server_tls_paths = if args.protocol_engine == "server" {
+    let server_tls_paths = {
         let ssl_ca = args
             .ssl_ca
             .as_ref()
@@ -696,33 +654,12 @@ fn main() {
             .unwrap_or_else(|| tidb_cfg.security.ssl_key.clone());
         let auto_tls = args.auto_tls || tidb_cfg.security.auto_tls;
         let rsa_key_size = usize::try_from(tidb_cfg.security.rsa_key_size).unwrap_or(4096);
-        Some((ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size))
-    } else {
-        None
-    };
-    let config = ServerConfig {
-        server_version: server_ver.clone(),
-        default_auth_plugin: args.default_auth_plugin.clone(),
-        tls: poc_tls,
-        ..ServerConfig::default()
+        (ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size)
     };
     tidb_sessionctx::variable::set_sys_var(
         "default_authentication_plugin",
         &args.default_auth_plugin,
     );
-    if config.tls.is_some() {
-        tidb_sessionctx::variable::set_sys_var("have_ssl", "YES");
-        tidb_sessionctx::variable::set_sys_var("have_openssl", "YES");
-        if let Some(p) = &args.ssl_cert {
-            tidb_sessionctx::variable::set_sys_var("ssl_cert", &p.to_string_lossy());
-        }
-        if let Some(p) = &args.ssl_key {
-            tidb_sessionctx::variable::set_sys_var("ssl_key", &p.to_string_lossy());
-        }
-        if let Some(p) = &args.ssl_ca {
-            tidb_sessionctx::variable::set_sys_var("ssl_ca", &p.to_string_lossy());
-        }
-    }
     tidb_metrics::init(&tidb_metrics::ServerFacts {
         version: tidb_log::release_version(&tidb_cfg),
         git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
@@ -816,21 +753,23 @@ fn main() {
                             )));
                         }
                     };
-            let host = effective_status_host.clone();
-            let listener = ctrl_handle
-                .spawn(async move {
-                    tokio::net::TcpListener::bind((host.as_str(), effective_status_port))
-                        .await
-                        .map_err(|e| {
-                            std::io::Error::other(format!(
-                                "listen on status address {host}:{effective_status_port}: {e}",
-                            ))
-                        })
-                })
-                .await
-                .map_err(|e| std::io::Error::other(format!("bind status listener task: {e}")))??;
-            (Some(listener), cluster_tls, cluster_tls_client)
-        };
+                let host = effective_status_host.clone();
+                let listener = ctrl_handle
+                    .spawn(async move {
+                        tokio::net::TcpListener::bind((host.as_str(), effective_status_port))
+                            .await
+                            .map_err(|e| {
+                                std::io::Error::other(format!(
+                                    "listen on status address {host}:{effective_status_port}: {e}",
+                                ))
+                            })
+                    })
+                    .await
+                    .map_err(|e| {
+                        std::io::Error::other(format!("bind status listener task: {e}"))
+                    })??;
+                (Some(listener), cluster_tls, cluster_tls_client)
+            };
         let advertised_status_port = match (args.advertise_status_port, &status_listener) {
             (Some(p), _) => p,
             (None, Some(l)) => l.local_addr()?.port(),
@@ -928,29 +867,24 @@ fn main() {
             ),
         }
         install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
-        let kv_for_shutdown = KvClient::from_driver_store(&data_store, pool.clone())
-            .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
-        let tidb_table = {
-            let ctrl_tidb_kv = KvClient::from_control_store(&ctrl_tikv_store).map_err(|e| {
-                std::io::Error::other(format!("control-plane mysql.tidb client: {e}"))
-            })?;
-            poc_session::TidbTable::read(&ctrl_tidb_kv)
-                .await
-                .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?
-        };
+        let bootstrap = BootstrapParameters::read(ctrl_store.as_ref())
+            .await
+            .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?;
         let upgrade_guard = std::sync::Arc::new(tidb_domain::UpgradeGuard::new());
-        tidb_table.observe_upgrade_guard(&upgrade_guard);
+        bootstrap.observe_upgrade_guard(&upgrade_guard);
         // Go: `BootstrapSession` reads mysql.tidb system_tz (failing when it is missing),
         // then the server start runs `setSystemTimeZoneVariable`.
-        tidb_table
-            .load_system_tz()
+        let system_tz = bootstrap
+            .system_tz()
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb system_tz: {e}")))?;
+        tidb_base::timeutil::set_system_tz(system_tz);
+        tidb_server::server::set_system_time_zone_variable();
         // Go: then `collate.SetNewCollationEnabledForTest(loadCollationParameter(..))`,
         // before the domain starts and any session is served; a missing row fails the start.
-        let new_collation = tidb_table.new_collation_enabled().map_err(|e| {
+        let new_collation = bootstrap.load_collation_parameter().map_err(|e| {
             std::io::Error::other(format!("read mysql.tidb new_collation_enabled: {e}"))
         })?;
-        poc_session::TidbTable::apply_new_collation_enabled(new_collation);
+        tidb_types::collate::set_new_collation_enabled_for_test(new_collation);
         let pd_refs: Vec<&str> = args.pd.iter().map(String::as_str).collect();
         tidb_base::log_info!(
             "connected to the cluster",
@@ -968,20 +902,11 @@ fn main() {
             ctrl_handle.clone(),
             Some(std::sync::Arc::clone(&upgrade_guard)),
         );
-        // Wait for the initial `mysql.global_variables` load attempt when running with
-        // `--schema-sync` or persistent statements summary v2 (without TLS, which waits below)
-        // so persisted cluster globals such as `tidb_schema_cache_size` and `tidb_stmt_summary_*`
-        // take effect before initial schema load and query serving (matching Go
-        // `BootstrapSession` -> `loadGlobalVariables` in `cmd/tidb-server/main.go:323`).
-        if server_tls_paths.is_none() && (args.schema_sync || stmt_summary_enable_persistent) {
-            sys_vars.wait_initial_load(Duration::from_secs(5)).await;
-        }
         // Wait for the initial `mysql.global_variables` load attempt so persisted
         // `require_secure_transport` is synced into `RequireSecureTransport` BEFORE
         // `load_tls_certificates` chooses `ClientAuth` (matching Go `BootstrapSession` -> `NewServer`).
-        let server_tls_state = if let Some((ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size)) =
-            server_tls_paths
-        {
+        let server_tls_state = {
+            let (ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size) = server_tls_paths;
             sys_vars.wait_initial_load(Duration::from_secs(5)).await;
             // Read `is_loaded()` BEFORE `RequireSecureTransport`: if `initial_loaded` is true,
             // `RequireSecureTransport` already reflects the initial `mysql.global_variables` load.
@@ -1013,7 +938,6 @@ fn main() {
                     tidb_store::driver::store_shutting_down(true);
                     sys_vars.shutdown();
                     let _ = data_store_for_fatal.close();
-                    kv_for_shutdown.shutdown_liveness();
                     ctrl_tikv_store.shutdown_liveness();
                     tidb_memory::disk::cleanup();
                     let _ = tidb_log::sync();
@@ -1023,7 +947,7 @@ fn main() {
             if srv_tls.is_some() {
                 tidb_server::server::set_ssl_variable(&ssl_ca, &ssl_key, &ssl_cert);
             }
-            Some((
+            (
                 srv_tls,
                 auto_reload,
                 ssl_ca,
@@ -1033,9 +957,7 @@ fn main() {
                 rsa_key_size,
                 require_secure_transport,
                 initial_loaded,
-            ))
-        } else {
-            None
+            )
         };
         let (session_mgr, domain) = if args.schema_sync {
             let mgr = tidb_server::session_mgr::ServerSessionManager::new_with_config(
@@ -1053,7 +975,7 @@ fn main() {
                 u32::from(effective_port),
                 u32::from(advertised_status_port),
             )
-            .with_version(config.server_version.clone())
+            .with_version(server_ver.clone())
             .with_lease(lease_str)
             .with_labels(tidb_cfg.labels.clone().unwrap_or_default())
             .with_disable_rpc(!has_status_server);
@@ -1217,22 +1139,16 @@ fn main() {
         }
         let tcp_listener = match addr {
             Some(a) => {
-                let l = if args.protocol_engine == "server" {
-                    tidb_server::server::bind_tcp_listener(
-                        &effective_host,
-                        usize::from(effective_port),
-                        tidb_cfg.enable_tcp4_only,
-                    )?
-                } else {
-                    tokio::net::TcpListener::bind(a).await?
-                };
-                if args.protocol_engine == "server" {
-                    let addr_str = a.to_string();
-                    tidb_base::log_info!(
-                        "server is running MySQL protocol",
-                        "addr" => addr_str.as_str(),
-                    );
-                }
+                let l = tidb_server::server::bind_tcp_listener(
+                    &effective_host,
+                    usize::from(effective_port),
+                    tidb_cfg.enable_tcp4_only,
+                )?;
+                let addr_str = a.to_string();
+                tidb_base::log_info!(
+                    "server is running MySQL protocol",
+                    "addr" => addr_str.as_str(),
+                );
                 Some(l)
             }
             None => None,
@@ -1251,28 +1167,6 @@ fn main() {
             None => None,
         };
         let (stop_watchdogs_tx, stop_watchdogs_rx) = tokio::sync::watch::channel(false);
-        if args.stmt_timing > 0 {
-            poc_session::timing::set_enabled(true);
-            let every = std::time::Duration::from_secs(args.stmt_timing);
-            let mut stop_rx = stop_watchdogs_rx.clone();
-            ctrl_handle.spawn(async move {
-                let mut tick = tokio::time::interval(every);
-                tick.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = tick.tick() => {
-                            let report = poc_session::timing::report();
-                            tidb_base::log_info!("statement timing", "report" => &report);
-                        }
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
         let expensive_query_handle = tidb_session::expensive_query::ExpensiveQueryHandle::new();
         expensive_query_handle.set_session_manager(
             std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
@@ -1283,14 +1177,11 @@ fn main() {
             std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
         );
         if let Some(domain_ref) = domain.as_ref() {
-            domain_ref.set_expensive_query_handle(
-                std::sync::Arc::clone(&expensive_query_handle)
-                    as std::sync::Arc<dyn std::any::Any + Send + Sync>,
-            );
-            domain_ref.set_server_memory_limit_handle(
-                std::sync::Arc::clone(&server_mem_limit_handle)
-                    as std::sync::Arc<dyn std::any::Any + Send + Sync>,
-            );
+            domain_ref.set_expensive_query_handle(std::sync::Arc::clone(&expensive_query_handle)
+                as std::sync::Arc<dyn std::any::Any + Send + Sync>);
+            domain_ref
+                .set_server_memory_limit_handle(std::sync::Arc::clone(&server_mem_limit_handle)
+                    as std::sync::Arc<dyn std::any::Any + Send + Sync>);
         }
         let (eq_done_tx, eq_done_rx) = tokio::sync::oneshot::channel::<()>();
         let (sml_done_tx, sml_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1311,32 +1202,19 @@ fn main() {
             });
         }
         let local_shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        enum EngineInit {
-            Server {
-                server: std::sync::Arc<tidb_server::server::Server>,
-                auto_reload: bool,
-                ssl_ca: String,
-                ssl_key: String,
-                ssl_cert: String,
-                auto_tls: bool,
-                rsa_key_size: usize,
-            },
-        }
         let (shadow_mismatches, shadow_setup) = if args.shadow_exec_enabled {
-            let schema_wait_timeout =
-                parse_shadow_schema_wait_timeout(&args.shadow_schema_wait_timeout).map_err(
-                    |e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("invalid --shadow-schema-wait-timeout: {e}"),
-                        )
-                    },
-                )?;
-            let buf = std::sync::Arc::new(
-                tidb_server::shadow_compare::ShadowMismatchBuffer::new(
-                    args.shadow_mismatch_buffer_size,
-                ),
-            );
+            let schema_wait_timeout = parse_shadow_schema_wait_timeout(
+                &args.shadow_schema_wait_timeout,
+            )
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid --shadow-schema-wait-timeout: {e}"),
+                )
+            })?;
+            let buf = std::sync::Arc::new(tidb_server::shadow_compare::ShadowMismatchBuffer::new(
+                args.shadow_mismatch_buffer_size,
+            ));
             let comparator = tidb_server::shadow_compare::PlanAwareShadowComparator::new(
                 tidb_server::shadow_compare::ShadowComparatorConfig {
                     mismatch_buffer: Some(std::sync::Arc::clone(&buf)),
@@ -1357,153 +1235,133 @@ fn main() {
         } else {
             (None, None)
         };
-        let engine_init = if args.protocol_engine == "server" {
-            tidb_base::log_info!(
-                "MySQL protocol engine set to ported tidb-server transport (Part 2c command loop + handshake + TLS)",
-            );
-            let (
-                srv_tls,
-                auto_reload,
-                ssl_ca,
-                ssl_key,
-                ssl_cert,
-                auto_tls,
-                rsa_key_size,
-                initial_require_tls,
-                initial_loaded,
-            ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
-            let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
-                std::sync::Arc::new(driver);
-            let server_ready =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(initial_loaded));
-            let tidb_server = tidb_server::server::Server::new_with_config_and_sysvar_ready(
-                (*tidb_cfg).clone(),
-                driver,
-                std::sync::Arc::clone(&session_mgr),
-                srv_tls,
-                std::sync::Arc::clone(&server_ready),
-            )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-            tidb_server.set_port(effective_port);
-            if let Some((shadow_cfg, shadow_handler)) = shadow_setup {
-                tidb_server.set_shadow_exec_config(shadow_cfg);
-                tidb_server.set_shadow_compare_handler(Some(shadow_handler));
-            }
-            if let Some(ref d) = domain {
-                let domain_hooks: std::sync::Arc<dyn tidb_server::server::DomainHooks> =
-                    std::sync::Arc::new(PocDomainHooks {
-                        domain: std::sync::Arc::clone(d),
-                    });
-                tidb_server.set_domain(Some(domain_hooks));
-            }
-            let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
-            tidb_server.set_shutdown_hook(Some(std::sync::Arc::new(move || {
-                shutdown_notify_hook.notify_one();
-            })));
-            // One-shot startup catch-up ONLY when `wait_initial_load` timed out before the first
-            // `mysql.global_variables` load completed. Matches Go `sysvar.go:1281`: runtime
-            // `SET GLOBAL require_secure_transport` toggles only update the atomic and NEVER
-            // rebuild TLS `ClientAuth` or regenerate `auto-tls` certificates.
-            // TCP readiness (`server_ready`) stays `false` until this catch-up finishes so no TCP
-            // handshake can observe stale `ClientAuth` or bypass persisted `require_secure_transport`.
-            if !initial_loaded {
-                let srv_for_reload = std::sync::Arc::clone(&tidb_server);
-                let server_ready_for_cb = std::sync::Arc::clone(&server_ready);
-                let priv_sync_for_fatal = priv_sync.clone();
-                let data_store_for_fatal = std::sync::Arc::clone(&data_store_for_catchup);
-                let kv_for_fatal = kv_for_shutdown.clone();
-                let ctrl_tikv_store_for_fatal = std::sync::Arc::clone(&ctrl_tikv_store);
-                let ca_r = ssl_ca.clone();
-                let key_r = ssl_key.clone();
-                let cert_r = ssl_cert.clone();
-                let min_ver_r = tidb_cfg.security.min_tls_version.clone();
-                let tmp_r = tidb_cfg.temp_storage_path.clone();
-                let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-                let run_catchup = std::sync::Arc::new(move || {
-                    let cur = tidb_sessionctx::variable::hook_state::RequireSecureTransport
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    let has_tls = srv_for_reload.get_tls_config().is_some();
-                    try_startup_tls_catchup(
-                        &armed,
-                        &server_ready_for_cb,
-                        has_tls,
-                        initial_require_tls,
-                        cur,
-                        |rst| {
-                            let (new_tls, _) = tidb_server::tls::load_tls_certificates(
-                                &ca_r,
-                                &key_r,
-                                &cert_r,
-                                auto_tls,
-                                rsa_key_size,
-                                &min_ver_r,
-                                &tmp_r,
-                                rst,
-                            )?;
-                            srv_for_reload.update_tls_config(new_tls);
-                            Ok(())
-                        },
-                        |err| {
-                            // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
-                            // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
-                            // shuts down handles so the fatal line is flushed even if teardown stalls.
-                            let bt = std::backtrace::Backtrace::force_capture().to_string();
-                            tidb_base::log_fatal!(
-                                "failed to create the server",
-                                "error" => &err,
-                                "stack" => bt.as_str(),
-                            );
-                            tidb_store::driver::store_shutting_down(true);
-                            priv_sync_for_fatal.shutdown();
-                            let _ = data_store_for_fatal.close();
-                            kv_for_fatal.shutdown_liveness();
-                            ctrl_tikv_store_for_fatal.shutdown_liveness();
-                            tidb_memory::disk::cleanup();
-                            let _ = tidb_log::sync();
-                            std::process::exit(1);
-                        },
-                    );
+        let (
+            srv_tls,
+            auto_reload,
+            ssl_ca,
+            ssl_key,
+            ssl_cert,
+            auto_tls,
+            rsa_key_size,
+            initial_require_tls,
+            initial_loaded,
+        ) = server_tls_state;
+        let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> = std::sync::Arc::new(driver);
+        let server_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(initial_loaded));
+        let tidb_server = tidb_server::server::Server::new_with_config_and_sysvar_ready(
+            (*tidb_cfg).clone(),
+            driver,
+            std::sync::Arc::clone(&session_mgr),
+            srv_tls,
+            std::sync::Arc::clone(&server_ready),
+        )
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        tidb_server.set_port(effective_port);
+        if let Some((shadow_cfg, shadow_handler)) = shadow_setup {
+            tidb_server.set_shadow_exec_config(shadow_cfg);
+            tidb_server.set_shadow_compare_handler(Some(shadow_handler));
+        }
+        if let Some(ref d) = domain {
+            let domain_hooks: std::sync::Arc<dyn tidb_server::server::DomainHooks> =
+                std::sync::Arc::new(PocDomainHooks {
+                    domain: std::sync::Arc::clone(d),
                 });
-                let cb_catchup = std::sync::Arc::clone(&run_catchup);
-                sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
-                    cb_catchup();
-                }));
-                // Close the window between `!initial_loaded` and `set_on_rebuild`: if the first
-                // load finished in between, catch up once right now.
-                if sys_vars.is_loaded() {
-                    run_catchup();
-                }
+            tidb_server.set_domain(Some(domain_hooks));
+        }
+        let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
+        tidb_server.set_shutdown_hook(Some(std::sync::Arc::new(move || {
+            shutdown_notify_hook.notify_one();
+        })));
+        // One-shot startup catch-up ONLY when `wait_initial_load` timed out before the first
+        // `mysql.global_variables` load completed. Matches Go `sysvar.go:1281`: runtime
+        // `SET GLOBAL require_secure_transport` toggles only update the atomic and NEVER
+        // rebuild TLS `ClientAuth` or regenerate `auto-tls` certificates.
+        // TCP readiness (`server_ready`) stays `false` until this catch-up finishes so no TCP
+        // handshake can observe stale `ClientAuth` or bypass persisted `require_secure_transport`.
+        if !initial_loaded {
+            let srv_for_reload = std::sync::Arc::clone(&tidb_server);
+            let server_ready_for_cb = std::sync::Arc::clone(&server_ready);
+            let priv_sync_for_fatal = priv_sync.clone();
+            let data_store_for_fatal = std::sync::Arc::clone(&data_store_for_catchup);
+            let ctrl_tikv_store_for_fatal = std::sync::Arc::clone(&ctrl_tikv_store);
+            let ca_r = ssl_ca.clone();
+            let key_r = ssl_key.clone();
+            let cert_r = ssl_cert.clone();
+            let min_ver_r = tidb_cfg.security.min_tls_version.clone();
+            let tmp_r = tidb_cfg.temp_storage_path.clone();
+            let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let run_catchup = std::sync::Arc::new(move || {
+                let cur = tidb_sessionctx::variable::hook_state::RequireSecureTransport
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                let has_tls = srv_for_reload.get_tls_config().is_some();
+                try_startup_tls_catchup(
+                    &armed,
+                    &server_ready_for_cb,
+                    has_tls,
+                    initial_require_tls,
+                    cur,
+                    |rst| {
+                        let (new_tls, _) = tidb_server::tls::load_tls_certificates(
+                            &ca_r,
+                            &key_r,
+                            &cert_r,
+                            auto_tls,
+                            rsa_key_size,
+                            &min_ver_r,
+                            &tmp_r,
+                            rst,
+                        )?;
+                        srv_for_reload.update_tls_config(new_tls);
+                        Ok(())
+                    },
+                    |err| {
+                        // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
+                        // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
+                        // shuts down handles so the fatal line is flushed even if teardown stalls.
+                        let bt = std::backtrace::Backtrace::force_capture().to_string();
+                        tidb_base::log_fatal!(
+                            "failed to create the server",
+                            "error" => &err,
+                            "stack" => bt.as_str(),
+                        );
+                        tidb_store::driver::store_shutting_down(true);
+                        priv_sync_for_fatal.shutdown();
+                        let _ = data_store_for_fatal.close();
+                        ctrl_tikv_store_for_fatal.shutdown_liveness();
+                        tidb_memory::disk::cleanup();
+                        let _ = tidb_log::sync();
+                        std::process::exit(1);
+                    },
+                );
+            });
+            let cb_catchup = std::sync::Arc::clone(&run_catchup);
+            sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
+                cb_catchup();
+            }));
+            // Close the window between `!initial_loaded` and `set_on_rebuild`: if the first
+            // load finished in between, catch up once right now.
+            if sys_vars.is_loaded() {
+                run_catchup();
             }
-            EngineInit::Server {
-                server: tidb_server,
-                auto_reload,
-                ssl_ca,
-                ssl_key,
-                ssl_cert,
-                auto_tls,
-                rsa_key_size,
-            }
-        } else {
-            unreachable!("--protocol-engine accepts only `server`")
-        };
-        let (tidb_server_for_signal, health) = match &engine_init {
-            EngineInit::Server { server, .. } => {
-                (Some(std::sync::Arc::clone(server)), server.health_handle())
-            }
-        };
+        }
+        let tidb_server_for_signal = std::sync::Arc::clone(&tidb_server);
+        let health = tidb_server.health_handle();
         // Start Top SQL reporter, CPU collector, legacy single-target sink, and stmtstats
         // aggregator on ControlRuntime (Go `cmd/tidb-server/main.go:335`, D14.3).
         tidb_observe::topsql::setup_top_sql_on(
             &ctrl_handle,
             Some(std::sync::Arc::clone(&session_mgr)
-                as std::sync::Arc<dyn tidb_observe::topsql::collector::ProcessCpuTimeUpdater>),
+                as std::sync::Arc<
+                    dyn tidb_observe::topsql::collector::ProcessCpuTimeUpdater,
+                >),
         );
-        let graceful_wait_secs = u64::try_from(tidb_cfg.graceful_wait_before_shutdown).unwrap_or(0);
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
         if let Some(status_listener) = status_listener {
-            let label_updater: Option<status::LabelUpdater> =
-                domain.as_ref().and_then(|d| d.info_syncer()).map(|info_syncer| {
+            let label_updater: Option<status::LabelUpdater> = domain
+                .as_ref()
+                .and_then(|d| d.info_syncer())
+                .map(|info_syncer| {
                     let ctrl_for_labels = ctrl_handle.clone();
                     std::sync::Arc::new(
                         move |labels: std::collections::BTreeMap<String, String>| {
@@ -1556,10 +1414,8 @@ fn main() {
             let cop_globals_fn: tidb_server::coprocessor::GlobalVarsProvider =
                 std::sync::Arc::new(move || {
                     Box::new(
-                        ClusterGlobals::new(std::sync::Arc::clone(
-                            &cop_sys_cache,
-                        ))
-                        .with_tidb_table(std::sync::Arc::clone(&cop_tidb_table)),
+                        ClusterGlobals::new(std::sync::Arc::clone(&cop_sys_cache))
+                            .with_tidb_table(std::sync::Arc::clone(&cop_tidb_table)),
                     )
                 });
             let cop_fallback_addr = if domain.is_some() {
@@ -1598,10 +1454,10 @@ fn main() {
                     cop_info_schema_fn,
                     cop_priv_fn,
                     cop_globals_fn,
-                    Some(
-                        std::sync::Arc::clone(&session_mgr)
-                            as std::sync::Arc<dyn tidb_sessionctx::session_mgr::SessionManager>,
-                    ),
+                    Some(std::sync::Arc::clone(&session_mgr)
+                        as std::sync::Arc<
+                            dyn tidb_sessionctx::session_mgr::SessionManager,
+                        >),
                     std::sync::Arc::clone(&data_store) as std::sync::Arc<dyn tidb_kv::kv::Storage>,
                     std::sync::Arc::new(data_store.get_oracle())
                         as std::sync::Arc<dyn tidb_kv::kv::Oracle>,
@@ -1610,7 +1466,7 @@ fn main() {
                 .with_stats_handle(domain.as_ref().and_then(|d| d.stats_handle())),
             );
             let info = status::StatusInfo {
-                version: config.server_version.clone(),
+                version: server_ver.clone(),
                 git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
                 listen_host: effective_status_host.clone(),
                 session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
@@ -1652,7 +1508,6 @@ fn main() {
         // HTTP + gRPC (<= 5s) on ControlRuntime before waking MySQL accept/drain shutdown.
         let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let local_shutdown_waiter = std::sync::Arc::clone(&local_shutdown_notify);
-        let health_for_signal = std::sync::Arc::clone(&health);
         let signal_task = ctrl_handle.spawn(async move {
             let wait_signal = async {
                 let mut sig_term =
@@ -1681,20 +1536,7 @@ fn main() {
                     "error" => err_str.as_str(),
                 );
             }
-            if let Some(srv) = tidb_server_for_signal {
-                srv.start_shutdown().await;
-            } else {
-                tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
-                health_for_signal.store(false, std::sync::atomic::Ordering::SeqCst);
-                if graceful_wait_secs > 0 {
-                    let wait_time = Duration::from_secs(graceful_wait_secs);
-                    tidb_base::log_info!(
-                        "waiting for stray connections before starting shutdown process",
-                        "waitTime" => wait_time,
-                    );
-                    tokio::time::sleep(wait_time).await;
-                }
-            }
+            tidb_server_for_signal.start_shutdown().await;
             let _ = stop_status.send(());
             if has_status_server {
                 let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;
@@ -1708,65 +1550,53 @@ fn main() {
         // `Server::drain_clients(15s, 1s)` -> `KillAllConnections()` while watchdogs,
         // `/tidb/server/info`, `minstartts`, `all_schema_versions`, `mdlCheckLoop`, and
         // `/tidb/server_id` stay alive throughout the drain window.
-        let serve_res = match engine_init {
-            EngineInit::Server {
-                server: tidb_server,
-                auto_reload,
-                ssl_ca,
-                ssl_key,
-                ssl_cert,
-                auto_tls,
-                rsa_key_size,
-            } => {
-                let bg_cancel = tokio_util::sync::CancellationToken::new();
-                let auto_tls_handle = if auto_reload {
-                    Some(tidb_server::tls::spawn_auto_tls_rotation(
-                        &ctrl_handle,
-                        bg_cancel.clone(),
-                        std::sync::Arc::clone(&tidb_server),
-                        tidb_server::tls::AutoTlsRotationConfig {
-                            ssl_ca,
-                            ssl_key,
-                            ssl_cert,
-                            auto_tls,
-                            rsa_key_size,
-                            min_tls_version: tidb_cfg.security.min_tls_version.clone(),
-                            temp_storage_path: tidb_cfg.temp_storage_path.clone(),
-                            interval: tidb_server::tls::AUTO_TLS_ROTATION_INTERVAL,
-                        },
-                    ))
-                } else {
-                    None
-                };
-                tidb_server::tls::init_jwks_reload(
-                    &ctrl_handle,
-                    bg_cancel.clone(),
-                    &tidb_cfg.security.auth_token_jwks,
-                    &tidb_cfg.security.auth_token_refresh_interval,
-                );
-                tidb_server::tls::init_session_token_cert_reload(
-                    &ctrl_handle,
-                    bg_cancel.clone(),
-                    &tidb_cfg.security.session_token_signing_cert,
-                    &tidb_cfg.security.session_token_signing_key,
-                );
-                let res = server_engine::serve(
-                    tcp_listener,
-                    unix_listener,
-                    std::sync::Arc::clone(&tidb_server),
-                    std::sync::Arc::clone(&session_mgr),
-                    pool,
-                    shutdown,
-                )
-                .await;
-                bg_cancel.cancel();
-                if let Some(handle) = auto_tls_handle {
-                    let _ = handle.await;
-                }
-                tidb_server.set_domain(None);
-                res
-            }
+        let bg_cancel = tokio_util::sync::CancellationToken::new();
+        let auto_tls_handle = if auto_reload {
+            Some(tidb_server::tls::spawn_auto_tls_rotation(
+                &ctrl_handle,
+                bg_cancel.clone(),
+                std::sync::Arc::clone(&tidb_server),
+                tidb_server::tls::AutoTlsRotationConfig {
+                    ssl_ca,
+                    ssl_key,
+                    ssl_cert,
+                    auto_tls,
+                    rsa_key_size,
+                    min_tls_version: tidb_cfg.security.min_tls_version.clone(),
+                    temp_storage_path: tidb_cfg.temp_storage_path.clone(),
+                    interval: tidb_server::tls::AUTO_TLS_ROTATION_INTERVAL,
+                },
+            ))
+        } else {
+            None
         };
+        tidb_server::tls::init_jwks_reload(
+            &ctrl_handle,
+            bg_cancel.clone(),
+            &tidb_cfg.security.auth_token_jwks,
+            &tidb_cfg.security.auth_token_refresh_interval,
+        );
+        tidb_server::tls::init_session_token_cert_reload(
+            &ctrl_handle,
+            bg_cancel.clone(),
+            &tidb_cfg.security.session_token_signing_cert,
+            &tidb_cfg.security.session_token_signing_key,
+        );
+        let serve_res = server_engine::serve(
+            tcp_listener,
+            unix_listener,
+            std::sync::Arc::clone(&tidb_server),
+            std::sync::Arc::clone(&session_mgr),
+            pool,
+            shutdown,
+        )
+        .await;
+        bg_cancel.cancel();
+        if let Some(handle) = auto_tls_handle {
+            let _ = handle.await;
+        }
+        tidb_server.set_domain(None);
+        drop(tidb_server);
         signal_task.abort();
         // Step 3: stop and join the 100ms watchdogs (<= 5s) cleanly after Server::serve exits.
         let _ = stop_watchdogs_tx.send(true);
@@ -1802,14 +1632,12 @@ fn main() {
         // data/control-plane clients before returning to the main thread to shut down
         // `ControlRuntime` and `ExecPool`.
         let _ = data_store_for_shutdown.close();
-        kv_for_shutdown.shutdown_liveness();
         ctrl_tikv_store.shutdown_liveness();
         drop(domain);
         drop(priv_sync);
         drop(sys_vars);
         drop(ctrl_tikv_store);
         drop(ctrl_store);
-        drop(kv_for_shutdown);
         drop(data_store_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
         serve_res
@@ -2117,37 +1945,6 @@ fn advertise_ip(args: &Args, host: &str) -> IpAddr {
         })
         .map(|a| a.ip())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]))
-}
-
-/// TLS configuration from the flags, mirroring TiDB's `LoadTLSCertificates`: the given
-/// certificate and key, else an auto-generated self-signed certificate if `--auto-tls`.
-fn tls_config(args: &Args) -> std::io::Result<Option<TlsConfig>> {
-    if let (Some(cert), Some(key)) = (&args.ssl_cert, &args.ssl_key) {
-        let config = tls::load_tls_config(cert, key, args.ssl_ca.as_deref())?;
-        tidb_base::log_info!(
-            "mysql protocol server secure connection is enabled",
-            "client verification enabled" => args.ssl_ca.is_some(),
-        );
-        return Ok(Some(config));
-    }
-    if !args.auto_tls {
-        tidb_base::log_info!("TLS is disabled (no --ssl-cert/--ssl-key and --auto-tls=false)",);
-        return Ok(None);
-    }
-    let mut names = vec!["localhost"];
-    if !args.host.is_empty()
-        && args.host != "0.0.0.0"
-        && args.host != "::"
-        && args.host != "localhost"
-    {
-        names.push(&args.host);
-    }
-    let config = tls::auto_tls_config(&names)?;
-    tidb_base::log_info!(
-        "mysql protocol server secure connection is enabled",
-        "client verification enabled" => false,
-    );
-    Ok(Some(config))
 }
 
 #[cfg(test)]

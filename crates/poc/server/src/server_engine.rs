@@ -85,9 +85,8 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use tidb_base::mysql;
+    use tidb_base::mysql::{self, AuthCachingSha2Password, AuthNativePassword, AuthSwitchRequest};
     use tidb_base::tls::TlsConnectionState;
-    use tidb_mysql_protocol::constants::{auth_plugin, header};
     use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserRecord};
     use tidb_server::driver::{IDriver, QueryCtx};
     use tidb_server::driver_tidb::TiDBContext;
@@ -100,6 +99,11 @@ mod tests {
     use tidb_sessionctx::variable::session::GlobalVarAccessor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+
+    /// The first byte of an AuthMoreData packet.
+    const AUTH_MORE_DATA: u8 = 0x01;
+    /// `caching_sha2_password`'s request for full authentication in an AuthMoreData packet.
+    const PERFORM_FULL_AUTH: u8 = 0x04;
 
     fn test_encode_native(pwd: &str) -> String {
         use sha1::Digest as _;
@@ -438,35 +442,35 @@ mod tests {
         };
         add(
             "alice",
-            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            AuthNativePassword,
             test_encode_native("s3cr3t"),
             false,
             false,
         );
         add(
             "bob",
-            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            AuthNativePassword,
             test_encode_native("b0b_pw"),
             false,
             false,
         );
         add(
             "locked_u",
-            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            AuthNativePassword,
             test_encode_native("pass"),
             true,
             false,
         );
         add(
             "expired_u",
-            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            AuthNativePassword,
             test_encode_native("pass"),
             false,
             true,
         );
         add(
             "sha2_pw",
-            auth_plugin::CACHING_SHA2_PASSWORD,
+            AuthCachingSha2Password,
             test_hash_sha2("secret"),
             false,
             false,
@@ -578,13 +582,8 @@ mod tests {
             assert_eq!(seq, 0);
             let salt = extract_salt(&greeting);
             let auth = native_scramble(&salt, "s3cr3t");
-            let resp = build_handshake_resp(
-                base_caps,
-                "alice",
-                &auth,
-                None,
-                Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
-            );
+            let resp =
+                build_handshake_resp(base_caps, "alice", &auth, None, Some(AuthNativePassword));
             write_pkt(&mut c, 1, &resp).await;
             let (seq, ok) = read_pkt(&mut c).await;
             assert_eq!((seq, ok[0]), (2, mysql::OKHeader));
@@ -634,13 +633,7 @@ mod tests {
             let (_seq, greeting) = read_pkt(&mut c).await;
             let salt = extract_salt(&greeting);
             let auth = native_scramble(&salt, pw);
-            let resp = build_handshake_resp(
-                base_caps,
-                user,
-                &auth,
-                None,
-                Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
-            );
+            let resp = build_handshake_resp(base_caps, user, &auth, None, Some(AuthNativePassword));
             write_pkt(&mut c, 1, &resp).await;
             let (_seq, err) = read_pkt(&mut c).await;
             assert_eq!(parse_err_code(&err), expected_code, "user={user}");
@@ -671,26 +664,20 @@ mod tests {
                 "sha2_pw",
                 &[1u8; 32],
                 None,
-                Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
+                Some(AuthNativePassword),
             );
             write_pkt(&mut tls_stream, 2, &resp).await;
 
             // Server sends AuthSwitchRequest -> caching_sha2_password.
             let (seq, sw) = read_pkt(&mut tls_stream).await;
             assert_eq!(seq, 3);
-            assert_eq!(sw[0], header::AUTH_SWITCH_REQUEST);
+            assert_eq!(sw[0], AuthSwitchRequest);
             write_pkt(&mut tls_stream, 4, &[2u8; 32]).await;
 
             // Server sends AuthMoreData [0x01, 0x04] (perform full auth).
             let (seq, more) = read_pkt(&mut tls_stream).await;
             assert_eq!(seq, 5);
-            assert_eq!(
-                more,
-                vec![
-                    header::AUTH_MORE_DATA,
-                    auth_plugin::CACHING_SHA2_PERFORM_FULL_AUTH
-                ]
-            );
+            assert_eq!(more, vec![AUTH_MORE_DATA, PERFORM_FULL_AUTH]);
             write_pkt(&mut tls_stream, 6, b"secret\0").await;
 
             // Handshake succeeds over TLS!
@@ -713,23 +700,17 @@ mod tests {
                 "sha2_pw",
                 &[2u8; 32],
                 None,
-                Some(auth_plugin::CACHING_SHA2_PASSWORD),
+                Some(AuthCachingSha2Password),
             );
             write_pkt(&mut u, 1, &resp).await;
             // Server advertised mysql_native_password -> sends AuthSwitchRequest to caching_sha2_password.
             let (seq, sw) = read_pkt(&mut u).await;
             assert_eq!(seq, 2);
-            assert_eq!(sw[0], header::AUTH_SWITCH_REQUEST);
+            assert_eq!(sw[0], AuthSwitchRequest);
             write_pkt(&mut u, 3, &[2u8; 32]).await;
             let (seq, more) = read_pkt(&mut u).await;
             assert_eq!(seq, 4);
-            assert_eq!(
-                more,
-                vec![
-                    header::AUTH_MORE_DATA,
-                    auth_plugin::CACHING_SHA2_PERFORM_FULL_AUTH
-                ]
-            );
+            assert_eq!(more, vec![AUTH_MORE_DATA, PERFORM_FULL_AUTH]);
             write_pkt(&mut u, 5, b"secret\0").await;
             let (seq, ok) = read_pkt(&mut u).await;
             assert_eq!((seq, ok[0]), (6, mysql::OKHeader));
@@ -895,13 +876,7 @@ mod tests {
         assert_eq!(seq, 0);
         let salt = extract_salt(&greeting);
         let auth = native_scramble(&salt, "s3cr3t");
-        let resp = build_handshake_resp(
-            base_caps,
-            "alice",
-            &auth,
-            None,
-            Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
-        );
+        let resp = build_handshake_resp(base_caps, "alice", &auth, None, Some(AuthNativePassword));
         write_pkt(&mut c, 1, &resp).await;
         let (_seq, ok) = read_pkt(&mut c).await;
         assert_eq!(ok[0], mysql::OKHeader);
@@ -931,7 +906,7 @@ mod tests {
         cu.extend_from_slice(&bob_auth);
         cu.push(0); // empty db
         cu.extend_from_slice(&45u16.to_le_bytes());
-        cu.extend_from_slice(auth_plugin::MYSQL_NATIVE_PASSWORD.as_bytes());
+        cu.extend_from_slice(AuthNativePassword.as_bytes());
         cu.push(0);
         write_pkt(&mut c, 0, &cu).await;
         let (_seq, ok_cu) = read_pkt(&mut c).await;
@@ -1060,13 +1035,7 @@ mod tests {
         assert_eq!(seq, 0);
         let salt = extract_salt(&greeting);
         let auth = native_scramble(&salt, "s3cr3t");
-        let resp = build_handshake_resp(
-            base_caps,
-            "alice",
-            &auth,
-            None,
-            Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
-        );
+        let resp = build_handshake_resp(base_caps, "alice", &auth, None, Some(AuthNativePassword));
         write_pkt(&mut c, 1, &resp).await;
         let (_seq, ok) = read_pkt(&mut c).await;
         assert_eq!(ok[0], mysql::OKHeader);
@@ -1623,7 +1592,7 @@ mod tests {
         let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
         let mut mp = MySQLPrivilege::new();
         let mut rec = UserRecord::new("%", "alice", mysql::SelectPriv | mysql::SuperPriv);
-        rec.auth_plugin = auth_plugin::MYSQL_NATIVE_PASSWORD.to_owned();
+        rec.auth_plugin = AuthNativePassword.to_owned();
         rec.auth_string = test_encode_native("s3cr3t");
         mp.add_user(rec);
         let handle = Arc::new(PrivHandle::new(mp));
@@ -1667,13 +1636,8 @@ mod tests {
             let (_seq, greeting) = read_pkt(&mut c).await;
             let salt = extract_salt(&greeting);
             let auth = native_scramble(&salt, "s3cr3t");
-            let resp = build_handshake_resp(
-                base_caps,
-                "alice",
-                &auth,
-                None,
-                Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
-            );
+            let resp =
+                build_handshake_resp(base_caps, "alice", &auth, None, Some(AuthNativePassword));
             write_pkt(&mut c, 1, &resp).await;
             let (_seq, ok) = read_pkt(&mut c).await;
             assert_eq!(ok[0], mysql::OKHeader);
