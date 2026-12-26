@@ -5011,6 +5011,7 @@ dependencies = [
  "tidb-sessiontxn",
  "tidb-statistics",
  "tidb-store",
+ "tidb-systable",
  "tidb-tablecodec",
  "tidb-types",
  "tikv-client",
