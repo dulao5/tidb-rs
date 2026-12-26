@@ -851,7 +851,7 @@ impl TikvStore {
         &self.kv_store
     }
 
-    /// The underlying [`TransactionClient`] (zero-copy sharing with `poc-kv`).
+    /// The underlying [`TransactionClient`].
     // glue: accessor of the underlying client-rust TransactionClient
     pub fn client(&self) -> &Arc<TransactionClient> {
         self.kv_store.client()

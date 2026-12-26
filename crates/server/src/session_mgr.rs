@@ -46,7 +46,7 @@ pub trait SysProcTracker: Send + Sync {
 }
 
 /// Per-connection runtime control shared between [`ServerSessionManager`], the MySQL
-/// protocol loop, `PocSession`, and `tidb-session`.
+/// protocol loop and `tidb-session`.
 pub struct ConnControl {
     pub conn_id: u64,
     pub killer: Arc<SqlKiller>,

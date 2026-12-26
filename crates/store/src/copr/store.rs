@@ -14,14 +14,14 @@ use tidb_base::kv::{StoreType, TiDB, TiFlash, TiKV};
 use tidb_runtime::pool::ExecPool;
 
 use super::coprocessor::CopClient;
-use super::coprocessor_cache::{CoprCache, process_copr_cache};
+use super::coprocessor_cache::CoprCache;
 use super::region_cache::{RegionCache, new_region_cache};
 use super::tikv::{EndpointType, TiKVStore};
 
 /// Store wraps tikv.KVStore and provides coprocessor utilities.
 ///
 /// `coprCache` is the coprocessor cache (D07.4, exception A3), `None` when disabled; the
-/// stores built by [`new_store`] share the process-wide cache (A3 spec §3.6).
+/// stores of the driver share the process-wide cache (A3 spec §3.6).
 /// `pool` is the N3 ExecPool the iterator's workers run on (M-GO); `None` runs them on the
 /// current tokio runtime (tests).
 pub struct Store<S: TiKVStore> {
@@ -36,19 +36,11 @@ pub struct Store<S: TiKVStore> {
 
 /// NewStore creates a new store instance.
 ///
-/// The coprocessor cache is the process-wide one, built once from
-/// `config.GetGlobalConfig().TiKVClient.CoprCache` (Go calls `NewStore` once, with that
-/// config; tidb-rs builds several stores and they share the cache, A3 spec §3.6). A cache
-/// config error is returned by [`process_copr_cache`]; the driver checks it when it opens
-/// the store, and a store built here after such an error has no cache. `pool` and `seed` are
-/// the ExecPool and the replica-read seed (Go's `rand.Uint32()`).
-// go: NewStore L2 (the cache is process-wide, A3 spec §3.6)
-pub fn new_store<S: TiKVStore>(s: Arc<S>, pool: Option<ExecPool>, seed: u32) -> Store<S> {
-    new_store_with_cache(s, process_copr_cache().ok().flatten(), pool, seed)
-}
-
-/// [`new_store`] with an explicit cache (`None`: no cache), for the driver and tests.
-// glue: A3 spec §3.6 (the cache handle is passed in)
+/// Go builds the coprocessor cache here from `config.GetGlobalConfig().TiKVClient.CoprCache`;
+/// tidb-rs builds several stores that share one cache, so it is passed in: the driver takes the
+/// process-wide one ([`super::coprocessor_cache::process_copr_cache`]), `None` is no cache. `pool`
+/// and `seed` are the ExecPool and the replica-read seed (Go's `rand.Uint32()`).
+// go: NewStore L2 (the cache is passed in, A3 spec §3.6)
 pub fn new_store_with_cache<S: TiKVStore>(
     s: Arc<S>,
     copr_cache: Option<Arc<CoprCache>>,

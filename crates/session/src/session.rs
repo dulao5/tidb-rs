@@ -763,35 +763,6 @@ fn try_pin_single_resident_non_view(
     }
 }
 
-/// Loads and returns a standalone [`tidb_infoschema::PinnedTables`] for `stmt` against the
-/// session's current `InfoSchemaV2` without mutating `sctx.stmt_pinned` (used by
-/// `poc-session::router::prepare_cacheability`).
-// glue: standalone pinned table preloader for router::prepare_cacheability (D06.3 §2.3)
-pub fn load_stmt_tables_pinned(
-    sctx: &SessCtx,
-    stmt: &ast::Stmt,
-) -> impl std::future::Future<Output = Result<(InfoSchemaRef, tidb_infoschema::PinnedTables), Error>>
-+ Send
-+ use<> {
-    let (names, default_db, parse_opts, is_show) = collect_stmt_table_targets(sctx, stmt, None);
-    let is = sctx.get_info_schema();
-    let pm = sctx.privilege_manager.clone();
-    let active_roles = sctx.vars.active_roles.clone();
-    async move {
-        let pinned = load_tables(
-            Arc::clone(&is),
-            &names,
-            &default_db,
-            &parse_opts,
-            pm.as_deref(),
-            &active_roles,
-            is_show,
-        )
-        .await?;
-        Ok((is, pinned))
-    }
-}
-
 // glue: shared table-name extraction for load_stmt_tables_into and load_stmt_tables_pinned
 fn collect_stmt_table_targets(
     sctx: &SessCtx,
@@ -2694,7 +2665,7 @@ impl SessCtx {
     /// later one, so closing several statements in one transaction deletes the first one's
     /// plan each time. The cache holds no plans (`SessionPlanCache`), the keys are recorded.
     // go: session.cleanRetryInfo L1
-    fn clean_retry_info(&mut self) {
+    pub(crate) fn clean_retry_info(&mut self) {
         if self.vars.state.retry_info.retrying {
             return;
         }
@@ -4073,8 +4044,9 @@ impl SessionCore {
 
 /// `UpdateProcessInfo()`: the start timestamp of the transaction, if the process info was set
 /// before the transaction had one. `ext_pinned_ts` is the timestamp that external reads are
-/// pinned to.
-// go: session.UpdateProcessInfo L2 (omits TableIDs/IndexNames until D05.2 collects them on StmtCtx)
+/// pinned to: more than Go does, a read timestamp set by `tidb_snapshot` or by that pin replaces the
+/// transaction's, as in `set_process_info`, since GC must keep the data it reads.
+// go: session.UpdateProcessInfo L2 (also applies the snapshot and pinned read timestamps; omits TableIDs/IndexNames until D05.2 collects them on StmtCtx)
 fn update_process_info(slot: &ProcessInfoSlot, vars: &SessionVars, ext_pinned_ts: Option<u64>) {
     slot.mutate_if_present(
         |old| {
@@ -6493,37 +6465,6 @@ impl Session {
         self.core.sctx.session_manager.as_ref()
     }
 
-    /// Binds a shared per-connection `ProcessInfo` slot so `ServerSessionManager` reads live updates.
-    // glue: shared ProcessInfo slot with ConnControl
-    pub fn set_process_info_slot(&mut self, slot: Arc<ProcessInfoSlot>) {
-        self.core.sctx.process_info = slot;
-    }
-
-    /// Binds a connection's shared `SqlKiller`, `KillCancel`, `SessionManager`, and per-connection
-    /// `ProcessInfo` slot so the protocol loop, PoC session, and new-stack session share one
-    /// source of truth for `KILL` and `SHOW PROCESSLIST`.
-    // glue: shared ConnControl binding across connection loop, poc-session, and tidb-session
-    pub fn bind_conn_control(
-        &mut self,
-        killer: Arc<SqlKiller>,
-        kill_cancel: KillCancel,
-        session_manager: Option<Arc<dyn SessionManager>>,
-        process_info: Arc<ProcessInfoSlot>,
-    ) {
-        killer
-            .conn_id
-            .store(self.core.sctx.vars.connection_id, Ordering::SeqCst);
-        self.core
-            .sctx
-            .vars
-            .mem_root
-            .set_killer(Some(Arc::clone(&killer)));
-        self.core.sctx.killer = killer;
-        self.core.sctx.kill_cancel = kill_cancel;
-        self.core.set_session_manager(session_manager);
-        self.core.sctx.process_info = process_info;
-    }
-
     /// Returns the session's shared `ProcessInfo` slot.
     // glue: accessor
     pub fn process_info_slot(&self) -> Arc<ProcessInfoSlot> {
@@ -8794,14 +8735,6 @@ impl Session {
             .dropped_prepared_stmt_ids
             .push(stmt_id);
         Ok(())
-    }
-
-    /// The transaction ended in a statement another engine ran (the PoC, VS1 plan §4.7): the
-    /// statements closed in it are removed now, as Go's `cleanRetryInfo` at the end of that
-    /// statement would (the router calls it; spec §6.1).
-    // glue: VS1 plan §4.7 (cleanRetryInfo for a statement the PoC ran)
-    pub fn clean_closed_prepared_stmts(&mut self) {
-        self.core.sctx.clean_retry_info();
     }
 
     /// GetSessionPlanCache: the session's prepared plan cache, `None` when both plan caches

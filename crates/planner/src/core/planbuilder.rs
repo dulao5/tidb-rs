@@ -517,24 +517,6 @@ pub fn set_stmt_unported(
         .then_some(("X", "this SET assignment syntax"))
 }
 
-/// Shared `KILL` privilege check (allows when `privilege_manager` is `None`, matching the
-/// new stack's `check_build_privileges_and_mode`).
-// glue: shared Kill privilege check across new stack and PoC
-pub fn check_kill_privilege(
-    active_roles: &[tidb_parser::auth::RoleIdentity],
-    privilege_manager: Option<&dyn tidb_privilege::PrivilegeManager>,
-    session_manager: Option<&dyn tidb_sessionctx::session_mgr::SessionManager>,
-    login_user: Option<&str>,
-    connection_id: u64,
-    has_expr: bool,
-) -> Result<(), Error> {
-    let Some(pm) = privilege_manager else {
-        return Ok(());
-    };
-    let visit_info = collect_kill_visit_info(session_manager, login_user, connection_id, has_expr);
-    crate::core::optimizer::check_privilege(active_roles, pm, &visit_info)
-}
-
 impl<'ast> PlanBuilder<'ast> {
     /// Init initialize a PlanBuilder.
     /// Return the original PlannerSelectBlockAsName as well, callers decide if

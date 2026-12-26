@@ -12,7 +12,7 @@
 //! - [`memdb`]: the transaction buffer the writes go to, over a caller-provided snapshot;
 //! - [`sysvar_cache`]: the domain's sysvar cache and its rebuild from the table.
 //!
-//! The caller (the legacy `poc-domain`, until D06.5 / D07.1) runs the TiKV transactions,
+//! The caller (`tidb-domain`) runs the TiKV transactions,
 //! the etcd notification and the reload loop.
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`, so a bare `.clone()`
 // is always a value clone (Go `Clone`).

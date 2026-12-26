@@ -2231,8 +2231,8 @@ impl StatementContext {
     }
 
     /// Detaches memory and disk trackers from the session tracker without resetting the
-    /// session root's `SqlKiller` (used by `StmtCheckpoint::restore` on fallback).
-    // glue: DetachMemDiskTracker variant preserving in-flight KILL on fallback restore
+    /// session root's `SqlKiller` (a KILL that arrives while a statement ends or is refused is kept).
+    // glue: DetachMemDiskTracker variant preserving an in-flight KILL
     pub fn detach_without_resetting_killer(&self) {
         if let Some(t) = &self.mem_tracker {
             let _ = t.detach_without_resetting_killer();

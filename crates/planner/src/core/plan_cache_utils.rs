@@ -951,14 +951,9 @@ impl InfoSchemaLookup for InfoSchemaV2 {
 /// becomes `PlanCacheStmt.UncacheableReason` (warned again on every EXECUTE by
 /// `GetPlanFromPlanCache`), and `warnings` are the ones Go appends to the statement context
 /// at this point (`force plan-cache: ...` or `skip prepared plan-cache: ...`), for the caller
-/// to append. A separate function so that the prototype's prepared statements report the
-/// same reason (`poc-session`, #512): they never reach the rest of
-/// `GeneratePlanCacheStmtWithAST`.
-///
-/// `is` is `None` only for the prototype in `--new-stack=off`, which has no ported
-/// InfoSchema: `IsASTCacheable` then skips the table checks, as Go does for a nil schema.
+/// to append.
 // go-part: GeneratePlanCacheStmtWithAST
-pub fn prepare_cacheability(
+fn prepare_cacheability(
     vars: &SessionVars,
     is_prep_stmt: bool,
     stmt: &Stmt,

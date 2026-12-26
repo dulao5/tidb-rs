@@ -22,7 +22,6 @@ use tidb_parser::ast;
 use tidb_parser::auth::UserIdentity;
 use tidb_runtime::admission::Token;
 use tidb_runtime::cancel::ChildToken;
-use tidb_session::Session;
 use tidb_sessionctx::variable::names::InitConnect;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::statusvar::{Statistics, StatusValue, register_statistics};
@@ -45,7 +44,6 @@ use crate::err::{
 };
 use crate::packetio::{PacketIO, is_eof_error};
 use crate::parse::{self, Response41};
-use crate::resultset::ResultSet as TiDBResultSet;
 use crate::server::Server;
 use crate::session_mgr::ConnControl;
 use crate::shadow::{
@@ -2258,16 +2256,7 @@ impl ClientConn {
             )),
         };
 
-        let mut end_instant = None;
         if let Some(ctx) = self.ctx.as_deref_mut() {
-            if matches!(
-                cmd,
-                mysql::ComQuery | mysql::ComStmtExecute | COM_SHADOW_EXEC
-            ) {
-                let end = Instant::now();
-                ctx.command_done(end.saturating_duration_since(now_instant));
-                end_instant = Some(end);
-            }
             ctx.set_process_info("", now_sys, mysql::ComSleep, 0);
             ctx.reset_packet_bytes();
         }
@@ -2276,7 +2265,7 @@ impl ClientConn {
         {
             self.reusable_dispatch_cancel = Some(tok);
         }
-        self.last_active = end_instant.unwrap_or_else(Instant::now);
+        self.last_active = Instant::now();
         res
     }
 
@@ -2555,17 +2544,10 @@ impl ClientConn {
         self.flush(None).await
     }
 
-    /// Switches the active database by parsing and executing `use \`<db>\``.
-    // glue: UTF-8 wrapper delegating to ClientConn::use_db_bytes
-    pub async fn use_db(&mut self, db: &str) -> Result<(), Error> {
-        self.use_db_bytes(db.as_bytes()).await
-    }
-
     /// Raw-bytes entry point for switching the active database (`COM_INIT_DB`, handshake default
     /// database, `COM_CHANGE_USER`, and `COM_RESET_CONNECTION`; `#582`).
     // go: clientConn.useDB L2 (raw-byte entry point passing wire bytes to per-token charset parser per #582)
     pub async fn use_db_bytes(&mut self, db: &[u8]) -> Result<(), Error> {
-        let start = Instant::now();
         let mut sql = Vec::with_capacity(6 + db.len());
         sql.extend_from_slice(b"use `");
         sql.extend_from_slice(db);
@@ -2585,12 +2567,7 @@ impl ClientConn {
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            let res = ctx.execute_stmt(stmt).await;
-            // glue: the USE runs outside a COM_QUERY / COM_STMT_EXECUTE (the handshake,
-            // COM_INIT_DB, COM_RESET_CONNECTION), whose dispatch exit would end it: end it
-            // here, so the next command's statement is counted and labelled on its own.
-            ctx.command_done(start.elapsed());
-            let _ = res?;
+            ctx.execute_stmt(stmt).await?;
         }
         self.dbname = db.to_vec();
         Ok(())
@@ -4632,108 +4609,6 @@ pub fn init() {
     COMPRESSION_STATS_INIT.call_once(|| {
         register_statistics(Arc::new(CompressionStats));
     });
-}
-
-// ---------------------------------------------------------------------------
-// Legacy PoC compatibility helpers (--protocol-engine=poc, retired in Part 2g)
-// ---------------------------------------------------------------------------
-
-/// The payloads of a result set's packets, in order: one per column definition, then one
-/// per row. Retained as coexistence glue for `--protocol-engine=poc` until Part 2g retires
-/// `tidb-mysql-protocol`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ResultPackets {
-    pub columns: Vec<Vec<u8>>,
-    pub rows: Vec<Vec<u8>>,
-    /// The column definitions as sent (for the router's metadata checks).
-    pub infos: Vec<Info>,
-}
-
-/// Coexistence helper building an [`InputDecoder`] directly from a [`Session`] for
-/// `--protocol-engine=poc` (`crates/poc/session/src/router/newstack.rs`).
-// glue: PoC coexistence bridge for init_input_encoder without ClientConn
-pub fn init_input_encoder_for_session(se: &mut Session) -> InputDecoder {
-    let chs = match se
-        .vars_mut()
-        .get_session_or_global_system_var("character_set_client")
-    {
-        Ok(chs) => chs,
-        Err(err) => {
-            tidb_base::log_warn!(
-                "get character_set_client system variable failed",
-                "error" => &err,
-            );
-            String::new()
-        }
-    };
-    InputDecoder::new(&chs)
-}
-
-/// Coexistence helper encoding a [`TiDBResultSet`] into [`ResultPackets`] for
-/// `--protocol-engine=poc` (`Response::Encoded`). Production `--protocol-engine=server`
-/// uses streaming [`ClientConn::write_result_set`] directly.
-// glue: PoC coexistence bridge encoding ResultSet into buffered ResultPackets
-pub async fn write_result_set_buffered(
-    se: &mut Session,
-    rs: &mut TiDBResultSet,
-    binary: bool,
-    rs_encoder: &mut Option<ResultEncoder>,
-    out: &mut ResultPackets,
-) -> Result<bool, Error> {
-    let chs = match se
-        .vars_mut()
-        .get_session_or_global_system_var("character_set_results")
-    {
-        Ok(chs) => chs,
-        Err(err) => {
-            tidb_base::log_warn!(
-                "get character_set_results system variable failed",
-                "error" => &err,
-            );
-            String::new()
-        }
-    };
-    let enc = rs_encoder.insert(ResultEncoder::new(&chs));
-    let mut req = rs.new_chunk()?;
-    let mut got_column_info = false;
-    let mut first_next = true;
-
-    let res: Result<bool, Error> = async {
-        loop {
-            rs.next(se, &mut req).await?;
-            if !got_column_info {
-                let cols = rs.columns(se)?;
-                for v in cols {
-                    let mut data = Vec::with_capacity(128);
-                    v.dump(&mut data, Some(enc));
-                    out.columns.push(data);
-                }
-                got_column_info = true;
-            }
-            let row_count = req.num_rows();
-            if row_count == 0 {
-                break;
-            }
-            first_next = false;
-            let columns = rs.columns(se)?;
-            for i in 0..row_count {
-                let mut data = Vec::with_capacity(64);
-                if binary {
-                    dump_binary_row(&mut data, columns, &req.get_row(i), Some(enc))?;
-                } else {
-                    dump_text_row(&mut data, columns, &req.get_row(i), Some(enc))?;
-                }
-                out.rows.push(data);
-            }
-        }
-        out.infos = rs.take_columns();
-        rs.finish(se).await?;
-        Ok(first_next)
-    }
-    .await;
-
-    enc.clean();
-    res
 }
 
 #[cfg(test)]

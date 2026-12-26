@@ -466,6 +466,53 @@ impl Storage for MockStore {
     }
 }
 
+impl Session {
+    /// No transaction (valid or pending), not in a transaction, no statement whose rows
+    /// are being read. A provider left by a statement that failed before
+    /// `Compile` (Go keeps it too) does not count: the next statement enters a new one,
+    /// since the transaction is not valid or pending.
+    fn is_idle(&self) -> bool {
+        !self.core.sctx.lazy_txn().valid_or_pending()
+            && !self.core.sctx.vars.in_txn()
+            && self.running.is_none()
+    }
+
+    /// Removes the statements that were closed, as the end of the next transaction would.
+    fn clean_closed_prepared_stmts(&mut self) {
+        self.core.sctx.clean_retry_info();
+    }
+
+    /// The state of the session as text, for the messages of assertions.
+    fn state_snapshot(&self) -> String {
+        use std::fmt::Write;
+        let vars = self.vars();
+        let mut out = String::new();
+        for (k, v) in vars.fields.scalar_strings() {
+            let _ = writeln!(out, "{k}={v}");
+        }
+        let sc = vars.stmt_ctx();
+        let _ = writeln!(
+            out,
+            "StmtCtx.warnings={:?}\nStmtCtx.extraWarnings={:?}\nStmtCtx.PrevAffectedRows={}\n\
+             StmtCtx.PrevLastInsertID={}",
+            sc.get_warnings(),
+            sc.get_extra_warnings(),
+            sc.prev_affected_rows,
+            sc.prev_last_insert_id,
+        );
+        let _ = writeln!(out, "LastQueryInfo={:?}", vars.last_query_info);
+        let _ = writeln!(out, "state={:?}", vars.state);
+        let _ = writeln!(
+            out,
+            "txn={} txnInfo={:?} running={}",
+            self.core.sctx.lazy_txn().string(),
+            self.core.sctx.lazy_txn().txn_info(),
+            self.running.is_some()
+        );
+        out
+    }
+}
+
 fn session(store: &Arc<MockStore>) -> Session {
     let mut s = Session::with_store(
         Dialect::MySQL,
@@ -539,26 +586,6 @@ fn drain(s: &mut Session, rs: &mut crate::ExecStmtResult) -> Vec<i64> {
         }
         out.push(chk.get_row(0).get_int64(0));
     }
-}
-
-/// The lines of two snapshots that differ (for assertion messages).
-fn diff(a: &str, b: &str) -> String {
-    let (la, lb): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
-    let mut out = String::new();
-    for i in 0..la.len().max(lb.len()) {
-        let (x, y) = (la.get(i).copied(), lb.get(i).copied());
-        if x != y {
-            let (x, y) = (x.unwrap_or(""), y.unwrap_or(""));
-            let at = x.bytes().zip(y.bytes()).take_while(|(p, q)| p == q).count();
-            let from = at.saturating_sub(60);
-            out.push_str(&format!(
-                "- ...{:?}\n+ ...{:?}\n",
-                x.get(from..(at + 120).min(x.len())).unwrap_or(x),
-                y.get(from..(at + 120).min(y.len())).unwrap_or(y)
-            ));
-        }
-    }
-    out
 }
 
 fn blocked(e: &Error) -> Option<&str> {
@@ -1105,78 +1132,6 @@ fn lazy_txn_states() {
 
 // ---------------------------------------------------------------- §4.6 checkpoint
 
-/// Each place a statement can fall back (a boundary stub before `Compile`, in `Compile`,
-/// after the warm-up issued a TSO): restoring the checkpoint gives back the session exactly
-/// (the serialized snapshot), and the session is idle again.
-#[test]
-fn every_fallback_point_restores_the_session() {
-    type Step = fn(&mut Session) -> &'static str;
-    let points: Vec<(&str, Step)> = vec![
-        ("before Compile (ResetContextOfStmt)", |s| {
-            // A statement outside the Rust AST is blocked in ResetContextOfStmt, after the
-            // transaction was entered.
-            let e = block_on(s.execute_stmt(unported(), "INSERT INTO t VALUES (1)"))
-                .err()
-                .unwrap();
-            assert_eq!(blocked(&e), Some("D09.15"));
-            "D09.15"
-        }),
-        (
-            "after Compile (derived table: FOR UPDATE lock boundary stub)",
-            |s| {
-                // A derived table is built on the new stack (buildResultSetNode); a locking
-                // read (`SELECT ... FOR UPDATE`, the write path X) stops at the lock operator's
-                // physical plan while the plan is built, before any executor opens.
-                let sql = "SELECT x.c FROM (SELECT c FROM sbtest1 FOR UPDATE) x";
-                let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-                assert_eq!(blocked(&e), Some("X"), "{e:?}");
-                "X"
-            },
-        ),
-        ("after the warm-up (TSO pending)", |s| {
-            let _ = compile(s, "SELECT a FROM t", 1);
-            assert!(s.core.sctx.lazy_txn().pending());
-            "warm-up"
-        }),
-        ("after activation (transaction begun)", |s| {
-            let _ = compile(s, "SELECT a FROM t", 1);
-            block_on(s.core.get_stmt_read_ts()).unwrap();
-            assert!(s.core.sctx.lazy_txn().valid());
-            "activated"
-        }),
-    ];
-    for (name, step) in points {
-        let store = MockStore::new(10);
-        let mut s = if name.starts_with("after Compile") {
-            sbtest_session(&store)
-        } else {
-            session(&store)
-        };
-        // Some state left by earlier statements.
-        s.vars_mut().last_found_rows = 3;
-        s.vars().stmt_ctx().append_warning(Error::plain("earlier"));
-        let before = s.state_snapshot();
-        let cp = s.checkpoint();
-        let _ = step(&mut s);
-        assert_ne!(
-            s.state_snapshot(),
-            before,
-            "{name}: the step changed nothing"
-        );
-        s.restore(cp).unwrap();
-        assert_eq!(s.state_snapshot(), before, "{name}");
-        assert!(s.is_idle(), "{name}");
-        assert_eq!(s.vars().stmt_ctx().warning_count(), 1, "{name}");
-        // Planning sends the timestamp request, activation waits for it (the last two points
-        // use a mock plan instead of the planner).
-        assert_eq!(
-            store.waits.load(SeqCst),
-            usize::from(name.starts_with("after Compile") || name.starts_with("after activation")),
-            "{name}"
-        );
-    }
-}
-
 /// The privilege errors of a join come from the plan build on the new stack and are
 /// returned, not a fallback (`specs/D09.3-join-build/spec.md` §6.4): 1143 for a USING column
 /// (both sides are registered), 1143 for `_tidb_rowid` of a joined table (ruling R32), 1142
@@ -1263,142 +1218,6 @@ fn unported() -> ast::Stmt {
     let node = parse("INSERT INTO t VALUES (1)");
     assert!(matches!(node, ast::Stmt::Unported(_)));
     node
-}
-
-/// Lucky's requirement (#205): after a fallback the session equals a fresh session, item by
-/// item: transaction, autocommit, snapshot, previous-statement state.
-#[test]
-fn fallback_leaves_a_fresh_session() {
-    let store = MockStore::new(10);
-    let mut s = session(&store);
-    let mut fresh = session(&MockStore::new(10));
-    // The session's random seed differs per session (rand_seed1 / rand_seed2).
-    fresh.vars_mut().state.rng = s.vars().state.rng.clone();
-    let cp = s.checkpoint();
-    let _ = compile(&mut s, "SELECT a FROM t", 1);
-    block_on(s.core.get_stmt_read_ts()).unwrap();
-    s.restore(cp).unwrap();
-
-    assert!(
-        s.state_snapshot() == fresh.state_snapshot(),
-        "{}",
-        diff(&s.state_snapshot(), &fresh.state_snapshot())
-    );
-    let (v, f) = (s.vars(), fresh.vars());
-    // Transaction.
-    assert!(!s.in_txn());
-    assert_eq!(v.state.txn_ctx, f.state.txn_ctx);
-    assert!(!s.core.sctx.lazy_txn().valid_or_pending());
-    assert!(s.core.txn_manager.is_idle());
-    assert!(!s.has_unfinished_stmt());
-    // Autocommit and the server status.
-    assert!(s.is_autocommit());
-    assert_eq!(v.status(), f.status());
-    // Snapshot reads.
-    assert_eq!(v.snapshot_ts, 0);
-    assert_eq!(v.state.txn_read_ts, f.state.txn_read_ts);
-    // The previous statement.
-    assert_eq!(v.sys_warning_count, f.sys_warning_count);
-    assert_eq!(v.sys_error_count, f.sys_error_count);
-    assert_eq!(
-        v.stmt_ctx().prev_affected_rows,
-        f.stmt_ctx().prev_affected_rows
-    );
-    assert_eq!(v.last_found_rows, f.last_found_rows);
-    assert_eq!(v.last_query_info, f.last_query_info);
-    assert_eq!(v.found_in_plan_cache, f.found_in_plan_cache);
-    assert_eq!(v.prev_found_in_plan_cache, f.prev_found_in_plan_cache);
-    assert_eq!(v.stmt_ctx().warning_count(), 0);
-}
-
-/// A checkpoint of a session that is not idle cannot be restored (the router reports a bug).
-#[test]
-fn checkpoint_of_a_busy_session_is_refused() {
-    let store = MockStore::new(10);
-    let mut s = session(&store);
-    let _ = compile(&mut s, "SELECT a FROM t", 1);
-    let cp = s.checkpoint();
-    assert!(s.restore(cp).is_err());
-}
-
-/// Random interleavings of statements that run on the new stack, fall back, or run on the
-/// PoC (its state is written as the router's sync writes it): every fallback leaves the
-/// session as it was, and the session ends equal to one that never saw the fallbacks.
-#[test]
-fn random_interleaving_of_new_fallback_and_poc() {
-    let mut seed: u64 = 0x5eed_1234;
-    let mut next = move |n: u64| {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (seed >> 33) % n
-    };
-    for round in 0..30 {
-        let (sa, sb) = (MockStore::new(0), MockStore::new(0));
-        let mut a = session(&sa);
-        let mut b = session(&sb);
-        b.vars_mut().state.rng = a.vars().state.rng.clone();
-        for step in 0..12 {
-            match next(4) {
-                // New stack: a statement that reads its rows and closes.
-                0 => {
-                    for s in [&mut a, &mut b] {
-                        let stmt = compile(s, "SELECT a FROM t", 2);
-                        block_on(s.core.get_stmt_read_ts()).unwrap();
-                        let mut rs = block_on(run_stmt(s, stmt)).unwrap().unwrap();
-                        drain(s, &mut rs);
-                        let _ = block_on(rs.close(s));
-                    }
-                }
-                // PoC: the router writes the previous statement's state.
-                1 => {
-                    let rows = next(100);
-                    for s in [&mut a, &mut b] {
-                        let vars = s.vars_mut();
-                        vars.last_found_rows = rows;
-                        vars.set_stmt_ctx(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx()));
-                        vars.stmt_ctx()
-                            .append_warning(Error::plain(format!("poc {rows}")));
-                    }
-                }
-                // A fallback on `a` only, at a random point.
-                k => {
-                    let before = a.state_snapshot();
-                    let cp = a.checkpoint();
-                    if k == 2 {
-                        let _ =
-                            block_on(a.execute_stmt(parse("SELECT a FROM t"), "SELECT a FROM t"));
-                    } else {
-                        let _ = compile(&mut a, "SELECT a FROM t", 1);
-                    }
-                    a.restore(cp).unwrap();
-                    assert_eq!(a.state_snapshot(), before, "round {round} step {step}");
-                }
-            }
-        }
-        // The durations (DurationWaitTS, DurationCompile) and wall-clock `create_time` are timings.
-        let timeless = |s: &Session| {
-            s.state_snapshot()
-                .lines()
-                .filter(|l| !l.starts_with("Duration"))
-                .map(|l| {
-                    if let Some((head, rest)) = l.split_once("create_time: Some(SystemTime {")
-                        && let Some((_, tail)) = rest.split_once("}), ")
-                    {
-                        format!("{head}create_time: Some(<TIME>), {tail}")
-                    } else {
-                        l.to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        assert!(
-            timeless(&a) == timeless(&b),
-            "round {round}: {}",
-            diff(&timeless(&a), &timeless(&b))
-        );
-    }
 }
 
 // ---------------------------------------------------------------- prepared statements
@@ -2977,9 +2796,7 @@ fn plan_replayer_capture_records_the_table_stats_and_goes_on() {
 /// EXECUTE node (Go `ExecutePreparedStmt`): `ResetContextOfStmt` works on the prepared
 /// SELECT and its text, and `Compile` runs `IsReadOnly`, the preprocessor and
 /// `planner.Optimize` (the plan cache's miss path) up to the physical optimization
-/// boundary, so the caller falls back; restoring the checkpoint gives the session back
-/// exactly (also the parameter values the planner set). The statement-level helpers read the
-/// prepared statement too.
+/// boundary. The statement-level helpers read the prepared statement too.
 #[test]
 fn execute_of_a_prepared_stmt_reaches_the_planner() {
     let store = MockStore::new(10);
@@ -2990,9 +2807,6 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
     let sql = "SELECT c FROM sbtest1 WHERE id > ?";
     let info = block_on(s.prepare_stmt(sql)).unwrap();
     s.vars_mut().cost_model_version = 1;
-    s.vars().stmt_ctx().append_warning(Error::plain("earlier"));
-    let before = s.state_snapshot();
-    let cp = s.checkpoint();
     let e =
         block_on(s.execute_prepared_stmt(info.stmt_id, vec![tidb_types::datum::new_int_datum(1)]))
             .err()
@@ -3016,10 +2830,6 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
             .len(),
         1
     );
-    s.restore(cp).unwrap();
-    assert_eq!(s.state_snapshot(), before);
-    assert!(s.is_idle());
-    assert_eq!(s.vars().stmt_ctx().warning_count(), 1);
 
     // isEndTxnStmt of an EXECUTE is that of its statement; an unknown name is Go's 8111.
     let exec_of = |s: &Session, id: u32| {
@@ -3062,7 +2872,7 @@ fn execute_of_a_prepared_stmt_reaches_the_planner() {
 /// statement fails with the error distsql's select result makes of it
 /// (`ClassTiKV.Synthesize`). Go's `terror.ToSQLError`, which `clientConn.writeError` sends,
 /// gives the client code 1690, SQLSTATE `22003` and TiKV's message (#486: tidb-rs sent
-/// `HY000`; the router's conversion is tested in poc-session).
+/// `HY000`).
 #[test]
 fn pushed_down_overflow_is_tikv_error_with_sqlstate_22003() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -4452,51 +4262,6 @@ fn session_build_context_shares_the_session_state() {
     // IntoStatic keeps the values.
     let st = imp.into_static();
     assert_eq!(st.connection_id(), 123);
-}
-
-/// Restoring a checkpoint writes the saved values back into the cells the session shares
-/// with its expression contexts (parameters, plan column ids, `RAND()` generator, user
-/// variables): a context built before the statement sees the restored values.
-#[test]
-fn restore_writes_back_into_the_shared_cells() {
-    use tidb_sessionctx::exprctx::{
-        BuildContext, EvalContext as _, ParamValues, StaticConvertibleExprContext,
-    };
-    let store = MockStore::new(10);
-    let mut s = session(&store);
-    s.vars()
-        .state
-        .user_vars
-        .set_user_var_val("a", tidb_types::datum::new_int_datum(1));
-    let holder = s.core.sctx.expr_ctx();
-    let rng_before = s.vars().state.rng.lock().clone();
-    let col_before = holder.alloc_plan_column_id();
-    let cp = s.checkpoint();
-    // What a statement changes before it falls back.
-    s.vars()
-        .state
-        .plan_cache_params
-        .lock()
-        .append(&[tidb_types::datum::new_int_datum(5)]);
-    holder.alloc_plan_column_id();
-    holder.rng().lock().r#gen();
-    s.vars()
-        .state
-        .user_vars
-        .set_user_var_val("a", tidb_types::datum::new_int_datum(2));
-    s.restore(cp).unwrap();
-    // The holder's cells are still the session's, with the values of the checkpoint.
-    assert!(Arc::ptr_eq(&holder.rng(), &s.vars().state.rng.share()));
-    assert_eq!(*holder.rng().lock(), rng_before);
-    assert!(holder.eval().get_param_value(0).is_err());
-    assert_eq!(holder.get_last_plan_column_id(), col_before);
-    assert_eq!(s.vars().state.plan_column_id.0.load(SeqCst), col_before);
-    let a = holder
-        .eval()
-        .get_user_vars_reader()
-        .get_user_var_val("a")
-        .unwrap();
-    assert_eq!(a.get_int64(), 1);
 }
 
 /// `SessionView::get_global_sys_var` lazily reads live cluster global system variables via
@@ -6353,16 +6118,13 @@ fn point_get_executor_reuse_blocked_immediately_after_revoke() {
     s2.drop_prepared_stmt(p_other.stmt_id).unwrap();
 }
 
-/// KillCancel paired with Session's SqlKiller wakes on kill and never spuriously wakes on reset;
-/// Session::restore detaches trackers without clearing an in-flight SqlKiller signal.
+/// KillCancel paired with Session's SqlKiller wakes on kill and never spuriously wakes on reset.
 #[test]
-fn kill_cancel_and_restore_preserve_in_flight_signal() {
+fn kill_cancel_wakes_on_kill_and_not_on_reset() {
     use tidb_memory::sqlkiller::QueryInterrupted;
-    use tidb_memory::tracker::{LabelForSQLText, new_tracker};
 
     let store = MockStore::new(10);
-    let mut s = session(&store);
-    let cp = s.checkpoint();
+    let s = session(&store);
     let cancel = s.kill_cancel();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -6390,51 +6152,6 @@ fn kill_cancel_and_restore_preserve_in_flight_signal() {
             .expect("KillCancel should wake")
             .unwrap();
     });
-
-    // Attach a parent tracker to a fresh StatementContext and set a kill signal, then restore().
-    let parent = new_tracker(LabelForSQLText, -1);
-    let child = new_tracker(LabelForSQLText, -1);
-    child.attach_to(&parent).unwrap();
-    child.consume(512).unwrap();
-    let mut sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
-    sc.mem_tracker = Some(child);
-    s.vars_mut().set_stmt_ctx(Arc::new(sc));
-    s.sql_killer().send_kill_signal(QueryInterrupted);
-
-    s.restore(cp).unwrap();
-    assert_eq!(
-        s.sql_killer().get_kill_signal(),
-        QueryInterrupted,
-        "restore must NOT clear an in-flight kill signal"
-    );
-    assert_eq!(
-        parent.get_children_for_test().len(),
-        0,
-        "restore must detach aborted tracker from parent"
-    );
-
-    // Also verify with the real persistent `vars.mem_root` via `reset_context_of_stmt` + `restore()`.
-    s.sql_killer().reset();
-    let cp2 = s.checkpoint();
-    let sel = parse("SELECT 1");
-    tidb_executor::select::reset_context_of_stmt(s.core_mut(), &sel, "SELECT 1").unwrap();
-    assert_eq!(
-        s.vars().mem_root.get_children_for_test().len(),
-        1,
-        "reset_context_of_stmt must attach sc.mem_tracker to vars.mem_root"
-    );
-    s.sql_killer().send_kill_signal(QueryInterrupted);
-    s.restore(cp2).unwrap();
-    assert_eq!(
-        s.sql_killer().get_kill_signal(),
-        QueryInterrupted,
-        "restore must preserve in-flight kill signal when detaching from vars.mem_root"
-    );
-    assert!(
-        s.vars().mem_root.get_children_for_test().is_empty(),
-        "restore must detach abandoned stmt_ctx from vars.mem_root"
-    );
-    s.sql_killer().reset();
 }
 
 #[test]
@@ -16396,8 +16113,7 @@ async fn d0916_explain_for_connection_end_to_end_matches_go() {
     };
 
     let mut target = make_session(101, "alice");
-    let target_slot = Arc::new(ProcessInfoSlot::empty());
-    target.set_process_info_slot(Arc::clone(&target_slot));
+    let target_slot = target.process_info_slot();
     sm.register(101, Arc::clone(&target_slot));
 
     let mut observer = make_session(102, "alice");

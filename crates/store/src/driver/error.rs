@@ -148,7 +148,7 @@ pub(crate) enum ClientGoError<'a> {
 /// - Region errors client-rust returns without retrying them under the budget, and
 ///   `LeaderNotFound`, are what client-go reports after retrying them under `BoRegionMiss`:
 ///   `ErrRegionUnavailable`. A lock client-rust could not resolve is client-go's
-///   `ErrResolveLockTimeout`. This is also how the PoC classifies them (`poc-kv` error.rs).
+///   `ErrResolveLockTimeout`.
 /// - Everything else (gRPC and PD errors client-rust did not retry, internal errors) keeps
 ///   its message: Go's `errors.Trace`.
 // go-l3: ADR-0008 client-go error ExtractKeyErr / config/retry Config.err

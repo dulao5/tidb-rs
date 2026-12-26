@@ -1,8 +1,8 @@
 //! go-file: pkg/server/driver.go
 //!
 //! Async protocol-execution traits (`IDriver`, `QueryCtx`, `PreparedStatement`, and `ResultSet`)
-//! decoupling the MySQL wire connection (`ClientConn`) from both the layered `TiDBContext`
-//! and the coexistence-period `PocSessionCtx`.
+//! decoupling the MySQL wire connection (`ClientConn`) from the layered
+//! `TiDBContext`.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ pub struct QueryStmt {
     pub node: Box<Stmt>,
     /// Decoded UTF-8 SQL text (for `OriginalSQL`, `ProcessInfo`, and logs).
     pub raw_sql: String,
-    /// Original raw wire SQL bytes (for `SelectField` `Span` slicing, retries, and PoC fallback).
+    /// Original raw wire SQL bytes (for `SelectField` `Span` slicing, and retries).
     /// Empty when built via [`QueryStmt::from_utf8`], in which case [`QueryStmt::orig_bytes`]
     /// falls back to `raw_sql.as_bytes()`.
     pub orig_bytes: Vec<u8>,
@@ -309,19 +309,10 @@ pub trait PreparedStatement: Send {
     fn sql(&self) -> &str;
 
     /// Returns the statement ID stored in `SessionVars.prepared_stmts` when backed by
-    /// `tidb_session::Session` (`None` for PoC-only statements).
+    /// `tidb_session::Session` (`None` for a tombstone of `SET SESSION_STATES`).
     // glue: maps protocol statement ID to SessionVars.prepared_stmts key
     fn cache_stmt_id(&self) -> Option<u32> {
         Some(self.id())
-    }
-
-    /// For a PoC-only fallback statement (`cache_stmt_id().is_none()`) not registered in
-    /// `SessionVars.state.prepared_stmts`, returns its prepare-time default database so
-    /// `TiDBContext::encode_session_states_for` can encode it in Go's `PreparedStmtInfo` format
-    /// instead of failing session migration with `prepared statement <id> not found`.
-    // glue: prepare-time default DB for PoC-only fallback statements during SessionStates encoding
-    fn fallback_stmt_db(&self) -> Option<&str> {
-        None
     }
 }
 
@@ -702,16 +693,6 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx reset_packet_bytes
     fn reset_packet_bytes(&self) {}
 
-    /// Called at dispatch exit after a `COM_QUERY` / `COM_STMT_EXECUTE` response was written
-    /// (also after errors); `total` is the time since the command packet was read. Also called
-    /// by `ClientConn::use_db_bytes` once its `USE` ran (the handshake's database,
-    /// `COM_INIT_DB`, `COM_RESET_CONNECTION`), with `total` the time since it started. The PoC
-    /// fallback session releases the statement's metadata-lock entry here and records its
-    /// statement metrics, as the retired `tidb-mysql-protocol` engine did through
-    /// `SessionHandler::command_done` (#729).
-    // glue: QueryCtx command_done hook (no Go counterpart: the ported session has no PoC state)
-    fn command_done(&mut self, _total: std::time::Duration) {}
-
     /// Stores connection metadata (`SessionVars.connection_info`) on reset/change-user.
     // glue: QueryCtx set_connection_info updater
     fn set_connection_info(
@@ -878,11 +859,11 @@ pub trait QueryCtx: Send {
     // glue: clear transient binary prepared stmt sync after SHOW SESSION_STATES
     fn clear_binary_prepared_stmts_for_session_states(&mut self) {}
 
-    /// Downcast hook for driver-specific adapters (such as `PocSessionCtx`).
+    /// Downcast hook for driver-specific adapters.
     // glue: Any downcast hook
     fn as_any(&self) -> &dyn Any;
 
-    /// Mutable downcast hook for driver-specific adapters (such as `PocSessionCtx`).
+    /// Mutable downcast hook for driver-specific adapters.
     // glue: mutable Any downcast hook
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }

@@ -198,16 +198,6 @@ impl ResultSet {
         Ok(self.cached_meta.as_ref().map(Arc::clone))
     }
 
-    /// The cached column definitions, moved out without cloning when unique (empty if `columns`
-    /// was never called).
-    // glue: hands the definitions sent to the router (`ResultPackets.infos`) without a copy when unique
-    pub fn take_columns(&mut self) -> Vec<Info> {
-        self.columns
-            .take()
-            .map(|cols| Arc::try_unwrap(cols).unwrap_or_else(|shared| (*shared).clone()))
-            .unwrap_or_default()
-    }
-
     // go: tidbResultSet.FieldTypes L1
     pub fn field_types(&mut self, se: &Session) -> Result<Vec<FieldType>, Error> {
         Ok(self

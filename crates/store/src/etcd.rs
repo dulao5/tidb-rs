@@ -54,7 +54,7 @@ pub async fn new_etcd_cli_with_addrs(
 
 /// Connects an `etcd_client::Client` using the current global TiDB configuration
 /// (`[tikv-client]` keepalive and `[security]` cluster TLS — CA-only or mTLS).
-// glue: shared etcd client factory for poc-domain and poc-kv control-plane callers
+// glue: shared etcd client factory for control-plane callers
 pub async fn connect_etcd_with_global_config(
     addrs: &[String],
     connect_timeout: Duration,
@@ -66,7 +66,7 @@ pub async fn connect_etcd_with_global_config(
 }
 
 /// Connects an `etcd_client::Client` using explicit `Config` and optional `TlsConfig`.
-// glue: shared etcd client factory used by connect_etcd_with_global_config and poc-kv
+// glue: shared etcd client factory used by connect_etcd_with_global_config
 pub async fn connect_etcd_with_config(
     addrs: &[String],
     cfg: &config::Config,

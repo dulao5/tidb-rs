@@ -89,6 +89,12 @@ async fn what_is_not_ported() {
             assert_refused(&c.fail(&prepare).await, 1235, what);
             assert_eq!(c.run("DO 1").await.in_txn(), in_txn, "{begin}: {sql}");
         }
+        // Not refused by PREPARE: only running it encodes the plan.
+        let sql = "EXPLAIN FORMAT='binary' SELECT 1";
+        assert_refused(&c.fail(sql).await, 1235, "blocked-by:D10.9");
+        c.run(&format!("PREPARE s FROM \"{sql}\"")).await;
+        assert_refused(&c.fail("EXECUTE s").await, 1235, "blocked-by:D10.9");
+        assert_eq!(c.run("DO 1").await.in_txn(), in_txn, "{begin}: {sql}");
     }
 }
 
