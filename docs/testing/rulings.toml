@@ -833,21 +833,7 @@ reopen = "Upstream stops writing the pruned handles into a cached plan, or ab ru
 
 # R57 merged into R7 2026-12-08: owner widened R7 to the DECIMAL text of the date arithmetic functions (#800); id not reused
 
-# ---- EXPLAIN ANALYZE before the coprocessor RPC client statistics (D12.12 spec §9.1) ----
-
-[[ruling]]
-id = "R59"
-name = "explain-analyze-no-cop-rpc-info"
-class = "divergence"
-plane = "explain"
-layer = "none"
-test = "crates/store/src/distsql/tests.rs::test_select_result_runtime_stats"
-source = "specs/D12.12-explain-analyze/spec.md §9.1 decision 2 (option A), §6 item 2, §4.2 (EA2); owner decision 2026-12-07 (Raft card 070df9ef); D07.2 spec §6.3 item 4; #561"
-evidence = "In Go TiDB v8.5.8 the execution info of every TableReader / IndexReader / IndexLookUp that sent coprocessor requests ends with rpc_info:{Cop:{num_rpc:N, total_time:D}} and, when they occurred, rpc_errors:{...} and backoff{...} (selectResultRuntimeStats.String, pkg/distsql/select_result.go:1119-1137; collectKVClientRuntimeStats, pkg/store/copr/coprocessor.go:2001-2022; client-go region_request.go:129-302). client-rust does not report the RPCs of a request or the backoff per type, so tidb-rs prints the cop_task block without these fields (e.g. Go 'cop_task: {num: 1, ...}, rpc_info:{Cop:{num_rpc:1, total_time:235.9µs}}' in specs/D12.12-explain-analyze/go-output/table_reader_one_task.default.json, tidb-rs the same without ', rpc_info:{...}')."
-rationale = "The other execution info (operator times, rows, loops, cop tasks, TiKV scan and time details, operator statistics, memory) is useful already; the missing fields need a client-rust fork change (EA2) that does not block the rest."
-approver = "zhigang-du"
-approved = "2026-12-07"
-reopen = "EA2 (the coprocessor RPC and backoff statistics) merges: remove this ruling in that PR."
+# R59 revoked 2026-12-26: EXPLAIN ANALYZE prints rpc_info / rpc_errors / backoff of the coprocessor requests (D12.12 EA2); id not reused
 
 [[ruling]]
 id = "R61"

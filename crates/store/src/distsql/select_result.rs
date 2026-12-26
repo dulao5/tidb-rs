@@ -32,6 +32,7 @@ use tidb_chunk::compare::{CompareFunc, get_compare_func};
 use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::{Row, RowHandle};
 use tidb_codec::codec::new_decoder as new_datum_decoder;
+use tidb_execdetails::clientgo::RegionRequestRuntimeStats;
 use tidb_execdetails::execdetails::{
     DurationWrapper, Int64, Percentile, RuntimeStats, TpSelectResultRuntimeStats, format_duration,
 };
@@ -837,7 +838,11 @@ impl SelectResultInner {
         let Some(coll) = &self.ctx.runtime_stats_coll else {
             return Ok(());
         };
-        if self.root_plan_id <= 0 || callee.is_empty() {
+        let no_rpc = cop_stats
+            .req_stats
+            .as_ref()
+            .is_none_or(|s| s.rpc_stats_list.is_empty());
+        if self.root_plan_id <= 0 || (callee.is_empty() && no_rpc) {
             return Ok(());
         }
 
@@ -1289,13 +1294,13 @@ impl SelectResultIter for SelectResultIterImpl {
 /// `selectResultRuntimeStats`: aggregated coprocessor runtime statistics for one root plan.
 ///
 /// Uses `BTreeMap` for `backoff_sleep` so `String()` output order is deterministic
-/// (`M-MAPORDER`). `req_stat` (client-go `RegionRequestRuntimeStats`) is omitted per D07.2
-/// §6.3 item 4 and D07.3 spec §7 item 4.
+/// (`M-MAPORDER`).
 #[derive(Clone, Debug, Default)]
 pub struct SelectResultRuntimeStats {
     pub cop_resp_time: Percentile<DurationWrapper>,
     pub proc_keys: Percentile<Int64>,
     pub backoff_sleep: BTreeMap<String, i64>,
+    pub req_stat: RegionRequestRuntimeStats,
     pub total_process_time: i64,
     pub total_wait_time: i64,
     pub dist_sql_concurrency: isize,
@@ -1328,6 +1333,9 @@ impl SelectResultRuntimeStats {
         self.total_wait_time = self
             .total_wait_time
             .wrapping_add(cop_stats.cop_exec_details.time_detail.wait_time);
+        if let Some(req_stats) = &cop_stats.req_stats {
+            self.req_stat.merge(req_stats);
+        }
         if cop_stats.copr_cache_hit {
             self.copr_cache_hit_num += 1;
         }
@@ -1412,7 +1420,12 @@ impl SelectResultRuntimeStats {
             buf.push('}');
         }
 
-        // D07.2 §6.3 item 4 / D07.3 spec §7 item 4: no client-go RegionRequestRuntimeStats (`rpc_info`).
+        let rpc_stats_str = self.req_stat.string();
+        if !rpc_stats_str.is_empty() {
+            buf.push_str(", rpc_info:{");
+            buf.push_str(&rpc_stats_str);
+            buf.push('}');
+        }
 
         if !self.backoff_sleep.is_empty() {
             buf.push_str(", backoff{");
@@ -1435,6 +1448,7 @@ impl RuntimeStats for SelectResultRuntimeStats {
             cop_resp_time: Percentile::default(),
             proc_keys: Percentile::default(),
             backoff_sleep: self.backoff_sleep.clone(),
+            req_stat: self.req_stat.clone(),
             total_process_time: self.total_process_time,
             total_wait_time: self.total_wait_time,
             dist_sql_concurrency: self.dist_sql_concurrency,
@@ -1480,6 +1494,7 @@ impl RuntimeStats for SelectResultRuntimeStats {
         self.build_task_duration = self
             .build_task_duration
             .wrapping_add(other.build_task_duration);
+        self.req_stat.merge(&other.req_stat);
     }
 
     // go: selectResultRuntimeStats.String L1 [M-MAPORDER]

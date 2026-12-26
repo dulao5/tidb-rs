@@ -2,8 +2,8 @@
 """TiKV fault scenarios under read load: Go TiDB (A) vs tidb-rs (B) (#128 item 2).
 
 A 3-TiKV cluster serves a continuous read load sent to both A and B (point get at MaxTS, point
-get at the statement's TSO, range scan, coprocessor aggregation). Each scenario injects one fault
-while the load runs, then recovers. For every side, scenario and query shape it records whether
+get at the statement's TSO, batch point get, range scan, coprocessor aggregation). Each scenario
+injects one fault while the load runs, then recovers. For every side, scenario and query shape it records whether
 results stay correct (compared with a snapshot taken before any fault), the errors by kind, the
 longest stall and the p99 latency. See README.md.
 
@@ -49,6 +49,9 @@ SHAPES = {
     "point-maxts": lambda i: (f"select c from {TABLE} where id = {i}", ("p", i)),
     # The same under max(): read at the statement's start_ts (tidb-rs: Transaction::get).
     "point-tso": lambda i: (f"select max(c) from {TABLE} where id = {i}", ("p", i)),
+    # Batch point get of 16 rows spread over all regions.
+    "batch": lambda i: (f"select id, c from {TABLE} where id in "
+                        f"({','.join(str((i + n * (ROWS // 16)) % ROWS + 1) for n in range(16))}) order by id", ("b", i)),
     # Range scan through the coprocessor.
     "range": lambda i: (f"select id, k from {TABLE} where id between {i} and {i + 9} order by id", ("r", i)),
     # Coprocessor aggregation over ~2,000 rows.
@@ -74,6 +77,8 @@ COUNTER_ROWS = 8
 WRITE_SHAPES = {
     "w-point-maxts": lambda r: f"select v from {COUNTERS} where id = {r}",
     "w-point-tso": lambda r: f"select max(v) from {COUNTERS} where id = {r}",
+    "w-batch": lambda r: (f"select id, v from {COUNTERS} where id in "
+                          f"({','.join(map(str, range(1, COUNTER_ROWS + 1)))}) order by id"),
     "w-scan": lambda r: f"select id, v from {COUNTERS} order by id",
 }
 
@@ -218,7 +223,7 @@ def write_worker(side, endpoint, shape, writer, stats, stop):
                 cur.execute(sql)
                 rows = cur.fetchall()
             now = time.monotonic()
-            if shape == "w-scan":
+            if shape in ("w-batch", "w-scan"):
                 wrong = (len(rows) != COUNTER_ROWS or not all(writer.check(int(i), v, t0) for i, v in rows)
                          or not writer.check_pairs(rows))
             else:

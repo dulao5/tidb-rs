@@ -76,7 +76,7 @@
 | `execdetails.go`（BasicRuntimeStats、RootRuntimeStats、RuntimeStatsColl、CopRuntimeStats、Percentile、FormatDuration、RURuntimeStats 等），client-go `ScanDetail` / `TimeDetail` / `RUDetails` 的 `String` / `Merge` | 已移植（D14.0） | `crates/execdetails/src/execdetails.rs`、`clientgo.rs` |
 | 每条语句建集合 | 已移植 | `crates/executor/src/select.rs:884-889`；集合在 `StatementContext.runtime_stats_coll`（`crates/sessionctx/src/stmtctx.rs:455`） |
 | `exec::next` 记时间 / 行数 / 循环 | 已移植 | `crates/executor/src/internal/exec/executor.rs` |
-| cop 请求的统计（`record_time_stat` / `record_scan_stat`、`collectCopRuntimeStats`、`selectResultRuntimeStats`） | 已移植，**`rpc_info` 与 backoff 除外** | `crates/store/src/copr/coprocessor.rs:2038-2039`、`:2842`；`crates/store/src/distsql/select_result.rs:1280`、`:1403`（`req_stat` 按 D07.2 §6.3 第 4 条省略） |
+| cop 请求的统计（`record_time_stat` / `record_scan_stat`、`collectCopRuntimeStats`、`selectResultRuntimeStats`） | 已移植，含 `rpc_info` 与 backoff（EA2） | `crates/store/src/copr/coprocessor.rs:2038-2039`、`:2842`；`crates/store/src/distsql/select_result.rs:1280`、`:1403`（`req_stat` 取自 client-rust 的 `RegionRequestRuntimeStats`） |
 | `collectKVClientRuntimeStats` | 部分：只有 `callee_address` | `coprocessor.rs:2885` |
 | `collectUnconsumedCopRuntimeStats` | 空函数体 | `coprocessor.rs:2898` |
 | `Backoffer.GetBackoffTimes` / `GetBackoffSleepMS` | 返回空 map（L3） | `crates/store/src/driver/backoff.rs:140-171` |
@@ -142,7 +142,7 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 
 两边连同一个集群（同样的 region 分布），表 `ANALYZE` 过；`tidb_enable_paging`、`tidb_min_paging_size`、`tidb_distsql_scan_concurrency`、`tidb_index_lookup_*`、`tidb_executor_concurrency` 等取默认值且两边相同，`tidb_max_chunk_size`、`tidb_init_chunk_size` 显式固定为默认值（影响 `loops` 与 actRows 的分批）；coprocessor cache：主比较两边都关（`capacity-mb = 0`，D07.4 §5.2：命中率取决于缓存历史），另跑一轮两边都开、只比较结构；每条语句先各跑 2 次预热。
 
-基线与工具（2026-12-07）：`go-output/` 是共享 playground 上 Go 的输出（coprocessor cache 开，`capacity-mb = 1000`，即 Go 的默认值，只用于结构比较的那一轮）；`go-output/copr-cache-off/` 是主比较用的基线（另起一个 Go v8.5.8 tidb-server 连同一集群，`capacity-mb = 0`）。`go-output/collect.py` 采集两边（tidb-rs 不接受的语句跳过），`go-output/compare.py` 按 §5.3 比较（R58–R60 的字段从 Go 一侧删去；HashAgg 及其上层算子的 `loops` 只比结构，见 §6 第 8 条；Go 只在大于 0 时输出的键可有可无）。tidb-rs 用 `--config` 设 `[tikv-client.copr-cache] capacity-mb = 0`。
+基线与工具（2026-12-07）：`go-output/` 是共享 playground 上 Go 的输出（coprocessor cache 开，`capacity-mb = 1000`，即 Go 的默认值，只用于结构比较的那一轮）；`go-output/copr-cache-off/` 是主比较用的基线（另起一个 Go v8.5.8 tidb-server 连同一集群，`capacity-mb = 0`）。`go-output/collect.py` 采集两边（tidb-rs 不接受的语句跳过），`go-output/compare.py` 按 §5.3 比较（没有豁免字段，R59、R60 已撤销；HashAgg 及其上层算子的 `loops` 只比结构，见 §6 第 8 条；Go 只在大于 0 时输出的键可有可无）。tidb-rs 用 `--config` 设 `[tikv-client.copr-cache] capacity-mb = 0`。
 
 ### 5.2 先校准 Go 自身
 
@@ -159,7 +159,7 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 | `execution info` | 解析成树：顶层按 `, ` 分隔（括号内不分），每项是 `键:值`、`键: 值`、`键:{…}`、`键{…}` 或 `键: {…}`，`{…}` 内递归。键的**顺序与集合**：在所有 Go 运行中都出现的键，Rust 必须有且顺序相同；只在部分 Go 运行中出现的键（例如 `tot_wait`、`max_proc_keys`、scan_detail 中 `rocksdb` 的计数，Go 只在大于 0 时输出）可有可无；Go 从不输出的键 Rust 不能有。`backoff{…}`、`rpc_errors:{…}`、快照统计中的 `<类型>_backoff` 在 Go 中按 map 的随机顺序输出，按集合比较 |
 | `execution info` 的值 | **时间**（`time`、`max`、`min`、`avg`、`p80`、`p95`、`tot_proc`、`tot_wait`、`total_time`、`build_task_duration`、`time_detail` 与 `scan_detail` 中的各种时间、算子统计中的时间）一律不比较数值，只检查是 Go `FormatDuration` 能输出的格式；**计数与并发度**（`loops`、`num`、`tasks`、`iters`、`num_rpc`、`proc_keys`、`total_process_keys`、`total_keys`、`concurrency`、`max_distsql_concurrency` 等）Go 稳定时相同，否则只检查格式；**比例与字节数**（`copr_cache_hit_ratio`、`total_process_keys_size`）同计数 |
 | `memory`、`disk` | 是 `N/A` 还是有值必须相同；数值不比较（N3-A1 §3.5，负责人已确认） |
-| 由裁定豁免的字段 | 按 §9.1 的结果：例如决定 2 选 A 时，EA2 之前 `rpc_info` / `backoff` / `rpc_errors`、EA3 之前点查一行的快照统计，在比较时从 Go 一侧删去；EA2 / EA3 合入时删掉对应的豁免 |
+| 由裁定豁免的字段 | 现在没有：EA2 / EA3 之前豁免的 `rpc_info` / `backoff` / `rpc_errors` 与点查一行的快照统计都已输出，豁免已删 |
 
 结果分三类报告：一致；只差 Go 不稳定的值（算一致）；不一致（逐项列出）。
 
@@ -173,8 +173,8 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 | # | 内容 | Go 位置 | 何时消失 | 处理 |
 |---|---|---|---|---|
 | 1 | 根算子一行没有 `RU:x.xx`（或输出 `RU:0.00`，见决定 1） | `explain.go:134-142`、`execdetails.go:2087-2095` | N10 资源管控移植后 | §9.1 决定 1 |
-| 2 | EA2 之前：TableReader / IndexReader / IndexLookUp 一行没有 `rpc_info:{Cop:{…}}`（Go 每个发过 cop 请求的读取都有）、`rpc_errors`、`backoff{…}` | `select_result.go:1119-1137`、`coprocessor.go:2001-2022` | EA2 | §9.1 决定 2 |
-| 3 | EA3 之前：Point_Get / Batch_Point_Get 一行只有 `time:…, loops:…`，没有 `Get` / `BatchGet`、`*_backoff`、`time_detail`、`resolve_lock_time`、`scan_detail` | `point_get.go:263`、`:820-860`，`snapshot.go:1334-1368` | EA3 | §9.1 决定 2 |
+| 2 | EA2 之前：TableReader / IndexReader / IndexLookUp 一行没有 `rpc_info:{Cop:{…}}`（Go 每个发过 cop 请求的读取都有）、`rpc_errors`、`backoff{…}` | `select_result.go:1119-1137`、`coprocessor.go:2001-2022` | 已消失（EA2 完成） | R59 已撤销 |
+| 3 | EA3 之前：Point_Get / Batch_Point_Get 一行只有 `time:…, loops:…`，没有 `Get` / `BatchGet`、`*_backoff`、`time_detail`、`resolve_lock_time`、`scan_detail` | `point_get.go:263`、`:820-860`，`snapshot.go:1334-1368` | 已消失（EA3 完成） | R60 已撤销 |
 | 4 | `memory` / `disk` 的数值 | `common_plans.go:1107-1111` | 不消失 | 负责人已在 N3-A1 §3.5 确认，不再问 |
 | 5 | `backoff{…}`、`rpc_errors`、`<类型>_backoff` 中各项的顺序：Go 随机，Rust 按键排序 | `select_result.go:1126-1137`、client-go `region_request.go:245-254`、`snapshot.go:1339` | 不消失 | M-MAPORDER，维护者已定 |
 | 6 | 内存调试模式下报 `blocked`（Go 正常执行并在第一行 memory 后加 "(Total: …)"） | `explain.go:108-124`，`common_plans.go:976-982` | 不定 | 暂不支持并有跟踪（第九条 1(a) 不在此列），见 §9.2 |

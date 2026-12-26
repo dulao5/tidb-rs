@@ -270,7 +270,7 @@ const pts=[
 ['JSON 解析耗时',0.56,0.67,'目标 ≤0.33×',0,0.33]];
 document.getElementById('plot').innerHTML=pts.map(([n,a,b,lab,bad,tg])=>`<div class="pr"><span>${esc(n)}</span><div class="trk"><span class="one" style="left:${pc(1)}%"></span>${tg?`<span class="tg" style="left:${pc(tg)}%"></span>`:''}${a===b?`<span class="dt${bad?' bad':''}" style="left:${pc(a)}%"></span>`:`<span class="rg" style="left:${pc(a)}%;width:${pc(b)-pc(a)}%"></span>`}</div><em>${esc(lab)}</em></div>`).join('');
 
-const debt=[['R62','遇到 TiFlash/MPP 边界改用 TiKV 重新规划，行相同、计划不同','MPP 执行 #853'],['R66','DML 的 PREPARE 推迟到 EXECUTE 才检查','写路径移植'],['R58–R60','EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计','N10 资源控制；EA2/EA3'],['R44','副本读拒绝 learner','client-rust 支持 learner 读']];
+const debt=[['R62','遇到 TiFlash/MPP 边界改用 TiKV 重新规划，行相同、计划不同','MPP 执行 #853'],['R66','DML 的 PREPARE 推迟到 EXECUTE 才检查','写路径移植'],['R44','副本读拒绝 learner','client-rust 支持 learner 读']];
 document.getElementById('debtl').innerHTML=debt.map(([a,b,c])=>`<div><b>${esc(a)}</b><span>${esc(b)}</span><span>删除条件：${esc(c)}</span></div>`).join('');
 
 const NS='http://www.w3.org/2000/svg',g=document.getElementById('lanesvg');

@@ -300,6 +300,9 @@ pub trait Backoffer: Send + Sync + 'static {
     }
 }
 
+/// client-go `ClientHelper.Stats`: the requests sent since the last response was accounted for.
+pub type ReqStats = std::sync::Mutex<tidb_execdetails::clientgo::RegionRequestRuntimeStats>;
+
 /// client-go `txnsnapshot.ClientHelper` bound to one iterator's lock sets
 /// (`NewClientHelper(store, &it.resolvedLocks, &it.committedLocks, false)`).
 pub trait ClientHelper: Send + Sync + 'static {
@@ -309,8 +312,10 @@ pub trait ClientHelper: Send + Sync + 'static {
     /// coprocessor RPC with client-go's retries; region errors the caller must handle come
     /// back in the response. Returns `(resp, rpcCtx, storeAddr)`. `stale_read` is what the
     /// worker set on the request (`EnableStaleWithMixedReplicaRead` /
-    /// `DisableStaleReadMeetLock`, or neither).
+    /// `DisableStaleReadMeetLock`, or neither). `stats` is `ClientHelper.Stats`; it also has
+    /// the requests of a send that fails.
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot ClientHelper.SendReqCtx
+    #[allow(clippy::too_many_arguments)] // Go's signature
     fn send_req_ctx(
         &self,
         bo: &mut Self::Backoffer,
@@ -319,6 +324,7 @@ pub trait ClientHelper: Send + Sync + 'static {
         timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
         stale_read: tikv_client::CopStaleRead,
+        stats: Option<&ReqStats>,
     ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
 
     /// Direct `tikvrpc.CmdCop` sent to a TiDB node's status gRPC endpoint (`EndpointType::TiDB`,
@@ -330,6 +336,7 @@ pub trait ClientHelper: Send + Sync + 'static {
         req: coprocessor::Request,
         store_addr: &str,
         timeout: Duration,
+        stats: Option<&ReqStats>,
     ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
 
     /// `ClientHelper.ResolveLocksWithOpts` for the locks of `lock_info` (a shared-lock

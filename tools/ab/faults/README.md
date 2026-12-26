@@ -50,6 +50,7 @@ Two threads per side and shape, picking random keys:
 |---|---|---|
 | `point-maxts` | `select c … where id = ?` | autocommit point get at MaxTS (no TSO) on both sides |
 | `point-tso` | `select max(c) … where id = ?` | point get at the statement's start_ts (tidb-rs: client-rust `Transaction::get`) |
+| `batch` | `select id, c … where id in (16 ids over all regions) order by id` | batch point get: one request per region |
 | `range` | `select id, k … where id between ? and ?+9 order by id` | coprocessor table scan |
 | `agg` | `select count(*), sum(k) … where id between ? and ?+1999` | coprocessor aggregation |
 
@@ -68,6 +69,7 @@ Both sides read the rows (one thread per side and shape):
 |---|---|
 | `w-point-maxts` | `select v … where id = ?` |
 | `w-point-tso` | `select max(v) … where id = ?` |
+| `w-batch` | `select id, v … where id in (1, …, 8) order by id` |
 | `w-scan` | `select id, v … order by id` (all 8 rows) |
 
 **Rule:** a read that started after a commit returned must see at least that commit's value. It also must not see more than the largest value attempted. A scan must also see each two-row commit whole: if one row shows a value written together with another row, that other row must show at least the same value. This catches a snapshot that sees a committed primary but misses its secondary (the lock-resolution case R1–R7 changed). A write whose outcome is unknown (an error) does not raise the floor. A violation counts as a wrong result. The first 20 per scenario are printed as `WRONG:` and saved as `wrong_samples`. `transfer_leader` also moves the leaders of the 8 counter regions.

@@ -360,6 +360,7 @@ fn cop_stats_in(v: &Value) -> Option<CopRuntimeStats> {
             ..Default::default()
         },
         copr_cache_hit: v["cacheHit"].as_bool().unwrap_or(false),
+        ..Default::default()
     };
     cs.cop_exec_details.scan_detail.processed_keys = v["procKeys"].as_i64().unwrap_or(0);
     cs.cop_exec_details.time_detail.process_time = v["procNs"].as_i64().unwrap_or(0);

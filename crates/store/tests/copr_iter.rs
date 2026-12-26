@@ -241,6 +241,7 @@ impl ClientHelper for Helper {
         _timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
         stale_read: tikv_client::CopStaleRead,
+        stats: Option<&ReqStats>,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let cur = self.0.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -251,6 +252,9 @@ impl ClientHelper for Helper {
             }
         }
         let _guard = InFlightGuard(&self.0.in_flight);
+        if let Some(stats) = stats {
+            stats.lock().unwrap().record_rpc_runtime_stats("Cop", 1);
+        }
         if let Some(delay) = self.0.send_delay {
             tokio::time::sleep(delay).await;
         }
@@ -296,6 +300,7 @@ impl ClientHelper for Helper {
         req: coprocessor::Request,
         store_addr: &str,
         _timeout: Duration,
+        _stats: Option<&ReqStats>,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         self.0
             .tidb_addrs
@@ -570,6 +575,57 @@ async fn lock_is_resolved_then_retried_with_the_fallback_flag() {
     assert_eq!(got, vec!["1:a-c"]);
     assert_eq!(mock.resolved.load(Ordering::SeqCst), 1);
     assert_eq!(mock.sends.load(Ordering::SeqCst), 2);
+}
+
+/// The request that met the lock and the resolving of the lock belong to the response that ends
+/// the task (`worker.kvclient.Stats` stays until `collectKVClientRuntimeStats` takes it), and the
+/// next task starts again from nothing.
+#[tokio::test]
+async fn request_stats_go_with_the_response_that_ends_the_task() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let c = calls.clone();
+    let mock = Arc::new(MockStore::new(&[b"b"], move |m, req, region| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 {
+            return coprocessor::Response {
+                locked: Some(Box::new(kvrpcpb::LockInfo {
+                    lock_version: 90,
+                    key: b"a".to_vec(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+        }
+        echo(m, req, region)
+    }));
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock.clone())),
+        None,
+        None,
+        0,
+    ));
+    let mut req = request(&[b"a", b"c"]);
+    req.concurrency = 1;
+    let mut it = store
+        .get_client()
+        .build_cop_iterator(req, Variables::default(), &stats_on())
+        .await
+        .unwrap();
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let mut got = Vec::new();
+    while let Some(r) = it.next(&ctx).await.unwrap() {
+        let stats = r
+            .get_cop_runtime_stats()
+            .unwrap()
+            .req_stats
+            .clone()
+            .unwrap();
+        got.push((
+            stats.get_cmd_rpc_count("Cop"),
+            stats.get_cmd_rpc_count("ResolveLock"),
+        ));
+    }
+    assert_eq!(got, vec![(2, 1), (1, 0)]);
 }
 
 /// A stale read's coprocessor request (`req.IsStaleness`) is sent as client-go's stale read

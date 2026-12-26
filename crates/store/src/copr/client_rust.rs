@@ -25,8 +25,8 @@ use tikv_client::{
 use crate::driver::safepoint::SafePointCache;
 
 use super::tikv::{
-    Backoffer, ClientHelper, KeyLocation, RPCContext, RegionVerID, TiKVRegionCache, TiKVStore,
-    Variables,
+    Backoffer, ClientHelper, KeyLocation, RPCContext, RegionVerID, ReqStats, TiKVRegionCache,
+    TiKVStore, Variables,
 };
 
 /// `derr.ToTiDBErr` over [`crate::driver::error::to_tidb_err`].
@@ -440,6 +440,7 @@ impl ClientHelper for ClientRustHelper {
         timeout: Duration,
         replica_read: tikv_client::ReplicaRead,
         stale_read: tikv_client::CopStaleRead,
+        stats: Option<&ReqStats>,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
@@ -454,6 +455,8 @@ impl ClientHelper for ClientRustHelper {
         if let Some(collector) = &_trace_guard {
             send_opts = send_opts.rpc_trace_observer(Some(collector.observer()));
         }
+        let req_stats = stats.map(|_| Arc::new(tikv_client::SnapshotRuntimeStats::new()));
+        send_opts = send_opts.runtime_stats(req_stats.clone());
         let scope = crate::driver::ExecDetailsScope::new_with_ru(
             exec_details.as_ref(),
             ru_details.as_ref(),
@@ -462,7 +465,12 @@ impl ClientHelper for ClientRustHelper {
             self.sender
                 .send_with_stale_read(&mut bo.bo, &ver, req, timeout, send_opts, stale_read,)
         );
-        let r = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await?;
+        let r = run_with_cancel(kill_cancel.as_ref(), &scope, fut).await;
+        if let (Some(dst), Some(src)) = (stats, &req_stats) {
+            let sent = crate::driver::tikv::to_region_request_runtime_stats(src.rpc_stats());
+            dst.lock().unwrap().merge(&sent);
+        }
+        let r = r?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
         let addr = ctx.as_ref().map(|c| c.addr.clone()).unwrap_or_default();
         Ok((r.resp, ctx, addr))
@@ -475,6 +483,7 @@ impl ClientHelper for ClientRustHelper {
         mut req: coprocessor::Request,
         store_addr: &str,
         timeout: Duration,
+        stats: Option<&ReqStats>,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         apply_source_stmt_to_cop_req(&mut req, self.source_stmt.as_ref());
         let kill_cancel = bo.kill_cancel.clone();
@@ -533,18 +542,27 @@ impl ClientHelper for ClientRustHelper {
                 }
             }
         });
-        let resp = match kill_cancel.as_ref() {
+        let start = std::time::Instant::now();
+        let res = match kill_cancel.as_ref() {
             Some(kc) => {
                 tokio::select! {
                     biased;
                     _ = kc.cancelled() => {
-                        return Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()));
+                        Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal()))
                     }
-                    res = scope.run(rpc_fut) => res?,
+                    res = scope.run(rpc_fut) => res,
                 }
             }
-            None => scope.run(rpc_fut).await?,
+            None => scope.run(rpc_fut).await,
         };
+        if let Some(stats) = stats {
+            let mut stats = stats.lock().unwrap();
+            stats.record_rpc_runtime_stats("Cop", start.elapsed().as_nanos() as i64);
+            if let Err(e) = &res {
+                stats.error_stats.record_rpc_error_stats(&e.to_string());
+            }
+        }
+        let resp = res?;
         // Synthetic non-None RPCContext keeps handle_cop_response_keep on the TiDB path
         // instead of falling through into region-miss backoff (coprocessor.rs:2320).
         let ctx = RPCContext {
@@ -800,7 +818,7 @@ mod tests {
         }
 
         let send_req_bytes = future_size_send_req(|helper, bo, req, region, timeout, rr, st| {
-            helper.send_req_ctx(bo, req, region, timeout, rr, st)
+            helper.send_req_ctx(bo, req, region, timeout, rr, st, None)
         });
         assert!(
             send_req_bytes <= MAX_FUTURE_BYTES,

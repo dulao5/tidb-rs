@@ -9946,6 +9946,7 @@ mod tests {
                 _timeout: std::time::Duration,
                 _replica_read: tikv_client::ReplicaRead,
                 _stale_read: tikv_client::CopStaleRead,
+                _stats: Option<&tidb_store::copr::tikv::ReqStats>,
             ) -> Result<
                 (
                     tikv_client::proto::coprocessor::Response,
@@ -9962,6 +9963,7 @@ mod tests {
                 req: tikv_client::proto::coprocessor::Request,
                 store_addr: &str,
                 _timeout: std::time::Duration,
+                _stats: Option<&tidb_store::copr::tikv::ReqStats>,
             ) -> Result<
                 (
                     tikv_client::proto::coprocessor::Response,
