@@ -57,22 +57,22 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_distsql_copr_closest_read",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "store/src/copr/coprocessor.rs",
             symbol: "distsql_copr_closest_read_inc",
         },
     ),
     (
         "tidb_distsql_copr_resp_size",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "store/src/copr/coprocessor.rs",
             symbol: "distsql_copr_resp_body_size_observe",
         },
     ),
     (
         "tidb_distsql_handle_query_duration_seconds",
         Wired {
-            prod_file: "distsql/src/lib.rs",
-            symbol: "distsql_query",
+            prod_file: "store/src/distsql/select_result.rs",
+            symbol: "distsql_query_with_labels",
         },
     ),
     (
@@ -204,8 +204,8 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_executor_statement_total",
         Wired {
-            prod_file: "poc/session/src/lib.rs",
-            symbol: "statement",
+            prod_file: "executor/src/compiler.rs",
+            symbol: "stmt_node_inc",
         },
     ),
     (
@@ -260,7 +260,7 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_connections",
         Wired {
-            prod_file: "mysql-protocol/src/conn.rs",
+            prod_file: "server/src/server.rs",
             symbol: "connection_opened",
         },
     ),
@@ -302,14 +302,14 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_get_token_duration_seconds",
         Wired {
-            prod_file: "mysql-protocol/src/admission.rs",
+            prod_file: "server/src/server.rs",
             symbol: "token_acquired",
         },
     ),
     (
         "tidb_server_handle_query_duration_seconds",
         Wired {
-            prod_file: "poc/session/src/server_driver.rs",
+            prod_file: "server/src/driver_tidb.rs",
             symbol: "observe_query_duration",
         },
     ),
@@ -372,7 +372,7 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_packet_io_bytes",
         Wired {
-            prod_file: "mysql-protocol/src/packet.rs",
+            prod_file: "server/src/packetio.rs",
             symbol: "packet_in",
         },
     ),
@@ -386,14 +386,14 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_pd_api_execution_duration_seconds",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "store/src/driver/helper.rs",
             symbol: "pd_api_execution_observe",
         },
     ),
     (
         "tidb_server_pd_api_request_total",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "store/src/driver/helper.rs",
             symbol: "pd_api_request_inc",
         },
     ),
@@ -414,8 +414,8 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_plan_cache_miss_total",
         Wired {
-            prod_file: "poc/session/src/lib.rs",
-            symbol: "plan_cache_miss_prepared",
+            prod_file: "planner/src/core/metrics.rs",
+            symbol: "plan_cache_miss_counter",
         },
     ),
     (
@@ -442,21 +442,21 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_query_statement_processed_keys",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "server/src/driver_tidb.rs",
             symbol: "observe_query_processed_keys",
         },
     ),
     (
         "tidb_server_query_statement_rpc_count",
         Wired {
-            prod_file: "poc/server/src/status.rs",
+            prod_file: "server/src/driver_tidb.rs",
             symbol: "observe_query_rpc_count",
         },
     ),
     (
         "tidb_server_query_total",
         Wired {
-            prod_file: "poc/session/src/server_driver.rs",
+            prod_file: "server/src/driver_tidb.rs",
             symbol: "query_total_inc",
         },
     ),
@@ -533,7 +533,7 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_server_tokens",
         Wired {
-            prod_file: "mysql-protocol/src/admission.rs",
+            prod_file: "server/src/server.rs",
             symbol: "token_acquired",
         },
     ),
@@ -920,8 +920,9 @@ fn strip_cfg_test_mods(src: &str) -> String {
             let after_attr = i + "#[cfg(test)]".len();
             let rest = &src[after_attr..];
             let trimmed = rest.trim_start();
-            let trimmed = trimmed
-                .strip_prefix("pub ")
+            let trimmed = ["pub(crate) ", "pub(super) ", "pub "]
+                .iter()
+                .find_map(|vis| trimmed.strip_prefix(vis))
                 .map_or(trimmed, str::trim_start);
             if trimmed.starts_with("mod ")
                 && let Some(brace_off) = trimmed.find('{')
@@ -1242,6 +1243,12 @@ fn guard_rejects_comments_strings_and_unrelated_symbols() {
     ));
     assert!(!file_wires_tidb_metrics_symbol(
         &sanitize_production_source(r##"const S: &str = r#"tidb_metrics::statement(x)"#;"##),
+        "statement",
+    ));
+    assert!(!file_wires_tidb_metrics_symbol(
+        &sanitize_production_source(
+            "#[cfg(test)]\npub(crate) mod tests { fn f() { tidb_metrics::statement(x); } }"
+        ),
         "statement",
     ));
     assert!(!file_wires_tidb_metrics_symbol(
