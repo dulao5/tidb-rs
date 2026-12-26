@@ -13,7 +13,6 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use protobuf::Message;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::gostd::sort;
@@ -43,6 +42,8 @@ use tidb_tablecodec::tablecodec::{
 };
 use tidb_types::datum::{KindInt64, new_uint_datum};
 
+use super::shared_dag::SharedDag;
+
 /// Go `placement.DCLabelKey` (`"zone"`).
 const DCLabelKey: &str = "zone";
 
@@ -58,14 +59,14 @@ pub struct RequestBuilder {
     err: Option<Error>,
     used: bool,
     /// When [`Self::set_dag_request`] is called, builder stores the DAG request here.
-    dag: Option<tipb::DagRequest>,
+    dag: Option<SharedDag>,
 }
 
 /// Ensure all `(gogoproto.nullable) = false` fields on `DAGRequest` (fields 3, 4, 8, 11) and
 /// its `ChunkMemoryLayout` / `Executor` items are marked present before `rust-protobuf 2.8`
 /// serializes them, so zero values are emitted identically to Go's gogoproto (D07.3 spec §6.2).
 // glue: proto2 gogoproto.nullable=false wire parity with Go tipb.DAGRequest.Marshal
-fn normalize_dag_request_for_marshal(dag: &mut tipb::DagRequest) {
+pub(super) fn normalize_dag_request_for_marshal(dag: &mut tipb::DagRequest) {
     if !dag.has_time_zone_offset() {
         dag.set_time_zone_offset(0);
     }
@@ -159,7 +160,7 @@ impl RequestBuilder {
         if let Some(e) = self.err.clone() {
             return Err(e);
         }
-        Ok(self.request.clone())
+        Ok(std::mem::take(&mut self.request))
     }
 
     /// SetMemTracker sets a memTracker for this request.
@@ -249,14 +250,14 @@ impl RequestBuilder {
 
     /// SetDAGRequest sets the request type to `ReqTypeDAG` and constructs request data.
     // go: RequestBuilder.SetDAGRequest L1
-    pub fn set_dag_request(&mut self, mut dag: tipb::DagRequest) -> &mut Self {
+    pub fn set_dag_request(&mut self, dag: impl Into<SharedDag>) -> &mut Self {
+        let dag = dag.into();
         if self.err.is_none() {
             self.request.tp = ReqTypeDAG;
             self.request.cacheable = true;
-            normalize_dag_request_for_marshal(&mut dag);
-            match dag.write_to_bytes() {
-                Ok(data) => self.request.data = data,
-                Err(e) => self.err = Some(Error::plain(e.to_string())),
+            match dag.encoded() {
+                Ok(data) => self.request.data = data.to_vec(),
+                Err(e) => self.err = Some(e),
             }
             let execs = dag.get_executors();
             let exec_cnt = execs.len();

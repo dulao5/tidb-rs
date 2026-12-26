@@ -52,6 +52,7 @@ use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::ranger::context::RangerContext;
+use tidb_store::distsql::shared_dag::SharedDag;
 use tidb_store::distsql::{
     RequestBuilder, SelectResult, SelectResultIter, common_handle_ranges_to_kv_ranges,
     get_select_result_concurrency, index_ranges_to_kv_ranges_with_interrupt_signal,
@@ -203,7 +204,7 @@ pub struct IndexReaderExecutor {
 
     /// kv_ranges are only used for union scan.
     pub kv_ranges: Vec<KeyRange>,
-    pub dag_pb: tipb::DagRequest,
+    pub dag_pb: SharedDag,
     pub start_ts: u64,
     pub txn_scope: String,
     pub read_replica_scope: String,
@@ -418,11 +419,11 @@ impl IndexReaderExecutor {
         if self.cor_col_in_filter {
             let pb_ctx = self.ctx.build_pb_ctx.with_corr_values(st.corr_values());
             let execs = construct_list_based_dist_exec(&pb_ctx, &self.plans)?;
-            self.dag_pb.set_executors(execs.into());
+            self.dag_pb.update(|dag| dag.set_executors(execs.into()));
         }
 
         if self.base.stats.runtime_stats().is_some() {
-            self.dag_pb.set_collect_execution_summaries(true);
+            self.dag_pb.collect_execution_summaries();
         }
 
         // Treat temporary table as dummy table, avoid sending distsql request to TiKV.
@@ -986,7 +987,7 @@ pub(crate) struct IndexLookUpShared {
     table: Option<TableRef>,
     index: Arc<IndexInfo>,
     /// Post-strip local copy of `dag_pb` (does not mutate the executor's own template across `Open` calls).
-    dag_pb: tipb::DagRequest,
+    dag_pb: SharedDag,
     /// Post-strip local copy of `by_items` (`empty` when `kv_ranges.len() == 1`).
     by_items: Vec<ByItems>,
     start_ts: u64,
@@ -996,7 +997,7 @@ pub(crate) struct IndexLookUpShared {
     handle_idx: Vec<usize>,
     handle_cols: Vec<Arc<Column>>,
     primary_key_index: Option<Arc<IndexInfo>>,
-    table_request: tipb::DagRequest,
+    table_request: SharedDag,
     columns: tidb_model::ColInfos,
     data_reader_builder: DataReaderBuilder,
     idx_net_data_size: f64,
@@ -1136,11 +1137,14 @@ impl IndexLookUpShared {
     ) -> Result<Box<dyn SelectResult>, Error> {
         let mut dag_pb = self.dag_pb.clone();
         if let Some(tbl_scan_idx) = tbl_scan_idx_for_rewrite_partition_id
-            && let Some(exec_pb) = dag_pb.mut_executors().get_mut(tbl_scan_idx)
+            && tbl_scan_idx < dag_pb.get_executors().len()
         {
-            exec_pb
-                .mut_tbl_scan()
-                .set_table_id(self.pruned_partitions[range_idx].get_physical_id());
+            let partition_id = self.pruned_partitions[range_idx].get_physical_id();
+            dag_pb.update(|dag| {
+                dag.mut_executors()[tbl_scan_idx]
+                    .mut_tbl_scan()
+                    .set_table_id(partition_id);
+            });
         }
 
         let mut builder = RequestBuilder::default();
@@ -1338,7 +1342,7 @@ pub struct IndexLookUpExecutor {
     pub index: Arc<IndexInfo>,
     pub ranges: Vec<Range>,
     pub grouped_ranges: Vec<Vec<Range>>,
-    pub dag_pb: tipb::DagRequest,
+    pub dag_pb: SharedDag,
     pub start_ts: u64,
     pub txn_scope: String,
     pub read_replica_scope: String,
@@ -1346,7 +1350,7 @@ pub struct IndexLookUpExecutor {
     pub handle_idx: Vec<usize>,
     pub handle_cols: Vec<Arc<Column>>,
     pub primary_key_index: Option<Arc<IndexInfo>>,
-    pub table_request: tipb::DagRequest,
+    pub table_request: SharedDag,
 
     pub columns: tidb_model::ColInfos,
     pub partition_id_map: HashSet<i64>,
@@ -1559,7 +1563,7 @@ impl IndexLookUpExecutor {
             } else {
                 construct_list_based_dist_exec(&pb_ctx, &self.idx_plans)?
             };
-            self.dag_pb.set_executors(execs.into());
+            self.dag_pb.update(|dag| dag.set_executors(execs.into()));
         }
 
         if self.cor_col_in_tbl_side {
@@ -1569,7 +1573,8 @@ impl IndexLookUpExecutor {
                 .build_pb_ctx
                 .with_corr_values(ctx.eval_state.corr_values());
             let execs = construct_list_based_dist_exec(&pb_ctx, &self.tbl_plans)?;
-            self.table_request.set_executors(execs.into());
+            self.table_request
+                .update(|dag| dag.set_executors(execs.into()));
         }
 
         self.worker_started = false;
@@ -1598,7 +1603,7 @@ impl IndexLookUpExecutor {
 
         let mut local_dag_pb = self.dag_pb.clone();
         if self.base.stats.runtime_stats().is_some() {
-            local_dag_pb.set_collect_execution_summaries(true);
+            local_dag_pb.collect_execution_summaries();
         }
         let kv_ranges: Vec<Vec<KeyRange>> = self
             .grouped_kv_ranges
@@ -1617,7 +1622,7 @@ impl IndexLookUpExecutor {
                 .skip(strip)
                 .copied()
                 .collect();
-            local_dag_pb.set_output_offsets(trimmed);
+            local_dag_pb.update(|dag| dag.set_output_offsets(trimmed));
             local_by_items.clear();
         }
 
@@ -4948,6 +4953,7 @@ mod tests {
                 &mut s,
                 plan.schema().columns.len(),
                 &[ts_plan],
+                &Default::default(),
             )
             .await
             .err()

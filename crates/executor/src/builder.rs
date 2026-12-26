@@ -65,6 +65,7 @@ use tidb_sessionctx::distsql_ctx::DistSQLContext;
 use tidb_sessionctx::exprctx::{ExprContext, ExprContextRef};
 use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::ranger::context::RangerContext;
+use tidb_store::distsql::shared_dag::{DagSlot, SharedDag};
 use tidb_store::distsql::{
     RequestBuilder, common_handle_ranges_to_kv_ranges,
     index_ranges_to_kv_ranges_with_interrupt_signal, table_handle_ranges_to_kv_ranges,
@@ -87,7 +88,7 @@ use crate::explain::ExplainExec;
 use crate::glue::{InfoSchemaRef, Plan, SessionContext};
 use crate::index_merge::{IndexMergeReaderExecutor, new_index_merge_executor_context};
 use crate::internal::builder::builder_utils::{
-    construct_dag_req, construct_dag_req_for_un_nature_order_plans,
+    construct_dag_req, construct_dag_req_for_reader, construct_dag_req_for_un_nature_order_plans,
 };
 use crate::internal::exec::executor::{
     self as exec, Executor, RetFieldTypes, new_base_executor, new_base_executor_v2,
@@ -4344,13 +4345,19 @@ pub async fn build_no_range_table_reader(
     sctx: &mut dyn SessionContext,
     v: &PhysicalTableReader,
 ) -> Result<TableReaderExecutor, Error> {
-    let dag_req = if v.store_type == TiFlash {
-        match v.get_table_plan() {
-            Some(tp) => construct_dag_req(sctx, std::slice::from_ref(tp), v.store_type)?,
-            None => construct_dag_req(sctx, &[], v.store_type)?,
-        }
+    let schema_len = v.schema().columns.len();
+    let output_offsets = (0..schema_len).map(|i| i as u32).collect();
+    let dag_req = if v.store_type == TiKV {
+        construct_dag_req_for_reader(sctx, &v.dag, &v.table_plans, output_offsets)?
     } else {
-        construct_dag_req(sctx, &v.table_plans, v.store_type)?
+        let plans = if v.store_type == TiFlash {
+            v.get_table_plan().map_or(&[][..], std::slice::from_ref)
+        } else {
+            &v.table_plans
+        };
+        let mut dag_req = construct_dag_req(sctx, plans, v.store_type)?;
+        dag_req.set_output_offsets(output_offsets);
+        SharedDag::from(dag_req)
     };
     let ts = v.get_table_scan()?;
     b.valid_can_read_temporary_or_cache_table(sctx, &ts.table)?;
@@ -4436,11 +4443,7 @@ pub async fn build_no_range_table_reader(
         let mut user = tipb::UserIdentity::default();
         user.set_user_name(u.username.clone());
         user.set_user_host(u.hostname.clone());
-        e.dag_pb.set_user(user);
-    }
-
-    for i in 0..schema.columns.len() {
-        e.dag_pb.mut_output_offsets().push(i as u32);
+        e.dag_pb.update(|dag| dag.set_user(user));
     }
 
     if let Some(tbl) = &e.table
@@ -4790,7 +4793,8 @@ pub async fn build_no_range_index_reader(
     sctx: &mut dyn SessionContext,
     v: &PhysicalIndexReader,
 ) -> Result<IndexReaderExecutor, Error> {
-    let dag_req = construct_dag_req(sctx, &v.index_plans, TiKV)?;
+    let output_offsets = v.output_columns.iter().map(|c| c.index as u32).collect();
+    let dag_req = construct_dag_req_for_reader(sctx, &v.dag, &v.index_plans, output_offsets)?;
     let Some(is) = v
         .index_plans
         .first()
@@ -4878,10 +4882,6 @@ pub async fn build_no_range_index_reader(
         select_result_hook: SelectResultHook::default(),
         dummy: false,
     };
-
-    for col in &v.output_columns {
-        e.dag_pb.mut_output_offsets().push(col.index as u32);
-    }
 
     if let Some(tbl) = &e.table
         && tbl.meta().temp_table_type != TempTableNone
@@ -5451,21 +5451,34 @@ pub async fn build_no_range_index_merge_reader(
             if is.index.global {
                 has_global_index = true;
             }
-            build_index_req(sctx, idx_cols_slice, handle_num_cols, partial_plan)?
+            build_index_req(
+                sctx,
+                idx_cols_slice,
+                handle_num_cols,
+                partial_plan,
+                &DagSlot::default(),
+            )?
         } else if let Some(partial_ts) = partial_plan
             .first()
             .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
         {
             descs.push(partial_ts.desc);
             indexes.push(None);
-            let (req, _) = build_table_req(b, sctx, partial_ts.columns.len(), partial_plan).await?;
+            let (req, _) = build_table_req(
+                b,
+                sctx,
+                partial_ts.columns.len(),
+                partial_plan,
+                &DagSlot::default(),
+            )
+            .await?;
             req
         } else {
             return Err(Error::plain(
                 "buildNoRangeIndexMergeReader: partial plan[0] is neither PhysicalIndexScan nor PhysicalTableScan",
             ));
         };
-        temp_req.set_collect_range_counts(false);
+        temp_req.update(|dag| dag.set_collect_range_counts(false));
         partial_reqs.push(temp_req);
         is_cor_col_in_partial_filters.push(b.cor_col_in_dist_plan(partial_plan));
         is_cor_col_in_partial_access.push(
@@ -5478,9 +5491,15 @@ pub async fn build_no_range_index_merge_reader(
         }));
     }
 
-    let (mut table_req, tbl) =
-        build_table_req(b, sctx, v.schema().columns.len(), &v.table_plans).await?;
-    table_req.set_collect_range_counts(false);
+    let (mut table_req, tbl) = build_table_req(
+        b,
+        sctx,
+        v.schema().columns.len(),
+        &v.table_plans,
+        &DagSlot::default(),
+    )
+    .await?;
+    table_req.update(|dag| dag.set_collect_range_counts(false));
     let is_cor_col_in_table_filter = b.cor_col_in_dist_plan(&v.table_plans);
     let start_ts = b.get_snapshot_ts(sctx).await?;
     let reader_builder = b.new_data_reader_builder(sctx, None).await?;
@@ -5660,11 +5679,10 @@ pub async fn build_table_req(
     sctx: &mut dyn SessionContext,
     schema_len: usize,
     plans: &[Plan],
-) -> Result<(tipb::DagRequest, TableRef), Error> {
-    let mut table_req = construct_dag_req(sctx, plans, TiKV)?;
-    for i in 0..schema_len {
-        table_req.mut_output_offsets().push(i as u32);
-    }
+    slot: &DagSlot,
+) -> Result<(SharedDag, TableRef), Error> {
+    let output_offsets = (0..schema_len).map(|i| i as u32).collect();
+    let table_req = construct_dag_req_for_reader(sctx, slot, plans, output_offsets)?;
     let Some(ts) = plans
         .first()
         .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
@@ -5745,8 +5763,8 @@ pub fn build_index_req(
     columns: &[IndexColumn],
     handle_len: usize,
     plans: &[Plan],
-) -> Result<tipb::DagRequest, Error> {
-    let mut index_req = construct_dag_req(sctx, plans, TiKV)?;
+    slot: &DagSlot,
+) -> Result<SharedDag, Error> {
     let Some(idx_scan) = plans
         .first()
         .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
@@ -5757,8 +5775,7 @@ pub fn build_index_req(
     };
     let output_offsets =
         build_index_scan_output_offsets(idx_scan, sctx.get_session_vars(), columns, handle_len)?;
-    index_req.set_output_offsets(output_offsets);
-    Ok(index_req)
+    construct_dag_req_for_reader(sctx, slot, plans, output_offsets)
 }
 
 /// buildIndexScanOutputOffsets builds the output offsets for indexScan rows.
@@ -5838,12 +5855,25 @@ pub async fn build_no_range_index_look_up_reader(
             &v.index_plans,
             &v.index_plans_un_nature_orders,
         )?
+        .into()
     } else {
-        build_index_req(sctx, idx_cols_slice, handle_len, &v.index_plans)?
+        build_index_req(
+            sctx,
+            idx_cols_slice,
+            handle_len,
+            &v.index_plans,
+            &v.index_dag,
+        )?
     };
     let index_paging = v.paging.load(Ordering::Relaxed);
-    let (table_req, tbl) =
-        build_table_req(b, sctx, v.schema().columns.len(), &v.table_plans).await?;
+    let (table_req, tbl) = build_table_req(
+        b,
+        sctx,
+        v.schema().columns.len(),
+        &v.table_plans,
+        &v.table_dag,
+    )
+    .await?;
     let Some(ts) = v
         .table_plans
         .first()

@@ -10,6 +10,7 @@
 
 pub mod request_builder;
 pub mod select_result;
+pub mod shared_dag;
 #[cfg(test)]
 mod tests;
 
