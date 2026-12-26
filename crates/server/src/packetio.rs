@@ -5,16 +5,19 @@
 //! `conn_shutdown` cancellation for `KILL CONNECTION`, and MySQL compressed protocol
 //! (zlib / zstd 7-byte framing, `minCompressLength = 50`, `1 MiB` chunking, dual sequence).
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use tidb_base::{Error, errors, go_args, mysql, terror};
 use tidb_runtime::cancel::ChildToken;
 use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
 use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::buffered_read_conn::{BufferedReadConn, DynWrite};
 use crate::compress::{
@@ -50,6 +53,7 @@ pub struct PacketIO {
     compressed_writer: Option<CompressedWriter>,
     compressed_reader: Option<CompressedReader>,
     read_timeout: Duration,
+    read_timer: ReadTimer,
     /// Maximum allowed logical packet payload size in `read_packet`.
     max_allowed_packet: u64,
     /// Accumulated payload bytes across multi-packet fragments of the current `read_packet`.
@@ -86,23 +90,49 @@ where
     }
 }
 
-// glue: apply optional read timeout (Duration::ZERO = wait forever) + conn_shutdown cancellation
-async fn read_with_timeout_and_shutdown<T, F>(
-    timeout: Duration,
-    shutdown: Option<&ChildToken>,
-    fut: F,
-) -> io::Result<T>
-where
-    F: Future<Output = io::Result<T>>,
-{
-    if timeout.is_zero() {
-        io_with_shutdown(shutdown, fut).await
-    } else {
-        let timed = async move {
-            tokio::time::timeout(timeout, fut)
-                .await
-                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")))
-        };
+/// The timer for the read timeout of a connection.
+///
+/// Go moves the deadline of the connection before each packet (`SetReadDeadline`). All timers of
+/// a Tokio runtime are behind one lock, so this one stays as it is when a read ends in time, and
+/// moves on only when it fires before the deadline of the read that waits then.
+#[derive(Default)]
+struct ReadTimer(Option<Pin<Box<Sleep>>>);
+
+impl ReadTimer {
+    // glue: apply optional read timeout (Duration::ZERO = wait forever) + conn_shutdown cancellation
+    async fn run<T, F>(
+        &mut self,
+        timeout: Duration,
+        shutdown: Option<&ChildToken>,
+        fut: F,
+    ) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
+        if timeout.is_zero() {
+            return io_with_shutdown(shutdown, fut).await;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut fut = pin!(fut);
+        let timed = poll_fn(|cx| {
+            if let Poll::Ready(read) = fut.as_mut().poll(cx) {
+                return Poll::Ready(read);
+            }
+            let timer = self
+                .0
+                .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
+            if timer.deadline() > deadline {
+                timer.as_mut().reset(deadline);
+            }
+            while timer.as_mut().poll(cx).is_ready() {
+                if Instant::now() >= deadline {
+                    let err = io::Error::new(io::ErrorKind::TimedOut, "i/o timeout");
+                    return Poll::Ready(Err(err));
+                }
+                timer.as_mut().reset(deadline);
+            }
+            Poll::Pending
+        });
         io_with_shutdown(shutdown, timed).await
     }
 }
@@ -136,6 +166,7 @@ impl PacketIO {
             compressed_writer: None,
             compressed_reader: None,
             read_timeout: Duration::ZERO,
+            read_timer: ReadTimer::default(),
             max_allowed_packet: DefMaxAllowedPacket,
             accumulated_length: 0,
             compression_algorithm: mysql::CompressionNone,
@@ -159,6 +190,7 @@ impl PacketIO {
             compressed_writer: None,
             compressed_reader: None,
             read_timeout: Duration::ZERO,
+            read_timer: ReadTimer::default(),
             max_allowed_packet: DefMaxAllowedPacket,
             accumulated_length: 0,
             compression_algorithm: mysql::CompressionNone,
@@ -386,13 +418,15 @@ impl PacketIO {
             };
             if !conn_ref.try_read_buffered_exact(&mut header) {
                 let conn = Arc::clone(conn_ref);
-                let got_header = read_with_timeout_and_shutdown(
-                    self.read_timeout,
-                    self.conn_shutdown.as_ref(),
-                    conn.read_full_or_eof(&mut header),
-                )
-                .await
-                .map_err(io_err_to_tidb)?;
+                let got_header = self
+                    .read_timer
+                    .run(
+                        self.read_timeout,
+                        self.conn_shutdown.as_ref(),
+                        conn.read_full_or_eof(&mut header),
+                    )
+                    .await
+                    .map_err(io_err_to_tidb)?;
                 if !got_header {
                     return Err(ERR_EOF.share());
                 }
@@ -452,13 +486,15 @@ impl PacketIO {
                 };
                 if !conn_ref.try_read_buffered_exact(&mut out[base..base + length]) {
                     let conn = Arc::clone(conn_ref);
-                    let got_body = read_with_timeout_and_shutdown(
-                        self.read_timeout,
-                        self.conn_shutdown.as_ref(),
-                        conn.read_full_or_eof(&mut out[base..base + length]),
-                    )
-                    .await
-                    .map_err(io_err_to_tidb)?;
+                    let got_body = self
+                        .read_timer
+                        .run(
+                            self.read_timeout,
+                            self.conn_shutdown.as_ref(),
+                            conn.read_full_or_eof(&mut out[base..base + length]),
+                        )
+                        .await
+                        .map_err(io_err_to_tidb)?;
                     if !got_body {
                         // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
                         // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
@@ -829,6 +865,7 @@ pub fn new_compressed_reader(
         compression_algorithm: ca,
         zstd_level: DEFAULT_ZSTD_LEVEL,
         pos: 0,
+        timer: ReadTimer::default(),
     }
 }
 
@@ -841,6 +878,7 @@ pub struct CompressedReader {
     compression_algorithm: isize,
     zstd_level: i32,
     pos: u64,
+    timer: ReadTimer,
 }
 
 impl CompressedReader {
@@ -869,13 +907,15 @@ impl CompressedReader {
             copied
         } else {
             let mut compressed_header = [0u8; 7];
-            let got_header = read_with_timeout_and_shutdown(
-                timeout,
-                shutdown,
-                self.r.read_full_or_eof(&mut compressed_header),
-            )
-            .await
-            .map_err(io_err_to_tidb)?;
+            let got_header = self
+                .timer
+                .run(
+                    timeout,
+                    shutdown,
+                    self.r.read_full_or_eof(&mut compressed_header),
+                )
+                .await
+                .map_err(io_err_to_tidb)?;
             if !got_header {
                 return Err(ERR_EOF.share());
             }
@@ -902,13 +942,11 @@ impl CompressedReader {
 
             let mut raw = vec![0u8; compressed_length];
             if compressed_length > 0 {
-                let got_body = read_with_timeout_and_shutdown(
-                    timeout,
-                    shutdown,
-                    self.r.read_full_or_eof(&mut raw),
-                )
-                .await
-                .map_err(io_err_to_tidb)?;
+                let got_body = self
+                    .timer
+                    .run(timeout, shutdown, self.r.read_full_or_eof(&mut raw))
+                    .await
+                    .map_err(io_err_to_tidb)?;
                 if !got_body {
                     // Match Go `io.ReadFull(cr.r, cr.data)`: 0 bytes read before EOF returns `io.EOF`
                     // (1..compressed_length bytes read before EOF returns `ERR_UNEXPECTED_EOF` above).
@@ -1114,6 +1152,42 @@ mod tests {
             err.to_string(),
             "[server:1153]Got a packet bigger than 'max_allowed_packet' bytes"
         );
+    }
+
+    /// Every read has its own deadline, though all of them use one timer: it moves on when it
+    /// fires too early, and back when the timeout gets shorter.
+    #[tokio::test]
+    async fn each_read_times_out_at_its_own_deadline() {
+        for compressed in [false, true] {
+            let (server_io, mut client_io) = tokio::io::duplex(4096);
+            let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+            let mut frame = vec![1, 0, 0, 0, b'x'];
+            if compressed {
+                server
+                    .set_compression_algorithm(mysql::CompressionZlib)
+                    .await;
+                frame.splice(0..0, [5, 0, 0, 0, 0, 0, 0]);
+            }
+            server.set_read_timeout(Duration::from_millis(400));
+            // Packets that arrive in time, past the deadline of the first read.
+            for _ in 0..4 {
+                server.set_sequence(0);
+                server.set_compressed_sequence(0);
+                let (read, ()) = tokio::join!(server.read_packet(), async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    client_io.write_all(&frame).await.unwrap();
+                });
+                assert_eq!(read.unwrap(), b"x");
+            }
+            for timeout in [400, 100, 500] {
+                server.set_read_timeout(Duration::from_millis(timeout));
+                let start = Instant::now();
+                let err = server.read_packet().await.expect_err("must time out");
+                assert!(is_timeout_error(&err), "expected ERR_IO_TIMEOUT, got {err}");
+                let waited = start.elapsed().as_millis() as u64;
+                assert!((timeout..timeout + 280).contains(&waited), "{waited}");
+            }
+        }
     }
 
     #[tokio::test]
