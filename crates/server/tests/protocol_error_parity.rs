@@ -679,6 +679,48 @@ async fn r47_unknown_and_closed_stmt_handler_returns_clean_1243() {
     );
 }
 
+/// The other errors that Go wraps in 1105 (`ERROR <code> (<state>): <message>`) on their way to
+/// the client keep their own code, state and message, like the unknown statement handler above.
+#[tokio::test]
+async fn other_protocol_errors_keep_their_own_code_and_message() {
+    let (mut cc, mut client) = new_tidb_conn().await;
+    let stmt_id = dispatch_prepare(&mut cc, &mut client, b"SELECT ?")
+        .await
+        .unwrap();
+    for (payload, code, state, msg) in [
+        (
+            build_stmt_fetch(stmt_id, 1),
+            1326,
+            "24000",
+            "Cursor is not open",
+        ),
+        (
+            build_stmt_send_long_data(stmt_id, 5, b"abc"),
+            1210,
+            "HY000",
+            "Incorrect arguments to stmt_send_longdata",
+        ),
+        (
+            build_stmt_execute(stmt_id, mysql::CursorTypeForUpdate as u8, &[], None),
+            1105,
+            "HY000",
+            "unsupported flag: CursorTypeForUpdate",
+        ),
+        (
+            build_stmt_execute(stmt_id, mysql::CursorTypeScrollable as u8, &[], None),
+            1105,
+            "HY000",
+            "unsupported flag: CursorTypeScrollable",
+        ),
+        (vec![48], 1105, "HY000", "command 48 not supported now"),
+    ] {
+        assert_eq!(
+            dispatch_err_cmd(&mut cc, &mut client, &payload).await,
+            (code, state.to_owned(), msg.to_owned())
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Item 2: COM_STMT_PREPARE 8115 + warning preservation / post-reset clearing
 // ---------------------------------------------------------------------------
