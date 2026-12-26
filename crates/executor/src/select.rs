@@ -1532,6 +1532,37 @@ mod eval_subquery_tests {
         assert_eq!(jh.await.unwrap(), 7);
     }
 
+    /// A statement that spills after it left its connection's thread must not start a thread
+    /// for the runtime of that thread.
+    #[test]
+    fn spill_handle_is_not_the_one_of_the_connections_thread() {
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig {
+            topology: tidb_runtime::Topology::Pinned,
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let pool = rt.pool().clone();
+        rt.block_on(async move {
+            let p = pool.clone();
+            pool.spawn_connection("test-spill-handle", async move {
+                let mut ctx = ExecCtx::new(Arc::new(tidb_sessionctx::stmtctx::new_stmt_ctx()));
+                ctx.pool = Some(p.clone());
+                let (_, handle) = ctx.blocking_handle().expect("a pool");
+                assert_ne!(handle.id(), tokio::runtime::Handle::current().id());
+                let of_workers = p
+                    .spawn("test-spill-worker", async {
+                        tokio::runtime::Handle::current().id()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(handle.id(), of_workers);
+            })
+            .await
+            .unwrap();
+        });
+    }
+
     #[test]
     fn global_disk_usage_tracker_enforces_quota_on_spill_file() {
         let _quota = crate::testutil::GlobalDiskQuotaGuard::acquire_blocking(512);

@@ -784,6 +784,7 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
                 stall_threshold: Duration::from_secs(60),
                 ..SliceConfig::default()
             },
+            ..RuntimeConfig::default()
         })
         .expect("build 1-worker Runtime");
         let pool = rt.pool();

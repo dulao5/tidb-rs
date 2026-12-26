@@ -217,13 +217,19 @@ impl ExecCtx {
 
     /// Captures `(BlockingPool, tokio::runtime::Handle)` for non-blocking spill offload from
     /// synchronous read-only OOM actions (`D01.10 §3.4`).
+    ///
+    /// The handle is the one of the statements' tasks, not of the calling thread: the statement
+    /// may have left that thread by the time it spills
+    /// ([`RuntimeConfig::idle_statements`](tidb_runtime::RuntimeConfig::idle_statements)).
     // glue: D01.10 §3.4 blocking pool + tokio handle capture for try_spawn_blocking
     pub fn blocking_handle(
         &self,
     ) -> Option<(tidb_runtime::blocking::BlockingPool, tokio::runtime::Handle)> {
-        self.blocking_pool()
-            .cloned()
-            .zip(tokio::runtime::Handle::try_current().ok())
+        let handle = match &self.pool {
+            Some(pool) => Some(pool.statement_runtime().clone()),
+            None => tokio::runtime::Handle::try_current().ok(),
+        };
+        self.blocking_pool().cloned().zip(handle)
     }
 }
 

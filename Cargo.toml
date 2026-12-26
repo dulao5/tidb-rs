@@ -14,6 +14,7 @@ members = [
   "crates/metrics",
   "crates/prof-conf",
   "crates/cpu-profiler",
+  "crates/thread-class",
   "crates/types",
   "crates/base",
   "crates/log",
@@ -132,6 +133,7 @@ tidb-meta = { path = "crates/meta" }
 tidb-metrics = { path = "crates/metrics" }
 tidb-prof-conf = { path = "crates/prof-conf" }
 tidb-cpu-profiler = { path = "crates/cpu-profiler" }
+tidb-thread-class = { path = "crates/thread-class" }
 tidb-mysql-protocol = { path = "crates/mysql-protocol" }
 tidb-parser = { path = "crates/parser" }
 tidb-sql = { path = "crates/sql" }

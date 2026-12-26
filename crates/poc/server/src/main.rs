@@ -169,6 +169,14 @@ struct Args {
     /// a work-stealing pool of the same size; experimental).
     #[arg(long, default_value = "steal", value_parser = ["steal", "no-steal", "pinned"])]
     runtime_topology: String,
+    /// Scheduling class of the threads that run long statements and the parallel workers of
+    /// statements with `--runtime-topology pinned`: `normal`, or `idle` (Linux only), where they
+    /// use the CPU time that short statements and background work leave (experimental). Do not
+    /// use `idle` where other programs of the same cgroup can keep the CPUs busy: long
+    /// statements then take a hundred times as long. A systemd service or a container has a
+    /// cgroup of its own.
+    #[arg(long, default_value = "normal", value_parser = ["normal", "idle"])]
+    statement_thread_class: String,
     /// Deprecated, without effect: every statement runs on the ported stack, which answers it or
     /// refuses it with error 1235. `off` and `fallback`, which ran statements on the retired
     /// prototype, are refused. The environment variable TIDB_RS_NEW_STACK is read the same way.
@@ -728,6 +736,7 @@ fn main() {
         },
         worker_threads: worker_threads(),
         thread_name: "tidb-rs-worker".to_owned(),
+        idle_statements: args.statement_thread_class == "idle",
         ..tidb_runtime::RuntimeConfig::default()
     }) {
         Ok(rt) => rt,

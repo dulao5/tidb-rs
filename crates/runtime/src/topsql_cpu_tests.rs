@@ -119,6 +119,7 @@ fn test_runtime(topology: Topology, workers: usize) -> Runtime {
             stall_threshold: Duration::from_secs(5),
             ..SliceConfig::default()
         },
+        idle_statements: false,
     })
     .expect("build runtime")
 }

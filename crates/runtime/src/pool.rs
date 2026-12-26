@@ -70,6 +70,21 @@ pub struct RuntimeConfig {
     /// Thread name prefix.
     pub thread_name: String,
     pub slice: SliceConfig,
+    /// `Pinned`, Linux only: the tasks that statements spawn and the commands that leave their
+    /// connection's thread run on a third group of threads, in the kernel's idle scheduling
+    /// class. They get the CPU time that connections and background work leave, so a short
+    /// statement does not wait for a core behind a heavy one. The price: heavy statements are
+    /// slower while short ones use all cores, and hardly progress while other processes of the
+    /// same cgroup do.
+    ///
+    /// A thread started from one of those threads is in the idle class too, for good. So a
+    /// statement must not call `spawn_blocking` on the handle of another runtime, for example one
+    /// taken before it left its connection's thread: that may start a thread there. Use
+    /// [`ExecPool::statement_runtime`], or spawn a task there that does it.
+    ///
+    /// Read-only statements are all there is today. One that writes must not run there: it would
+    /// hold its row locks, and stop renewing them, for as long as it gets no CPU.
+    pub idle_statements: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -82,6 +97,7 @@ impl Default for RuntimeConfig {
                 .unwrap_or(1),
             thread_name: "tidb-rs-exec".to_owned(),
             slice: SliceConfig::default(),
+            idle_statements: false,
         }
     }
 }
@@ -163,7 +179,11 @@ thread_local! {
 
 struct Inner {
     id: usize,
+    /// Where the tasks of statements run.
     handles: Vec<Handle>,
+    /// `idle_statements`: the work-stealing runtime for everything else, which is then not the
+    /// one in `handles`.
+    shared: Option<Handle>,
     /// `Pinned`: where the connections run; else empty (they run on `handles`).
     connection_handles: Vec<Handle>,
     connections: Arc<ConnectionTasks>,
@@ -279,8 +299,43 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// A multi-thread runtime with `workers` workers.
 // glue: N3 3.1 runtime construction
 fn multi_thread(workers: usize, thread_name: String) -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+    multi_thread_builder(workers, thread_name).build()
+}
+
+/// A multi-thread runtime whose threads, also those for blocking calls, are in the idle class.
+// glue: runtime construction
+fn idle_multi_thread(
+    workers: usize,
+    thread_name: String,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    // A thread of the runtime cannot report a failure: find out here whether it is allowed.
+    std::thread::Builder::new()
+        .spawn(tidb_thread_class::enter_idle)?
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("cannot run statements in the idle scheduling class: {e}"),
+            )
+        })?;
+    multi_thread_builder(workers, thread_name)
+        .on_thread_start(|| {
+            if let Err(e) = tidb_thread_class::enter_idle() {
+                let err = e.to_string();
+                tidb_base::log_warn!(
+                    "a statement thread stays in the normal scheduling class",
+                    "error" => err.as_str(),
+                );
+            }
+        })
+        .build()
+}
+
+// glue: N3 3.1 runtime construction
+fn multi_thread_builder(workers: usize, thread_name: String) -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.worker_threads(workers)
         .thread_name(thread_name)
         // An idle worker's buffered metric observations show up in scrapes, and
         // idle workers flush any open Top SQL CPU window without lingering tags.
@@ -288,14 +343,16 @@ fn multi_thread(workers: usize, thread_name: String) -> std::io::Result<tokio::r
             crate::local::flush_thread();
             crate::topsql_cpu::flush_current_thread_if_nonempty();
         })
-        .enable_all()
-        .build()
+        .enable_all();
+    b
 }
 
 /// Owns the runtime threads. Dropping it shuts the runtime down.
 pub struct Runtime {
     pool: ExecPool,
     steal: Option<tokio::runtime::Runtime>,
+    /// `idle_statements`.
+    idle: Option<tokio::runtime::Runtime>,
     /// `Pinned`: one per connection thread.
     pinned: Vec<tokio::runtime::Runtime>,
     no_steal: Vec<(
@@ -308,6 +365,12 @@ impl Runtime {
     // glue: N3 3.1 runtime construction
     pub fn new(cfg: RuntimeConfig) -> std::io::Result<Runtime> {
         let n = cfg.worker_threads.max(1);
+        if cfg.idle_statements && cfg.topology != Topology::Pinned {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "statements can only run in the idle scheduling class on the pinned topology",
+            ));
+        }
         match cfg.topology {
             Topology::Steal | Topology::Pinned => {
                 let rt = multi_thread(n, cfg.thread_name.clone())?;
@@ -317,10 +380,16 @@ impl Runtime {
                         pinned.push(multi_thread(1, format!("tidb-rs-conn-{i}"))?);
                     }
                 }
+                let idle = if cfg.idle_statements {
+                    Some(idle_multi_thread(n, "tidb-rs-idle".to_owned())?)
+                } else {
+                    None
+                };
                 let id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
                 let pool = ExecPool::new(
                     id,
-                    vec![rt.handle().clone()],
+                    vec![idle.as_ref().unwrap_or(&rt).handle().clone()],
+                    idle.is_some().then(|| rt.handle().clone()),
                     pinned.iter().map(|rt| rt.handle().clone()).collect(),
                     cfg.slice,
                     cfg.topology,
@@ -328,6 +397,7 @@ impl Runtime {
                 Ok(Runtime {
                     pool,
                     steal: Some(rt),
+                    idle,
                     pinned,
                     no_steal: Vec::new(),
                 })
@@ -358,10 +428,11 @@ impl Runtime {
                         })?;
                     threads.push((tx, t));
                 }
-                let pool = ExecPool::new(id, handles, Vec::new(), cfg.slice, cfg.topology);
+                let pool = ExecPool::new(id, handles, None, Vec::new(), cfg.slice, cfg.topology);
                 Ok(Runtime {
                     pool,
                     steal: None,
+                    idle: None,
                     pinned: Vec::new(),
                     no_steal: threads,
                 })
@@ -379,14 +450,17 @@ impl Runtime {
         reason = "entry point for main and tests, called outside the runtime"
     )]
     /// Run `fut` as a task and wait for it from outside the runtime (the process `main`,
-    /// tests). On `Pinned` it runs on the work-stealing pool, not on a connection's thread.
+    /// tests). On `Pinned` it runs on the shared runtime, not on a connection's thread.
     // glue: entry point
     pub fn block_on<F>(&self, fut: F) -> F::Output
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let handle = self.pool.pick();
+        let handle = match &self.pool.inner.shared {
+            Some(h) => h,
+            None => self.pool.pick(),
+        };
         let h = handle.spawn(slice::instrument(
             "block_on",
             self.pool.inner.slice,
@@ -417,7 +491,8 @@ impl Drop for Runtime {
         // The connections' runtimes last: the tasks of the work-stealing one may use timers
         // created on a connection's thread and the store connections served there, while what is
         // left on the connections' runtimes uses only its own.
-        for rt in self.steal.take().into_iter().chain(self.pinned.drain(..)) {
+        let work_stealing = self.idle.take().into_iter().chain(self.steal.take());
+        for rt in work_stealing.chain(self.pinned.drain(..)) {
             if in_async {
                 rt.shutdown_background();
             } else {
@@ -447,6 +522,7 @@ impl ExecPool {
     fn new(
         id: usize,
         handles: Vec<Handle>,
+        shared: Option<Handle>,
         connection_handles: Vec<Handle>,
         slice: SliceConfig,
         topology: Topology,
@@ -455,6 +531,7 @@ impl ExecPool {
             inner: Arc::new(Inner {
                 id,
                 handles,
+                shared,
                 connection_handles,
                 connections: Arc::default(),
                 next: AtomicUsize::new(0),
@@ -488,10 +565,17 @@ impl ExecPool {
         &self.inner.connection_handles
     }
 
-    /// The work-stealing runtime; the first one on `NoSteal`, which has none.
+    /// The work-stealing runtime for what is not part of a statement; the first one on
+    /// `NoSteal`, which has none.
     // glue: accessor
     pub fn shared_runtime(&self) -> &Handle {
-        &self.inner.handles[0]
+        self.inner.shared.as_ref().unwrap_or(&self.inner.handles[0])
+    }
+
+    /// The runtime on which [`Self::spawn`] starts a task when called here.
+    // glue: accessor
+    pub fn statement_runtime(&self) -> &Handle {
+        self.local()
     }
 
     /// Round robin over the runtimes (one for Steal and Pinned).
@@ -545,7 +629,7 @@ impl ExecPool {
         if self.inner.topology == Topology::Pinned {
             let place = Arc::<Place>::default();
             let fut = slice::instrument(name, cfg, Some(place.clone()), fut);
-            let pool = self.shared_runtime();
+            let pool = self.pick();
             self.inner.connections.spawn(runtime, pool, place, fut)
         } else {
             runtime.spawn(slice::instrument(name, cfg, None, fut))
