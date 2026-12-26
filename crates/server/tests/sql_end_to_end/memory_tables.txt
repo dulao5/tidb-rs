@@ -1,0 +1,126 @@
+information_schema.analyze_status: empty
+information_schema.attributes: 1105 get the label rules failed: pd http client is not initialized
+information_schema.character_sets: rows
+information_schema.check_constraints: empty
+information_schema.client_errors_summary_by_host: rows
+information_schema.client_errors_summary_by_user: rows
+information_schema.client_errors_summary_global: rows
+information_schema.cluster_config: 1105 storage is not an etcd backend
+information_schema.cluster_deadlocks: empty
+information_schema.cluster_hardware: 1105 storage is not an etcd backend
+information_schema.cluster_info: 1105 storage is not an etcd backend
+information_schema.cluster_load: 1105 storage is not an etcd backend
+information_schema.cluster_log: 1105 storage is not an etcd backend
+information_schema.cluster_memory_usage: empty
+information_schema.cluster_memory_usage_ops_history: empty
+information_schema.cluster_processlist: empty
+information_schema.cluster_slow_query: empty
+information_schema.cluster_statements_summary: empty
+information_schema.cluster_statements_summary_evicted: empty
+information_schema.cluster_statements_summary_history: empty
+information_schema.cluster_systeminfo: 1105 storage is not an etcd backend
+information_schema.cluster_tidb_index_usage: 1235 This version of TiDB doesn't yet support 'cluster table `CLUSTER_TIDB_INDEX_USAGE` (pkg/statistics/handle/usage/indexusage is permanently X) (blocked-by:X)'
+information_schema.cluster_tidb_trx: empty
+information_schema.cluster_trx_summary: empty
+information_schema.collations: rows
+information_schema.collation_character_set_applicability: rows
+information_schema.columns: rows
+information_schema.column_privileges: empty
+information_schema.column_statistics: empty
+information_schema.data_lock_waits: 8026 not implemented
+information_schema.ddl_jobs: empty
+information_schema.deadlocks: empty
+information_schema.engines: rows
+information_schema.events: empty
+information_schema.files: empty
+information_schema.global_status: empty
+information_schema.global_variables: empty
+information_schema.inspection_result: empty
+information_schema.inspection_rules: rows
+information_schema.inspection_summary: 1105 execute 'select avg(value),min(value),max(value) from `metrics_schema`.`tidb_ddl_add_index_speed` where time>='' and time<=''' failed: query metric error: infoSyncer is not initialized
+information_schema.keywords: rows
+information_schema.key_column_usage: rows
+information_schema.memory_usage: rows
+information_schema.memory_usage_ops_history: empty
+information_schema.metrics_summary: 1105 execute 'select sum(value),avg(value),min(value),max(value) from `metrics_schema`.`abnormal_stores` where time>='' and time<=''' failed: query metric error: infoSyncer is not initialized
+information_schema.metrics_summary_by_label: 1105 execute 'select sum(value),avg(value),min(value),max(value),`instance`,`type` from `metrics_schema`.`abnormal_stores` where time>='' and time<='' group by `instance`,`type` order by `instance`,`type`' failed: query metric error: infoSyncer is not initialized
+information_schema.metrics_tables: rows
+information_schema.optimizer_trace: empty
+information_schema.parameters: empty
+information_schema.partitions: rows
+information_schema.placement_policies: empty
+information_schema.plugins: empty
+information_schema.processlist: empty
+information_schema.profiling: empty
+information_schema.referential_constraints: empty
+information_schema.resource_groups: 1105 failed to access resource group manager, error message is resource group client is not initialized
+information_schema.routines: empty
+information_schema.runaway_watches: empty
+information_schema.schemata: rows
+information_schema.schema_privileges: empty
+information_schema.sequences: empty
+information_schema.session_status: empty
+information_schema.session_variables: rows
+information_schema.slow_query: empty
+information_schema.statements_summary: rows
+information_schema.statements_summary_evicted: empty
+information_schema.statements_summary_history: rows
+information_schema.statistics: rows
+information_schema.tables: rows
+information_schema.tablespaces: empty
+information_schema.table_constraints: rows
+information_schema.table_privileges: empty
+information_schema.table_storage_stats: 1105 Please add where clause to filter the column TABLE_SCHEMA. For example, where TABLE_SCHEMA = 'xxx' or where TABLE_SCHEMA in ('xxx', 'yyy')
+information_schema.tidb_check_constraints: empty
+information_schema.tidb_hot_regions: 1105 Information about hot region can be gotten only when the storage is TiKV
+information_schema.tidb_hot_regions_history: 1105 Information about hot region can be gotten only when the storage is TiKV
+information_schema.tidb_indexes: rows
+information_schema.tidb_index_usage: 1235 This version of TiDB doesn't yet support 'information_schema.tidb_index_usage (pkg/statistics/handle/usage/indexusage is permanently X) (blocked-by:X)'
+information_schema.tidb_servers_info: rows
+information_schema.tidb_trx: empty
+information_schema.tiflash_indexes: 1105 not an TiKV or TiFlash store instance
+information_schema.tiflash_replica: 1105 GetDDLOwner in a context without DDL
+information_schema.tiflash_segments: 1105 not an TiKV or TiFlash store instance
+information_schema.tiflash_tables: 1105 not an TiKV or TiFlash store instance
+information_schema.tikv_region_peers: 1105 Information about hot region can be gotten only when the storage is TiKV
+information_schema.tikv_region_status: 1105 Information about TiKV region status can be gotten only when the storage is TiKV
+information_schema.tikv_store_status: 1105 Information about TiKV store status can be gotten only when the storage is TiKV
+information_schema.triggers: empty
+information_schema.trx_summary: empty
+information_schema.user_attributes: empty
+information_schema.user_privileges: empty
+information_schema.variables_info: rows
+information_schema.views: empty
+performance_schema.events_stages_current: empty
+performance_schema.events_stages_history: empty
+performance_schema.events_stages_history_long: empty
+performance_schema.events_statements_current: empty
+performance_schema.events_statements_history: empty
+performance_schema.events_statements_history_long: empty
+performance_schema.events_statements_summary_by_digest: empty
+performance_schema.events_transactions_current: empty
+performance_schema.events_transactions_history: empty
+performance_schema.events_transactions_history_long: empty
+performance_schema.global_status: empty
+performance_schema.pd_profile_allocs: 1105 storage is not an etcd/TiKV backend
+performance_schema.pd_profile_block: 1105 storage is not an etcd/TiKV backend
+performance_schema.pd_profile_cpu: 1105 storage is not an etcd/TiKV backend
+performance_schema.pd_profile_goroutines: 1105 storage is not an etcd/TiKV backend
+performance_schema.pd_profile_memory: 1105 storage is not an etcd/TiKV backend
+performance_schema.pd_profile_mutex: 1105 storage is not an etcd/TiKV backend
+performance_schema.prepared_statements_instances: empty
+performance_schema.session_account_connect_attrs: empty
+performance_schema.session_connect_attrs: empty
+performance_schema.session_status: empty
+performance_schema.session_variables: rows
+performance_schema.setup_actors: empty
+performance_schema.setup_consumers: empty
+performance_schema.setup_instruments: empty
+performance_schema.setup_objects: empty
+performance_schema.tidb_profile_allocs: 1105 cannot retrieve allocs profile
+performance_schema.tidb_profile_block: 1105 cannot retrieve block profile
+performance_schema.tidb_profile_cpu: 1105 CPU profiling is not enabled in this build
+performance_schema.tidb_profile_goroutines: 1105 cannot retrieve goroutine profile
+performance_schema.tidb_profile_memory: 1105 heap profiling is not enabled in this build
+performance_schema.tidb_profile_mutex: 1105 cannot retrieve mutex profile
+performance_schema.tikv_profile_cpu: 1105 storage is not an etcd/TiKV backend

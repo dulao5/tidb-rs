@@ -607,16 +607,38 @@ async fn a_prepared_set_of_user_variables() {
 }
 
 /// With `tidb_enable_noop_variables` off on the cluster, SHOW leaves out the variables that do
-/// nothing. The server copies the cluster's value to its process every time it reads it.
+/// nothing, and reading one warns.
 #[tokio::test]
-async fn hidden_noop_variables() {
+async fn noop_variables() {
     use tidb_sessionctx::variable::session::sync_readonly_memory_globals;
-    let mut c = Client::connect(Setup::default()).await;
-    for (value, rows) in [("OFF", 0), ("ON", 1)] {
-        sync_readonly_memory_globals(|name| {
-            (name == "tidb_enable_noop_variables").then(|| value.to_owned())
-        });
-        let shown = c.rows("SHOW VARIABLES LIKE 'query_cache_type'").await;
-        assert_eq!(shown.len(), rows, "{value}");
+    const NAME: &str = "tidb_enable_noop_variables";
+    for (value, shown) in [("OFF", 0), ("ON", 1)] {
+        // The server does this every time it reads the cluster's variables.
+        sync_readonly_memory_globals(|name| (name == NAME).then(|| value.to_owned()));
+        let mut c = Client::with_globals(&[(NAME, value)]).await;
+        let rows = c.rows("SHOW VARIABLES LIKE 'query_cache_type'").await;
+        assert_eq!(rows.len(), shown, "{value}");
+        c.run("SELECT @@query_cache_type").await;
+        let warning = [
+            "Warning",
+            "8145",
+            "variable query_cache_type has no effect in TiDB",
+        ];
+        assert_eq!(c.warnings().await, vec![warning; 1 - shown], "{value}");
+    }
+}
+
+/// Every variable that SHOW lists can be read with `@@`.
+#[tokio::test]
+async fn every_variable_can_be_read() {
+    let mut c = Client::new().await;
+    for scope in ["GLOBAL", "SESSION"] {
+        let variables = c.rows(&format!("SHOW {scope} VARIABLES")).await;
+        // `noop_variables` hides some of them for a moment.
+        assert!(variables.len() > 400, "{scope}: {}", variables.len());
+        for variable in variables {
+            let name = &variable[0];
+            assert_eq!(c.run(&format!("SELECT @@{name}")).await.rows.len(), 1);
+        }
     }
 }
