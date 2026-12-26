@@ -376,7 +376,6 @@ class TestTwoPhaseColdSteady(unittest.TestCase):
         rust_rec["page_size_bytes"] = 4096
         rust_rec["swap_host_threshold_pages"] = 256
         rust_rec["swap_activity_detected"] = False
-        rust_rec["poc_schema_full_load_delta"] = 0.0
 
         records = [
             _make_verify_rec("go", 150, 5242.0),
@@ -408,63 +407,6 @@ class TestTwoPhaseColdSteady(unittest.TestCase):
         out_high = _render_summary(records, extra_args=["--swap-host-threshold-pages", "20000"])
         self.assertIn("threshold = `20000 pages`", out_high)
         self.assertNotIn("INVALID (SWAP_ACTIVITY)", out_high)
-
-    def test_poc_schema_full_load_nonzero_marks_rust_invalid_and_missing_delta_is_unknown(self):
-        go_rec = _make_regime_rec(
-            "go",
-            "concurrent_ddl",
-            150,
-            150.0,
-            hits=50000,
-            misses=100,
-            evicts=0,
-            tables=200000,
-            cs_start=10.0,
-            cs_end=12.0,
-        )
-        rust_rec = _make_regime_rec(
-            "rust",
-            "concurrent_ddl",
-            150,
-            150.0,
-            hits=50000,
-            misses=100,
-            evicts=0,
-            tables=200000,
-            cs_start=10.0,
-            cs_end=12.0,
-        )
-        go_rec["point"] = go_rec["cold"]
-        go_rec["range"] = go_rec["cold"]
-        rust_rec["point"] = rust_rec["cold"]
-        rust_rec["range"] = rust_rec["cold"]
-        rust_rec["poc_schema_full_load_delta"] = 1.0
-        records = [
-            _make_verify_rec("go", 150, 5242.0),
-            _make_verify_rec("rust", 150, 6553.0),
-            go_rec,
-            rust_rec,
-        ]
-        out = _render_summary(records)
-        self.assertIn("WARNING — INVALID (POC_FULL_LOAD)", out)
-        self.assertIn("INVALID (POC_FULL_LOAD: r1: +1)", out)
-        self.assertIn("| `concurrent_ddl` | `point` | **INVALID (POC_FULL_LOAD)** |", out)
-
-        # S1: missing delta (e.g. scrape hiccup) with non-zero absolute end value (startup load = 1)
-        # must report unknown (`?`) and NOT fall back to end_v or invalidate the round.
-        rust_unknown = dict(rust_rec)
-        rust_unknown["poc_schema_full_load_delta"] = None
-        rust_unknown["poc_schema_full_load_end"] = 1.0
-        out_unk = _render_summary([
-            _make_verify_rec("go", 150, 5242.0),
-            _make_verify_rec("rust", 150, 6553.0),
-            go_rec,
-            rust_unknown,
-        ])
-        self.assertNotIn("INVALID (POC_FULL_LOAD)", out_unk)
-        self.assertIn("poc_full_load unknown (?)", out_unk)
-        self.assertIn("| `concurrent_ddl` | `rust` | — | — | — | ? |", out_unk)
-        self.assertIn("| `concurrent_ddl` | `point` | **rust/go** |", out_unk)
 
 
 if __name__ == "__main__":

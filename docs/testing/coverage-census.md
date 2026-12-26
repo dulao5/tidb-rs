@@ -6,8 +6,8 @@
 
 ## 1. 问题
 
-新栈走不通的语句可能由原型接手，结果照样正确；只看"结果一致"分不出是新栈真的
-执行了，还是原型接手了。分母变小（语句被跳过、被 runner 弄丢）也能让比例好看。
+最初，新栈走不通的语句由原型引擎接手，结果照样正确；只看"结果一致"分不出是哪一个执行的。
+原型引擎已经删除（#1627），走不通的语句现在返回 1235。普查仍然要做：分母变小（语句被跳过、被 runner 弄丢）也能让比例好看。
 
 ## 2. 四类普查
 
@@ -17,7 +17,7 @@
 | 类别 | 含义 | 原因（reason） |
 |---|---|---|
 | `new_stack` | B 在新栈上执行（路由 engine = `new`） | `ok`，或 `error`（新栈返回了 Go 移植的错误） |
-| `fallback` | B 由原型执行，或 strict 模式下因只能由原型执行而返回 1235（engine = `poc` / `none`） | 路由原因：`kind`、`ast`、`session`、`schema_lease`、`schema_version`、某个 `blocked-by` 的块名、`new_stack_off` 等 |
+| `fallback` | B 遇到尚未移植的功能而返回 1235（engine = `none`）；名字沿用自原型引擎接手这些语句的时期 | 某个 `blocked-by` 的块名 |
 | `error` | 发给了 B，但无法归属到某条路径 | 连接错误、超时、在路由前被拒（如 PREPARE 失败）、路由跟踪读不到 |
 | `skipped` | 根本没有发给 B | runner 的原因：写语句只在 A 上执行、事务中、会话已分叉、文件其余部分无法运行等 |
 
@@ -75,8 +75,7 @@ tracker 的 `import-integration` 同时导入 integrationtest 的普查（见 tr
 路由跟踪：
 
 - 开启：`tidb-server --route-trace`，或环境变量 `TIDB_RS_ROUTE_TRACE=1`。
-- 每个连接每次路由决策（路由器的每个 `tidbrs_route_total` 计数点；`--new-stack=off` 时原型执行的
-  每个 COM_QUERY / COM_STMT_EXECUTE，reason 为 `new_stack_off`）把该连接的序号加一，并记录 engine
+- 每条语句（`tidbrs_route_total` 的每个计数点）把该连接的序号加一，并记录 engine
   与 reason。
 - 读取：状态端口 `GET /debug/route?conn=<连接 id>`，返回 `<序号>\t<engine>\t<reason>`；跟踪关闭时
   返回 404。

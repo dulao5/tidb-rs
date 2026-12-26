@@ -1471,7 +1471,6 @@ pub(crate) fn register_all_eager_children() {
     for kind in UNKNOWN_META_KINDS {
         UNKNOWN_METADATA.with_label_values(&[kind]);
     }
-    LazyLock::force(&POC_SCHEMA_FULL_LOAD_TOTAL);
     LazyLock::force(&RUNAWAY_CHECKER_COUNTER);
     LazyLock::force(&RUNAWAY_SYNCER_DURATION_SYNC);
     LazyLock::force(&RUNAWAY_SYNCER_INTERVAL_SYNC);
@@ -1638,19 +1637,19 @@ pub fn inc_runaway_syncer_error() {
 // ---------------------------------------------------------------------------------------------
 // tidbrs_* (tidb-rs's own metrics; no Go counterpart).
 
-/// `tidbrs_route_total{engine, reason}`: statements by the engine that ran them and why
-/// (VS1 plan §4.3). Registered on first use, so `--new-stack=off` exposes nothing new.
+/// `tidbrs_route_total{engine, reason}`: statements that ran (`new`) or were refused (`none`), and
+/// why. Registered on first use.
 static ROUTE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidbrs", "", "route_total"),
-        "Statements by the engine that ran them (new: the ported stack, poc: the prototype) \
-         and the routing reason (VS1).",
+        "Statements by outcome of the routing (new: they ran, none: refused with 1235) \
+         and the reason.",
         &["engine", "reason"],
     )
 });
 
-/// A statement routed to `engine` (`new` / `poc`, or `none`: answered 1235, run nowhere) for `reason` (`ok`, `error`, `session`,
-/// `schema_lease`, `schema_version`, `schema_uninitialized`, `kind`, `ast`, or the block of a boundary stub).
+/// Counts a statement for `engine` (`new`, or `none`: answered 1235, run nowhere) and `reason`
+/// (`ok`, `error`, or the block of a boundary stub).
 pub fn route(engine: &str, reason: &str) {
     if engine == "new" && reason == "ok" {
         ROUTE_NEW_OK.inc();
@@ -1660,8 +1659,8 @@ pub fn route(engine: &str, reason: &str) {
 }
 
 /// `tidbrs_sysvar_cache_loaded`: 1 once the sysvar cache was built from the cluster's
-/// `mysql.global_variables`, 0 before (D06.5 spec §8.3: until then the new stack's sessions
-/// stay on the prototype). Registered when the loader starts.
+/// `mysql.global_variables`, 0 before (D06.5 spec §8.3).
+/// Registered when the loader starts.
 static SYSVAR_CACHE_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::with_opts(
@@ -1678,32 +1677,6 @@ static SYSVAR_CACHE_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
 /// The sysvar cache was built (`true`) or not yet (`false`).
 pub fn sysvar_cache_loaded(loaded: bool) {
     SYSVAR_CACHE_LOADED.set(i64::from(loaded));
-}
-
-/// `tidbrs_poc_schema_full_load_total`: legacy PoC `tidb_meta::InfoSchema::load` full-catalog
-/// scans triggered by `SchemaCache` (#1612). Must stay 0 for ported workloads so large catalogs
-/// (e.g. 700k tables) never trigger a full TiKV schema scan.
-static POC_SCHEMA_FULL_LOAD_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
-    register(
-        IntCounter::with_opts(
-            Opts::new(
-                "poc_schema_full_load_total",
-                "Legacy PoC InfoSchema::load full-catalog scans triggered by SchemaCache.",
-            )
-            .namespace("tidbrs"),
-        )
-        .expect("valid metric"),
-    )
-});
-
-/// Records one legacy PoC full-catalog schema load (`tidbrs_poc_schema_full_load_total`).
-pub fn inc_poc_schema_full_load() {
-    POC_SCHEMA_FULL_LOAD_TOTAL.inc();
-}
-
-/// Current value of `tidbrs_poc_schema_full_load_total` (for tests).
-pub fn poc_schema_full_load_total() -> u64 {
-    POC_SCHEMA_FULL_LOAD_TOTAL.get()
 }
 
 /// Labels for `tidbrs_unknown_metadata{kind}` (D06.5 Part 2d mixed-cluster rolling upgrade).

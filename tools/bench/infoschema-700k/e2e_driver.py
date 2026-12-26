@@ -347,8 +347,6 @@ def scrape_metrics(status_port):
             out["go_gc_sum"] = val
         elif name == "go_memstats_gc_cpu_fraction":
             out["go_gc_cpu_fraction"] = val
-        elif name == "tidbrs_poc_schema_full_load_total":
-            out["poc_schema_full_load_total"] = val
     return out
 
 
@@ -1263,8 +1261,6 @@ def run_single_regime(args, regime, record_regime=None, phase_meta=None, seed_sa
         "go_gc_count": mdelta("go_gc_count"),
         "go_gc_sum_s": mdelta("go_gc_sum"),
         "go_gc_cpu_fraction_end": metrics_after.get("go_gc_cpu_fraction"),
-        "poc_schema_full_load_delta": mdelta("poc_schema_full_load_total"),
-        "poc_schema_full_load_end": metrics_after.get("poc_schema_full_load_total"),
         "ddl": ddl_stats if regime in ("concurrent_ddl", "concurrent_reload_ddl") else None,
         "reload": reload_stats if regime == "concurrent_reload_ddl" else None,
         "reload_parity_ok": reload_parity_ok,

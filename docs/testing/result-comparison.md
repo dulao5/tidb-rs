@@ -95,8 +95,7 @@ mysqltest 指令 `--sorted_result` 使下一条语句按 unordered 比较（带 
   不算一致。唯一的例外是容差 T7：错误码和 SQLSTATE 相同时，消息末尾的 `[conn=<数字>]`（Go 附加的
   会话连接 id）比较前从两边去掉，其余部分完整比较。
 - 一边报错一边不报错：不一致（integrationtest 中 A 成功 B 报错记为 `b_error`，它同样不是一致）。
-- B 返回 1235：只有边界桩的回答（消息带 `blocked-by:`）或原型自己的固定文案（`tools/ab/prototype-not-supported.txt`）
-  才判为 `unsupported`（容差 T1），既不算一致也不算不一致。A 也返回 1235、但文案不同时，两边都不执行这条语句，
+- B 返回 1235：只有边界桩的回答（消息带 `blocked-by:`）才判为 `unsupported`（容差 T1），既不算一致也不算不一致。A 也返回 1235、但文案不同时，两边都不执行这条语句，
   仍判为 `unsupported`（#510）；文案相同时按上一条完整比较（两边同错）；其他
   1235（例如移植来的 Go 代码走到 `ErrNotSupportedYet` 分支）是普通错误，A 成功即不一致。
 - warning：先比 warning 数；任一边大于 0 时，runner 必须在语句之后立即在两边各执行一次
@@ -116,12 +115,11 @@ mysqltest 指令 `--sorted_result` 使下一条语句按 unordered 比较（带 
 
 | 编号 | 名称 | 规则摘要 |
 |---|---|---|
-| T1 | b-not-supported | B 返回带 `blocked-by:` 的 1235 或原型固定文案的 1235（且 A 不是同一个 1235）判为 unsupported，不算一致，不计入新栈覆盖 |
+| T1 | b-not-supported | B 返回带 `blocked-by:` 的 1235（且 A 不是同一个 1235）判为 unsupported，不算一致，不计入新栈覆盖 |
 | T2 | sorted-result | `--sorted_result` 后按多重集比较 |
 | T3 | replace-directives | `--replace_regex` / `--replace_column` 同时作用于两边 |
 | T4 | result-log-off | `--disable_result_log` 期间只比形状，错误仍完整比较 |
 | T5 | go-execute-metadata-drift | Go 自己的 EXECUTE/PREPARE 列定义漂移，B 漂移到同一值不算差异 |
-| T6 | prototype-plan-cache-optimizer-reasons | 只限 B 在原型上答复的语句：A 多出的 Go 优化或缓存重建阶段 plan cache 跳过原因 warning（按原因文本逐条匹配）比较前去掉，其余照常比较；新栈完整比较 |
 | T7 | error-message-connection-id | 两边错误码和 SQLSTATE 相同时，比较前去掉两边消息末尾的 `[conn=<数字>]`，其余部分完整比较（#812） |
 | T8 | explain-stats-partial-load-status | EXPLAIN 的 `operator info` 列中，两边的 `stats:partial[...]` 里 `allEvicted` 与 `unInitialized` 视为同一状态（`...(more: ...)` 中两者的计数合并）；列/索引名、顺序、其他状态、`stats:partial` 本身的有无及其余文本照常逐字节比较，只在不加容差的比较不一致时使用（#844） |
 

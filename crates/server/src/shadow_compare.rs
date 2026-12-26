@@ -1,4 +1,4 @@
-//! Plan-aware shadow read comparison, `rulings.toml` / `T1` alignment, bounded mismatch ring
+//! Plan-aware shadow read comparison, `rulings.toml` alignment, bounded mismatch ring
 //! buffer, JSONL writer, and Prometheus metrics (`specs/tiproxy-shadow-reads/brief.md`
 //! §3.3.3 & §3.3.4).
 
@@ -36,9 +36,6 @@ use crate::shadow::{
 
 /// Embedded repository divergence ledger (`docs/testing/rulings.toml`).
 const BUILT_IN_RULINGS_TOML: &str = include_str!("../../../docs/testing/rulings.toml");
-
-/// Embedded prototype-not-supported regex list (`tools/ab/prototype-not-supported.txt`, tolerance `T1`).
-const BUILT_IN_T1_PATTERNS: &str = include_str!("../../../tools/ab/prototype-not-supported.txt");
 
 /// Default bounded capacity for [`ShadowMismatchBuffer`].
 pub const DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE: usize = 1000;
@@ -1159,7 +1156,7 @@ pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKe
 }
 
 // ---------------------------------------------------------------------------
-// Divergence ledger (`docs/testing/rulings.toml`) and `T1` (`prototype-not-supported.txt`)
+// Divergence ledger (`docs/testing/rulings.toml`)
 // ---------------------------------------------------------------------------
 
 struct ApprovedRuling {
@@ -1169,27 +1166,25 @@ struct ApprovedRuling {
     detail: Option<Regex>,
 }
 
-/// Matcher covering approved entries from `docs/testing/rulings.toml`, tolerance `T1`
-/// (`tools/ab/prototype-not-supported.txt`), and provisional `N11 D11` (`tidb_rc_read_check_ts`).
+/// Matcher covering approved entries from `docs/testing/rulings.toml` and the provisional
+/// refusal of `tidb_rc_read_check_ts` (`N11 D11`).
 pub struct ShadowRulingsMatcher {
     rulings: Vec<ApprovedRuling>,
     approved_ids: HashSet<String>,
-    t1_patterns: Vec<Regex>,
 }
 
 impl ShadowRulingsMatcher {
-    /// Returns the shared process-wide matcher built from the embedded repository ledger and `T1`.
-    // glue: global built-in rulings + T1 matcher
+    /// Returns the shared process-wide matcher built from the embedded repository ledger.
+    // glue: global built-in rulings matcher
     pub fn built_in() -> &'static Self {
-        static BUILT_IN: LazyLock<ShadowRulingsMatcher> = LazyLock::new(|| {
-            ShadowRulingsMatcher::from_sources(BUILT_IN_RULINGS_TOML, BUILT_IN_T1_PATTERNS)
-        });
+        static BUILT_IN: LazyLock<ShadowRulingsMatcher> =
+            LazyLock::new(|| ShadowRulingsMatcher::from_toml(BUILT_IN_RULINGS_TOML));
         &BUILT_IN
     }
 
-    /// Parses rulings TOML subset and `T1` pattern lines into a matcher.
-    // glue: rulings + T1 parser
-    pub fn from_sources(rulings_toml: &str, t1_src: &str) -> Self {
+    /// Parses the rulings TOML subset into a matcher.
+    // glue: rulings parser
+    pub fn from_toml(rulings_toml: &str) -> Self {
         let mut rulings = Vec::new();
         let mut approved_ids = HashSet::new();
         for table in parse_rulings_tables(rulings_toml) {
@@ -1222,21 +1217,9 @@ impl ShadowRulingsMatcher {
             });
         }
 
-        let mut t1_patterns = Vec::new();
-        for line in t1_src.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Ok(re) = Regex::new(&format!("^(?:{trimmed})$")) {
-                t1_patterns.push(re);
-            }
-        }
-
         Self {
             rulings,
             approved_ids,
-            t1_patterns,
         }
     }
 
@@ -1314,23 +1297,11 @@ impl ShadowRulingsMatcher {
         None
     }
 
-    /// Returns `true` if `err_msg` (for a `1235` `ErrNotSupportedYet` error) matches tolerance
-    /// `T1` (`tools/ab/prototype-not-supported.txt`) or provisional `N11 D11`
-    /// (`tidb_rc_read_check_ts`).
-    // glue: T1 and N11 D11 1235 unsupported error matcher
-    pub fn is_t1_or_provisional_unsupported(&self, err_code: u16, err_msg: &str) -> bool {
-        if err_code != errno::ErrNotSupportedYet {
-            return false;
-        }
-        if err_msg.contains("tidb_rc_read_check_ts") {
-            return true;
-        }
-        if let Some(inner) = extract_not_supported_inner(err_msg)
-            && self.t1_patterns.iter().any(|re| re.is_match(inner))
-        {
-            return true;
-        }
-        false
+    /// Returns `true` if `err_msg` (for a `1235` `ErrNotSupportedYet` error) is the provisional
+    /// refusal of `tidb_rc_read_check_ts` (`N11 D11`).
+    // glue: N11 D11 1235 unsupported error matcher
+    pub fn is_provisional_unsupported(&self, err_code: u16, err_msg: &str) -> bool {
+        err_code == errno::ErrNotSupportedYet && err_msg.contains("tidb_rc_read_check_ts")
     }
 }
 
@@ -1342,14 +1313,6 @@ fn is_explain_sql(sql: &str) -> bool {
         .unwrap_or("")
         .to_ascii_uppercase();
     matches!(head.as_str(), "EXPLAIN" | "DESC" | "DESCRIBE")
-}
-
-fn extract_not_supported_inner(msg: &str) -> Option<&str> {
-    let marker = "This version of TiDB doesn't yet support '";
-    let start = msg.find(marker)? + marker.len();
-    let rest = &msg[start..];
-    let end = rest.rfind('\'')?;
-    Some(&rest[..end])
 }
 
 // glue: minimal TOML subset parser for `[[ruling]]` blocks in `docs/testing/rulings.toml`
@@ -1687,7 +1650,7 @@ pub struct ShadowComparatorConfig {
     /// Optional per-mille sampling rate (`0..=1000`) for recording `match` / `match_unpinned`
     /// outcomes into the JSONL log (default: `0` — metrics-only for matches, per `brief.md` §3.3.4).
     pub match_sample_permille: u16,
-    /// Optional custom rulings/T1 matcher (defaults to [`ShadowRulingsMatcher::built_in`]).
+    /// Optional custom rulings matcher (defaults to [`ShadowRulingsMatcher::built_in`]).
     pub rulings: Option<Arc<ShadowRulingsMatcher>>,
 }
 
@@ -1822,11 +1785,11 @@ impl PlanAwareShadowComparator {
             .actual_err
             .as_ref()
             .is_some_and(is_shadow_unsupported_error);
-        let is_t1_or_d11 = matcher.is_t1_or_provisional_unsupported(actual.err_code, &err_msg_str);
+        let is_provisional = matcher.is_provisional_unsupported(actual.err_code, &err_msg_str);
         let is_unsupported_1235 = actual.err_code == errno::ErrNotSupportedYet
-            && (blocked_tag.is_some() || is_shadow_unsup || is_t1_or_d11);
+            && (blocked_tag.is_some() || is_shadow_unsup || is_provisional);
 
-        // 2) Error comparison, rulings (`R44`, etc.), and `1235` (`blocked-by:`, `T1`, `N11 D11`).
+        // 2) Error comparison, rulings (`R44`, etc.), and `1235` (`blocked-by:`, `N11 D11`).
         if actual.result_kind == SHADOW_RESULT_KIND_ERR {
             if expected.result_kind == SHADOW_RESULT_KIND_ERR {
                 if actual.err_code == expected.err_code
@@ -1845,7 +1808,7 @@ impl PlanAwareShadowComparator {
                 }
                 if expected.err_code == errno::ErrNotSupportedYet && is_unsupported_1235 {
                     return ShadowClassification::unsupported(
-                        unsupported_label(blocked_tag, is_shadow_unsup, &err_msg_str),
+                        unsupported_label(blocked_tag, &err_msg_str),
                         explain_brief,
                     );
                 }
@@ -1855,7 +1818,7 @@ impl PlanAwareShadowComparator {
                 return ShadowClassification::simple("mismatch_err", explain_brief);
             }
             // Go succeeded while tidb-rs returned ERR.
-            // Check approved rulings (`b_error` / `error`, e.g. `R44`, `R29`, `R37`) BEFORE `T1`.
+            // Check approved rulings (`b_error` / `error`, e.g. `R44`, `R29`, `R37`) before the unsupported answers.
             if let Some(rid) = matcher.match_ruling(
                 "b_error",
                 &input.raw_sql,
@@ -1866,7 +1829,7 @@ impl PlanAwareShadowComparator {
             }
             if is_unsupported_1235 {
                 return ShadowClassification::unsupported(
-                    unsupported_label(blocked_tag, is_shadow_unsup, &err_msg_str),
+                    unsupported_label(blocked_tag, &err_msg_str),
                     explain_brief,
                 );
             }
@@ -2079,21 +2042,15 @@ impl ShadowClassification {
     }
 }
 
-fn unsupported_label(
-    blocked_tag: Option<String>,
-    is_shadow_unsup: bool,
-    err_msg: &str,
-) -> Option<String> {
-    if blocked_tag.is_some() {
-        return blocked_tag;
-    }
-    if err_msg.contains("tidb_rc_read_check_ts") {
-        return Some("rc_read_check_ts".to_owned());
-    }
-    if is_shadow_unsup {
-        return Some("shadow_gate".to_owned());
-    }
-    Some("prototype_not_supported".to_owned())
+fn unsupported_label(blocked_tag: Option<String>, err_msg: &str) -> Option<String> {
+    blocked_tag.or_else(|| {
+        let label = if err_msg.contains("tidb_rc_read_check_ts") {
+            "rc_read_check_ts"
+        } else {
+            "shadow_gate"
+        };
+        Some(label.to_owned())
+    })
 }
 
 impl ShadowCompareHandler for PlanAwareShadowComparator {

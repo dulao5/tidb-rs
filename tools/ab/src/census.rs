@@ -3,9 +3,9 @@
 //! Every statement a run is supposed to execute gets exactly one census path:
 //!
 //! - `new_stack`: B ran it on the ported stack (route trace engine `new`);
-//! - `fallback`: B ran it on the prototype, or refused it with 1235 because only the
-//!   prototype could have run it (engine `poc` / `none`); the reason is the router's (`kind`,
-//!   `ast`, `session`, a `blocked-by` block, `new_stack_off`, ...);
+//! - `fallback`: B refused it with 1235 because it meets a feature that is not ported (engine
+//!   `none`); the reason is the block that ports it (`blocked-by`). The name is from the time
+//!   when a prototype engine ran these statements;
 //! - `error`: it was sent to B but no route can be attributed (connection or timeout error,
 //!   rejected before routing, the route trace unreadable);
 //! - `skipped`: it was never sent to B, with the runner's reason.
@@ -90,20 +90,13 @@ impl CensusPath {
 /// What the route trace says about one statement on B.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Engine (`new`, `poc`, `none`) and reason.
+    /// Engine (`new`, `none`) and reason.
     Routed(String, String),
     /// Sent to B, but no route can be attributed (and why).
     Unknown(String),
 }
 
 impl Route {
-    /// B answered on the prototype (engine `poc`: `--new-stack=off`, or the router sent the
-    /// statement there). Tolerance T6 applies only then; an unknown route is never the
-    /// prototype's.
-    pub fn on_prototype(&self) -> bool {
-        matches!(self, Route::Routed(engine, _) if engine == "poc")
-    }
-
     /// The census path and reason of a statement B ran with outcome `ob`.
     pub fn path(&self, ob: &Outcome) -> (CensusPath, String) {
         if let Outcome::Client(m) = ob {
@@ -553,7 +546,6 @@ mod tests {
         };
         let r = |e: &str, why: &str| Route::Routed(e.into(), why.into()).path(&ok).0;
         assert_eq!(r("new", "ok"), CensusPath::NewStack);
-        assert_eq!(r("poc", "D05.3"), CensusPath::Fallback);
         assert_eq!(r("none", "D05.3"), CensusPath::Fallback);
         assert_eq!(Route::Unknown("x".into()).path(&ok).0, CensusPath::Error);
         let client = Outcome::Client("lost".into());
@@ -561,17 +553,6 @@ mod tests {
             Route::Routed("new".into(), "ok".into()).path(&client).0,
             CensusPath::Error
         );
-    }
-
-    /// Tolerance T6 applies only to the prototype's answers (engine `poc`), never to the new
-    /// stack's, a refusal (`none`) or an unknown route.
-    #[test]
-    fn only_poc_is_the_prototype() {
-        let r = |e: &str| Route::Routed(e.into(), "x".into()).on_prototype();
-        assert!(r("poc"));
-        assert!(!r("new"));
-        assert!(!r("none"));
-        assert!(!Route::Unknown("no route trace".into()).on_prototype());
     }
 
     #[test]

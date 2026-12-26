@@ -15,7 +15,7 @@
 | 只差外观、不影响语义的差异（例如提示文字），维护者可以批准 | 台账（cosmetic），可设过期日期 |
 | 照 Go 移植的已知缺口（`go-gap` 标签），行为与 Go 相同 | 台账（go-gap），记录决定和重开条件 |
 | tidb-rs 自己的缺陷 | **不是裁定**：开 issue（`bug`），integrationtest 中的语句列进 `tools/weekly/integrationtest-expected.json` |
-| 尚未移植（1235 `blocked-by:`、原型固定文案） | 不是裁定：容差 T1 记为 unsupported |
+| 尚未移植（1235 `blocked-by:`） | 不是裁定：容差 T1 记为 unsupported |
 | 例外与 X 类的"不支持"围栏 | 围栏清单 `specs/exceptions/fences.md`（五段式，#262 的第二部分）；围栏的 1235 回答由 T1 计为 unsupported |
 
 **容差与裁定的关系。** 容差（`tolerances.toml`，T1…）是比较规则：对所有语句生效，写在比较器代码里。
