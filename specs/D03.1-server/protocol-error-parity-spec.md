@@ -63,7 +63,7 @@
 | `COM_STMT_FETCH (0x1c)` | `1243` | `HY000` | `Unknown prepared statement handler <id> given to stmt_fetch` | **先清空为 `[]` 与 `(0, 0)`** 再返回 `1243`（`conn_stmt.go:509-514` / `conn_stmt.rs:650` `prepare_for_stmt_fetch()`） |
 | `COM_STMT_SEND_LONG_DATA (0x18)` | `1243` | `HY000` | `Unknown prepared statement handler <id> given to stmt_send_longdata` | 保留前置 warnings 与计数（不清空、不追加） |
 
-> **`R47` 范围说明**：2026-12-01 负责人批示在 `#628` / `#631` 明确点名 `EXECUTE` / `RESET` / `FETCH`；`COM_STMT_SEND_LONG_DATA`（`pkg/server/conn_stmt.go:600-601`）走同一 `mysql.NewErr(mysql.ErrUnknownStmtHandler, ...)` → `writeError` 包装机制，一并纳入 `R47` 并在 `R47.evidence` 与实现 PR 正文中显式说明（以便负责人审阅日报可见）。`crates/server` 中其他非 `1243` 的 `mysql_sql_error` 位置（如 `ErrSpCursorNotOpen` `1326`、`ErrWrongArguments` `1210`、`CursorType*`）不纳入 `R47`，保持在本次裁定范围之外。
+> **`R47` 范围说明**：2026-12-01 负责人批示在 `#628` / `#631` 明确点名 `EXECUTE` / `RESET` / `FETCH`；`COM_STMT_SEND_LONG_DATA`（`pkg/server/conn_stmt.go:600-601`）走同一 `mysql.NewErr(mysql.ErrUnknownStmtHandler, ...)` → `writeError` 包装机制，一并纳入 `R47` 并在 `R47.evidence` 与实现 PR 正文中显式说明（以便负责人审阅日报可见）。`crates/server` 中其他非 `1243` 的 `mysql_sql_error` 位置（如 `ErrSpCursorNotOpen` `1326`、`ErrWrongArguments` `1210`、`CursorType*`）不纳入 `R47`，保持在本次裁定范围之外。（2026-12-26 更新：负责人在 `#1670` 选定方案 A，这些错误同样保留原来的错误码和文本，登记为 `R116`。）
 
 #### 3.1.2 当前实现核查与治理/测试补齐点
 
