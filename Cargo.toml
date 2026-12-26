@@ -270,8 +270,9 @@ tidb-server = { path = "crates/server" }
 # replica selector, with the statistics of each request (`client-rust#175`, 12edfd67),
 # and the same for point gets, batch gets, scans and lock resolution (`client-rust#177`-`#180`),
 # without locks around resource groups, store liveness and backoff (`client-rust#176`, `#181`)
-# and without the older read path (`client-rust#182`, e01c6a75).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "e01c6a758785f17df067a9f03e760022cabb6e1d", default-features = false, features = ["client-go-metrics"] }
+# without the older read path (`client-rust#182`), and with the health check of a store that is
+# down every second and not every two (`client-rust#183`, `#184`, d49669db).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "d49669dbdd4588175907401d272be01a8f7b7814", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
