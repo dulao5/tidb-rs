@@ -333,6 +333,12 @@ impl Client {
         self.send_packet(0, &[&[command], body].concat()).await;
     }
 
+    /// Sends a command whose answer is an OK or an error packet.
+    pub async fn command(&mut self, command: u8, body: &[u8]) -> Result<Reply, SqlErr> {
+        self.send(command, body).await;
+        self.reply(false).await
+    }
+
     async fn packet(&mut self) -> Result<Vec<u8>, SqlErr> {
         let mut head = [0u8; 4];
         self.io.read_exact(&mut head).await.unwrap();
@@ -437,6 +443,15 @@ impl Client {
     /// The rows of `SHOW WARNINGS`.
     pub async fn warnings(&mut self) -> Vec<Vec<String>> {
         self.rows("SHOW WARNINGS").await
+    }
+
+    /// `@@warning_count` and `@@error_count`.
+    pub async fn counts(&mut self) -> (String, String) {
+        let row = self
+            .rows("SELECT @@warning_count, @@error_count")
+            .await
+            .remove(0);
+        (row[0].clone(), row[1].clone())
     }
 
     pub async fn prepare(&mut self, sql: &str) -> Result<Prepared, SqlErr> {

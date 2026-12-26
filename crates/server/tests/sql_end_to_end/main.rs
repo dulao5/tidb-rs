@@ -6,7 +6,11 @@
 //! a Go server. Tests of what only tidb-rs answers (a feature that is not ported) say so.
 
 mod client;
+mod memory_tables;
+mod prepared;
 mod queries;
+mod refusals;
 mod sql_mode;
+mod statement_state;
 mod store;
 mod variables;

@@ -87,7 +87,7 @@ futures = { workspace = true }
 protobuf = { workspace = true }
 tidb-systable = { workspace = true }
 tipb = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true
