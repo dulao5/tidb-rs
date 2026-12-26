@@ -2244,11 +2244,17 @@ async fn a_small_join_stays_in_the_callers_task() {
         case
     };
     for shell in SHELLS {
+        // The outer worker moves to the pool when it suspends. If the inner workers were fast it
+        // might never do so; here the child suspends once, after the second task was sent.
+        let mut many_tasks = many_tasks_case();
+        let open_gate = Arc::new(Gate::default());
+        open_gate.open();
+        many_tasks.outer_gate = Some((10, open_gate));
         for (name, case, pool) in [
             ("a few rows", Case::new(JoinType::InnerJoin), false),
             ("the largest small task", one_task(128), false),
             ("a large task", one_task(129), true),
-            ("many tasks", many_tasks_case(), true),
+            ("many tasks", many_tasks, true),
         ] {
             let what = format!("{shell:?}, {name}");
             let sctx = session();

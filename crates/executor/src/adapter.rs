@@ -1760,9 +1760,7 @@ impl ExecStmt {
             return;
         }
         // The metrics (`adapter.go:1826-1839`):
-        // - TotalQueryProcHistogram{General,Internal}: the prototype's statement metrics
-        //   observe tidb_server_slow_query_process_duration_seconds for both stacks, so it is
-        //   not observed again here.
+        // - TotalQueryProcHistogram{General,Internal}: the statement's total time.
         // - CopMVCCRatioHistogramGeneral: observed for non-restricted slow queries when
         //   ScanDetail.ProcessedKeys > 0 (`adapter.go:1836-1838`).
         // - TotalCopProcHistogram / TotalCopWaitHistogram: the execution details' process and
@@ -1773,6 +1771,10 @@ impl ExecStmt {
             .as_ref()
             .map(|d| d.details_need_p90.time_detail)
             .unwrap_or_default();
+        tidb_metrics::slow_query_process(
+            tidb_base::gostd::time::duration_seconds(slow_items.time_total),
+            in_restricted_sql,
+        );
         tidb_metrics::slow_query_cop_wait(
             tidb_base::gostd::time::duration_seconds(time_detail.process_time),
             tidb_base::gostd::time::duration_seconds(time_detail.wait_time),
