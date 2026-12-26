@@ -78,8 +78,9 @@ pub struct RuntimeConfig {
     /// same cgroup do.
     ///
     /// A thread started from one of those threads is in the idle class too, for good. So a
-    /// statement must not call `spawn_blocking` on the handle of another runtime: that may start
-    /// a thread there. Spawn a task there that does it.
+    /// statement must not call `spawn_blocking` on the handle of another runtime, for example one
+    /// taken before it left its connection's thread: that may start a thread there. Use
+    /// [`ExecPool::statement_runtime`], or spawn a task there that does it.
     ///
     /// Read-only statements are all there is today. One that writes must not run there: it would
     /// hold its row locks, and stop renewing them, for as long as it gets no CPU.
@@ -569,6 +570,12 @@ impl ExecPool {
     // glue: accessor
     pub fn shared_runtime(&self) -> &Handle {
         self.inner.shared.as_ref().unwrap_or(&self.inner.handles[0])
+    }
+
+    /// The runtime on which [`Self::spawn`] starts a task when called here.
+    // glue: accessor
+    pub fn statement_runtime(&self) -> &Handle {
+        self.local()
     }
 
     /// Round robin over the runtimes (one for Steal and Pinned).
