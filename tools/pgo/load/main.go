@@ -2,7 +2,8 @@
 // (tools/pgo/build.sh) and to compare the CPU cost of servers.
 //
 //	load prepare <port>
-//	    creates and fills test.sbtest1 and the cached table test.cachet (needs a server that writes)
+//	    creates and fills test.sbtest1, the cached table test.cachet and test.orders (needs a
+//	    server that writes)
 //	load run <workloads> <seconds> <connections> <statements/s, 0 = no limit> name=port=pid ...
 //	    workloads: all, or a comma-separated list of the names in `workloads`
 //
@@ -41,6 +42,50 @@ func rg(w int) func(*rand.Rand) []any {
 	return func(r *rand.Rand) []any { a := r.Intn(100000-w) + 1; return []any{a, a + w - 1} }
 }
 
+// ids returns n random primary keys of sbtest1, codes n random values of the unique key of orders.
+func ids(n int) func(*rand.Rand) []any {
+	return func(r *rand.Rand) []any {
+		v := make([]any, n)
+		for i := range v {
+			v[i] = r.Intn(100000) + 1
+		}
+		return v
+	}
+}
+func codes(n int) func(*rand.Rand) []any {
+	return func(r *rand.Rand) []any {
+		v := make([]any, n)
+		for i := range v {
+			v[i] = code(r.Intn(100000))
+		}
+		return v
+	}
+}
+func code(i int) string { return fmt.Sprintf("ORD-%08d", i*7919%100000) }
+func in(n int) string   { return "(" + strings.TrimSuffix(strings.Repeat("?,", n), ",") + ")" }
+
+// lookups are the short reads that oltp does not contain: several keys at once, unique and
+// composite keys, reads of rows through an index, and a small index join.
+func lookups() []query {
+	order := func(r *rand.Rand) []any { return []any{r.Intn(10) + 1, r.Intn(10) + 1, r.Intn(1000) + 1} }
+	return []query{
+		{"SELECT id, c FROM sbtest1 WHERE id IN " + in(10), ids(10)},
+		{"SELECT id, c FROM sbtest1 WHERE id IN " + in(100), ids(100)},
+		{"SELECT o, amount FROM orders WHERE code = ?", codes(1)},
+		{"SELECT o, amount FROM orders WHERE code IN " + in(10), codes(10)},
+		{"SELECT carrier, amount, ts FROM orders WHERE w = ? AND d = ? AND o = ?", order},
+		{"SELECT id, c FROM sbtest1 WHERE k = ?", id(10000)},
+		{"SELECT id FROM sbtest1 WHERE k = ?", id(10000)},
+		{"SELECT o, carrier, ts FROM orders WHERE w = ? AND d = ? AND c = ? ORDER BY o DESC LIMIT 1",
+			func(r *rand.Rand) []any { return []any{r.Intn(10) + 1, r.Intn(10) + 1, r.Intn(100) + 1} }},
+		{"SELECT a.o, b.c FROM orders a JOIN sbtest1 b ON a.c = b.id WHERE a.w = ? AND a.d = ? AND a.o BETWEEN ? AND ?",
+			func(r *rand.Rand) []any {
+				o := r.Intn(990) + 1
+				return []any{r.Intn(10) + 1, r.Intn(10) + 1, o, o + 9}
+			}},
+	}
+}
+
 func oltp(w int) []query {
 	v := []query{}
 	for i := 0; i < 10; i++ {
@@ -60,6 +105,8 @@ var workloads = []workload{
 	{"range10-text", true, false, []query{{"SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?", rg(10)}}},
 	{"join-ps", false, false, []query{{"SELECT a.id, b.c FROM sbtest1 a JOIN sbtest1 b ON a.id=b.id WHERE a.id BETWEEN ? AND ? ORDER BY b.c LIMIT 20", rg(50)},
 		{"SELECT k, COUNT(*) FROM sbtest1 WHERE id BETWEEN ? AND ? GROUP BY k", rg(100)}}},
+	{"lookup-ps", false, false, lookups()},
+	{"lookup-text", true, false, lookups()},
 	// Large statements: the whole table in one statement. Without arguments they are executed
 	// and their rows are read and dropped by the driver.
 	{"scan-ps", false, false, []query{{"SELECT id, k, c FROM sbtest1 WHERE k > 5000", nil}}},
@@ -125,6 +172,28 @@ func prepare(port string) {
 		must(e)
 	}
 	_, e := db.Exec("ALTER TABLE cachet CACHE")
+	must(e)
+	prepareOrders(db)
+}
+
+// prepareOrders fills orders: 10 warehouses (w) x 10 districts (d) x 1,000 orders (o).
+func prepareOrders(db *sql.DB) {
+	_, e := db.Exec("CREATE TABLE orders (w INT NOT NULL, d INT NOT NULL, o INT NOT NULL, c INT NOT NULL, carrier INT, code VARCHAR(32) NOT NULL, amount DECIMAL(12,2) NOT NULL, ts DATETIME NOT NULL, PRIMARY KEY (w, d, o) CLUSTERED, UNIQUE KEY code (code), KEY customer (w, d, c, o))")
+	must(e)
+	for a := 0; a < 100000; a += 1000 {
+		var b strings.Builder
+		b.WriteString("INSERT INTO orders VALUES ")
+		for i := a; i < a+1000; i++ {
+			if i > a {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "(%d,%d,%d,%d,%d,'%s',%d.%02d,'2026-01-%02d 10:%02d:00')",
+				i/10000+1, i/1000%10+1, i%1000+1, i*37%100+1, i%10, code(i), i%5000, i%100, i%28+1, i%60)
+		}
+		_, e := db.Exec(b.String())
+		must(e)
+	}
+	_, e = db.Exec("ANALYZE TABLE orders")
 	must(e)
 }
 

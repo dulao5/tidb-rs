@@ -10,7 +10,7 @@
 #               fill it, and remove it again before the second build
 #   --pd        PD of a running cluster that holds the training tables
 #   --prepare   MySQL port of a Go TiDB of that cluster: creates the training tables first
-#               (test.sbtest1 and test.cachet, 100,000 rows each)
+#               (test.sbtest1, test.cachet and test.orders, 100,000 rows each)
 #   --profile   skip the training and reuse a profile of an earlier run
 #
 # Needs Linux, Go (the load generator) and the rustup component llvm-tools. The result is

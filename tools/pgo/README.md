@@ -17,7 +17,7 @@ tools/pgo/build.sh --playground yes
 With a cluster that is already running (PD, TiKV and, for the first run, a Go TiDB v8.5.8):
 
 ```sh
-# first run: creates test.sbtest1 and test.cachet through the Go TiDB on port 4000
+# first run: creates test.sbtest1, test.cachet and test.orders through the Go TiDB on port 4000
 tools/pgo/build.sh --pd 127.0.0.1:2379 --prepare 4000
 # later runs
 tools/pgo/build.sh --pd 127.0.0.1:2379
@@ -31,7 +31,8 @@ Keep the profile outside `target/` if you want to use it again.
 - A profile of older sources still works: functions that changed are compiled without it.
 - Build on the platform you ship for. The training needs Linux (the load generator reads `/proc`);
   only arm64 Linux has been measured.
-- The training load must look like production: short reads over both protocols, and large scans,
+- The training load must look like production: short reads over both protocols
+  (single keys, several keys, ranges, reads through an index, small joins), and large scans,
   sorts, aggregations, joins and window functions. Statements it does not contain gain little or nothing.
 
 ## The load generator
