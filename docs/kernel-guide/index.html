@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>总导读：从零读懂 tidb-rs 现代高性能数据库内核演进蓝图</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">#609 共识定稿配套</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill active" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">零基础硬核补课 · 图文并茂 · 逐行拆解</div>
+      <h1>从 0 读懂《核心诊断总览与共识解消度评估》</h1>
+      <p>
+        不用怕不懂 OS、CPU 缓存、编译器或网络底层！本系列手册专门把 <code>#609</code> 架构讨论定稿中的<strong>六大内核维度</strong>拆成 6 篇独立图解专章：先用生活比喻建立直觉，再补齐计算机硬件与操作系统地基，最后看懂 <code>tidb-rs</code> 现状、顶尖引擎做法、近期改善提案（<code>B1–B4</code> / <code>I0–I3</code>）以及将来 <code>C5</code> 后的终极方案（<code>S1–S4</code>）。
+      </p>
+    </section>
+
+    <!-- 第 0 课：硬件时间比例尺 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">第 0 课 · 所有数据库优化的总根源</span>
+      <h2>为什么数据库内核专家天天盯着“缓存、对齐、零分配、绑核”？</h2>
+      <p>
+        在业务逻辑编程里，我们觉得“读一下内存”、“调一次函数”、“跨线程发个消息”都是瞬间完成的。但在每秒处理几千万行数据的<strong>数据库内核</strong>里，CPU 计算快如闪电，而<strong>等数据搬运、等操作系统调度、等锁唤醒</strong>慢如蜗牛。
+      </p>
+      <p>
+        为了让你一秒钟建立体感，我们把 <strong>CPU 执行 1 条寄存器加法指令（约 0.3 纳秒）放大成人类世界的 1 秒钟</strong>，看看计算机里其他动作要花多久：
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 980 390" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="980" height="390" rx="12" fill="#0f172a"/>
+          <text x="30" y="36" fill="#f8fafc" font-size="17" font-weight="bold">计算机硬件速度鸿沟（将 0.3ns 放大为“人类时间 1 秒”）</text>
+
+          <!-- Row 1 -->
+          <text x="30" y="76" fill="#cbd5e1" font-size="14">CPU 寄存器 / SIMD 运算</text>
+          <rect x="240" y="60" width="8" height="22" rx="4" fill="#34d399"/>
+          <text x="260" y="76" fill="#34d399" font-size="14" font-weight="bold">0.3 ns  ≈ 人类 1 秒（伸手拿桌上的水杯）— 第 03/04 章 JIT 与 SIMD 争的战场</text>
+
+          <!-- Row 2 -->
+          <text x="30" y="118" fill="#cbd5e1" font-size="14">L1 缓存命中（32–64 KB）</text>
+          <rect x="240" y="102" width="20" height="22" rx="4" fill="#34d399"/>
+          <text x="272" y="118" fill="#a7f3d0" font-size="14">1 ns    ≈ 人类 3 秒（伸手拿书架第一层的书）— Morsel 流水线死保的数据温度</text>
+
+          <!-- Row 3 -->
+          <text x="30" y="160" fill="#cbd5e1" font-size="14">分支预测失败（流水线冲刷）</text>
+          <rect x="240" y="144" width="55" height="22" rx="4" fill="#fbbf24"/>
+          <text x="307" y="160" fill="#fde68a" font-size="14">5 ns    ≈ 人类 16 秒（走错房间退回来重走）— 第 03 章无分支 SIMD 要消灭的税</text>
+
+          <!-- Row 4 -->
+          <text x="30" y="202" fill="#cbd5e1" font-size="14">L3 缓存 / 跨核原子抢锁乒乓</text>
+          <rect x="240" y="186" width="150" height="22" rx="4" fill="#f59e0b"/>
+          <text x="402" y="202" fill="#fcd34d" font-size="14">15–40 ns ≈ 人类 1–2 分钟（去隔壁办公室借印章）— 第 02/06 章 jemalloc 与 Arc 乒乓</text>
+
+          <!-- Row 5 -->
+          <text x="30" y="244" fill="#cbd5e1" font-size="14">本地内存条 DRAM（Cache Miss）</text>
+          <rect x="240" y="228" width="260" height="22" rx="4" fill="#f97316"/>
+          <text x="512" y="244" fill="#fdba74" font-size="14">80 ns   ≈ 人类 4.5 分钟（下楼去便利店买水）— 指针乱跳 / 哈希表随机访问的代价</text>
+
+          <!-- Row 6 -->
+          <text x="30" y="286" fill="#cbd5e1" font-size="14">跨插槽远端 NUMA 内存访问</text>
+          <rect x="240" y="270" width="380" height="22" rx="4" fill="#ef4444"/>
+          <text x="632" y="286" fill="#fca5a5" font-size="14">150+ ns ≈ 人类 8–10 分钟（跨区跑腿）— 第 06 章 NUMA 解决的痛点</text>
+
+          <!-- Row 7 -->
+          <text x="30" y="328" fill="#cbd5e1" font-size="14">Channel 睡眠 + OS 跨线程唤醒</text>
+          <rect x="240" y="312" width="540" height="22" rx="4" fill="#dc2626"/>
+          <text x="792" y="328" fill="#fecaca" font-size="14">3,000 ns ≈ 人类 2.8 小时！</text>
+
+          <!-- Row 8 -->
+          <text x="30" y="368" fill="#cbd5e1" font-size="14">NVMe SSD 落盘 / 本机网络 RPC</text>
+          <rect x="240" y="352" width="700" height="22" rx="4" fill="#991b1b"/>
+          <text x="252" y="368" fill="#ffffff" font-size="13" font-weight="bold">20,000 – 80,000 ns（20–80 微秒）≈ 人类整整 1 天到 3 天！（第 05 章统一内存仲裁与 io_uring 的战场）</text>
+        </svg>
+        <div class="diagram-caption">只要记住这张图，后面 6 篇文档里的所有优化动机都会变得像 1+1=2 一样自然！</div>
+      </div>
+
+      <div class="callout callout-blue">
+        <div class="callout-title">读懂《核心诊断总览》开头那句总评：“2025 年级系统安全外壳 + 2018 年级第一代向量化执行内核”</div>
+        <p style="margin:0;">
+          • <strong>2025 年级系统安全外壳（做得极好的地方）</strong>：<code>tidb-rs</code> 在顶层用了严格无环的 31 个 Crate 分层（<code>N0</code>）、禁止 <code>unsafe</code>、只读元数据无内部锁（<code>N13</code>）、连接接收线程直接跑查询（单 <code>ExecPool</code> 零交接）加上独立的 2 线程控制面看门狗（<code>ControlRuntime</code>，防止慢 SQL 饿死心跳）。这套防崩溃、防死锁的外壳非常现代。<br/>
+          • <strong>2018 年级第一代向量化执行内核（存在代差的地方）</strong>：一旦进入算子内部（怎么跑并行、怎么分内存、列怎么排版、表达式怎么算、内存不够怎么刷盘），因为要遵守“逐函数对照 Go TiDB v8.5.8（<code>L1</code>）”的移植铁律，把 Go 在 2018 年前后为迁就 Go 语言特性（goroutine + channel + GC）设计的老架构原封不动搬进了 Rust。<br/>
+          • <strong>为什么单键点查现在测出来是 Go 的 <code>1.06x–1.07x</code>？</strong> 因为单键点查只读 1 行数据，根本不走复杂算子，它的时间主要花在等网络 RPC 收发包上；而下面这张诊断表的 6 行，决定的是接下来 <strong>TPC-H 复杂分析查询能不能快几倍、高并发下内存会不会爆</strong>！
+        </p>
+      </div>
+    </section>
+
+    <!-- 原始诊断总表与一键跳转 -->
+    <section class="section">
+      <span class="section-tag tag-plan">核心全景表 · 点击每一行的专章链接深入学习</span>
+      <h2>《核心诊断总览与共识解消度评估》六维全景拆解表</h2>
+      <p>
+        下面就是我们在 Antigravity App 上经过与 <code>fable</code>、<code>Maya</code> 多轮源码核实后定稿的<strong>核心诊断总览表</strong>。你可以先扫一眼全貌，然后按顺序点进每行对应的图解专章，从零学透：
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width:13%">架构维度</th>
+            <th style="width:22%">当前新栈代码实况（传统做法）</th>
+            <th style="width:22%">与 2025–2026 顶尖内核的代差</th>
+            <th style="width:19%">共识方案对策<br/><small>（近期 B/I → 远期 S）</small></th>
+            <th style="width:24%">执行共识后的效果与解消比例</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <strong>1. 执行与线程模型</strong><br/>
+              <a href="01-execution-model.html">👉 进入第 01 章图解</a>
+            </td>
+            <td>顶层单 <code>ExecPool</code> 零交接很优秀；但新栈并行算子（<code>Projection</code> / <code>HashAgg</code> / <code>Sort</code>）内部照搬 Go 的 <code>fetcher/worker + mpsc channel</code></td>
+            <td><strong>CPU 算子纯同步步进（异步 I/O 沉底）+ Push/Morsel-Driven 固定核数流水线</strong>，零 channel 唤醒，L1/L2 缓存极热</td>
+            <td>
+              <span class="badge badge-b">当下 B1</span> 算法核 <code>*Core</code> 与 channel 壳分模块隔离<br/>
+              <span class="badge badge-s">C5后 S1</span> 撤壳换 Morsel 调度
+            </td>
+            <td>
+              • <strong>本阶段（B1）</strong>：运行期性能 <strong>0%</strong>，但<strong>防代码焊死解决 90%</strong><br/>
+              • <strong>C5 后（+S1）</strong>：解决 <strong>85%–90%</strong>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>2. 语句生命周期分配</strong><br/>
+              <a href="02-memory-allocation.html">👉 进入第 02 章图解</a>
+            </td>
+            <td>简单预处理点查每条发生 <strong>302 次 jemalloc 分配</strong>（Go 仅 224 次）：<code>client-rust</code> 62 次（含 11 次克隆 <code>Region</code>）、PoC 检查点 30 次、列定义 32 次、<code>StmtCtx</code> 等百余次</td>
+            <td>OLTP 热路径追求连接级槽位原地复用与极低堆分配，避免分配器锁与原子记账争用</td>
+            <td>
+              <span class="badge badge-i">本阶段 I1</span> 放弃侵入式 Arena，做四项零传染局部复用 + <code>strict</code> 跳过检查点<br/>
+              <span class="badge badge-s">C5后</span> 请求池 + <code>P0-D9</code> 直通
+            </td>
+            <td>
+              • <strong>本阶段（I1）</strong>：<strong>消除落后 Go 差额（78次）的 100%</strong>，消除绝对总量（302次）的 <strong>30%–35%</strong>（压至 ~195–210 次）<br/>
+              • <strong>C5 后</strong>：解决总量的 <strong>~80%</strong>（&lt;60 次）
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>3. SIMD 与列内存布局</strong><br/>
+              <a href="03-simd-and-layout.html">👉 进入第 03 章图解</a>
+            </td>
+            <td>默认仅开 SSE2；<code>N5a</code> 列 1B 非对齐、<code>MyDecimal</code> 40B 结构、字符串二次寻址；<code>N4</code> 逐行 <code>Result</code> 分支阻断自动向量化</td>
+            <td><strong>64B 对齐缓冲 + <code>Decimal64/128</code> + Arrow <code>StringView</code>（4B 前缀内联）+ 无分支整列 SIMD 位图掩码</strong></td>
+            <td>
+              <span class="badge badge-b">当下 B3</span> <code>&gt;=4KiB</code> 自产缓冲 64B 对齐<br/>
+              <span class="badge badge-i">条件 I3</span> <code>A5</code> 乐观无分支 SIMD<br/>
+              <span class="badge badge-s">C5后 S4</span> <code>StringView</code> / 延迟物化
+            </td>
+            <td>
+              • <strong>本阶段（B3+I3）</strong>：解决 <strong>~35%–45%</strong>（定长整型/比较吃满向量带宽）<br/>
+              • <strong>C5 后（+S4）</strong>：解决 <strong>~85%–90%</strong>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>4. JIT 编译亲和度</strong><br/>
+              <a href="04-jit-compilation.html">👉 进入第 04 章图解</a>
+            </td>
+            <td><code>RpnProgram</code> 平铺字节码很好；但 <code>EvalContext</code> 走动态虚表、中间列反复读写、算子外层带 <code>async</code> 壳阻断融合</td>
+            <td><strong><code>pgrust</code> 式 5µs Copy-and-Patch 机器码模板拼接</strong>或 <strong>Cranelift</strong> 编译热点表达式与比较器，跨算子寄存器融合</td>
+            <td>
+              <span class="badge badge-b">当下 B1</span> 纯同步 <code>*Core</code> 扫清融合障碍<br/>
+              <span class="badge badge-s">C5后 S3</span> 模板拼接 JIT / Cranelift
+            </td>
+            <td>
+              • <strong>本阶段（B1）</strong>：运行期加速 <strong>0%</strong>，但<strong>扫清跨算子融合障碍 ~50%</strong><br/>
+              • <strong>C5 后（+S3）</strong>：解决 <strong>~85%</strong>
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>5. 统一内存与落盘</strong><br/>
+              <a href="05-unified-memory-spill.html">👉 进入第 05 章图解</a>
+            </td>
+            <td><code>TrackedAlloc</code> 直通 jemalloc 无页池；Cache 与算子内存割裂；落盘拟照搬 Go 重编码格式与阻塞池</td>
+            <td><strong>64KiB/2MiB 页池 + 全局内存仲裁器（先缩 Cache 再刷盘）+ 同构页 <code>O_DIRECT</code>/<code>io_uring</code> + LZ4</strong></td>
+            <td>
+              <span class="badge badge-b">当下 B2</span> 独立封装 <code>SpillFile</code> 流<br/>
+              <span class="badge badge-i">本阶段 I2</span> <code>HashAgg</code> 两步走换扁平表与连续键<br/>
+              <span class="badge badge-s">C5后 S2</span> 页池 + 全局仲裁器
+            </td>
+            <td>
+              • <strong>本阶段（B2+I2）</strong>：解决 <strong>~20%–25%</strong>（消灭聚合细碎分配并隔离底层落盘流）<br/>
+              • <strong>C5 后（+S2）</strong>：解决 <strong>~90%</strong>（兑现统一 Buffer Pool）
+            </td>
+          </tr>
+          <tr>
+            <td>
+              <strong>6. NUMA 与多核扩展</strong><br/>
+              <a href="06-numa-scalability.html">👉 进入第 06 章图解</a>
+            </td>
+            <td>默认全核跨插槽 <code>Steal</code>、单一全局 jemalloc 堆、全局 <code>Arc</code> 原子计数跨核乒乓、gRPC 跨核唤醒</td>
+            <td><strong>每 NUMA 域绑核子池 + 域专属 RPC 连接流 + 本地物理页亲和 + 单份元数据免原子写读守卫</strong></td>
+            <td>
+              <span class="badge badge-b">当下 B4</span> 维持 <code>NoSteal</code> 测试常绿保基因<br/>
+              <span class="badge badge-s">C5后 S4</span> 多插槽 <code>NumaSteal</code> 分域
+            </td>
+            <td>
+              • <strong>本阶段（B4）</strong>：解决 <strong>&lt;10%</strong>（仅守住不绑死单全局假设）<br/>
+              • <strong>C5 后（+S4）</strong>：在多路服务器上解决 <strong>~85%–90%</strong>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 三层推进战略图解 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">战略心法 · 为什么分三层走？</span>
+      <h2>边开飞机边换引擎：为什么是 <code>B（基底）→ I（局部革新）→ S（C5后大换代）</code>？</h2>
+      <p>
+        在 <code>#609</code> 的讨论中，最关键的战略共识是：<strong>绝对不能为了追求炫酷架构，现在就把 62 万行代码推倒重来，打断 3 月份 <code>C5</code>（跑通 TPC-H 22 条、验证移植方法论）的生命线；但也绝对不能埋头把剩下的重算子写成无法演进的死胡同！</strong>
+      </p>
+      <div class="grid-3">
+        <div class="card">
+          <h4><span class="badge badge-b">第一层 B1–B4</span> 当下埋基底（建立交桥预留口）</h4>
+          <p>几乎不增加开发工期，也不改变 SQL 行为，但规定好<strong>模块边界</strong>：比如算子核与 channel 壳必须分文件写（<code>B1</code>）、落盘流底层独立封装（<code>B2</code>）、大列缓冲 64B 对齐（<code>B3</code>）、保持 <code>NoSteal</code> 测试不破（<code>B4</code>）。这样新写的几万行代码将来不用重写就能换引擎！</p>
+        </div>
+        <div class="card">
+          <h4><span class="badge badge-i">第二层 I0–I3</span> 本阶段受控革新（单点手术验证）</h4>
+          <p>先给 Go 跑一次 <code>TPC-H</code> 体检画像（<code>I0</code> 看看到底慢在哪），再做<strong>风险完全可控的局部革新</strong>：砍掉点查超标分配（<code>I1</code>），并挑选已合入的 <code>HashAgg</code> 做“先拆核、再换扁平哈希表”试点（<code>I2</code>），在同一个程序里跟旧代码逐批核对答案！</p>
+        </div>
+        <div class="card">
+          <h4><span class="badge badge-s">第三层 S1–S4</span> C5 后重型演进（撕掉旧壳全面起飞）</h4>
+          <p>等 <code>C5</code> 达成、旧 PoC 删除、全套回归测试护城河建好后，把预留口全部接通：撕掉 channel 壳换 <strong>Morsel 调度器（<code>S1</code>）</strong>、上<strong>统一页池与内存仲裁器（<code>S2</code>）</strong>、挂载 <strong>5µs 模板拼接 JIT（<code>S3</code>）</strong>、开启<strong>多路服务器 NUMA 亲和（<code>S4</code>）</strong>。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 六大专章卡片入口 -->
+    <section class="section">
+      <span class="section-tag tag-modern">开始阅读 · 六大专章导航</span>
+      <h2>按顺序逐章通关（每章均含零基础硬件/OS补课 + 原表逐词翻译）</h2>
+      <div class="chapter-cards">
+        <a class="chapter-card" href="01-execution-model.html">
+          <div class="chapter-num">CHAPTER 01 · 执行与线程模型</div>
+          <h3>为什么算子内部起 Worker + Channel 是性能毒药？</h3>
+          <p>补课：OS 线程唤醒、Tokio 协程、CPU L1/L2/L3 缓存冷热。看懂火山模型、Morsel 驱动流水线，以及为什么 <code>B1</code>“核壳分离”现在性能 0% 却能救命 90%。</p>
+          <span class="badge badge-b">B1 核壳分离</span> <span class="badge badge-s">S1 Morsel 调度</span>
+        </a>
+
+        <a class="chapter-card" href="02-memory-allocation.html">
+          <div class="chapter-num">CHAPTER 02 · 语句生命周期内存分配</div>
+          <h3>一条简单点查为什么要进出 jemalloc 302 次？</h3>
+          <p>补课：栈 vs 堆、Go GC 批发清扫 vs Rust 即借即还、gRPC 合批流。拆解 302 次分配账单，理解为何放弃 <code>bumpalo</code> Arena，以及 <code>I1</code> 如何 100% 追平 Go。</p>
+          <span class="badge badge-i">I1 零传染复用</span> <span class="badge badge-s">P0-D9 点查直通</span>
+        </a>
+
+        <a class="chapter-card" href="03-simd-and-layout.html">
+          <div class="chapter-num">CHAPTER 03 · SIMD 与列内存布局</div>
+          <h3>如何让 CPU 超宽向量车道一口吞下 8–16 行？</h3>
+          <p>补课：SIMD 寄存器、64B 缓存行分裂、CPU 分支预测失败、LLVM 为何怕 <code>Result</code>。看懂 40B <code>MyDecimal</code> 之痛、Arrow <code>StringView</code> 黑科技与乐观 SIMD。</p>
+          <span class="badge badge-b">B3 64B 对齐</span> <span class="badge badge-i">I3 乐观 SIMD</span> <span class="badge badge-s">S4 StringView</span>
+        </a>
+
+        <a class="chapter-card" href="04-jit-compilation.html">
+          <div class="chapter-num">CHAPTER 04 · JIT 即时编译亲和度</div>
+          <h3>从解释器“物化税”到 5 微秒机器码填空拼图</h3>
+          <p>补课：解释器分派、寄存器融合、LLVM vs Cranelift vs <code>pgrust</code> Copy-and-Patch。看懂为什么算子带 <code>async</code> 壳会挡住融合，以及 5µs JIT 怎么工作。</p>
+          <span class="badge badge-b">B1 同步核铺路</span> <span class="badge badge-s">S3 5µs Copy-and-Patch JIT</span>
+        </a>
+
+        <a class="chapter-card" href="05-unified-memory-spill.html">
+          <div class="chapter-num">CHAPTER 05 · 统一内存管理与落盘机制</div>
+          <h3>打破缓存孤岛、消灭序列化税与 OS 双重缓存</h3>
+          <p>补课：OS Page Cache 双重缓存陷阱、<code>O_DIRECT</code> 与 <code>io_uring</code>、开放寻址哈希表。看懂 <code>B2</code> 落盘流解耦、<code>I2</code> <code>HashAgg</code> 换芯试点与全局内存仲裁器。</p>
+          <span class="badge badge-b">B2 SpillFile</span> <span class="badge badge-i">I2 HashAgg 换芯</span> <span class="badge badge-s">S2 MemoryArbitrator</span>
+        </a>
+
+        <a class="chapter-card" href="06-numa-scalability.html">
+          <div class="chapter-num">CHAPTER 06 · NUMA 与多核扩展性</div>
+          <h3>为什么 128 核大机器上只读 <code>Arc</code> 也会拖垮全核？</h3>
+          <p>补课：双路 Socket 与 AMD CCD 架构、CPU MESI 缓存一致性协议、“缓存行乒乓”、Linux First-Touch 定律。看懂 <code>NumaSteal</code> 与单份元数据免原子写守卫。</p>
+          <span class="badge badge-b">B4 NoSteal 常绿</span> <span class="badge badge-s">S4 NumaSteal 分域</span>
+        </a>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

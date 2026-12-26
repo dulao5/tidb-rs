@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>03 SIMD 与列内存布局 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 03 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill active" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 3 行 · SIMD 指令集与列内存布局（SIMD &amp; Columnar Layout）</div>
+      <h1>为什么同样是“列存”，有的引擎是一颗颗拨算盘，顶尖引擎却是一排排盖印章？</h1>
+      <p>
+        本章从零讲清：什么是 CPU 的 SIMD 超宽向量寄存器、什么是 64 字节缓存行对齐、为什么 <code>if</code> 分支和 Rust 的 <code>Result</code> 会让编译器自动向量化当场罢工、为什么 40 字节的 <code>MyDecimal</code> 和老式字符串布局卡脖子，以及<strong>乐观无分支 SIMD（<code>I3</code>）+ Arrow <code>StringView</code>（<code>S4</code>）</strong>是怎么破局的。
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>单车道收费站 vs 8 车道不停车联排快通</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>❌ 单车道逐辆盘问（标量循环 + 逐行 Result 分支）</h4>
+          <p>
+            1024 辆车排成一纵队过收费站。收费员每次只放 <strong>1 辆车</strong>进来，算一次费，然后仔细检查：“这辆车有没有超重（算术溢出）？如果超重立刻拉警报封路（<code>return Err</code>）！”确认没事，才放下一辆车。<br/><br/>
+            哪怕你修好了 8 车道宽马路（现代 CPU 硬件自带 AVX-512），收费员因为<strong>害怕第 3 辆车报错时第 4 辆车已经开过去了</strong>，死活只敢开 1 条车道！
+          </p>
+        </div>
+        <div class="card">
+          <h4>✅ 8 车道联排盖章 + 出口监控补拍（无分支乐观 SIMD）</h4>
+          <p>
+            8 条车道横排大敞！收费杆一抬，<strong>8 辆车并排同时通过（1 条指令算完 8 个 64 位整数）</strong>！车道上方装一排红外感应灯（硬件溢出位图 <code>err_mask</code>）：<br/>
+            • <strong>99.99% 的正常批次</strong>：红灯全灭，8 辆接 8 辆呼啸而过，快 6–8 倍！<br/>
+            • <strong>万一某批红灯亮了（有车超重）</strong>：这一批结果作废，把这 8 辆车退回慢车道逐辆复查，一分钱不错、报警顺序也分毫不差！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. CPU 与编译器底层补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（SIMD 寄存器 · 64B 对齐 · 分支预测 · 自动向量化）</span>
+      <h2>补齐这 4 个硬件与编译器原理，你就懂了向量化计算的精髓</h2>
+
+      <h3>原理 ①：什么是 SIMD（单指令多数据流）与 SSE2 / AVX2 / AVX-512 / NEON？</h3>
+      <p>
+        普通计算叫 <strong>SISD（标量指令）</strong>：1 条加法指令 <code>add rax, rbx</code>，算 1 对 64 位整数（8 字节）。<br/>
+        现代 CPU 内部早就塞进了超宽的“联排大抽屉”（向量寄存器），1 条指令就能把整排抽屉里的数字同时相加，这就叫 <strong>SIMD（Single Instruction, Multiple Data）</strong>：
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 235" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="960" height="235" rx="12" fill="#0f172a"/>
+          <text x="28" y="34" fill="#f8fafc" font-size="15.5" font-weight="bold">同一条加法指令（1 个时钟周期），不同宽度寄存器一次能吞下多少个 i64（8字节整数）？</text>
+
+          <text x="28" y="74" fill="#94a3b8" font-size="13.5">普通标量寄存器 (64-bit)</text>
+          <rect x="250" y="56" width="80" height="26" rx="4" fill="#64748b"/>
+          <text x="345" y="74" fill="#cbd5e1" font-size="13">1 个 i64</text>
+
+          <text x="28" y="114" fill="#fbbf24" font-size="13.5" font-weight="bold">SSE2 / ARM NEON (128-bit)</text>
+          <rect x="250" y="96" width="80" height="26" rx="4" fill="#f59e0b"/><rect x="334" y="96" width="80" height="26" rx="4" fill="#f59e0b"/>
+          <text x="428" y="114" fill="#fde68a" font-size="13">2 个 i64（⚠️ Rust 在 x86_64 上不加配置默认只敢编译出 2001 年的 SSE2！）</text>
+
+          <text x="28" y="154" fill="#38bdf8" font-size="13.5" font-weight="bold">AVX2 (256-bit, 主流服务器)</text>
+          <rect x="250" y="136" width="80" height="26" rx="4" fill="#0ea5e9"/><rect x="334" y="136" width="80" height="26" rx="4" fill="#0ea5e9"/><rect x="418" y="136" width="80" height="26" rx="4" fill="#0ea5e9"/><rect x="502" y="136" width="80" height="26" rx="4" fill="#0ea5e9"/>
+          <text x="596" y="154" fill="#bae6fd" font-size="13">4 个 i64（或 8 个 i32）</text>
+
+          <text x="28" y="196" fill="#34d399" font-size="13.5" font-weight="bold">AVX-512 (512-bit / 64字节!)</text>
+          <rect x="250" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="334" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="418" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="502" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="586" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="670" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="754" y="178" width="80" height="26" rx="4" fill="#10b981"/><rect x="838" y="178" width="80" height="26" rx="4" fill="#10b981"/>
+          <text x="250" y="222" fill="#6ee7b7" font-size="12.5">一口吞下 8 个 i64（整整 64 字节 = 刚好 1 条 CPU 缓存行的宽度！并且硬件自带掩码寄存器！）</text>
+        </svg>
+        <div class="diagram-caption">为了兼容二十年前的老电脑，<code>rustc</code> 默认只生成 SSE2 指令；要用上现代服务器的 AVX2 / AVX-512，必须做运行时 CPU 探测多版本派发（如 <code>pulp</code> 库）</div>
+      </div>
+
+      <h3>原理 ②：什么是“64 字节对齐（64-Byte Alignment）”？</h3>
+      <p>
+        CPU 从内存往缓存搬数据，永远是按 <strong>64 字节一格（叫 1 个 Cache Line 缓存行，地址是 0, 64, 128, 192...）</strong> 整格搬运的。<br/>
+        如果你的列数组起始地址恰好对齐在 <code>64 的倍数</code>上，一条 AVX-512 加载指令一次就把整格 64 字节端进寄存器；但如果你的数组起始地址歪在 <code>第 13 号字节</code>（1 字节非对齐），那么每次读 64 字节都会<strong>横跨两格缓存行（Split Load）</strong>，硬件内存单元得读两次再拼起来，吞吐直接打折！
+      </p>
+
+      <h3>原理 ③：为什么编译器“自动向量化”一遇到 Rust 的 <code>Result</code> 就罢工？</h3>
+      <p>
+        你可能会问：<em>“编译器（LLVM）不是很聪明吗？我自己写个普通 <code>for i in 0..1024</code> 循环，编译器不能自动帮我变成 SIMD 指令吗？”</em><br/>
+        答案是：<strong>只要循环体是纯算术（无提前退出），LLVM 确实会自动向量化；但一旦循环里写了 <code>?</code>（错误早退），LLVM 就彻底不敢动了！</strong>
+      </p>
+      <pre><code>// ❌ tidb-rs 当前 N4 宏展开后的形状（伪代码）：
+for i in 0..1024 {
+    // SQL 严格模式下，第 i 行整数相加溢出必须立刻报错停止，不能算第 i+1 行！
+    let val = checked_add_sql(col_a[i], col_b[i], ctx)?; // ⬅️ 这个 `?` 包含 if err { return Err(...) }
+    out[i] = val;
+}</code></pre>
+      <p>
+        因为编译器严格遵守你写的语义：“万一第 2 行报错返回了，第 3 行绝对不能触发越界或副作用”，所以它<strong>不敢</strong>把第 0～7 行打包成一条 SIMD 指令同时算！此外，循环里的 <code>if/else</code> 还会让 CPU 猜错跳转方向（<strong>分支预测失败</strong>），每次猜错都要把 CPU 15 级流水线清空重来，白白浪费十几纳秒。
+      </p>
+
+      <h3>原理 ④：什么是 <code>M-FMA</code>（浮点乘加融合限制）？</h3>
+      <p>
+        算 <code>a * b + c</code> 时，分开算“先乘（四舍五入一次）再加（四舍五入第二次）”与用硬件 <code>FMA</code> 指令“乘加一步算完只做一次四舍五入”，小数点最后一位可能差 <code>0.0000000000000001</code>。为了跟 Go TiDB v8.5.8 逐字节对上，<code>tidb-rs</code> 定了 <code>M-FMA</code> 规则：Go 编译器没用 FMA 的地方，Rust 也不准融合。这在追平期保证了 100% 等价，但也限制了部分浮点循环的向量融合。
+      </p>
+    </section>
+
+    <!-- 2, 3 & 4. 列内存布局对比：MyDecimal 与 StringView -->
+    <section class="section">
+      <span class="section-tag tag-tidb">2, 3 &amp; 4. 问题本身、tidb-rs 现状 vs 顶尖列内存布局</span>
+      <h2>除了 SIMD 指令，数据在列里“怎么摆”直接决定快慢 3–5 倍！</h2>
+      <p>
+        在分析查询（如 TPC-H）里，最常算的两类数据是<strong>金额（<code>DECIMAL(15,2)</code>）</strong>和<strong>字符串（<code>VARCHAR</code> 过滤、排序、分组）</strong>。看看 <code>tidb-rs</code> 照搬 Go 的 <code>N5a</code> 布局与现代顶尖引擎（DuckDB / Velox / Arrow）差在哪：
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 360" xmlns="http://www.w3.org/2000/svg">
+          <!-- Decimal comparison -->
+          <rect x="15" y="15" width="930" height="150" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+          <text x="32" y="42" fill="#0f172a" font-size="15.5" font-weight="bold">对比一：金额 DECIMAL(15, 2)（比如 12345.67）在内存里怎么存？</text>
+
+          <rect x="32" y="58" width="430" height="90" rx="8" fill="#fff1f2" stroke="#fda4af"/>
+          <text x="48" y="82" fill="#9f1239" font-size="13.5" font-weight="bold">❌ tidb-rs 现状：MyDecimal（40 字节大结构体！）</text>
+          <text x="48" y="104" fill="#881337" font-size="12.5">4个属性字节 + word_buf: [i32; 9]（九进制大整数数组）</text>
+          <text x="48" y="126" fill="#be123c" font-size="12">每次加减法都要跑几十行循环对齐小数点，1条缓存行连2个数都装不下！</text>
+
+          <rect x="495" y="58" width="430" height="90" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+          <text x="511" y="82" fill="#065f46" font-size="13.5" font-weight="bold">✅ 顶尖引擎：Decimal64 / Decimal128（8 或 16 字节定点数）</text>
+          <text x="511" y="104" fill="#064e3b" font-size="12.5">直接存成普通整数 1234567（列元数据统一记住小数点后2位）</text>
+          <text x="511" y="126" fill="#047857" font-size="12">金额求和直接变成原生 i64/i128 整数 SIMD 加法，快出整整一个数量级！</text>
+
+          <!-- String comparison -->
+          <rect x="15" y="185" width="930" height="160" rx="12" fill="#f8fafc" stroke="#cbd5e1"/>
+          <text x="32" y="212" fill="#0f172a" font-size="15.5" font-weight="bold">对比二：字符串列比较（比如 WHERE status = 'SHIPPED' 或按名字排序）</text>
+
+          <rect x="32" y="228" width="430" height="102" rx="8" fill="#fff1f2" stroke="#fda4af"/>
+          <text x="48" y="252" fill="#9f1239" font-size="13.5" font-weight="bold">❌ tidb-rs 现状：offsets: [i64] + data: [u8] 二次跳转</text>
+          <text x="48" y="274" fill="#881337" font-size="12.5">第1步：去 offsets 数组读起始和结束位置；</text>
+          <text x="48" y="294" fill="#881337" font-size="12.5">第2步：跳到远处 data 缓冲区读真实字符字节（极易 Cache Miss）；</text>
+          <text x="48" y="314" fill="#be123c" font-size="12">过滤后做子集拷贝时，还要把长字符串字节搬来搬去！</text>
+
+          <rect x="495" y="228" width="430" height="102" rx="8" fill="#ecfdf5" stroke="#6ee7b7"/>
+          <text x="511" y="252" fill="#065f46" font-size="13.5" font-weight="bold">✅ 顶尖引擎：Arrow StringView / German Strings（16B）</text>
+          <text x="511" y="274" fill="#064e3b" font-size="12.5">每个槽固定 16B：[4B长度 | 4B前缀字符内联! | 8B指针或全内联≤12B]</text>
+          <text x="511" y="294" fill="#064e3b" font-size="12.5">• ≤12 字节短串直接装在槽里，零指针跳转！</text>
+          <text x="511" y="314" fill="#047857" font-size="12">• 长串比大小/等值，95% 看一眼前 4 字节前缀就分出胜负，根本不用跳指针！</text>
+        </svg>
+        <div class="diagram-caption">Umbra 发明、现已被 DuckDB / Polars / Velox / Apache Arrow 全面采用的 German Strings（<code>StringView</code>）与定点数布局</div>
+      </div>
+    </section>
+
+    <!-- 5. 近期能改善的地方 -->
+    <section class="section">
+      <span class="section-tag tag-plan">5. 我们近期能改善的地方（当下 B3 + 条件准入 I3）</span>
+      <h2>不动全局数据格式，先把“对齐地基”和“乐观无分支 SIMD”拿下来！</h2>
+      <p>
+        为什么现在不能马上把 <code>Chunk</code> 里的 <code>MyDecimal</code> 和字符串全改成 <code>Decimal128</code> 和 <code>StringView</code>？<br/>
+        <strong>关键约束（<code>P0-D24</code> 零拷贝绑定）</strong>：因为存储节点 TiKV 发回来的协处理器网络包本身就是老式 <code>Go Chunk</code> 字节格式！现在如果硬改 <code>tidb-rs</code> 内部列格式，每次收网络包反而要多做一次全量格式转换，得不偿失。所以大改列格式必须留到 <code>C5</code> 后连同网络收包零拷贝一起算总账（<code>S4</code>）。
+      </p>
+      <p>
+        但现在我们有两招<strong>零副作用、立竿见影的妙棋（<code>B3</code> + <code>I3</code>）</strong>：
+      </p>
+
+      <div class="grid-2">
+        <div class="card-white">
+          <h4><span class="badge badge-b">当下必做 B3</span> <code>&gt;= 4KiB</code> 自产列缓冲 64B 对齐</h4>
+          <p>
+            在 <code>crates/chunk/src/goslice.rs</code> 里加一个极小的判断：<br/>
+            • 网络收上来的只读零拷贝缓冲（<code>Shared</code>）保持 1 字节视图不动；<br/>
+            • 算子内部小对象（<code>&lt; 4KiB</code>）保持原样不浪费内存；<br/>
+            • 只要是算子自己分配的大列缓冲（<strong>容量 <code>&gt;= 4KiB</code></strong>，比如 1024 行 <code>i64</code> 列正好是 8KiB），分配时强制要求 <strong>64 字节对齐</strong>！单行点查零开销，大查询列缓冲瞬间对齐硬件缓存行！
+          </p>
+        </div>
+        <div class="card-white">
+          <h4><span class="badge badge-i">条件准入 I3</span> <code>A5</code> 乐观无分支 SIMD 叠加层</h4>
+          <p>
+            先跑 <code>I0</code>（Go 的 TPC-H 画像），如果证实根节点表达式计算占比较高，完全<strong>不用改已写好的 591 个逐行函数</strong>！只在几十个高频算术/比较函数描述符上挂一个可选的 <code>SimdFastFn</code>（用 <code>pulp</code> 库自动根据当前服务器开启 AVX-512 / AVX2 / NEON）：<br/>
+            • 先整列无分支狂飙算完并收集硬件溢出掩码 <code>err_mask</code>（期间不写任何 Warning）；<br/>
+            • <strong>无溢出（99.99% 情况）</strong>：直接交卷，吃满 4–8 倍硬件向量带宽！<br/>
+            • <strong>一旦某行溢出了</strong>：丢弃刚才那批临时结果，退回该节点原有的 <code>0..n</code> 逐行标量循环重算这一批——报错行号、Warning 截断数量与 Go <strong>100.00% 分毫不差</strong>！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 实施后的状态 vs 将来要做的做法 -->
+    <section class="section">
+      <span class="section-tag tag-modern">6. 实施提案后的状态 vs 将来（C5 后）的做法</span>
+      <h2>解消度拆解：近期解决 ~35%–45%，C5 后冲刺 ~85%–90%</h2>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>SIMD 与列计算潜能释放进度</span>
+          <span>本阶段 B3+I3 解决 ~40%（蓝） → C5 后落 S4 解决 ~85%–90%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 40%"></div>
+          <div class="meter-bar-future" style="width: 48%"></div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>实施 <code>B3 + I3</code> 后的状态（近期）</th>
+            <th>还差哪 ~55% 留给将来（<code>C5</code> 后 <code>S4</code>）？以及怎么做？</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>已完成部分</strong></td>
+            <td>所有自产 1024 行定长数值列（<code>i64 / f64</code> 等）实现 64B 完美对齐；高频整型算术与比较过滤摆脱 <code>Result</code> 早退枷锁，跑满服务器 AVX2 / AVX-512 / NEON 车道。</td>
+            <td rowspan="2">
+              <strong>将来 <code>C5</code> 后落 <code>S4</code> 的三步走做法</strong>：<br/>
+              1. <strong>全链路紧凑 <code>u16</code> 选择向量（Late Materialization 延迟物化）</strong>：过滤算子算完只传一个 2KB 的被选中行号小数组 <code>[u16]</code>，不再急着把没选中的行删掉拷贝出新 <code>Chunk</code>，省掉大量无效列拷贝；<br/>
+              2. <strong>内部热算子启用 <code>Decimal64/128</code> 快通道</strong>：当精度 <code>&lt;= 38</code> 位时，在扫描边界转为 <code>i64/i128</code> 定点数做聚合与运算，输出前再转回；<br/>
+              3. <strong>评估 Arrow <code>StringView</code>（4B 前缀内联）</strong>：实测从 TiKV 收包构建 <code>StringView</code> 的一次扫描成本 vs 后续多轮 Join/Sort/Filter 省下的指针跳转收益，收益为正即切换。
+            </td>
+          </tr>
+          <tr>
+            <td><strong>暂未触碰部分</strong></td>
+            <td>① <code>MyDecimal</code> 仍是 40 字节九进制数组；<br/>② 字符串仍是 <code>offsets + bytes</code> 无 4B 前缀内联；<br/>③ 受 <code>M-FMA</code> 约束的浮点乘加暂不启用融合。</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>逐词拆解原表第 3 行</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“默认仅开 SSE2；N5a 列数据 1 字节非对齐、MyDecimal 40 字节结构体、字符串 offsets+bytes”</div>
+          <div class="decoder-desc">Rust 默认只用老旧的 128 位指令；列数组没对齐 64 字节缓存行边界；小数占 40 字节且无法用硬件整数指令直算；字符串比大小要先查偏移表再跳去字节池。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“N4 逐行 Result 分支宏阻断自动向量化”</div>
+          <div class="decoder-desc"><code>#[eval_fn]</code> 宏生成的向量驱动在循环里逐行检查 <code>Result</code> 是否溢出报错，编译器怕提前退出改变语义，不敢把循环合并成一条超宽 SIMD 指令。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“Arrow StringView（4B 前缀内联）+ 无分支整列 SIMD 后置位图掩码”</div>
+          <div class="decoder-desc">把字符串前 4 个字母直接塞进 16 字节固定槽里，比大小一眼看穿不用跳指针；计算时先不管三七二十一用超宽指令整列算完，同时用位图记下哪几行溢出了，事后再检查位图。</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="02-memory-allocation.html">
+        <small>← 上一章</small>
+        02 语句生命周期分配：302 次 jemalloc 拆解
+      </a>
+      <a class="footer-btn" href="04-jit-compilation.html" style="text-align:right;">
+        <small>下一章 →</small>
+        04 JIT 编译亲和度：从物化税到 5µs 模板拼接
+      </a>
+    </div>
+  </main>
+</body>
+</html>
