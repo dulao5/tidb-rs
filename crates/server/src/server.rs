@@ -582,7 +582,7 @@ impl Server {
     /// Creates a [`Server`] carrying the live TiDB [`Config`] (including `proxy_protocol`,
     /// `performance.tcp_keep_alive` / `tcp_no_delay`, `graceful_wait_before_shutdown`, and
     /// `instance.max_connections`) and an explicit `sysvar_ready` gate.
-    // glue: Part 2f Server constructor preserving full TiDB Config in poc-server
+    // glue: Part 2f Server constructor preserving full TiDB Config in tidb-server-bin
     pub fn new_with_config_and_sysvar_ready(
         cfg: Config,
         driver: Arc<dyn IDriver>,
@@ -715,15 +715,15 @@ impl Server {
         self.ready_rx.clone()
     }
 
-    /// Returns the shared `health` atomic flag for sharing with `poc-server/src/status.rs`.
+    /// Returns the shared `health` atomic flag for sharing with `tidb-server-bin/src/status.rs`.
     // glue: shared health Arc<AtomicBool> handle for /status HTTP 500 coordination
     pub fn health_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.health)
     }
 
     /// Attaches pre-bound TCP and/or Unix domain socket listeners (for `--port 0` tests or
-    /// `poc-server` early bind) so [`Self::run`] serves them without re-binding.
-    // glue: pre-bound listener attachment for poc-server and ephemeral-port tests
+    /// `tidb-server-bin` early bind) so [`Self::run`] serves them without re-binding.
+    // glue: pre-bound listener attachment for tidb-server-bin and ephemeral-port tests
     pub fn attach_listeners(
         &self,
         tcp_listener: Option<TcpListener>,
@@ -1037,13 +1037,13 @@ impl Server {
     /// Runs the MySQL protocol server: emits `server-start`, reports config metrics, binds TCP
     /// and/or Unix listeners, spawns accept loops, flips `health = true`, and runs until closed
     /// or a fatal listener error occurs.
-    // go: Server.Run L2 (status HTTP/gRPC server startup belongs to D03.2 / poc-server; invokes tidb_executor::select::start matching Go cmd/tidb-server/main.go:321)
+    // go: Server.Run L2 (status HTTP/gRPC server startup belongs to D03.2 / tidb-server-bin; invokes tidb_executor::select::start matching Go cmd/tidb-server/main.go:321)
     pub async fn run(self: &Arc<Self>) -> Result<(), Error> {
         tidb_executor::select::start();
         tidb_metrics::server_event_start();
         self.report_config();
 
-        // log-skip: Server.Run:444 status HTTP/gRPC startup belongs to D03.2 / poc-server
+        // log-skip: Server.Run:444 status HTTP/gRPC startup belongs to D03.2 / tidb-server-bin
         // Go `pkg/server/server.go:449-455`: when `performance.force-init-stats` is true and a
         // domain is attached, wait for initial stats loading before binding MySQL listeners.
         if self.cfg.performance.force_init_stats

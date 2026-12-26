@@ -1046,7 +1046,7 @@ pub fn build_simple_expr(
 /// Registers planner-side expression hooks in `tidb-expression` (Go's `pkg/planner/core`
 /// `init()` assignments to `expression.BuildSimpleExpr` and `expression.EvalSimpleAst`) as well
 /// as the `mysql.bind_info` load-time validator (`register_binding_hint_preparer`), which
-/// `poc-server` relies on before starting `Domain`. Idempotent.
+/// `tidb-server-bin` relies on before starting `Domain`. Idempotent.
 // glue: pkg/planner/core init() registration of expression.BuildSimpleExpr and expression.EvalSimpleAst
 pub fn register_expression_hooks() {
     tidb_expression::simple_rewriter::register_simple_expr_builder(Box::new(build_simple_expr));

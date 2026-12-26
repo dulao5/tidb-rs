@@ -71,7 +71,7 @@ def repo_frames(fs):
     out = []
     for f in fs:
         l = loc(f)
-        if l.startswith(ROOT) and "/poc/server/src/allocprof.rs" not in l and "/poc/server/src/main.rs" not in l:
+        if l.startswith(ROOT) and "/server-bin/src/allocprof.rs" not in l and "/server-bin/src/main.rs" not in l:
             out.append((name(f), l[len(ROOT):]))
     return out
 
@@ -123,7 +123,7 @@ def main():
                 k = x
                 break
         # Calls into a dependency from a tidb-rs frame: name the dependency too.
-        first = next(i for i, f in enumerate(fs) if loc(f).startswith(ROOT) and "/poc/server/src/" not in loc(f))
+        first = next(i for i, f in enumerate(fs) if loc(f).startswith(ROOT) and "/server-bin/src/" not in loc(f))
         dep = dep_crate(fs[:first])
         if dep in ("tikv-client", "tonic", "h2", "hyper", "prost", "tower"):
             k += f" -> {dep}"

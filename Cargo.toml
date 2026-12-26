@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/poc/server",
+  "crates/server-bin",
   "crates/parser",
   "crates/query-smoke",
   "crates/metrics",

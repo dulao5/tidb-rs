@@ -2945,52 +2945,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "poc-server"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "bytes",
- "clap 4.6.7",
- "flate2",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jemalloc_pprof",
- "log_wrappers",
- "prost 0.13.5",
- "protobuf",
- "rcgen",
- "rustls",
- "serde_json",
- "sha1 0.10.7",
- "tidb-base",
- "tidb-domain",
- "tidb-executor",
- "tidb-infoschema",
- "tidb-kv",
- "tidb-log",
- "tidb-memory",
- "tidb-metrics",
- "tidb-observe",
- "tidb-parser",
- "tidb-planner",
- "tidb-privilege",
- "tidb-prof-conf",
- "tidb-runtime",
- "tidb-server",
- "tidb-session",
- "tidb-sessionctx",
- "tidb-store",
- "tidb-types",
- "tikv-jemallocator",
- "tipb",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "x509-parser",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4882,6 +4836,52 @@ dependencies = [
  "tokio-util",
  "x509-parser",
  "zstd",
+]
+
+[[package]]
+name = "tidb-server-bin"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "clap 4.6.7",
+ "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jemalloc_pprof",
+ "log_wrappers",
+ "prost 0.13.5",
+ "protobuf",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "sha1 0.10.7",
+ "tidb-base",
+ "tidb-domain",
+ "tidb-executor",
+ "tidb-infoschema",
+ "tidb-kv",
+ "tidb-log",
+ "tidb-memory",
+ "tidb-metrics",
+ "tidb-observe",
+ "tidb-parser",
+ "tidb-planner",
+ "tidb-privilege",
+ "tidb-prof-conf",
+ "tidb-runtime",
+ "tidb-server",
+ "tidb-session",
+ "tidb-sessionctx",
+ "tidb-store",
+ "tidb-types",
+ "tikv-jemallocator",
+ "tipb",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "x509-parser",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@
 //!
 //! HTTP status-port API in `tidb-server` (block `D03.2`, `specs/D03.2-http-status/spec.md`).
 //!
-//! Keeps `crates/poc/server/src/status.rs` as a thin TCP/TLS/cmux/HTTP adapter while hosting the
+//! Keeps `crates/server-bin/src/status.rs` as a thin TCP/TLS/cmux/HTTP adapter while hosting the
 //! HTTP routing, CORS middleware, uniform read-only fence, and status-port handlers in `tidb-server`.
 
 pub mod cluster;
@@ -120,7 +120,7 @@ impl HttpStatusContext {
 
 /// Dispatches an HTTP status-port request and wraps the response with Go-compatible CORS headers
 /// when `config.cors` is configured (`pkg/server/http_status.go:210-496`).
-// go: Server.startHTTPServer L2 (HTTP route table dispatch; listener/cmux lives in poc-server)
+// go: Server.startHTTPServer L2 (HTTP route table dispatch; listener/cmux lives in tidb-server-bin)
 pub async fn dispatch(req: &HttpRequest<'_>, ctx: &HttpStatusContext) -> HttpResponse {
     let mut resp = dispatch_inner(req, ctx).await;
     let cfg = config::get_global_config();

@@ -21,7 +21,7 @@
 # Like TiDB's run-tests.sh, everything runs with TZ=Asia/Shanghai. Needs tiup, mysql, git, curl.
 # The tidb-rs-tracker imports the output with `scripts/tracker.py import-integration <out-dir>`.
 set -euo pipefail
-# The environment variable overrides --new-stack (crates/poc/server/src/main.rs).
+# The environment variable overrides --new-stack (crates/server-bin/src/main.rs).
 unset TIDB_RS_NEW_STACK
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -88,7 +88,7 @@ commit=$(git -C "$repo" rev-parse HEAD)
 dirty=$(git -C "$repo" status --porcelain --untracked-files=no | grep -q . && echo yes || echo no)
 
 echo "== build"
-(cd "$repo" && cargo build --release -p poc-server -p tidb-ab)
+(cd "$repo" && cargo build --release -p tidb-server-bin -p tidb-ab)
 
 echo "== playground $tag (offset $offset)"
 "$repo/scripts/playground.sh" start -t "$tag" -o "$offset" -v "$version" \

@@ -78,7 +78,7 @@
 | 前置项 | 适用范围 | 现状与约束说明 |
 |---|---|---|
 | **`#582` 字节级 SQL 解析**（`#609 Q6` 硬门禁） | QA 影子读上线前必须完成 | 当前 `crates/server/src/conn.rs:1932` 调用 `InputDecoder::decode_input_strict_cow`（`crates/server/src/util.rs:105-116`），先将整条 SQL 负载严格解码为 UTF-8 `&str` 再入 `tidb-parser`。含非 UTF-8 字节串字面量（`gbk`/`latin1`/`binary` 混合字面量）的 QA 测试会提前拒错；必须完成 `#582` 方可将 QA 全套影子读切为阻塞门禁。 |
-| **新栈协议服务器切流**（连接与协议块 `D03.1` 第 2g 部分 / `#596`） | Phase 1 全量 | `crates/poc/server` 默认 `--protocol-engine=server` 已就绪，流式 `write_result_set` 与二进制预处理参数已归 `crates/server`（`DEFAULT_CAPABILITY` 在 `crates/server/src/server.rs:78-93` 已宣告 `ClientDeprecateEOF` / `ClientPluginAuth` / 压缩位，满足 TiProxy `TP pkg/proxy/backend/authenticator.go:24,83-90` 后端能力校验）。 |
+| **新栈协议服务器切流**（连接与协议块 `D03.1` 第 2g 部分 / `#596`） | Phase 1 全量 | `crates/server-bin` 默认 `--protocol-engine=server` 已就绪，流式 `write_result_set` 与二进制预处理参数已归 `crates/server`（`DEFAULT_CAPABILITY` 在 `crates/server/src/server.rs:78-93` 已宣告 `ClientDeprecateEOF` / `ClientPluginAuth` / 压缩位，满足 TiProxy `TP pkg/proxy/backend/authenticator.go:24,83-90` 后端能力校验）。 |
 | **`VS2-08`（Domain Schema 同步切换，过 70 万表门控）** | 显式只读事务影子读与生产规模前置 | 切换 `--schema-sync-engine=domain` 并移除 `PocStorage`，启用双栈 MDL 上报与控制面隔离（`specs/VS2-sysbench-readonly/plan.md:25,36`）。`autocommit=1` 影子读可先于 `VS2-09`（只读显式事务任务）并行联调，但必须等待 `VS2-08` 达成大规模元数据稳定性要求。 |
 | **`VS2-09`（只读显式事务）** | 显式 `BEGIN`/`COMMIT` 事务内影子读 | 当前未接通前，`BEGIN`/`START TRANSACTION` 与 `autocommit=0` 事务内执行会落在 PoC 或受限；`VS2-09` 落地后，TiProxy 方可将非脏（纯读）显式事务内的 `SELECT` 同步至 `tidb-rs` 重放（`specs/VS2-sysbench-readonly/tasks.md:37`）。 |
 
@@ -99,7 +99,7 @@
 #### 1.5.1 拓扑前缀与角色标签冲突对账
 
 1. **`tidb-rs` 现行实现（已遵循 `D06.5` 决策 `D1`）**：
-   - 默认配置 `crates/base/src/config/defaults_gen.rs:282` 中 `skip_register_to_dashboard = false`（通过 `crates/poc/server/src/main.rs:910` 传入 `SyncConfig`，`crates/poc/domain/src/sync.rs:102-104,163` 及 `crates/domain/src/domain.rs:112,269,394,1766-1772`、`crates/domain/src/infosync.rs:1617-1628`）；
+   - 默认配置 `crates/base/src/config/defaults_gen.rs:282` 中 `skip_register_to_dashboard = false`（通过 `crates/server-bin/src/main.rs:910` 传入 `SyncConfig`，`crates/poc/domain/src/sync.rs:102-104,163` 及 `crates/domain/src/domain.rs:112,269,394,1766-1772`、`crates/domain/src/infosync.rs:1617-1628`）；
    - 启动时默认向 etcd `/topology/tidb/<ip>:<listening_port>/{info,ttl}` 写入拓扑，并在 `crates/domain/src/infosync.rs:1589-1592` 强制注入 **`labels: {"role": "read-only"}`**（不可被普通 label 覆盖）。
 2. **`dulao5/tiproxy`（`8940281`）现行实现（无只读隔离）**：
    - `TP pkg/manager/infosync/info.go:33-37,257-318` 中的 `GetTiDBTopology` 直接前缀扫描 `/topology/tidb/` 与 `/keyspaces/tidb/.../topology/tidb/` 的**全部条目**；
@@ -117,8 +117,8 @@
 #### 1.5.2 `GET /config` 状态端口端点缺口
 
 - **Go 与 TiProxy 现状**：Go TiDB `pkg/server/http_status.go:246-248` 暴露 `GET /config`，序列化 `config.Config` JSON（其中 `pkg/config/config.go:608-609` 含 `"security": {"session-token-signing-cert": "..."}`）。TiProxy `TP pkg/balance/observer/health_check.go:36,45-51,99,187-222` 每隔 `checkSigningCertInterval`（1 分钟）轮询 `GET /config`（解析 JSON `backendHttpConfigRespBody.Security.SessionTokenSigningCert`，标签 `security.session-token-signing-cert`），**仅当该字段非空时才把 `bh.SupportRedirection` 保持或置为 `true`**；若返回 200 JSON 且字段为空，line 221 立刻置 `SupportRedirection = false` 并禁止该节点的令牌鉴权迁移；若返回 404，line 213 `httpCli.Get` 返回非 200 错误并提前退出，导致 `SupportRedirection` 沿用初始默认值 `true` 而误判！
-- **`tidb-rs` 现状缺口**：`crates/base/src/config/types_gen.rs:1557-1558` 与 `crates/base/src/config/defaults_gen.rs:119-120` **已经定义了 `session_token_signing_cert` / `session_token_signing_key`**（JSON 标签 `session-token-signing-cert` / `session-token-signing-key`），但 `crates/poc/server/src/status.rs:687-720` 目前对 `/config` 返回 **`404 page not found`**（甚至 `crates/poc/server/src/status.rs:1229` 的单测直接把 `/config` 当作期望 404 的路径）。
-- **必须补齐（遵守 `#609 Q5` PoC 冻结原则）**：按 `CLAUDE.md` 规则 13，不在 `crates/poc` 新增业务特性——**在新栈 `crates/server`（如 `crates/server/src/http_status.rs`，为后续 `D03.2` 铺路）实现 `GET /config` 的脱敏 JSON 序列化与处理逻辑**（仅输出合法 JSON 对象 `{"security": {"session-token-signing-cert": "<path>", ...}}` 及基础只读配置字段，**严禁在 `/config` 明文暴露私钥、密码或内部凭据路径之外的敏感字段**）；`crates/poc/server/src/status.rs` 仅保留一行路由分派（`(&Method::GET, "/config")` 2 行轻量转发调用新栈处理函数），直至 `D03.2` 整体退役 PoC 状态端口，并同步更新 `crates/poc/server/src/status.rs:1229` 的 404 断言清单。
+- **`tidb-rs` 现状缺口**：`crates/base/src/config/types_gen.rs:1557-1558` 与 `crates/base/src/config/defaults_gen.rs:119-120` **已经定义了 `session_token_signing_cert` / `session_token_signing_key`**（JSON 标签 `session-token-signing-cert` / `session-token-signing-key`），但 `crates/server-bin/src/status.rs:687-720` 目前对 `/config` 返回 **`404 page not found`**（甚至 `crates/server-bin/src/status.rs:1229` 的单测直接把 `/config` 当作期望 404 的路径）。
+- **必须补齐（遵守 `#609 Q5` PoC 冻结原则）**：按 `CLAUDE.md` 规则 13，不在 `crates/poc` 新增业务特性——**在新栈 `crates/server`（如 `crates/server/src/http_status.rs`，为后续 `D03.2` 铺路）实现 `GET /config` 的脱敏 JSON 序列化与处理逻辑**（仅输出合法 JSON 对象 `{"security": {"session-token-signing-cert": "<path>", ...}}` 及基础只读配置字段，**严禁在 `/config` 明文暴露私钥、密码或内部凭据路径之外的敏感字段**）；`crates/server-bin/src/status.rs` 仅保留一行路由分派（`(&Method::GET, "/config")` 2 行轻量转发调用新栈处理函数），直至 `D03.2` 整体退役 PoC 状态端口，并同步更新 `crates/server-bin/src/status.rs:1229` 的 404 断言清单。
 
 ---
 
@@ -331,10 +331,10 @@ Go `pkg/executor/adapter.go:1681-1711` 在 `FinishExecuteStmt`（`:1609`）调�
    - **ECDSA（全曲线固定 `SHA-256` 摘要 + ASN.1，对齐上游 PR `72996`）**：按负责人 2026-12-03 最新批示，取代 2026-12-02 原按曲线选哈希与 `R40` P-521 拒签延伸规则——对全部三条曲线（`P-256`、`P-384`、`P-521`）统一先对完整规范化 token JSON 计算固定 **`SHA-256`** 摘要，再执行 ASN.1 ECDSA 签发与验签（仍严格依据证书主体公钥曲线派发，绝不依赖 `cert.SignatureAlgorithm` 或私钥），并同步新增 `hostname`（`json:"hostname,omitempty"`）字段、精确区分大小写 `username` 校验与 `(auth_user, auth_host)` 账号绑定；
    - **拒绝旧版原始 JSON ECDSA 令牌与跨版本部署边界**：按负责人 2026-12-03 确认，`tidb-rs` 不引入上游的旧格式降级开关，始终无条件拒绝未哈希原始 JSON ECDSA 令牌（`1045`）。因此：主 Go 节点升级至含上游 PR `72996` 的 `release-8.5` / `>= v8.5.9` 后，RSA / Ed25519 / ECDSA（`P-256`/`P-384`/`P-521`）全部双向互通；若主 Go 节点仍为未合入该补丁的 `v8.5.8`，跨版本 ECDSA 影子读将因 `1045` 被拒，QA/混合集群继续使用 RSA 或 Ed25519 证书。
 4. **`ControlRuntime` 定期轮转 & 鉴权接入**：
-   - 参照 `crates/poc/server/src/main.rs:1387`（JWKS 刷新挂接 `ControlRuntime`），当 `session-token-signing-cert` 非空时在 **`ControlRuntime`** 启动 `10m` 周期重读任务并持有 `15m` 内未过期的旧证书（`Arc<RwLock<Vec<CachedCert>>>`）；
+   - 参照 `crates/server-bin/src/main.rs:1387`（JWKS 刷新挂接 `ControlRuntime`），当 `session-token-signing-cert` 非空时在 **`ControlRuntime`** 启动 `10m` 周期重读任务并持有 `15m` 内未过期的旧证书（`Arc<RwLock<Vec<CachedCert>>>`）；
    - 修改 `crates/privilege/src/privileges.rs`：若未配置 `session-token-signing-cert`，继续 fail-closed 拒为 `1045`；若已配置，执行上游修复后的 `pkg/privilege/privileges/privileges.go:679` 逻辑，传入匹配权限记录的 `(auth_user, auth_host)` 调用 `validate_token(authentication, auth_user, auth_host)`（同时保留前面 `connectionVerification` 对账号匹配、`check_ssl`、`Account_locked`、`is_valid_hash` 的全套检查，注意 `crates/server/src/conn.rs` 已照 Go 放行 `AuthTiDBSessionToken` 跳过 stored plugin 校验）。
 5. **补齐 `GET /config`（新栈 `crates/server` 实现 + PoC 2 行路由转发）**：
-   - 严守 `#609 Q5` PoC 冻结规则（`CLAUDE.md` 规则 13）：**在新栈 `crates/server/src/http_status.rs` 实现 `GET /config` 的脱敏 JSON 序列化与处理函数**（按 Go `pkg/server/http_status.go:246-248` / `pkg/config/config.go:608` 暴露 `security.session-token-signing-cert` 等非敏感只读字段，确保 TiProxy `TP pkg/balance/observer/health_check.go:187-222` 能准确读取并置位 `SupportRedirection`，绝不泄露私钥或凭据）；`crates/poc/server/src/status.rs:687-720` 仅增加 2 行轻量路由转发调用该新栈处理函数，并同步更新 `crates/poc/server/src/status.rs:1229` 的 404 测试名单。
+   - 严守 `#609 Q5` PoC 冻结规则（`CLAUDE.md` 规则 13）：**在新栈 `crates/server/src/http_status.rs` 实现 `GET /config` 的脱敏 JSON 序列化与处理函数**（按 Go `pkg/server/http_status.go:246-248` / `pkg/config/config.go:608` 暴露 `security.session-token-signing-cert` 等非敏感只读字段，确保 TiProxy `TP pkg/balance/observer/health_check.go:187-222` 能准确读取并置位 `SupportRedirection`，绝不泄露私钥或凭据）；`crates/server-bin/src/status.rs:687-720` 仅增加 2 行轻量路由转发调用该新栈处理函数，并同步更新 `crates/server-bin/src/status.rs:1229` 的 404 测试名单。
 
 #### 3.1.2 `SET SESSION_STATES` 语法解析、执行与全量会话状态恢复
 
@@ -449,7 +449,7 @@ Go `pkg/executor/adapter.go:1681-1711` 在 `FinishExecuteStmt`（`:1609`）调�
    - **Prometheus 指标（`crates/metrics` 统一注册）**：
      - TiProxy 侧：`tiproxy_shadow_requests_total{cmd,action}`（`action`: `shadowed` | `state_synced` | `excluded` | `pinned`）、`tiproxy_shadow_dropped_total{reason}`（`reason`: `queue_full` | `global_limit` | `no_backend` | `stale_age` | `sync_failed`）、`tiproxy_shadow_skipped_total{reason}`（`reason`: `preserve_warnings` | `calc_found_rows` | `streaming_large` | `cursor_or_long_data` | `dirty_txn`）、`tiproxy_shadow_resync_total{result}`、`tiproxy_shadow_ts_fetch_duration_seconds`；
      - `tidb-rs` 侧：`tidbrs_shadow_compare_total{verdict}`、`tidbrs_shadow_unsupported_total{block}`、`tidbrs_shadow_compare_duration_seconds`；
-   - **HTTP 诊断端点（新栈 `crates/server` 实现 + PoC 2 行路由转发，遵守 `#609 Q5`）**：有界只读环形缓冲区 `ShadowMismatchBuffer` 与 `GET /shadow/mismatches?limit=100` 处理逻辑实现于新栈 `crates/server/src/shadow.rs` / `crates/server/src/http_status.rs`（默认内存容量上限 e.g. 1,000 条、仅输出脱敏后记录）；`crates/poc/server/src/status.rs` 仅保留 2 行路由转发至该新栈处理器（直至 `D03.2` 退役 PoC 状态服务）。
+   - **HTTP 诊断端点（新栈 `crates/server` 实现 + PoC 2 行路由转发，遵守 `#609 Q5`）**：有界只读环形缓冲区 `ShadowMismatchBuffer` 与 `GET /shadow/mismatches?limit=100` 处理逻辑实现于新栈 `crates/server/src/shadow.rs` / `crates/server/src/http_status.rs`（默认内存容量上限 e.g. 1,000 条、仅输出脱敏后记录）；`crates/server-bin/src/status.rs` 仅保留 2 行路由转发至该新栈处理器（直至 `D03.2` 退役 PoC 状态服务）。
 
 ---
 
@@ -532,11 +532,11 @@ type ShadowReadTsProvider interface {
 #### 4.2.3 `tidb-rs` 侧接口与二进制信封契约
 
 - **`tidb-privilege`（`crates/privilege/src/session_token.rs`）**：
-  - `pub struct SessionTokenCertStore`：持有 `cert_path: String`、`key_path: String`、`certs: Vec<CachedSigningCert>`，暴露 `reload_from_disk(&self) -> Result<(), Error>`、`validate_token(&self, token_bytes: &[u8], username: &str, hostname: &str) -> Result<(), Error>` 与 `create_token(&self, username: &str, hostname: &str) -> Result<SessionToken, Error>`；由 `crates/poc/server/src/main.rs` 启动 `ControlRuntime` 定时重读（10m 周期，旧证书保留 15m）。仅配置 `cert_path` 时按证书公钥类型/曲线与（RSA 所需的）`SignatureAlgorithm` 派发验签（RSA PKCS1v15/PSS、Ed25519、全曲线固定 `SHA-256` ECDSA [`P-256`/`P-384`/`P-521`]，详见 [session-token-ecdsa-spec.md](../D04.1-privilege/session-token-ecdsa-spec.md)）。
+  - `pub struct SessionTokenCertStore`：持有 `cert_path: String`、`key_path: String`、`certs: Vec<CachedSigningCert>`，暴露 `reload_from_disk(&self) -> Result<(), Error>`、`validate_token(&self, token_bytes: &[u8], username: &str, hostname: &str) -> Result<(), Error>` 与 `create_token(&self, username: &str, hostname: &str) -> Result<SessionToken, Error>`；由 `crates/server-bin/src/main.rs` 启动 `ControlRuntime` 定时重读（10m 周期，旧证书保留 15m）。仅配置 `cert_path` 时按证书公钥类型/曲线与（RSA 所需的）`SignatureAlgorithm` 派发验签（RSA PKCS1v15/PSS、Ed25519、全曲线固定 `SHA-256` ECDSA [`P-256`/`P-384`/`P-521`]，详见 [session-token-ecdsa-spec.md](../D04.1-privilege/session-token-ecdsa-spec.md)）。
 - **`tidb-sessiontxn`（`crates/sessiontxn/src/sctx.rs`）**：
   - `ReadTsSource::External(u64)`：挂接于 `TxnContextProvider::read_ts_source`，覆盖 `optimistic_advise_optimize_with_plan` 与 `low_resolution` 路径，经 `Session` / `SessionCore` 控制一次语句或显式事务的恒定外部快照绑定（区分受钉扎 `0 < ts < i64::MAX`、无锁定 `u64::MAX` 与非 KV `0`）。
 - **`tidb-server`（`crates/server/src/shadow.rs`、`http_status.rs` & `conn.rs`）**：
-  - `http_status.rs` 与 `shadow.rs` 承载脱敏 `GET /config`、`ShadowMismatchBuffer` 与 `GET /shadow/mismatches` 逻辑（`crates/poc/server/src/status.rs` 仅留 2 行路由转发）。
+  - `http_status.rs` 与 `shadow.rs` 承载脱敏 `GET /config`、`ShadowMismatchBuffer` 与 `GET /shadow/mismatches` 逻辑（`crates/server-bin/src/status.rs` 仅留 2 行路由转发）。
   - `ComShadowExec` 扩展命令号 `0xf8` 载荷布局（不含外层 `0xf8` 命令字节；全部整数采用小端序；固定头共 **`165` 字节** `[0..165]`）：
     - `[0]` (1B): `spec_version = 1`
     - `[1]` (1B): `flags`（bit 0: `ts_pinned`; bit 1: `ts_source_pd_injected`; bit 2: `is_in_explicit_txn`; bit 3: `ts_source_unpinned_fresh`）

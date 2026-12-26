@@ -62,7 +62,7 @@ C4 缓存表 CPU 分解（artifact `3aBcGvdsdKWm4WWWMzJxnk`，`tc_100k` 100% 缓
 - **代码根因核实（`main@21ae6829`）**：
   1. **`ProcessInfo` 每条 `COM_STMT_EXECUTE` 多次 `ArcSwapOption::store` + 克隆约 10 个 `String`**：
      - `crates/server/src/session_mgr.rs:63` 与 `crates/session/src/session.rs:133` 将共享槽定义为 `Arc<ArcSwapOption<ProcessInfo>>`。`arc-swap 1.9.3` 每次 `store` 会触发跨核原子替换与全局 debt/refcount 协调（即使无并发读线程也会争用全局原子状态）。
-     - 在 `poc-server` 新栈 `COM_STMT_EXECUTE` 上，一次查询最多发生 **4 次** `process_info.store`：
+     - 在 `tidb-server-bin` 新栈 `COM_STMT_EXECUTE` 上，一次查询最多发生 **4 次** `process_info.store`：
        - `crates/poc/session/src/server_driver.rs:1647` → `crates/poc/session/src/lib.rs:2169-2214`（`store_process_info_entry`）；
        - `crates/session/src/session.rs:4863`（`execute_stmt_with_raw_span_inner`，二进制协议下 `text == ""`）；
        - `crates/executor/src/adapter.rs:607`（PointGet）或 `:753`（常规执行路径，写入 SQL 文本和 `max_execution_time`）；
