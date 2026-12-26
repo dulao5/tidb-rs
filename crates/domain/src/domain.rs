@@ -7,8 +7,8 @@
 //!   reload lock `m`, and background `loadSchemaInLoop` lifecycle. Go's `do` is also the
 //!   builder's `autoid.Requirement` (its `Store()`); here that is [`StoreRequirement`], a
 //!   holder of the same store.
-//! - `Reload` takes the timestamp from the caller ([`Domain::reload_at`]) when driven by the
-//!   PoC domain's sync loop (VS1 plan §4.1), and [`Domain::reload`] fetches a fresh TSO.
+//! - `Reload` is split in two: [`Domain::reload`] fetches a fresh TSO and [`Domain::reload_at`]
+//!   does the rest with the timestamp it is given.
 //!   When a [`SchemaSyncer`] is attached, non-cached reloads that advance the schema version
 //!   call `SchemaSyncer::update_self_version(0, version)` before resetting/updating
 //!   [`SchemaValidator`], matching Go `domain.go:831-852`.
@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -97,8 +97,8 @@ use crate::bind_info_write::{
 };
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::mdl::{
-    DEFAULT_MDL_CHECK_LOOK_DURATION, DualStackMdlFilter, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo,
-    MinJobIDRefresher, read_mdl_check_table_info,
+    DEFAULT_MDL_CHECK_LOOK_DURATION, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo, MinJobIDRefresher,
+    read_mdl_check_table_info,
 };
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
@@ -140,12 +140,6 @@ pub struct DomainInitConfig {
     pub schema_syncer: Option<Arc<dyn SchemaSyncer>>,
     /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}`.
     pub skip_register_to_dashboard: bool,
-    /// Set to `true` when an external registration owner (e.g., `poc-domain::SchemaSync` in
-    /// Phase 0/1) already holds etcd registration for this node.
-    ///
-    /// Enforces the single-registration-ownership invariant: `Domain` refuses to attach or start
-    /// its own `InfoSyncer` / `SchemaSyncer` when `external_registration_owner` is `true`.
-    pub external_registration_owner: bool,
     /// Requests enabling any cluster owner election (DDL / stats / bindinfo / autoid).
     ///
     /// Enforces the startup no-owner-election hard assertion (`N11` §4.1): a read-only `tidb-rs`
@@ -295,8 +289,7 @@ impl tidb_infoschema::autoid::AutoIDLeaderDiscover for EtcdBackendAutoIDDiscover
 /// version before loading, the tables a diff load changed (`None`: full load).
 pub type LoadResult = (Arc<InfoSchemaV2>, bool, i64, Option<RelatedSchemaChange>);
 
-/// What `Reload` hands to the schema validator and the schema syncer (the PoC domain's
-/// until part 2, see the module doc).
+/// What `Reload` hands to the schema validator and the schema syncer.
 #[derive(Clone)]
 pub struct ReloadResult {
     /// The loaded (or cached) InfoSchema.
@@ -310,11 +303,6 @@ pub struct ReloadResult {
     /// The timestamp the schema was loaded at (`SchemaValidator.Update`'s `leaseGrantTS`).
     pub version: u64,
 }
-
-/// Optional gate consulted before reporting a new schema version to etcd when `EnableMDL`
-/// is disabled, so a coexisting PoC `Registry` can require its own schema reload and
-/// in-flight statement drain before advancing `/tidb/ddl/all_schema_versions/<ddl_id>`.
-pub type SelfVersionGate = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct StrictSystableFailure {
@@ -384,17 +372,12 @@ pub struct Domain {
     pub(crate) info_cache: Arc<InfoCache>,
     schema_lease: Duration,
     schema_validator: Arc<SchemaValidator>,
-    /// Optional node-side schema syncer (default `None` to preserve single-owner etcd
-    /// registration while `poc-domain` still owns registration in Phase 0/1).
+    /// Optional node-side schema syncer (`do.ddl.SchemaSyncer()` in Go).
     schema_syncer: RwLock<Option<Arc<dyn SchemaSyncer>>>,
-    /// Optional gate guarding MDL-OFF `update_self_version` reports (coexisting PoC drain).
-    self_version_gate: RwLock<Option<SelfVersionGate>>,
     /// Optional node-side `InfoSyncer` (`do.info` in Go).
     info: Arc<RwLock<Option<Arc<InfoSyncer>>>>,
     /// Whether `/topology/tidb/<ip>:<listening_port>` registration is disabled.
     skip_register_to_dashboard: AtomicBool,
-    /// Whether an external owner (`poc-domain::SchemaSync`) holds etcd registration.
-    external_registration_owner: AtomicBool,
     /// Read-only invariant: owner election is always disabled (`false`).
     owner_election_enabled: AtomicBool,
     /// Cluster-unique server ID (`do.serverID` in Go).
@@ -430,8 +413,6 @@ pub struct Domain {
     mdl_check_rx: Mutex<Option<mpsc::Receiver<()>>>,
     /// Check period for `mdl_check_loop` (Go `mdlCheckLookDuration = 50ms`).
     mdl_check_duration: RwLock<Duration>,
-    /// Optional dual-stack MDL filter callback for coexisting PoC consumers (`#549` #1).
-    dual_stack_mdl_filter: RwLock<Option<DualStackMdlFilter>>,
     /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `infoSyncerKeeper`,
     /// `topologySyncerKeeper`, `mustRestartSyncer`, and `mustReload`.
     pub(crate) exit_tx: watch::Sender<bool>,
@@ -545,8 +526,6 @@ pub struct Domain {
     min_start_ts: Arc<crate::min_start_ts::MinStartTsTracker>,
     /// Optional callback invoked after live `reload_at` installs/renews an `InfoSchema`.
     on_schema_reload: RwLock<Option<OnSchemaReloadFn>>,
-    /// Deferred MDL-OFF schema version awaiting `self_version_gate` clearance.
-    pending_self_version: AtomicI64,
     /// Max staleness bound before a stalled sync loop self-deregisters (`>= schema_lease`).
     max_staleness: RwLock<Duration>,
     /// Optional stall-file test hook (`--schema-sync-stall-file`).
@@ -559,10 +538,6 @@ pub struct Domain {
     stalled_deregistered: AtomicBool,
     /// Whether this domain has completed at least one live schema reload.
     ever_synced: AtomicBool,
-    /// Monotonic registration epoch incremented on every registration/deregistration.
-    reg_epoch: AtomicU64,
-    /// Whether the most recent deregistration was caused by PD/etcd connectivity loss.
-    deregistered_on_pd_loss: AtomicBool,
     /// Reporting interval for `/tidb/server/minstartts/<ddl_id>` (default 30s).
     min_start_ts_interval: RwLock<Duration>,
     /// Background task handle for `InfoSyncer::watch_ddl_owner_loop`.
@@ -786,10 +761,8 @@ pub fn new_domain_with_lease_and_guard(
         schema_lease,
         schema_validator,
         schema_syncer: RwLock::new(None),
-        self_version_gate: RwLock::new(None),
         info,
         skip_register_to_dashboard: AtomicBool::new(false),
-        external_registration_owner: AtomicBool::new(false),
         owner_election_enabled: AtomicBool::new(false),
         server_id: AtomicU64::new(0),
         is_lost_connection_to_pd: AtomicU32::new(0),
@@ -808,7 +781,6 @@ pub fn new_domain_with_lease_and_guard(
         mdl_check_tx,
         mdl_check_rx: Mutex::new(Some(mdl_check_rx)),
         mdl_check_duration: RwLock::new(DEFAULT_MDL_CHECK_LOOK_DURATION),
-        dual_stack_mdl_filter: RwLock::new(None),
         exit_tx,
         schema_loop_handle: Mutex::new(None),
         min_job_id_handle: Mutex::new(None),
@@ -871,15 +843,12 @@ pub fn new_domain_with_lease_and_guard(
         server_memory_limit_handle: RwLock::new(None),
         min_start_ts: crate::min_start_ts::MinStartTsTracker::new(),
         on_schema_reload: RwLock::new(None),
-        pending_self_version: AtomicI64::new(0),
         max_staleness: RwLock::new(schema_lease),
         stall_file: RwLock::new(None),
         stalled: AtomicBool::new(false),
         stall_notify: tokio::sync::Notify::new(),
         stalled_deregistered: AtomicBool::new(false),
         ever_synced: AtomicBool::new(false),
-        reg_epoch: AtomicU64::new(0),
-        deregistered_on_pd_loss: AtomicBool::new(false),
         min_start_ts_interval: RwLock::new(ReportInterval),
         ddl_owner_watcher_handle: Mutex::new(None),
         server_id_keeper_handle: Mutex::new(None),
@@ -1104,13 +1073,6 @@ impl Domain {
         self.upgrade_guard.refusal_error()
     }
 
-    /// Returns the explicit `1105 (HY000)` Layer 3 incompatible table error for `db.table`, if any.
-    // glue: D06.5 Part 2d L3 incompatible table lookup by name
-    pub fn incompatible_table_error_by_name(&self, db: &str, table: &str) -> Option<Error> {
-        self.info_schema()
-            .and_then(|is| is.data().incompatible_error_by_name(db, table))
-    }
-
     /// Marks that the schema syncer restarted so the next live reload runs a unified strict
     /// full reload (D06.5 Part 2d L2).
     // glue: D06.5 Part 2d Syncer::Restart strict full reload trigger
@@ -1154,12 +1116,6 @@ impl Domain {
         &self.min_start_ts
     }
 
-    /// Registers (or clears) a callback invoked after each successful live schema reload.
-    // glue: schema reload notification callback for coexisting PoC adapter
-    pub fn set_on_schema_reload(&self, cb: Option<OnSchemaReloadFn>) {
-        *self.on_schema_reload.write() = cb;
-    }
-
     /// Configures the max staleness bound before a stalled sync loop self-deregisters.
     // glue: max_staleness setter for Domain stall watchdog
     pub fn set_max_staleness(&self, max_staleness: Duration) {
@@ -1199,11 +1155,10 @@ impl Domain {
             || self.stall_file.read().as_ref().is_some_and(|p| p.exists())
     }
 
-    /// Returns the current monotonic registration epoch (incremented on every registration or
-    /// deregistration).
-    // glue: registration epoch accessor for PoC statement fencing
-    pub fn reg_epoch(&self) -> u64 {
-        self.reg_epoch.load(Ordering::Acquire)
+    /// Registers (or clears) a callback invoked after each successful live schema reload.
+    // glue: schema reload notification, for tests that wait for the reload loop
+    pub fn set_on_schema_reload(&self, cb: Option<OnSchemaReloadFn>) {
+        *self.on_schema_reload.write() = cb;
     }
 
     /// Returns `true` once at least one live schema reload has succeeded.
@@ -1222,22 +1177,6 @@ impl Domain {
             && self.schema_syncer().is_some_and(|s| !*s.done().borrow())
     }
 
-    /// Returns `true` when the most recent deregistration was caused by PD/etcd connectivity loss.
-    // glue: PD-loss deregistration flag accessor
-    pub fn is_deregistered_on_pd_loss(&self) -> bool {
-        self.deregistered_on_pd_loss.load(Ordering::Acquire)
-    }
-
-    /// Returns `true` when reads that skip the schema-lease check in Go v8.5.8 (autocommit MaxTS
-    /// point gets, new-stack reads) may safely use the cached `InfoSchema`.
-    // glue: cached read serving predicate matching Go v8.5.8 read path
-    pub fn can_serve_cached_read(&self) -> bool {
-        !self.is_node_refused()
-            && !self.sessions_intentionally_revoked()
-            && self.ever_synced()
-            && (self.is_registered() || self.is_deregistered_on_pd_loss())
-    }
-
     /// Returns `true` when synced-mode admission is healthy now: registered, initial sync done,
     /// validator started, and schema lease not expired.
     // glue: synced-mode admission predicate on Domain
@@ -1253,24 +1192,6 @@ impl Domain {
     pub fn ddl_id(&self) -> Option<String> {
         self.info_syncer()
             .map(|i| i.get_local_server_info().ddl_id.clone())
-    }
-
-    /// Computes and writes `/tidb/server/minstartts/<ddl_id>` once using the active registration
-    /// lease (`Ok(None)` when not registered).
-    // glue: immediate minstartts report helper for tests and diagnostics
-    pub async fn report_min_start_ts_now(&self) -> Result<Option<u64>, Error> {
-        if !self.is_registered() {
-            return Ok(None);
-        }
-        let Some(info) = self.info_syncer() else {
-            return Ok(None);
-        };
-        let gc_max_wait_secs =
-            crate::min_start_ts::gc_max_wait_time_secs(Some(&self.sys_var_cache()));
-        tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
-            .store(gc_max_wait_secs, Ordering::SeqCst);
-        info.report_min_start_ts(self.store.as_ref()).await;
-        Ok(Some(info.get_min_start_ts()))
     }
 
     /// Waits up to `timeout` until [`Self::is_admissible`] holds and an `InfoSchema` is loaded.
@@ -1312,9 +1233,7 @@ impl Domain {
         if self.stalled_deregistered.load(Ordering::Acquire) {
             return;
         }
-        self.deregistered_on_pd_loss.store(false, Ordering::Release);
         self.stalled_deregistered.store(true, Ordering::Release);
-        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.schema_validator.stop();
         *self.mdl_check_table_info.lock() = MdlCheckTableInfo::default();
         if let Some(info) = self.info_syncer() {
@@ -1377,9 +1296,7 @@ impl Domain {
             return;
         }
         self.mark_syncer_restarted();
-        self.deregistered_on_pd_loss.store(false, Ordering::Release);
         self.stalled_deregistered.store(false, Ordering::Release);
-        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.schema_validator.restart();
         self.sessions_recovered_notify.notify_waiters();
         tidb_base::log_info!("schema syncer restarted");
@@ -1409,8 +1326,6 @@ impl Domain {
             return;
         }
         self.last_revoked_gen.store(cur_gen, Ordering::Release);
-        self.deregistered_on_pd_loss.store(false, Ordering::Release);
-        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.schema_validator.stop();
         // Clear cached MDL check jobs on revoke so post-recovery wakeup can never replay
         // stale pre-refusal jobs to etcd (no lease) before `refresh_mdl_check_table_info` runs.
@@ -1476,8 +1391,6 @@ impl Domain {
             self.revoke_sessions_for_refusal_locked(true).await;
             return;
         }
-        self.deregistered_on_pd_loss.store(false, Ordering::Release);
-        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.sessions_revoked_by_refusal
             .store(false, Ordering::Release);
         self.schema_validator.restart();
@@ -1503,21 +1416,6 @@ impl Domain {
     // glue: SchemaSyncer accessor
     pub fn schema_syncer(&self) -> Option<Arc<dyn SchemaSyncer>> {
         self.schema_syncer.read().as_ref().map(Arc::clone)
-    }
-
-    /// Installs or clears the optional MDL-OFF self-version gate consulted before reporting a
-    /// new schema version to etcd.
-    // glue: MDL-OFF two-version bound gate for coexisting PoC Registry
-    pub fn set_self_version_gate(&self, gate: Option<SelfVersionGate>) {
-        *self.self_version_gate.write() = gate;
-    }
-
-    /// Installs or clears the optional dual-stack MDL filter callback consulted by
-    /// [`Domain::mdl_check_loop`] to withhold MDL ACKs while coexisting PoC consumers lag or
-    /// hold active statements/transactions (`#549` #1).
-    // glue: dual-stack MDL filter for coexisting PoC consumers
-    pub fn set_dual_stack_mdl_filter(&self, filter: Option<DualStackMdlFilter>) {
-        *self.dual_stack_mdl_filter.write() = filter;
     }
 
     /// Sends a non-blocking wakeup signal to [`Domain::mdl_check_loop`] (Go `mdlCheckCh`).
@@ -1582,32 +1480,6 @@ impl Domain {
         if err.is_ok() && !is_null {
             tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable, Ordering::SeqCst);
         }
-    }
-
-    /// Reports `version` to etcd via the attached [`SchemaSyncer`] once this domain has loaded
-    /// at least `version` and the optional [`SelfVersionGate`] allows it. Returns `Ok(true)` if
-    /// the syncer updated etcd, or `Ok(false)` if still gated / not yet loaded.
-    // glue: deferred MDL-OFF self-version report through single-owner SchemaSyncer
-    pub async fn report_self_version_if_ready(&self, version: i64) -> Result<bool, Error> {
-        if !self
-            .info_schema()
-            .is_some_and(|is| is.schema_meta_version() >= version)
-        {
-            return Ok(false);
-        }
-        if self
-            .self_version_gate
-            .read()
-            .as_ref()
-            .is_some_and(|gate| !gate(version))
-        {
-            return Ok(false);
-        }
-        let Some(syncer) = self.schema_syncer() else {
-            return Ok(false);
-        };
-        syncer.update_self_version(0, version).await?;
-        Ok(true)
     }
 
     /// Configures the control-plane metadata read policy (tiered timeouts and retry backoff).
@@ -2186,7 +2058,7 @@ impl Domain {
         self.upgrade_guard
             .clear_systable_refusal(SystableSource::Schema);
         // When `mysql.tidb_mdl_info` validated cleanly inside strict full reload, also clear any
-        // prior `Mdl` systable refusal so recovery succeeds even while PoC/MDL loops paused.
+        // prior `Mdl` systable refusal so recovery succeeds even while the MDL loop is paused.
         if report.validated_mdl.load(Ordering::Acquire) {
             self.upgrade_guard
                 .clear_systable_refusal(SystableSource::Mdl);
@@ -2511,8 +2383,7 @@ impl Domain {
         self.reload_at(ver.ver).await
     }
 
-    /// `Reload` after `do.store.CurrentVersion`: the PoC domain's sync loop passes the
-    /// timestamp of its own reload (module doc).
+    /// `Reload` after `do.store.CurrentVersion` (module doc).
     ///
     /// Note: `start_time` begins after acquiring `self.m` and excludes the caller's TSO fetch
     /// (`CurrentVersion`), whereas Go's `Reload` starts `startTime` before `CurrentVersion`.
@@ -2560,45 +2431,14 @@ impl Domain {
                         && let Some(syncer) = self.schema_syncer()
                     {
                         self.refresh_mdl_variable_if_set(version).await;
-                        let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL
-                            .load(Ordering::SeqCst)
-                            && self
-                                .self_version_gate
-                                .read()
-                                .as_ref()
-                                .is_some_and(|gate| !gate(new_ver));
-                        // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
-                        if gated {
-                            self.pending_self_version
-                                .fetch_max(new_ver, Ordering::SeqCst);
-                            // Re-check the gate after publishing `pending_self_version` so a
-                            // concurrent `StmtGuard::drop` draining between the first check and
-                            // `fetch_max` cannot cause a missed immediate wakeup.
-                            let now_ready = self
-                                .self_version_gate
-                                .read()
-                                .as_ref()
-                                .is_none_or(|gate| gate(new_ver));
-                            if now_ready {
-                                self.notify_mdl_check();
-                            }
-                        } else if let Err(err) = syncer.update_self_version(0, new_ver).await {
+                        // Update self schema version to etcd.
+                        if let Err(err) = syncer.update_self_version(0, new_ver).await {
                             tidb_base::log_info!(
                                 "update self version failed",
                                 "oldSchemaVersion" => old_schema_version,
                                 "neededSchemaVersion" => new_ver,
                                 "error" => &err,
                             );
-                        } else {
-                            let prev = self.pending_self_version.load(Ordering::Acquire);
-                            if prev > 0 && prev <= new_ver {
-                                let _ = self.pending_self_version.compare_exchange(
-                                    prev,
-                                    0,
-                                    Ordering::SeqCst,
-                                    Ordering::SeqCst,
-                                );
-                            }
                         }
                     }
 
@@ -2682,26 +2522,13 @@ impl Domain {
         }));
     }
 
-    /// Asserts read-only startup invariants:
-    /// 1. No cluster owner election (DDL / stats / bindinfo / autoid) may be enabled (`N11` §4.1).
-    /// 2. Single registration ownership: if an external owner (e.g. `poc-domain::SchemaSync`) owns
-    ///    etcd registration, this `Domain` must not hold an active `InfoSyncer` or `SchemaSyncer`.
-    // glue: startup no-owner-election and single-registration-ownership assertions
-    fn assert_startup_invariants(
-        &self,
-        enable_owner_election: bool,
-        external_registration_owner: bool,
-        has_info_syncer: bool,
-        has_schema_syncer: bool,
-    ) -> Result<(), Error> {
+    /// Asserts that no cluster owner election (DDL / stats / bindinfo / autoid) is enabled: a
+    /// read-only node must never own one.
+    // glue: startup no-owner-election assertion
+    fn assert_no_owner_election(&self, enable_owner_election: bool) -> Result<(), Error> {
         if enable_owner_election || self.owner_election_enabled.load(Ordering::SeqCst) {
             return Err(tidb_base::errors::new(
                 "read-only tidb-rs domain forbids owner election (DDL/stats/bindinfo/autoid)",
-            ));
-        }
-        if external_registration_owner && (has_info_syncer || has_schema_syncer) {
-            return Err(tidb_base::errors::new(
-                "single-registration-ownership violation: external registration owner already holds etcd registration",
             ));
         }
         Ok(())
@@ -2710,18 +2537,9 @@ impl Domain {
     /// Initializes the [`Domain`]: enforces read-only invariants, optionally initializes attached
     /// `InfoSyncer` / `SchemaSyncer` and acquires `/tidb/server_id`, performs the initial schema
     /// reload, and re-reloads if the initial reload exceeded `schema_lease / 2`.
-    // go: Domain.Init L2 (read-only node: no DDL/owner-election/resource-group/autoid; enforces startup no-owner-election and single-registration-ownership invariants)
+    // go: Domain.Init L2 (read-only node: no DDL/owner-election/resource-group/autoid; enforces the startup no-owner-election invariant)
     pub async fn init(&self, cfg: DomainInitConfig) -> Result<(), Error> {
-        let has_info = cfg.info_syncer.is_some() || self.info_syncer().is_some();
-        let has_syncer = cfg.schema_syncer.is_some() || self.schema_syncer().is_some();
-        self.assert_startup_invariants(
-            cfg.enable_owner_election,
-            cfg.external_registration_owner,
-            has_info,
-            has_syncer,
-        )?;
-        self.external_registration_owner
-            .store(cfg.external_registration_owner, Ordering::SeqCst);
+        self.assert_no_owner_election(cfg.enable_owner_election)?;
         self.skip_register_to_dashboard
             .store(cfg.skip_register_to_dashboard, Ordering::SeqCst);
 
@@ -2739,9 +2557,6 @@ impl Domain {
         if let Some(syncer) = cfg.schema_syncer {
             syncer.init().await?;
             *self.schema_syncer.write() = Some(syncer);
-        }
-        if self.info_syncer().is_some() || self.schema_syncer().is_some() {
-            self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
         if let Some(release_fn) = cfg.release_server_id {
@@ -2764,7 +2579,7 @@ impl Domain {
                 }
             }
         } else if tidb_base::config::get_global_config().enable_global_kill
-            && !has_info
+            && self.info_syncer().is_none()
             && self.server_id.load(Ordering::SeqCst) == 0
         {
             // set serverID for standalone deployment to enable 'KILL'.
@@ -2826,12 +2641,7 @@ impl Domain {
     /// Starts the [`Domain`]'s background loops on `handle` after re-asserting startup invariants.
     // go: Domain.Start L2 (read-only node: spawns schema, minJobIDRefresher, mdlCheck, infoSyncer, and topologySyncer loops without DDL/owner/write-path workers)
     pub fn start(self: &Arc<Self>, handle: &tokio::runtime::Handle) -> Result<(), Error> {
-        self.assert_startup_invariants(
-            false,
-            self.external_registration_owner.load(Ordering::SeqCst),
-            self.info_syncer().is_some(),
-            self.schema_syncer().is_some(),
-        )?;
+        self.assert_no_owner_election(false)?;
         self.set_ctrl_handle(handle.clone());
 
         if self.schema_syncer().is_some() {
@@ -2998,7 +2808,6 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
-        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
         self.sys_processes.kill_all();
         self.slow_query.close();
         self.runaway_cancel.cancel();
@@ -4809,9 +4618,9 @@ impl Domain {
         }
     }
 
-    /// Periodically checks pending MDL jobs against running transactions and coexisting PoC
-    /// consumers, reporting ready job versions to etcd (`PutKVToEtcdMono`, no lease).
-    // go: Domain.mdlCheckLoop L2 (enforces SessionManager + dual-stack PoC consumer parity)
+    /// Periodically checks pending MDL jobs against running transactions, reporting ready job
+    /// versions to etcd (`PutKVToEtcdMono`, no lease).
+    // go: Domain.mdlCheckLoop L2 (an async task woken by a tick or `notify_mdl_check`)
     pub async fn mdl_check_loop(&self) {
         let Some(rx) = self.mdl_check_rx.lock().take() else {
             return;
@@ -4864,26 +4673,6 @@ impl Domain {
                 continue;
             }
             if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst) {
-                let pending = self.pending_self_version.load(Ordering::Acquire);
-                if pending > 0 && !self.is_stalled() {
-                    match self.report_self_version_if_ready(pending).await {
-                        Ok(true) => {
-                            let _ = self.pending_self_version.compare_exchange(
-                                pending,
-                                0,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            tidb_base::log_warn!(
-                                "updating all_schema_versions failed",
-                                "error" => &err,
-                            );
-                        }
-                    }
-                }
                 continue;
             }
 
@@ -4916,10 +4705,6 @@ impl Domain {
                 Some(sm) => {
                     sm.check_old_running_txn(&mut jobs_ver_map, &jobs_ids_map);
                 }
-            }
-
-            if let Some(filter) = self.dual_stack_mdl_filter.read().as_ref().map(Arc::clone) {
-                filter(&mut jobs_ver_map, &jobs_ids_map);
             }
 
             let domain_schema_ver = self.info_schema().map_or(0, |is| is.schema_meta_version());
@@ -5210,8 +4995,6 @@ impl Domain {
                     // The schema syncer stops, we need stop the schema validator to synchronize
                     // the schema version.
                     tidb_base::log_info!("reload schema in loop, schema syncer need restart");
-                    self.deregistered_on_pd_loss.store(true, Ordering::Release);
-                    self.reg_epoch.fetch_add(1, Ordering::SeqCst);
                     self.schema_validator.stop();
                     if let Err(err) = self.must_restart_syncer().await {
                         tidb_base::log_error!(
@@ -5234,8 +5017,6 @@ impl Domain {
                     if self.is_node_refused() {
                         self.revoke_sessions_for_refusal_locked(true).await;
                     } else {
-                        self.deregistered_on_pd_loss.store(false, Ordering::Release);
-                        self.reg_epoch.fetch_add(1, Ordering::SeqCst);
                         self.sessions_revoked_by_refusal
                             .store(false, Ordering::Release);
                         self.sessions_recovered_notify.notify_waiters();

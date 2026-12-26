@@ -8,12 +8,6 @@
 //!   background refresh)
 //! - `pkg/domain/infosync/info.go`: `"response not 200"`
 //!
-//! Note (D06.5 Part 2b): `store_server_info`, `remove_min_start_ts`, and `restart` are ported
-//! here as Part 2c groundwork (in Part 2b `/tidb/server/info/<ddl_id>` initial registration and
-//! shutdown deletion remain owned by `poc-domain::SchemaSync`). `put_kv_to_etcd`,
-//! `delete_key_from_etcd`, `new_etcd_session`, and `DdlOwnerCache` are live in production via
-//! topology registration/shutdown, `POST /labels`, `report_min_start_ts`, and `watch_ddl_owner_loop`.
-//!
 //! Standalone test binary because `tidb_log::init_logger_with_sinks` installs the global logger.
 
 use std::sync::Arc;
@@ -174,11 +168,12 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
         Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
         None,
     );
-    syncer.set_external_lease(Some(99));
+    syncer.restart().await.unwrap();
+    sink.take();
+    let etcd_puts = *etcd.put_calls.lock();
+    assert_eq!(etcd_puts, 1, "the restart stores the server info once");
 
     // 1. PutKVToEtcd (DDLLogger -> [category=ddl]): keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5).
-    //    `store_server_info` exercises the shared `put_kv_to_etcd` helper (Part 2c groundwork; live
-    //    Part 2b callers are `update_server_label_inner`, `store_min_start_ts`, `store_topology_info`).
     *etcd.fail_put.lock() = true;
     assert!(syncer.store_server_info().await.is_err());
     *etcd.fail_put.lock() = false;
@@ -218,7 +213,6 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     assert_eq!(lines, expected_timeout_puts);
 
     // 2. DeleteKeyFromEtcd (DDLLogger -> [category=ddl]): keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5).
-    //    `remove_min_start_ts` is Part 2c groundwork; live Part 2b caller is `remove_topology_info`.
     *etcd.fail_delete.lock() = true;
     syncer.remove_min_start_ts().await;
     *etcd.fail_delete.lock() = false;
@@ -240,7 +234,6 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     assert_eq!(lines, expected_dels);
 
     // 3. util.NewSession: logged once on failedCnt=0 (logIntervalCnt=15) across 3 retries.
-    //    `restart` is Part 2c groundwork; live Part 2b caller is `restart_topology`.
     *etcd.fail_session.lock() = true;
     assert!(syncer.restart().await.is_err());
     *etcd.fail_session.lock() = false;

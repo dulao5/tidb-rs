@@ -319,7 +319,7 @@ struct MockState {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy() {
+async fn storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy() {
     let state = Arc::new(MockState::default());
     state.data.lock().insert(b"m1".to_vec(), b"v1".to_vec());
     state.data.lock().insert(b"m2".to_vec(), b"v2".to_vec());
@@ -500,7 +500,7 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
         ]
     );
 
-    // Match client-go `txnsnapshot/scan.go:265` and `#591`'s `poc-kv` scan semantics:
+    // Match client-go `txnsnapshot/scan.go:265`'s scan semantics:
     // `ScanRequest` keeps the default 60s `ReadTimeoutMedium` on the wire while `KVStreamScanner`
     // enforces `MetaReadTier::Probe` / `FullLoad` locally per attempt (attempt 1 succeeded while
     // attempt 0's mock RPC was still blocked on `gate_rx`).

@@ -233,8 +233,8 @@ where
 /// Dynamic getter returning the node's current `server_id`.
 pub type ServerIdGetter = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Optional extra active `start_ts` source merged into `ReportMinStartTS` (for PoC
-/// `MinStartTsTracker` during transition).
+/// Optional extra active `start_ts` source merged into `ReportMinStartTS` (the domain's
+/// `MinStartTsTracker`).
 pub type ExtraMinStartTsFn = Arc<dyn Fn() -> Vec<u64> + Send + Sync>;
 
 /// Zero-blocking cached DDL owner server ID lookup (`crates/executor/src/table_reader.rs`).
@@ -352,7 +352,7 @@ impl Eq for ServerInfo {}
 impl ServerInfo {
     /// Constructs a local `ServerInfo` with R35 version, UUIDv4 `ddl_id`, `"role": "read-only"`,
     /// and `disable_rpc = true` by default (override via [`Self::with_disable_rpc`]).
-    // glue: local ServerInfo constructor shared with poc-domain
+    // glue: local ServerInfo constructor
     pub fn new(ip: String, listening_port: u32, status_port: u32) -> Self {
         let start_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1469,9 +1469,6 @@ pub struct InfoSyncer {
     min_start_ts_path: String,
     session_mgr: RwLock<Option<Arc<dyn SessionManager>>>,
     session: RwLock<Option<EtcdSession>>,
-    /// External etcd lease synchronized from `poc-domain::SchemaSync` during transition so
-    /// `store_min_start_ts` / `update_server_label` bind to the live registration lease.
-    external_lease: RwLock<Option<i64>>,
     topology_session: RwLock<Option<EtcdSession>>,
     /// Keeps `done()` / `topology_done()` receivers permanently pending when `etcd_cli` is `None`.
     never_done_tx: watch::Sender<bool>,
@@ -1494,10 +1491,8 @@ impl InfoSyncer {
     /// Constructs an [`InfoSyncer`] with an explicit local [`ServerInfo`] without performing
     /// `/tidb/server/info/<ddl_id>` registration or overwriting the process-global singleton.
     ///
-    /// Used by `poc-domain::SchemaSync` while `SchemaSync` owns `/tidb/server/info/<ddl_id>` so
-    /// topology registration (`/topology/tidb/<ip>:<listening_port>/{info,ttl}`) and cluster
-    /// discovery reuse `InfoSyncer` with zero double-registration.
-    // glue: unregistered InfoSyncer constructor for transition topology & discovery sharing
+    /// `Domain::init` registers it later, through [`Self::init`].
+    // glue: InfoSyncer constructor without registration
     pub fn new_unregistered(
         mut info: ServerInfo,
         etcd_cli: Option<Arc<dyn EtcdBackend>>,
@@ -1516,7 +1511,6 @@ impl InfoSyncer {
             min_start_ts_path: format!("{ServerMinStartTSPath}/{id}"),
             session_mgr: RwLock::new(None),
             session: RwLock::new(None),
-            external_lease: RwLock::new(None),
             topology_session: RwLock::new(None),
             never_done_tx,
             prometheus_cache: RwLock::new(PrometheusCache {
@@ -1579,30 +1573,10 @@ impl InfoSyncer {
         guard.observe_peer_versions(versions.iter().map(String::as_str));
     }
 
-    /// Synchronizes an external registration lease (owned by `poc-domain::SchemaSync` during
-    /// transition) so `store_server_info`, `store_min_start_ts`, and `update_server_label` bind
-    /// to the active etcd lease.
-    // glue: external registration lease hook for poc-domain transition
-    pub fn set_external_lease(&self, lease: Option<i64>) {
-        *self.external_lease.write() = lease;
-    }
-
-    /// Returns the active etcd lease from `self.session` or `self.external_lease`.
+    /// Returns the etcd lease of the active session, if any.
     // glue: resolves active registration lease without allowing lease-less writes
     fn active_lease(&self) -> Option<i64> {
-        self.session
-            .read()
-            .as_ref()
-            .map(EtcdSession::lease)
-            .or_else(|| *self.external_lease.read())
-    }
-
-    /// Updates local in-memory labels while enforcing `"role": "read-only"` (`D1`), without
-    /// writing `/tidb/server/info/<ddl_id>` (used when `SchemaSync` owns `/tidb/server/info`).
-    // glue: sync local ServerInfo labels for topology updates
-    pub fn set_local_labels(&self, mut labels: BTreeMap<String, String>) {
-        enforce_read_only_label(&mut labels);
-        self.set_dynamic_server_info(DynamicServerInfo { labels });
+        self.session.read().as_ref().map(EtcdSession::lease)
     }
 
     /// Stops the topology session, revokes its lease (immediately expiring `/ttl`), and
@@ -1654,8 +1628,8 @@ impl InfoSyncer {
     }
 
     /// Registers an optional extra start_ts source merged into [`Self::report_min_start_ts`]
-    /// (for PoC `MinStartTsTracker` during transition).
-    // glue: PoC transition hook for MinStartTsTracker merge
+    /// (the domain's `MinStartTsTracker`).
+    // glue: hook merging the domain's MinStartTsTracker
     pub fn set_extra_min_start_ts_fn(&self, f: Option<ExtraMinStartTsFn>) {
         *self.extra_min_start_ts.write() = f;
     }
@@ -2176,7 +2150,7 @@ impl InfoSyncer {
             }
         }
 
-        // Optional transition hook (PoC MinStartTsTracker): clone Arc and release read lock
+        // Optional extra source (the domain's MinStartTsTracker): clone Arc and release read lock
         // before invoking the callback.
         let extra_fn = self.extra_min_start_ts.read().as_ref().map(Arc::clone);
         if let Some(extra_fn) = extra_fn {
@@ -2665,7 +2639,6 @@ pub async fn global_info_syncer_init(
         min_start_ts_path: format!("{ServerMinStartTSPath}/{id}"),
         session_mgr: RwLock::new(None),
         session: RwLock::new(None),
-        external_lease: RwLock::new(None),
         topology_session: RwLock::new(None),
         never_done_tx,
         prometheus_cache: RwLock::new(PrometheusCache {
@@ -3662,7 +3635,7 @@ mod tests {
         syncer.report_min_start_ts(&store).await;
         assert_eq!(syncer.get_min_start_ts(), proc_txn_ts);
 
-        // Extra start_ts hook (e.g. PoC MinStartTsTracker) skips ancient ts and wins if lower.
+        // The extra start_ts source (the domain's MinStartTsTracker) skips ancient ts and wins if lower.
         let extra_ts = (now_ms - 250_000) << 18;
         syncer.set_extra_min_start_ts_fn(Some(Arc::new(move || vec![too_old_ts, extra_ts])));
         syncer.report_min_start_ts(&store).await;
@@ -3853,12 +3826,15 @@ mod tests {
         assert!(etcd.get_raw(info_key).is_some());
         assert!(etcd.get_raw(ttl_key).is_some());
 
-        // set_local_labels enforces role=read-only and store_topology_info refreshes /info.
-        syncer.set_local_labels(BTreeMap::from([
-            ("role".to_owned(), "read-write".to_owned()),
-            ("tier".to_owned(), "ro".to_owned()),
-        ]));
-        syncer.store_topology_info().await.unwrap();
+        // A label update keeps role=read-only and refreshes the topology /info.
+        syncer.restart().await.unwrap();
+        syncer
+            .update_server_label_inner(&BTreeMap::from([
+                ("role".to_owned(), "read-write".to_owned()),
+                ("tier".to_owned(), "ro".to_owned()),
+            ]))
+            .await
+            .unwrap();
         let (topo_bytes, topo_lease) = etcd.get_raw(info_key).unwrap();
         assert!(topo_lease.is_none());
         let topo: TopologyInfo = serde_json::from_slice(&topo_bytes).unwrap();
@@ -3991,7 +3967,7 @@ mod tests {
             Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
             None,
         );
-        // No session and no external lease -> every leased write MUST fail with 0 etcd PUTs.
+        // No session -> every leased write MUST fail with 0 etcd PUTs.
         assert_eq!(
             syncer.store_server_info().await.unwrap_err().to_string(),
             "infoSyncer session is not initialized"
@@ -4019,16 +3995,18 @@ mod tests {
         );
         assert_eq!(etcd.put_count(), 0);
 
-        // Once external lease is wired (as SchemaSync does), min_start_ts and label writes succeed
-        // using that lease (never lease = None).
-        syncer.set_external_lease(Some(777));
+        // Once there is a session, min_start_ts and label writes succeed with its lease (never
+        // lease = None).
+        syncer.restart().await.unwrap();
+        let lease = syncer.active_lease();
+        assert!(lease.is_some());
         syncer.store_min_start_ts().await.unwrap();
         let (_, min_ts_lease) = etcd.get_raw(&syncer.min_start_ts_path).unwrap();
-        assert_eq!(min_ts_lease, Some(777));
+        assert_eq!(min_ts_lease, lease);
 
         syncer.update_server_label_inner(&new_labels).await.unwrap();
         let (_, info_lease) = etcd.get_raw(&syncer.server_info_path).unwrap();
-        assert_eq!(info_lease, Some(777));
+        assert_eq!(info_lease, lease);
     }
 
     #[tokio::test]

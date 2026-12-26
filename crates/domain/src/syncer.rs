@@ -134,9 +134,6 @@ pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Callback invoked on every `/tidb/ddl/global_schema_version` watch update event.
-pub type OnGlobalVersionFn = Arc<dyn Fn() + Send + Sync>;
-
 /// Guard that resets the rewatching flag and observes `tidb_ddl_deploy_syncer_duration_seconds`
 /// (`type="rewatch", result="ok"`) once per `rewatch` task, matching Go's `defer` in
 /// `WatchGlobalSchemaVer`.
@@ -165,7 +162,6 @@ struct GlobalVerWatcher {
     event_tx: mpsc::Sender<GlobalVersionEvent>,
     rewatching: Arc<AtomicBool>,
     cancel_forwarder: Mutex<Option<watch::Sender<bool>>>,
-    on_global_version: RwLock<Option<OnGlobalVersionFn>>,
 }
 
 impl GlobalVerWatcher {
@@ -177,13 +173,7 @@ impl GlobalVerWatcher {
             event_tx,
             rewatching: Arc::new(AtomicBool::new(false)),
             cancel_forwarder: Mutex::new(None),
-            on_global_version: RwLock::new(None),
         }
-    }
-
-    // glue: set optional global-version fan-out callback
-    fn set_on_global_version(&self, cb: OnGlobalVersionFn) {
-        *self.on_global_version.write() = Some(cb);
     }
 
     // glue: install a backend watch receiver and spawn its forwarding task
@@ -198,7 +188,6 @@ impl GlobalVerWatcher {
             prev.send_replace(true);
         }
         let event_tx = self.event_tx.clone();
-        let on_global_version = self.on_global_version.read().as_ref().map(Arc::clone);
         let fut = async move {
             loop {
                 tokio::select! {
@@ -208,9 +197,6 @@ impl GlobalVerWatcher {
                     ev = backend_rx.recv() => {
                         match ev {
                             Some(()) => {
-                                if let Some(cb) = &on_global_version {
-                                    cb();
-                                }
                                 // Coalesce bursts while preserving at least one pending reload.
                                 let _ = event_tx.try_send(GlobalVersionEvent::Updated);
                             }
@@ -388,15 +374,6 @@ impl EtcdSchemaSyncer {
             Some(flag) => flag.load(Ordering::SeqCst),
             None => EnableMDL.load(Ordering::SeqCst),
         }
-    }
-
-    /// Registers a callback invoked on every `/tidb/ddl/global_schema_version` watch event,
-    /// allowing coexisting consumers (such as `poc-domain`'s `Registry`) to wake immediately
-    /// while keeping a single etcd watch.
-    // glue: single-watch wake fan-out for coexisting PoC Registry
-    pub fn with_on_global_version(self, cb: OnGlobalVersionFn) -> Self {
-        self.watcher.set_on_global_version(cb);
-        self
     }
 
     /// Overrides the backoff between failed rewatch attempts (for deterministic tests).
@@ -1250,17 +1227,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_global_version_callback_fires_and_canceled_rewatch_records_metric() {
-        use std::sync::atomic::AtomicUsize;
-
+    async fn canceled_rewatch_records_metric() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
         let etcd = MockSyncerEtcd::new();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let wakes_cb = Arc::clone(&wakes);
         let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-wake")
-            .with_on_global_version(Arc::new(move || {
-                wakes_cb.fetch_add(1, Ordering::SeqCst);
-            }))
             .with_rewatch_retry_interval(Duration::from_millis(50));
         syncer.init().await.unwrap();
 
@@ -1271,7 +1241,6 @@ mod tests {
                 .unwrap(),
             GlobalVersionEvent::Updated
         );
-        assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
         // Close mid-rewatch -> RewatchGuard still records SYNCER_REWATCH ok once.
         etcd.state.lock().fail_watch_remaining = 100;

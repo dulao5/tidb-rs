@@ -444,7 +444,7 @@ impl UpgradeGuard {
         self.slots.read().active_error()
     }
 
-    /// Statement admission check wired into `DomainAccessor`, `Session`, `Router`, and `PocState`.
+    /// Statement admission check wired into `DomainAccessor` and `Session`.
     // glue: D06.5 Part 2d L2/L4 statement admission guard
     pub fn check_admission(&self) -> Result<(), Error> {
         if let Some(err) = self.refusal_error() {
@@ -478,8 +478,7 @@ impl UpgradeGuard {
     }
 }
 
-/// Exponential refusal recovery backoff shared across `Domain::load_schema_in_loop` and
-/// `poc_domain::SchemaSync`.
+/// Exponential refusal recovery backoff used by `Domain::load_schema_in_loop`.
 ///
 /// Keeps the current backoff exponent when a node rapidly flaps (`recover -> re-refuse` within
 /// one `schema_lease`), resets to `base` once non-refused for `>= schema_lease`, and arms a
@@ -834,7 +833,7 @@ pub fn validate_core_systable_schema(tbl: &TableInfo) -> Result<(), Error> {
 /// Strictly decodes and schema-validates a Layer 4 core `mysql.*` `TableInfo` JSON payload
 /// (`D7 = (a1)` zero-value tolerance + `TableInfoVersion5` + required columns/types), logging
 /// deduplicated `WARN`s for tolerated unknown zero-value fields.
-// glue: D06.5 Part 2d L4 strict TableInfo decode and schema validation shared with poc-domain
+// glue: D06.5 Part 2d L4 strict TableInfo decode and schema validation
 pub fn decode_and_validate_core_systable(
     raw: &[u8],
     table_id: i64,
@@ -910,7 +909,7 @@ pub fn classify_systable_error(db: &str, table: &str, err: &Error) -> Option<Err
 }
 
 /// Message-based L4 schema/metadata incompatibility classifier for callers using wrapped string
-/// errors (`poc_domain::Error`). Row/handle decode errors are treated as transient (not refusal).
+/// errors. Row/handle decode errors are treated as transient (not refusal).
 // glue: D06.5 Part 2d L4 string error classifier
 pub fn classify_systable_error_msg(db: &str, table: &str, msg: &str) -> Option<Error> {
     if !is_core_systable(db, table) {

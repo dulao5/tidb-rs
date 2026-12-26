@@ -34,20 +34,18 @@ mod tests {
 
     #[test]
     fn init_metrics_vars_initializes_all_ten_handles() {
+        // The handles are the process's: other tests count on them at the same time.
         let m = metrics_vars();
         let before = m.get_latest_counter.get();
         m.get_latest_counter.inc();
-        assert_eq!(m.get_latest_counter.get(), before + 1);
+        assert!(m.get_latest_counter.get() > before);
 
         let snap_before = m.load_schema_counter_snapshot.get();
         m.load_schema_counter_snapshot.inc();
-        assert_eq!(m.load_schema_counter_snapshot.get(), snap_before + 1);
+        assert!(m.load_schema_counter_snapshot.get() > snap_before);
 
         let count_before = m.load_schema_duration_total.get_sample_count();
         m.load_schema_duration_total.observe(0.005);
-        assert_eq!(
-            m.load_schema_duration_total.get_sample_count(),
-            count_before + 1
-        );
+        assert!(m.load_schema_duration_total.get_sample_count() > count_before);
     }
 }
