@@ -1,5 +1,5 @@
 //! Wire-protocol handshake and `COM_INIT_DB` tests backed by `tidb_privilege::Handle` and
-//! `tidb_privilege::UserPrivileges` (the exact auth surface `PocQueryCtx` delegates to).
+//! `tidb_privilege::UserPrivileges` (what the production driver uses).
 //!
 //! Runs completely offline against a loopback `tidb_server::server::Server` without requiring PD
 //! or TiKV.
