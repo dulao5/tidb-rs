@@ -357,13 +357,10 @@ impl Manager {
     // glue: D15.2 Option 1B node-local QUERY WATCH REMOVE <id>
     pub fn remove_local_watch(&self, id: i64) -> Result<(), Error> {
         if !is_local_watch_id(id) {
-            return Err(
-                tidb_base::dbterror::plannererrors::ErrNotSupportedYet.fast_gen_by_args(
-                    tidb_base::go_args![
-                        "QUERY WATCH REMOVE for cluster watch IDs on read-only node (run on a Go TiDB node)"
-                    ],
-                ),
-            );
+            return Err(tidb_base::blocked::blocked(
+                "X",
+                "QUERY WATCH REMOVE for cluster watch IDs on read-only node (run on a Go TiDB node)",
+            ));
         }
         let _guard = self.query_lock.lock();
         let now = Instant::now();

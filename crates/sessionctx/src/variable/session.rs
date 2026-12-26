@@ -18,7 +18,7 @@ use tidb_base::gostd::time::Location;
 
 use tidb_base::gofmt::Arg;
 
-use super::error::{ErrNotSupportedYet, ErrUnknownSystemVar};
+use super::error::ErrUnknownSystemVar;
 use super::names::{CharacterSetConnection, CollationConnection, ErrorCount, WarningCount};
 use super::variable::{ScopeGlobal, ScopeSession, get_sys_var};
 
@@ -859,7 +859,7 @@ impl SessionVars {
     /// `session.SetGlobalSysVar`): the value is validated as in Go; INSTANCE-scope variables
     /// run their SetGlobal hook (Go returns before persisting them too); any other variable
     /// would be persisted to mysql.global_variables by Go, which tidb-rs does not write:
-    /// it returns "not supported".
+    /// it is refused.
     // glue: session.SetGlobalSysVar (block D05.3) restricted to the read-only phase
     pub fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), Error> {
         let Some(sv) = get_sys_var(name) else {
@@ -872,9 +872,10 @@ impl SessionVars {
         if sv.has_instance_scope() {
             return sv.set_global_from_hook(self, &value, false);
         }
-        Err(ErrNotSupportedYet.gen_with_stack_by_args(vec![Arg::from(
-            "SET GLOBAL on tidb-rs; run it on Go TiDB".to_owned(),
-        )]))
+        Err(tidb_base::blocked::blocked(
+            "X",
+            "SET GLOBAL on tidb-rs; run it on Go TiDB",
+        ))
     }
 
     /// GetSystemVar gets the string value of a system variable.
