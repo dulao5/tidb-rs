@@ -11,20 +11,18 @@ process, tech debt and performance plan, with HTML diagrams), then
 
 ## Status
 
-One `tidb-server` binary carries two stacks:
+The `tidb-server` binary runs the ported stack:
 
-- **New stack** (`crates/*` ranked in `layers.toml`, ranks 0–16): ported block by block from Go
+- **The stack** (`crates/*` ranked in `layers.toml`, ranks 0–16): ported block by block from Go
   v8.5.8, every function marked `// go: <Func> L1|L2`. Covers the read path: MySQL protocol,
   session and system variables, parser, the logical and physical optimizer (cost model v2,
   cardinality, ranger, join reorder), executors (point get, table/index readers, IndexLookUp,
   hash, merge, index lookup and index hash joins, Apply, aggregation, sort/TopN, CTE, set operations, EXPLAIN ANALYZE),
   instance plan cache, coprocessor cache, statistics and InfoSchema v2 caches. Anything not
   ported yet is an explicit boundary that returns error 1235 naming the block it waits for.
-- **PoC stack** (`crates/poc/*`, frozen since 2026-12-01): the original prototype; only crash and
-  correctness fixes. It still hosts the server entry point.
 
-Every statement runs on the new stack, or is refused with error 1235; the PoC engine answers nothing
-any more and is being deleted (#1627). `--new-stack=strict` is still accepted, without effect.
+The original prototype engine is deleted (#1627): every statement runs on the ported stack, or is
+refused with error 1235. `--new-stack=strict` is still accepted, without effect.
 Progress counts only statements the new stack runs with results equal to Go.
 
 Not ported (done by Go TiDB in the same cluster): writes and transactions beyond reads, DDL,
@@ -87,13 +85,10 @@ IDs used in docs, issues, PRs and code comments, and where each is defined:
 ## Layout
 
 ```
-crates/<crate>      new-stack crates; ranks and allowed dependencies in layers.toml
+crates/<crate>      crates of the server; ranks and allowed dependencies in layers.toml
                     (server 16, session 15, executor 14, planner 13, ...; see docs/architecture)
-crates/poc/*        frozen PoC stack; crates/poc/server holds the tidb-server entry point
-                    (`tidb-server --help`) and crates/poc/session the router
+crates/poc/server   the tidb-server entry point (`tidb-server --help`)
 crates/parser       SQL parser ported from TiDB's parser.y (see crates/parser/README.md)
-crates/mysql-protocol, crates/meta, crates/distsql, crates/sql
-                    PoC-era crates still used by the PoC stack
 third_party/tikv    TiKV's tidb_query_* crates, vendored unmodified; used as test oracles
 tools/ab            A/B harness: same queries on Go TiDB and tidb-rs, compares rows, column
                     metadata and errors (see tools/ab/README.md)

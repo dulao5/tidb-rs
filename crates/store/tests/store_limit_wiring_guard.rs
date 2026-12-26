@@ -14,8 +14,7 @@ use tidb_store::driver::TiKVDriver;
 
 /// Production files allowed to construct `tikv_client::TransactionClient` / `RawClient`, each
 /// verified to register the created client with `register_store_limit_client`.
-const REGISTERED_CLIENT_CONSTRUCTORS: &[&str] =
-    &["crates/poc/kv/src/lib.rs", "crates/store/src/driver/mod.rs"];
+const REGISTERED_CLIENT_CONSTRUCTORS: &[&str] = &["crates/store/src/driver/mod.rs"];
 
 fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {

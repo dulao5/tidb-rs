@@ -39,8 +39,8 @@ AREAS = [
     ("executor build / open / next / close", ("crates/executor/src/",)),
     ("chunk / row decode", ("crates/chunk/src/", "crates/tablecodec/", "crates/rowcodec")),
     ("session statement flow", ("crates/session/src/", "crates/sessionctx/src/")),
-    ("router (PoC glue) and the binary protocol params", ("crates/poc/session/", "crates/server/src/")),
-    ("MySQL protocol, TLS and connection loop", ("crates/mysql-protocol/", "rustls")),
+    ("MySQL protocol and connection loop", ("crates/server/src/",)),
+    ("TLS", ("rustls",)),
 ]
 NOISE = {"clone", "poll", "to_owned", "to_string", "from", "into", "{closure#0}", "{closure#1}",
          "{async_fn#0}", "{async_block#0}", "new", "default", "collect", "extend", "push"}

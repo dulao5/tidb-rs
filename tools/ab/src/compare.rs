@@ -21,8 +21,7 @@ use crate::sql::{self, Token, TokenKind};
 /// ER_NOT_SUPPORTED_YET: tidb-rs's "not implemented" answer.
 pub const ER_NOT_SUPPORTED_YET: u16 = 1235;
 
-/// The prototype's fixed "not supported" answers (T1), generated from its sources by
-/// `scripts/prototype_not_supported.py`.
+/// The fixed "not supported" answers (T1) of the prototype engine, which is deleted.
 const PROTOTYPE_NOT_SUPPORTED: &str = include_str!("../prototype-not-supported.txt");
 
 static PROTOTYPE_ANSWER: LazyLock<Regex> = LazyLock::new(|| {

@@ -2,15 +2,8 @@
 resolver = "2"
 members = [
   "crates/poc/server",
-  "crates/mysql-protocol",
   "crates/parser",
   "crates/query-smoke",
-  "crates/poc/kv",
-  "crates/meta",
-  "crates/distsql",
-  "crates/sql",
-  "crates/poc/executor",
-  "crates/poc/session",
   "crates/metrics",
   "crates/prof-conf",
   "crates/cpu-profiler",
@@ -127,18 +120,11 @@ tikv_alloc = { path = "third_party/tikv-shims/tikv_alloc" }
 tikv_util = { path = "third_party/tikv-shims/tikv_util" }
 tracker = { path = "third_party/tikv-shims/tracker" }
 # First-party crates.
-tidb-distsql = { path = "crates/distsql" }
-poc-kv = { path = "crates/poc/kv" }
-tidb-meta = { path = "crates/meta" }
 tidb-metrics = { path = "crates/metrics" }
 tidb-prof-conf = { path = "crates/prof-conf" }
 tidb-cpu-profiler = { path = "crates/cpu-profiler" }
 tidb-thread-class = { path = "crates/thread-class" }
-tidb-mysql-protocol = { path = "crates/mysql-protocol" }
 tidb-parser = { path = "crates/parser" }
-tidb-sql = { path = "crates/sql" }
-poc-executor = { path = "crates/poc/executor" }
-poc-session = { path = "crates/poc/session" }
 tidb-types = { path = "crates/types" }
 tidb-base = { path = "crates/base" }
 tidb-log = { path = "crates/log" }
