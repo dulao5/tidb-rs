@@ -4069,37 +4069,32 @@ impl SessionCore {
     pub fn show_process_info(&self) -> Option<Arc<ProcessInfo>> {
         self.sctx.process_info.load_full()
     }
+}
 
-    /// `UpdateProcessInfo()`.
-    // go: session.UpdateProcessInfo L2 (omits TableIDs/IndexNames until D05.2 collects them on StmtCtx)
-    pub fn update_process_info(&mut self) {
-        let ext_pinned_ts = self
-            .sctx
-            .external_read
-            .config
-            .and_then(|c| c.mode.pinned_ts());
-        let vars = &self.sctx.vars;
-        self.sctx.process_info.mutate_if_present(
-            |old| {
-                let needs_lower_ext_ts = ext_pinned_ts.is_some_and(|ext_ts| {
-                    old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts
-                });
-                old.cur_txn_start_ts == 0 || needs_lower_ext_ts
-            },
-            |updated| {
-                updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
-                updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
-                if vars.snapshot_ts != 0 {
-                    updated.cur_txn_start_ts = vars.snapshot_ts;
-                }
-                if let Some(ext_ts) = ext_pinned_ts
-                    && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
-                {
-                    updated.cur_txn_start_ts = ext_ts;
-                }
-            },
-        );
-    }
+/// `UpdateProcessInfo()`: the start timestamp of the transaction, if the process info was set
+/// before the transaction had one. `ext_pinned_ts` is the timestamp that external reads are
+/// pinned to.
+// go: session.UpdateProcessInfo L2 (omits TableIDs/IndexNames until D05.2 collects them on StmtCtx)
+fn update_process_info(slot: &ProcessInfoSlot, vars: &SessionVars, ext_pinned_ts: Option<u64>) {
+    slot.mutate_if_present(
+        |old| {
+            let needs_lower_ext_ts = ext_pinned_ts
+                .is_some_and(|ext_ts| old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts);
+            old.cur_txn_start_ts == 0 || needs_lower_ext_ts
+        },
+        |updated| {
+            updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+            updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
+            if vars.snapshot_ts != 0 {
+                updated.cur_txn_start_ts = vars.snapshot_ts;
+            }
+            if let Some(ext_ts) = ext_pinned_ts
+                && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
+            {
+                updated.cur_txn_start_ts = ext_ts;
+            }
+        },
+    );
 }
 
 /// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot` (internal SQL
@@ -4498,6 +4493,12 @@ impl SessionContext for SessionCore {
             refresh_expr_ctx,
             plan_ctx: base_plan_ctx.clone(),
             read_ts: self.sctx.subquery_read_ts.clone(),
+            process_info: Arc::clone(&self.sctx.process_info),
+            ext_pinned_ts: self
+                .sctx
+                .external_read
+                .config
+                .and_then(|c| c.mode.pinned_ts()),
         };
         Some(Arc::new(
             move |vars: &mut SessionVars,
@@ -5371,6 +5372,8 @@ struct SubquerySessionShared {
     refresh_expr_ctx: tidb_planner::planctx::RefreshExprCtxFn,
     plan_ctx: tidb_planner::planctx::SessionPlanCtx,
     read_ts: Option<SubqueryReadTsSnapshot>,
+    process_info: Arc<ProcessInfoSlot>,
+    ext_pinned_ts: Option<u64>,
 }
 
 /// Starts a timestamp request without waiting for it, so that PD answers while this thread
@@ -5487,6 +5490,13 @@ impl SessionContext for SubquerySessionCtx<'_> {
         _command: u8,
         _max_execution_time: u64,
     ) {
+    }
+    fn update_process_info(&mut self) {
+        update_process_info(
+            &self.shared.process_info,
+            self.vars,
+            self.shared.ext_pinned_ts,
+        );
     }
     fn advise_optimize_with_plan_and_then_warm_up(&mut self, _plan: &Plan) -> Result<(), Error> {
         Ok(())
