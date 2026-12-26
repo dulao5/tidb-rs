@@ -16,6 +16,7 @@ pub mod tikv;
 pub mod txn;
 
 pub use store_limit::{install_store_limit_hook, register_store_limit_client};
+pub use tikv_client::store_shutting_down;
 
 /// Registers `tikv-client`'s client-go / PD client Prometheus metrics (`tidb_tikvclient_*`,
 /// `pd_client_*`) so they are exported from startup.

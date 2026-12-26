@@ -167,12 +167,11 @@ impl RateLimit {
 }
 
 /// CopRuntimeStats contains execution detail information.
-///
-/// `ReqStats` (client-go `RegionRequestRuntimeStats`) has no client-rust counterpart and is
-/// never set (D07.2 spec §6).
 #[derive(Clone, Debug, Default)]
 pub struct CopRuntimeStats {
     pub cop_exec_details: tidb_execdetails::execdetails::CopExecDetails,
+    /// The requests sent for this response (`ReqStats`).
+    pub req_stats: Option<tidb_execdetails::clientgo::RegionRequestRuntimeStats>,
     pub copr_cache_hit: bool,
 }
 

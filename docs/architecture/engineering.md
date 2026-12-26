@@ -128,7 +128,6 @@ python3 scripts/converge.py --block D08.7 --func-blocks ../tidb-rs-tracker/data/
 |---|---|---|
 | R62 | 遇到 TiFlash/MPP 边界时改用 TiKV 重新规划（行相同，EXPLAIN/性能不同） | MPP 执行 #853 |
 | R66 | DML 的 PREPARE 推迟到 EXECUTE 才检查表/列/权限（为 tiup bench） | 写路径移植 |
-| R58–R60 | EXPLAIN ANALYZE 缺 RU、cop RPC/backoff、点查快照统计 | N10 资源控制；EA2/EA3 |
 | R44 | 副本读拒绝 learner | client-rust 支持 learner 读 |
 
 ### 7.2 结构性负债

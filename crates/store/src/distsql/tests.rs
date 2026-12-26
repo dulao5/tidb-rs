@@ -407,7 +407,7 @@ async fn test_select_with_runtime_stats() {
     sr.close().unwrap();
 }
 
-// Port of Go `TestSelectResultRuntimeStats` (without client-go `rpc_info` per spec §7 item 4).
+// Port of Go `TestSelectResultRuntimeStats`.
 #[test]
 fn test_select_result_runtime_stats() {
     let stmt_stats = RuntimeStatsColl::default();
@@ -431,6 +431,20 @@ fn test_select_result_runtime_stats() {
     stmt_stats.register_stats(1, s2);
     let stats = stmt_stats.get_root_stats(1);
     let expect = "time:1s, loops:1, cop_task: {num: 4, max: 1s, min: 1ms, avg: 500.5ms, p95: 1s, max_proc_keys: 200, p95_proc_keys: 200, tot_proc: 2s, tot_wait: 2s, copr_cache_hit_ratio: 0.00, max_distsql_concurrency: 15}, backoff{RegionMiss: 2ms}";
+    assert_eq!(stats.string(), expect);
+    // Idempotence.
+    assert_eq!(stats.string(), expect);
+
+    s1.req_stat.record_rpc_runtime_stats("Cop", 1_000_000_000);
+    s1.req_stat
+        .error_stats
+        .record_rpc_error_stats("server_is_busy");
+    s1.req_stat
+        .error_stats
+        .record_rpc_error_stats("server_is_busy");
+    stmt_stats.register_stats(2, s1.clone_stats());
+    let stats = stmt_stats.get_root_stats(2);
+    let expect = "cop_task: {num: 2, max: 1s, min: 1ms, avg: 500.5ms, p95: 1s, max_proc_keys: 200, p95_proc_keys: 200, tot_proc: 1s, tot_wait: 1s, copr_cache_hit_ratio: 0.00, max_distsql_concurrency: 15}, rpc_info:{Cop:{num_rpc:1, total_time:1s}, rpc_errors:{server_is_busy:2}}, backoff{RegionMiss: 1ms}";
     assert_eq!(stats.string(), expect);
     // Idempotence.
     assert_eq!(stats.string(), expect);
@@ -462,14 +476,14 @@ fn test_select_result_runtime_stats() {
             ]),
             ..Default::default()
         },
-        copr_cache_hit: false,
+        ..Default::default()
     };
     let cs2 = CopRuntimeStats {
         cop_exec_details: CopExecDetails {
             backoff_sleep: BTreeMap::from([("RegionMiss".to_owned(), 2_000_000)]),
             ..Default::default()
         },
-        copr_cache_hit: false,
+        ..Default::default()
     };
     ov.merge_cop_runtime_stats(&cs1, Duration::from_millis(5));
     ov.merge_cop_runtime_stats(&cs2, Duration::from_millis(7));
@@ -809,7 +823,7 @@ async fn test_update_cop_runtime_stats() {
             callee_address: addr.to_owned(),
             ..Default::default()
         },
-        copr_cache_hit: false,
+        ..Default::default()
     };
 
     // 1. RuntimeStatsColl == None -> no-op.
@@ -918,7 +932,7 @@ async fn update_cop_runtime_stats_observes_the_read_sli() {
             },
             ..Default::default()
         },
-        copr_cache_hit: false,
+        ..Default::default()
     };
     let (small0, large0) = (small(), large());
 
@@ -973,7 +987,7 @@ async fn select_result_drop_without_close_stops_workers_and_zeros_mem_tracker() 
                 callee_address: "127.0.0.1:20160".to_owned(),
                 ..Default::default()
             },
-            copr_cache_hit: false,
+            ..Default::default()
         }),
         resp_time: Duration::from_millis(5),
     })]);
@@ -1061,7 +1075,7 @@ async fn select_result_close_registers_final_cop_info_after_resp_close() {
                 },
                 ..Default::default()
             },
-            copr_cache_hit: false,
+            ..Default::default()
         }),
         resp_time: Duration::from_millis(4),
     })]);
@@ -2745,7 +2759,7 @@ async fn explain_analyze_merges_the_summaries_of_three_partitions() {
                 callee_address: addr.to_owned(),
                 ..Default::default()
             },
-            copr_cache_hit: false,
+            ..Default::default()
         })
     };
     // p0: 3 rows, p1: empty, p2: 2 rows.

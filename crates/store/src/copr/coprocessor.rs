@@ -21,6 +21,7 @@ use tidb_runtime::home_tasks::HomeTasks;
 use tidb_base::errors::Error;
 use tidb_base::gostd::math;
 use tidb_base::kv::{StoreType, TiDB, TiKV};
+use tidb_execdetails::clientgo::RegionRequestRuntimeStats;
 use tidb_kv::kv::{IsoLevel, PriorityHigh, PriorityLow, RC, RCCheckTS, ReqTypeDAG, Request, SI};
 use tidb_kv::option::{ReplicaReadClosestAdaptive, ReplicaReadLeader, ReplicaReadLearner};
 use tidb_kv::{Key, KeyRange};
@@ -33,8 +34,8 @@ use super::key_ranges::KeyRanges;
 use super::region_cache::RegionCache;
 use super::store::{Store, get_end_point_type};
 use super::tikv::{
-    Backoffer, ClientHelper, RPCContext, RateLimit, RegionVerID, TiKVRegionCache, TiKVStore,
-    Variables, get_request_source, merge_from_scan_detail_v2, merge_from_time_detail,
+    Backoffer, ClientHelper, RPCContext, RateLimit, RegionVerID, ReqStats, TiKVRegionCache,
+    TiKVStore, Variables, get_request_source, merge_from_scan_detail_v2, merge_from_time_detail,
 };
 use crate::util::paging;
 
@@ -1328,10 +1329,10 @@ pub(crate) struct CopIteratorWorker<S: TiKVStore> {
     shared: Arc<CopIteratorShared<S>>,
     task_ch: Option<Arc<tokio::sync::Mutex<mpsc::Receiver<CopTask>>>>,
     resp_chan: Option<mpsc::Sender<RespMsg>>,
-    /// One-shot consumption guard mirroring Go's per-worker `worker.kvclient.Stats != nil`
-    /// lifecycle (`handleTaskOnce` sets it; `collectKVClientRuntimeStats` clears it so batched
-    /// sub-responses do not double-count `bo`'s backoffs).
-    has_pending_stats: AtomicBool,
+    /// Go's `worker.kvclient.Stats`: `handleTaskOnce` sets it when it is `None`, and
+    /// `collectKVClientRuntimeStats` takes it, so batched sub-responses do not count the
+    /// requests and `bo`'s backoffs again.
+    req_stats: Mutex<Option<RegionRequestRuntimeStats>>,
 }
 
 /// copIteratorTaskSender sends tasks to taskCh then wait for the workers to exit.
@@ -1813,7 +1814,7 @@ fn new_cop_iterator_worker<S: TiKVStore>(
         shared: it.shared.clone(),
         task_ch,
         resp_chan: None,
-        has_pending_stats: AtomicBool::new(false),
+        req_stats: Mutex::new(None),
     }
 }
 
@@ -2134,8 +2135,12 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             tikv_client::CopStaleRead::Off
         };
         let start_time = Instant::now();
-        if self.shared.stats.is_some() {
-            self.has_pending_stats.store(true, Ordering::Relaxed);
+        let sent = self.shared.stats.is_some().then(ReqStats::default);
+        if sent.is_some() {
+            self.req_stats
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default);
         }
         // Keep the request-rate token and send attempt in a small scope so the token is
         // released immediately after the send attempt returns (and on error, panic, or
@@ -2160,15 +2165,28 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             if endpoint == super::tikv::EndpointType::TiDB {
                 self.shared
                     .kvclient
-                    .send_tidb_cop_req(bo, cop_req, &task.store_addr, timeout)
+                    .send_tidb_cop_req(bo, cop_req, &task.store_addr, timeout, sent.as_ref())
                     .await
             } else {
                 self.shared
                     .kvclient
-                    .send_req_ctx(bo, cop_req, task.region, timeout, replica_read, stale_read)
+                    .send_req_ctx(
+                        bo,
+                        cop_req,
+                        task.region,
+                        timeout,
+                        replica_read,
+                        stale_read,
+                        sent.as_ref(),
+                    )
                     .await
             }
         };
+        if let Some(sent) = sent
+            && let Some(stats) = &mut *self.req_stats.lock().unwrap()
+        {
+            stats.merge(&sent.into_inner().unwrap());
+        }
         let (cop_resp, rpc_ctx, store_addr) = match send {
             Ok(r) => r,
             Err(e) => {
@@ -2248,6 +2266,9 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             task.region.get_id(),
             task.store_addr
         );
+        if let Some(stats) = &*self.req_stats.lock().unwrap() {
+            log_str += &format!(" stats:{}", stats.string());
+        }
         if bo.get_total_sleep() > minLogBackoffTime {
             log_str += &format!(" backoff_ms:{}", bo.get_total_sleep());
         }
@@ -2773,10 +2794,19 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         } else {
             tidb_base::log_debug!("coprocessor encounters lock", "lock" => lock_str.as_str());
         }
-        self.shared
+        let (start, slept) = (Instant::now(), bo.get_total_sleep());
+        let r = self
+            .shared
             .kvclient
             .resolve_lock_and_wait(bo, lock_err)
-            .await
+            .await;
+        if let Some(stats) = &mut *self.req_stats.lock().unwrap() {
+            // client-go counts the resolving without the wait after it.
+            let slept_ns = (bo.get_total_sleep() - slept).saturating_mul(1_000_000);
+            let resolving = (start.elapsed().as_nanos() as i64).saturating_sub(slept_ns);
+            stats.record_rpc_runtime_stats("ResolveLock", resolving.max(0));
+        }
+        r
     }
 
     // go: copIteratorWorker.buildCacheKey L1
@@ -2980,9 +3010,10 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         if let Some(c) = rpc_ctx {
             cop_stats.cop_exec_details.callee_address = c.addr.clone();
         }
-        if !self.has_pending_stats.swap(false, Ordering::Relaxed) {
+        let Some(req_stats) = self.req_stats.lock().unwrap().take() else {
             return;
-        }
+        };
+        cop_stats.req_stats = Some(req_stats);
         let backoff_times = bo.get_backoff_times();
         if !backoff_times.is_empty() {
             let backoff_sleep_ms = bo.get_backoff_sleep_ms();
@@ -3008,7 +3039,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         bo: &S::Backoffer,
         rpc_ctx: Option<&RPCContext>,
     ) {
-        if self.has_pending_stats.load(Ordering::Relaxed)
+        if self.req_stats.lock().unwrap().is_some()
             && let Some(stats) = &self.shared.stats
         {
             let mut cop_stats = CopRuntimeStats::default();

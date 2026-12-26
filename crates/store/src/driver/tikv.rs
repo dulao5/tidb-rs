@@ -784,6 +784,27 @@ impl Default for SnapshotOptions {
     }
 }
 
+// glue: client-rust's request stats as tidb-execdetails' port of the same client-go type
+pub(crate) fn to_region_request_runtime_stats(
+    stats: tikv_client::RegionRequestRuntimeStatsSnapshot,
+) -> RegionRequestRuntimeStats {
+    RegionRequestRuntimeStats {
+        rpc_stats_list: stats
+            .rpc_stats
+            .into_iter()
+            .map(|s| RPCRuntimeStats {
+                cmd: s.cmd.to_owned(),
+                count: s.count,
+                consume: s.consume_nanos,
+            })
+            .collect(),
+        error_stats: RequestErrorStats {
+            err_stats: stats.err_stats,
+            other_err_cnt: stats.other_err_cnt,
+        },
+    }
+}
+
 /// RAII drop guard that flushes a single call's `client-rust` [`tikv_client::SnapshotRuntimeStats`]
 /// (`TimeDetail`, `ScanDetail`, RPC stats/errors, backoffs, and `ResolveLockTime`) into the
 /// snapshot's [`SnapshotRuntimeStats`] on completion, error, or cancellation.
@@ -820,22 +841,8 @@ impl Drop for SnapshotRuntimeStatsGuard {
             || !snap.rpc_stats.err_stats.is_empty()
             || snap.rpc_stats.other_err_cnt > 0
         {
-            self.dst.record_rpc_stats(&RegionRequestRuntimeStats {
-                rpc_stats_list: snap
-                    .rpc_stats
-                    .rpc_stats
-                    .into_iter()
-                    .map(|s| RPCRuntimeStats {
-                        cmd: s.cmd.to_owned(),
-                        count: s.count,
-                        consume: s.consume_nanos,
-                    })
-                    .collect(),
-                error_stats: RequestErrorStats {
-                    err_stats: snap.rpc_stats.err_stats,
-                    other_err_cnt: snap.rpc_stats.other_err_cnt,
-                },
-            });
+            self.dst
+                .record_rpc_stats(&to_region_request_runtime_stats(snap.rpc_stats));
         }
         for (kind, times) in snap.backoff_times {
             let sleep_ms = snap.backoff_sleep_ms.get(kind).copied().unwrap_or(0) as usize;

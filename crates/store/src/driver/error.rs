@@ -423,6 +423,13 @@ mod tests {
         .into()
     }
 
+    /// client-go's `ErrTiDBShuttingDown`, which `ToTiDBErr` passes on as it is.
+    #[test]
+    fn shutting_down() {
+        let e = to_tidb_err(tikv_client::Error::ShuttingDown.into());
+        assert_eq!(e.to_string(), "tidb server shutting down");
+    }
+
     /// client-go's `longestSleepCfg` errors, through `ToTiDBErr`.
     #[test]
     fn spent_budgets() {

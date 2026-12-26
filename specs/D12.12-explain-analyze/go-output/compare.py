@@ -3,16 +3,13 @@
 
     python3 compare.py <go dir> <tidb-rs dir>
 
-Drops the fields of rulings R58-R60 from the Go side, treats HashAgg loops (and of the
-operators above it) as structure-only (ruling R61, spec section 6 item 8), and accepts keys Go prints only
+Treats HashAgg loops (and of the operators above it) as structure-only (ruling R61, spec section 6 item 8), and accepts keys Go prints only
 when > 0. Prints one line per statement and format: equal, unstable-only or different.
 """
 import json, os, re, sys
 
 go_dir, rs_dir = sys.argv[1], sys.argv[2]
 DUR = re.compile(r"^(0s|\d+(\.\d+)?(ns|µs|ms|s|m|h)|(\d+h)?(\d+m)?\d+(\.\d+)?s)$")
-EXEMPT_READER = {"rpc_info", "rpc_errors", "backoff"}             # R59
-POINT_KEEP = {"time", "loops", "RU"}                              # R60
 # Keys Go prints only when the value is > 0 (client-go util/execdetails.go ScanDetail.String
 # :455 and TimeDetail.String :660; TiDB distsql/select_result.go and util/execdetails): may be
 # absent from every Go run and present in Rust (spec 5.3 "only in some Go runs" keys).
@@ -46,11 +43,6 @@ def parse(s):
         k, sep, v = it.partition(":")
         items.append((k.strip(), v.strip()) if sep else (it.strip(), ""))
     return items
-
-def exempt(items, op):
-    if op.startswith(("Point_Get", "Batch_Point_Get")):
-        return [(k, v) for k, v in items if k in POINT_KEEP]
-    return [(k, v) for k, v in items if k not in EXEMPT_READER and not k.endswith("_backoff")]
 
 def cmp_tree(gos, rs, path, diffs, unstable, structure_only=()):
     keys_all = [k for k, _ in gos[0] if all(k in dict(g) for g in gos)]
@@ -107,7 +99,7 @@ def cmp_row(name, gruns_rows, rrow, cols, diffs, unstable, above_hash_agg=False)
         elif c in ("memory", "disk"):
             if (rv == "N/A") != (gv[0] == "N/A"): diffs.append(f"{p}: Go {gv[0]!r} rust {rv!r}")
         elif c == "execution info":
-            gos = [exempt(parse(x), op) for x in gv]
+            gos = [parse(x) for x in gv]
             cmp_tree(gos, parse(rv), p, diffs, unstable, ("loops",) if above_hash_agg else ())
 
 def depth(id_):
