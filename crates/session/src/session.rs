@@ -6641,12 +6641,22 @@ impl Session {
                 let vars = &self.core.sctx.vars;
                 if !vars.in_restricted_sql {
                     let sql_text = String::from_utf8_lossy(sql);
-                    let redacted = tidb_base::redact::string(&vars.enable_redact_log, &sql_text);
-                    tidb_base::log_warn!(
-                        "parse SQL failed",
-                        "error" => &err,
-                        "SQL" => redacted.as_str(),
-                    );
+                    let mode = tidb_parser::failed_stmt_redact_mode(sql, &vars.enable_redact_log);
+                    let redacted = tidb_base::redact::string(mode, &sql_text);
+                    if mode == vars.enable_redact_log {
+                        tidb_base::log_warn!(
+                            "parse SQL failed",
+                            "error" => &err,
+                            "SQL" => redacted.as_str(),
+                        );
+                    } else {
+                        // The error quotes the statement, which can carry a credential (R119).
+                        tidb_base::log_warn!(
+                            "parse SQL failed",
+                            "error" => "fail to parse SQL, the error is hidden because the statement can carry a credential",
+                            "SQL" => redacted.as_str(),
+                        );
+                    }
                     vars.stmt_ctx().append_error(err.clone());
                 }
                 return Err(err);
@@ -8026,8 +8036,11 @@ impl Session {
                 if !self.core.sctx.vars.in_restricted_sql
                     && !tidb_sessionctx::variable::error::ErrUnknownSystemVar.equal(&err)
                 {
-                    let sql_log =
-                        tidb_parser::normalize(text, &self.core.sctx.vars.enable_redact_log);
+                    let mode = tidb_parser::failed_stmt_redact_mode(
+                        text.as_bytes(),
+                        &self.core.sctx.vars.enable_redact_log,
+                    );
+                    let sql_log = tidb_parser::normalize(text, mode);
                     tidb_base::log_warn!(
                         "compile SQL failed",
                         "conn" => self.core.sctx.vars.connection_id,

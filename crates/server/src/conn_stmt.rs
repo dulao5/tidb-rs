@@ -998,7 +998,7 @@ impl ClientConn {
 
     /// Formats a prepared statement's SQL text and redacted parameter values for error
     /// annotations and logging (`conn_stmt.go:660-670`).
-    // go: clientConn.preparedStmt2String L1
+    // go: clientConn.preparedStmt2String L2 (hides the literals of a statement that can carry a credential, R119)
     pub fn prepared_stmt_to_string(&self, stmt_id: u32) -> String {
         self.prepared_stmt_to_string_with(stmt_id, None)
     }
@@ -1023,13 +1023,14 @@ impl ClientConn {
                     .into_bytes(),
             }
         };
-        let mut sql = tidb_parser::normalize_bytes(&raw_bytes, &redact_mode);
+        let redact_mode = tidb_parser::failed_stmt_redact_mode(&raw_bytes, &redact_mode);
+        let mut sql = tidb_parser::normalize_bytes(&raw_bytes, redact_mode);
         if redact_mode != errors::RedactLogEnable
             && let Some(se) = ctx.as_tidb_session()
         {
             let params_bytes = se.vars().state.plan_cache_params.lock().string();
             if !params_bytes.is_empty() {
-                let redacted = redact::string_bytes(&redact_mode, &params_bytes);
+                let redacted = redact::string_bytes(redact_mode, &params_bytes);
                 sql.push_str(&String::from_utf8_lossy(&redacted));
             }
         }

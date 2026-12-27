@@ -104,6 +104,55 @@ pub fn normalize_bytes(sql: &[u8], redact: &str) -> String {
     digester::normalize_bytes(sql, redact, token_table())
 }
 
+/// The redaction mode for writing the text of a statement that failed or was refused to the log:
+/// `ON` for a statement that can carry a credential (a password, or the keys in a storage URL),
+/// otherwise `redact`.
+///
+/// Go hides credentials through `SecureText`, but logs the received text of a failed statement
+/// (ruling R119). The statement may not parse, so this looks at its words, not at its AST.
+// glue: credentials in the logs of failed statements (Go: none)
+pub fn failed_stmt_redact_mode<'a>(sql: &[u8], redact: &'a str) -> &'a str {
+    const ON: &str = "ON";
+    if redact == ON
+        || !normalize_bytes(sql, ON)
+            .split(';')
+            .any(may_carry_credential)
+    {
+        return redact;
+    }
+    ON
+}
+
+/// `normalized` is one statement in the form of `normalize_bytes(.., "ON")`: words separated by
+/// spaces, without comments, literals replaced.
+// glue: part of failed_stmt_redact_mode
+fn may_carry_credential(normalized: &str) -> bool {
+    let words: Vec<String> = normalized
+        .split_whitespace()
+        .map(|w| w.trim_matches('`').to_ascii_lowercase())
+        .skip_while(|w| {
+            matches!(
+                w.as_str(),
+                "explain" | "desc" | "describe" | "trace" | "analyze"
+            )
+        })
+        .collect();
+    let has = |word: &str| words.iter().any(|w| w == word);
+    match words.first().map(String::as_str) {
+        Some("create" | "alter") => has("user") || has("identified"),
+        Some("grant") => has("identified"),
+        Some("set") => words.iter().any(|w| {
+            w.contains("password")
+                || w.contains(ast::TIDB_CLOUD_STORAGE_URI)
+                || w.contains("_api_key")
+        }),
+        // The literal of PREPARE is a statement; the others name a storage URL.
+        Some("prepare" | "change" | "import" | "load" | "backup" | "restore") => true,
+        Some(_) => has("outfile") || has("backup") || has("restore"),
+        None => false,
+    }
+}
+
 /// Normalize a SQL statement for redacted logging while keeping optimizer hints (`/*+ ... */`,
 /// `FORCE/USE/IGNORE INDEX(...)`, `STRAIGHT_JOIN`), matching Go `parser.NormalizeKeepHint(sql)`.
 pub fn normalize_keep_hint(sql: &str) -> String {
