@@ -1,22 +1,5 @@
 {
   "_comment": "Accepted mismatches of the integrationtest part (TiDB v8.5.8 tests/integrationtest; lines are stable), keyed by 'test:line'. Only tidb-rs bugs ('class': 'bug', with the 'issue' tracking it) and answers whose row order the test does not fix ('class': 'nondeterministic') belong here, each with a one-line 'reason' and a 'category' (explain-only, warning/error, existing issue, harness; #749); a mismatch the harness causes is fixed in tools/ab instead. report.py counts listed mismatches as known, makes any other mismatch RED, and asks to remove an entry whose statement ran on tidb-rs without mismatching.",
-  "bindinfo/bind:243": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
-  },
-  "bindinfo/bind:245": {
-    "class": "bug",
-    "reason": "SQL bindings D13.2 not ported so @@last_plan_from_binding is 0 after CREATE GLOBAL BINDING",
-    "issue": "#604"
-  },
-  "bindinfo/session_handle:36": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
-  },
   "collation_check_use_collation:106": {
     "class": "nondeterministic",
     "category": "harness",
@@ -33,11 +16,6 @@
     "category": "harness",
     "reason": "same error; Go appends [conn=<id>], which differs per run (tolerance T7 pending owner decision)",
     "issue": "#812"
-  },
-  "executor/insert:942": {
-    "class": "bug",
-    "reason": "Go returns 65 nines (with a warning), B the literal itself",
-    "issue": "#192"
   },
   "executor/partition/partition_with_expression:127": {
     "class": "nondeterministic",
@@ -67,18 +45,6 @@
     "reason": "EXPLAIN estRows 2.00 vs 3.00: Go's 3 s DDL stats worker flushes DROP PARTITION stats_meta count 3->2 during ADD PARTITION, which tidb-rs's 100 ms stats-lease reloads before Go's 3 s statsCache ticker",
     "issue": "#918"
   },
-  "executor/set:211": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "missing Go warning for tiflash_fastscan",
-    "issue": "#810"
-  },
-  "executor/set:79": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SET default_storage_engine = @@GLOBAL.default_storage_engine (a value expression) rejected by the prototype's SET",
-    "issue": "#810"
-  },
   "expression/builtin:1458": {
     "class": "bug",
     "category": "existing issue",
@@ -96,6 +62,12 @@
     "category": "existing issue",
     "reason": "declared length of to_base64(longtext): Go lowers it to 67108864 while it evaluates the first row, tidb-rs keeps the planned length; the rows are equal",
     "issue": "#1640"
+  },
+  "expression/plan_cache:199": {
+    "class": "bug",
+    "category": "warning/error",
+    "reason": "same rows and same warnings; Go repeats one truncation warning once more (9 against 8). Cause not found yet",
+    "issue": "#1636"
   },
   "expression/time:296": {
     "class": "bug",
@@ -130,17 +102,11 @@
     "reason": "Go shows index datetimes as raw integers until it has the column statistics in memory, and only the server that ran ANALYZE has them at once: a second Go v8.5.8 server answers like tidb-rs (columnStatsFromStorage skips a column that is not in memory, read.go:441-445)",
     "issue": "#1643"
   },
-  "planner/core/physical_plan:51": {
+  "planner/core/binary_plan:8": {
     "class": "bug",
-    "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
-  },
-  "planner/core/physical_plan:57": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
+    "category": "warning/error",
+    "reason": "text of the protobuf decoding error in the warning: Go 'proto: illegal wireType 7', tidb-rs the text of its own protobuf library",
+    "issue": "#1636"
   },
   "planner/core/plan:160": {
     "class": "bug",
@@ -148,22 +114,22 @@
     "reason": "hypothetical TiFlash replica (ALTER TABLE ... SET HYPO TIFLASH REPLICA, needs D10.1 MPP) is out of scope",
     "issue": "#809"
   },
-  "planner/core/rule_join_reorder:106": {
+  "planner/core/plan_cache:1601": {
     "class": "bug",
     "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
+    "reason": "mysql.expr_pushdown_blacklist is not loaded and ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST is refused, so the cached plan stays valid",
+    "issue": "#1713"
   },
-  "planner/core/rule_join_reorder:118": {
+  "planner/core/plan_cache:589": {
     "class": "bug",
     "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
+    "reason": "Go keeps the cached plan after ANALYZE because the table was recreated earlier in the session (stale table list in its cache key); tidb-rs plans again. Owner decision open",
+    "issue": "#1712"
   },
-  "planner/core/rule_join_reorder:94": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
-    "issue": "#604"
+  "planner/core/plan_cache:719": {
+    "class": "nondeterministic",
+    "category": "warning/error",
+    "reason": "same rows and the same warnings, repeated a different number of times; Go's own count changes between runs (22, then 20)",
+    "issue": "#1636"
   }
 }

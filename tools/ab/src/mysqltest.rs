@@ -151,7 +151,8 @@ pub enum Class {
     /// Read-only: runs on A and B and is compared. The tag is `select`, `show` or `explain`.
     Read(&'static str),
     /// Session state (session SET, SET ROLE, SET RESOURCE GROUP, USE, PREPARE, DEALLOCATE,
-    /// SELECT ... INTO @var): runs on A and is mirrored to B; not compared.
+    /// SELECT ... INTO @var, CREATE / DROP of a session binding): runs on A and is mirrored to
+    /// B; not compared.
     Session,
     /// Everything else (DML, DDL, transactions, global settings, locking reads, ADMIN, ...):
     /// A only.
@@ -161,6 +162,42 @@ pub enum Class {
 fn has_seq(w: &[Word], seq: &[&str]) -> bool {
     w.windows(seq.len())
         .any(|win| win.iter().zip(seq).all(|(a, b)| a.text == *b))
+}
+
+/// `CREATE | DROP [SESSION] BINDING ..`: without a scope a binding is the session's.
+fn is_session_binding_change(w: &[Word]) -> bool {
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    matches!(t(0), "CREATE" | "DROP")
+        && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
+}
+
+/// Whether a `SET` changes more than its session: one of its targets is a global, persisted or
+/// instance variable. A value that only reads one (`SET x = @@GLOBAL.x`) does not count, except
+/// for a user variable, which would then hold each server's own global value.
+fn sets_shared_state(sql: &str) -> bool {
+    let names_shared = |toks: &[sql::Token]| {
+        toks.iter().any(|t| {
+            let text = t.text(sql).to_ascii_uppercase();
+            matches!(
+                text.as_str(),
+                "GLOBAL" | "PERSIST" | "PERSIST_ONLY" | "INSTANCE"
+            ) || ["@@GLOBAL.", "@@PERSIST", "@@INSTANCE."]
+                .iter()
+                .any(|p| text.starts_with(p))
+        })
+    };
+    let toks = sql::tokens(sql);
+    if !assigned_user_vars(sql).is_empty() {
+        return names_shared(&toks);
+    }
+    toks.split(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == ",")
+        .any(|item| {
+            let target = item
+                .iter()
+                .position(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == "=")
+                .unwrap_or(item.len());
+            names_shared(&item[..target])
+        })
 }
 
 /// Classifies a statement. `prepared_read(name)` tells whether a prepared statement of that
@@ -205,6 +242,7 @@ pub fn classify(sql: &str, prepared_read: impl Fn(&str) -> Option<bool>) -> Clas
         "DROP" if second == "PREPARE" => Class::Session,
         "DROP" if second == "HYPO" && w.get(2).is_some_and(|x| x.text == "INDEX") => Class::Session,
         "CREATE" if is_create_hypo_index(&w) => Class::Session,
+        "CREATE" | "DROP" if is_session_binding_change(&w) => Class::Session,
         "EXECUTE" => match execute_name(sql).and_then(|n| prepared_read(&n)) {
             Some(true) => Class::Read("select"),
             _ => Class::Write,
@@ -213,14 +251,7 @@ pub fn classify(sql: &str, prepared_read: impl Fn(&str) -> Option<bool>) -> Clas
             if matches!(second, "PASSWORD" | "DEFAULT" | "CONFIG" | "BINDING") {
                 return Class::Write;
             }
-            if w.iter().any(|x| {
-                matches!(
-                    x.text.as_str(),
-                    "GLOBAL" | "PERSIST" | "PERSIST_ONLY" | "INSTANCE"
-                ) || x.text.starts_with("@@GLOBAL.")
-                    || x.text.starts_with("@@PERSIST")
-                    || x.text.starts_with("@@INSTANCE.")
-            }) {
+            if sets_shared_state(sql) {
                 return Class::Write;
             }
             Class::Session
@@ -1083,8 +1114,7 @@ pub fn is_analyze(sql: &str) -> bool {
 }
 
 /// Whether a statement creates a session binding (`CREATE [SESSION] BINDING ..`; without a
-/// scope a binding is the session's). It runs on A only (a write), so B's session never has
-/// it.
+/// scope a binding is the session's). It is mirrored to B, which can refuse it.
 pub fn creates_session_binding(sql: &str) -> bool {
     let w = words(sql);
     let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
@@ -1132,7 +1162,7 @@ pub fn repeatable(sql: &str) -> bool {
         })
 }
 
-/// Session-local SQL binding state change executed on A only (`CREATE [SESSION] BINDING FOR
+/// Session-local SQL binding state change (`CREATE [SESSION] BINDING FOR
 /// <orig> USING <bind>`, `DROP [SESSION] BINDING FOR <orig>`), keyed by `(default_db,
 /// normalized_sql)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1141,7 +1171,7 @@ pub enum SessionBindingEffect {
     Drop((String, String)),
 }
 
-/// Extracts the `(default_db, normalized_sql)` key affected by an A-only `CREATE [SESSION]
+/// Extracts the `(default_db, normalized_sql)` key affected by a `CREATE [SESSION]
 /// BINDING FOR <orig> USING <bind>` or `DROP [SESSION] BINDING FOR <orig>` statement.
 pub fn session_binding_effect(sql: &str, db: &str) -> Option<SessionBindingEffect> {
     let toks = sql::tokens(sql);
@@ -2526,6 +2556,27 @@ mod tests {
         );
         assert_eq!(classify("set @@tidb_x = 1", none), Class::Session);
         assert_eq!(classify("set global tidb_x = 1", none), Class::Write);
+        for sql in [
+            "set x = 1, global y = 2",
+            "set @@global.x = @@x",
+            "set persist x = 1",
+            "set global transaction read only",
+            "set @a = @@global.x",
+            "create global binding for select 1 using select 1",
+            "drop global binding for select 1",
+        ] {
+            assert_eq!(classify(sql, none), Class::Write, "{sql}");
+        }
+        for sql in [
+            "SET default_storage_engine = @@GLOBAL.default_storage_engine",
+            "set x = @@global.x, y = 1",
+            "create binding for select 1 using select 1",
+            "create session binding for select 1 using select 1",
+            "drop session binding for select 1",
+            "drop binding for sql digest 'x'",
+        ] {
+            assert_eq!(classify(sql, none), Class::Session, "{sql}");
+        }
         assert_eq!(classify("use test", none), Class::Session);
         assert_eq!(classify("prepare s from 'select 1'", none), Class::Session);
         assert_eq!(
