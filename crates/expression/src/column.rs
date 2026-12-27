@@ -913,7 +913,7 @@ impl Column {
             self.collation_info
                 .set_coercibility(derive_coercibility_for_column(self));
         }
-        self.collation_info.coercibility()
+        self.collation_info.stored_coercibility()
     }
 
     /// Repertoire returns the repertoire value which is used to check collations.

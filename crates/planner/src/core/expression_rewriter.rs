@@ -4130,7 +4130,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                 .schema(&pctx.arena)
                 .columns
                 .first()
-                .map(|c| ((*c.ret_type).clone(), c.collation_info.coercibility()))
+                .map(|c| ((*c.ret_type).clone(), c.coercibility()))
                 .unwrap_or_else(|| {
                     (
                         new_field_type(TypeTiny),
@@ -4444,7 +4444,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                             Expr::ScalarSubQuery(tidb_expression::ScalarSubQuery::new(
                                 new_col_id,
                                 (*col.ret_type).clone(),
-                                col.collation_info.coercibility(),
+                                col.coercibility(),
                             ))
                             .into_ref(),
                         );
@@ -4478,16 +4478,14 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                         for col in &np_cols {
                             let data = row_iter.next().unwrap_or_default();
                             let c = Constant::new(data, (*col.ret_type).clone());
-                            c.collation_info
-                                .set_coercibility(col.collation_info.coercibility());
+                            c.collation_info.set_coercibility(col.coercibility());
                             new_cols.push(Expr::Constant(c).into_ref());
                         }
                         ScalarOutcome::EvalMulti(new_cols)
                     } else {
                         let datum = row_iter.next().unwrap_or_default();
                         let c = Constant::new(datum, (*np_cols[0].ret_type).clone());
-                        c.collation_info
-                            .set_coercibility(np_cols[0].collation_info.coercibility());
+                        c.collation_info.set_coercibility(np_cols[0].coercibility());
                         ScalarOutcome::EvalSingle(Box::new(c))
                     }
                 }

@@ -623,7 +623,7 @@ impl Constant {
             self.collation_info
                 .set_coercibility(derive_coercibility_for_constant(self));
         }
-        self.collation_info.coercibility()
+        self.collation_info.stored_coercibility()
     }
 
     /// MemoryUsage return the memory usage of Constant

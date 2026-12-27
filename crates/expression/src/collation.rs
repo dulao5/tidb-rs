@@ -111,8 +111,10 @@ impl CollationInfo {
         self.coer_init.load(Ordering::SeqCst)
     }
 
+    /// The value as stored: 0 (`CoercibilityExplicit`) while none is set. `coercibility()` of the
+    /// expression derives the value first; use that one.
     // go: collationInfo.Coercibility L1
-    pub fn coercibility(&self) -> Coercibility {
+    pub fn stored_coercibility(&self) -> Coercibility {
         Coercibility(self.coer.load(Ordering::SeqCst))
     }
 
