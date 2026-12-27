@@ -68,10 +68,15 @@ fn filter_task(s: &mut Session) -> String {
     row.unwrap_or_else(|| panic!("no Selection: {rows:?}"))[2].clone()
 }
 
-/// The lists belong to the process, so the test uses a function and a rule name that no other
-/// test plans with.
+/// The lists belong to the process, and the reload time of the function list is part of every plan
+/// cache key: a reload in the shared process would turn cache hits of other tests into misses.
 #[test]
 fn admin_reload_applies_the_system_tables_to_the_next_plans() {
+    if runs_in_own_process(
+        "reload_blacklists::admin_reload_applies_the_system_tables_to_the_next_plans",
+    ) {
+        return;
+    }
     let store = MockStore::new(10);
     let mut s = sbtest_session(&store);
     let tables = Arc::new(BlacklistTables::default());
