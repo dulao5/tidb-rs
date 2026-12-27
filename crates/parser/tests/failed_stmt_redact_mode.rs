@@ -24,6 +24,8 @@ fn credentials_are_hidden() {
         "SET @@GLOBAL.tidb_cloud_storage_uri = 's3://b/p?access-key=SECRET'",
         "SET GLOBAL `tidb_cloud_storage_uri` = 's3://b/p?access-key=SECRET'",
         "SET @x = 1, @@global.tidb_exp_embed_openai_api_key = 'SECRET'",
+        "SET GLOBAL authentication_ldap_sasl_bind_root_pwd = 'SECRET'",
+        "SET @@GLOBAL.Authentication_LDAP_Simple_Bind_Root_Pwd = 'SECRET'",
         "IMPORT INTO t FROM 's3://b/p?access-key=SECRET'",
         "EXPLAIN IMPORT INTO t FROM 's3://b/p?access-key=SECRET'",
         "LOAD DATA INFILE 's3://b/p?access-key=SECRET' INTO TABLE t",

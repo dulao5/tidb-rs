@@ -143,6 +143,7 @@ fn may_carry_credential(normalized: &str) -> bool {
         Some("grant") => has("identified"),
         Some("set") => words.iter().any(|w| {
             w.contains("password")
+                || w.contains("_pwd")
                 || w.contains(ast::TIDB_CLOUD_STORAGE_URI)
                 || w.contains("_api_key")
         }),
