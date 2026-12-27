@@ -340,6 +340,50 @@ async fn functions() {
     );
 }
 
+/// The value of a subquery has the coercibility of the subquery's column: it does not impose its
+/// collation on the other side of a comparison as an explicit `COLLATE` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_collation_of_a_subquery_value() {
+    let mut c = Client::new().await;
+    let bin = "(SELECT 'abc' COLLATE utf8mb4_bin AS a UNION ALL SELECT 'ABC') t";
+    let general =
+        "(SELECT 'ABC' COLLATE utf8mb4_general_ci AS b, 1 AS n UNION ALL SELECT 'ABC', 1) u";
+    let unicode = "(SELECT 'ABC' COLLATE utf8mb4_unicode_ci AS b UNION ALL SELECT 'ABC') v";
+    for (sql, want) in [
+        (
+            format!(
+                "SELECT coercibility((SELECT b FROM {general} LIMIT 1)), \
+                 coercibility((SELECT n FROM {general} LIMIT 1))"
+            ),
+            vec!["2", "5"],
+        ),
+        // utf8mb4_bin wins between two columns.
+        (
+            format!("SELECT a FROM {bin} WHERE a = (SELECT b FROM {general} LIMIT 1)"),
+            vec!["ABC"],
+        ),
+        (
+            format!("SELECT a FROM {bin} WHERE (a, 1) = (SELECT b, n FROM {general} LIMIT 1)"),
+            vec!["ABC"],
+        ),
+        // A number does not make the result binary.
+        (
+            format!(
+                "SELECT collation(concat(b, (SELECT n FROM {general} LIMIT 1))) FROM {unicode}"
+            ),
+            vec!["utf8mb4_unicode_ci", "utf8mb4_unicode_ci"],
+        ),
+    ] {
+        assert_eq!(c.rows(&sql).await.concat(), want, "{sql}");
+    }
+    let sql = format!("SELECT count(*) FROM {unicode} WHERE b = (SELECT b FROM {general} LIMIT 1)");
+    let want = "Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and \
+                (utf8mb4_general_ci,IMPLICIT) for operation '='";
+    for sql in [format!("EXPLAIN {sql}"), sql] {
+        assert_eq!(c.fail(&sql).await.brief(), (1267, want), "{sql}");
+    }
+}
+
 /// The column of a VECTOR value is a LONGBLOB without the binary flag, from `COM_QUERY` and from
 /// `COM_STMT_PREPARE` alike.
 #[tokio::test]

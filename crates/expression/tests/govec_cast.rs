@@ -597,7 +597,7 @@ fn exec(op: &str, p: &[Value]) -> Value {
                             "cs": cs,
                             "coll": coll,
                             "coerInit": ci.has_coercibility(),
-                            "coer": ci.coercibility().0,
+                            "coer": ci.stored_coercibility().0,
                             "repe": ci.repertoire().0,
                             "explicit": ci.is_explicit_charset(),
                             "key": key,

@@ -579,7 +579,7 @@ impl ScalarFunction {
         if !self.function.collation_info.has_coercibility() {
             self.set_coercibility(derive_coercibility_for_scalar_func(self));
         }
-        self.function.collation_info.coercibility()
+        self.function.collation_info.stored_coercibility()
     }
 
     /// HasCoercibility ...
