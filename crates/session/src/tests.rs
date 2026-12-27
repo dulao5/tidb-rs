@@ -9551,6 +9551,13 @@ fn set_subquery_and_multi_row_user_vars() {
     assert_eq!(rows[0][1], "1", "{sql}: {rows:?}");
     assert_ne!(rows[0][2], "0", "{sql}: {rows:?}");
     assert_eq!(rows_of(&mut s, "SELECT @@tidb_current_ts"), vec![vec!["0"]]);
+    let sql = "SELECT @@tidb_current_ts, EXISTS (SELECT 1 FROM sbtest1), \
+               EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1), @@tidb_current_ts > 0";
+    assert_eq!(
+        rows_of(&mut s, sql),
+        vec![vec!["0", "1", "1", "1"]],
+        "{sql}"
+    );
 }
 
 /// #1633 on the async subquery trampoline (a current-thread runtime): the
@@ -9606,6 +9613,15 @@ fn compile_retry_replays_subqueries_on_the_trampoline() {
     assert_eq!(rows[0][0], "0", "{sql}: {rows:?}");
     assert_ne!(rows[0][2], "0", "{sql}: {rows:?}");
     assert_eq!(rows_of(&mut s, "SELECT @@tidb_current_ts"), vec![vec!["0"]]);
+    // Two KV subqueries: the trampoline plans a third pass after the activating one; it hides
+    // the start TS again until it reaches the activating subquery.
+    let sql = "SELECT @@tidb_current_ts, EXISTS (SELECT 1 FROM sbtest1), \
+               EXISTS (SELECT 1 FROM sbtest1 WHERE id = 1), @@tidb_current_ts > 0";
+    assert_eq!(
+        rows_of(&mut s, sql),
+        vec![vec!["0", "1", "1", "1"]],
+        "{sql}"
+    );
 
     // The same through `SHOW ... WHERE`: the subquery's side effect runs once.
     run(&mut s, "SET @w = 0");

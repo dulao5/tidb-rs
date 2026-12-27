@@ -291,11 +291,17 @@ struct PendingSubqueryEval {
     set_var_overrides: Vec<(String, String)>,
 }
 
-/// Computes a cheap deterministic FNV-1a fingerprint over a subquery physical plan subtree
-/// (`id`, `tp`, `query_block_offset`, output schema column ids/types, and child subtrees) to
-/// verify replay identity across trampoline passes (`#1270`).
-// glue: replay identity fingerprint for async EvalSubqueryFirstRow trampoline (#1270)
-fn subquery_plan_fingerprint(plan: &dyn tidb_planner::PhysicalPlan) -> u64 {
+/// Computes a deterministic FNV-1a fingerprint over a subquery physical plan subtree (`id`,
+/// `tp`, `query_block_offset`, output schema column ids/types, and child subtrees) plus, for
+/// every operator of the flattened plan (the readers' cop plans and CTEs included), its
+/// non-redacted explain info (conditions, ranges, tables, indexes), to verify replay identity
+/// across compile passes (`#1270`, `#1633`): two plans that differ only in a constant
+/// (`id = 1` / `id = 2`) differ here.
+// glue: replay identity fingerprint for EvalSubqueryFirstRow across compile passes (#1270, #1633)
+fn subquery_plan_fingerprint(
+    plan: &tidb_planner::PhysicalPlanRef,
+    ctx: &tidb_planner::planctx::PlanCtx<'_>,
+) -> u64 {
     fn feed_bytes(h: &mut u64, bytes: &[u8]) {
         for &b in bytes {
             *h ^= u64::from(b);
@@ -321,8 +327,39 @@ fn subquery_plan_fingerprint(plan: &dyn tidb_planner::PhysicalPlan) -> u64 {
         }
     }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    walk(&mut h, plan);
+    walk(&mut h, plan.as_ref());
+    if let Some(flat) = tidb_planner::core::flat_plan::flatten_physical_plan(Some(plan), false) {
+        for tree in std::iter::once(&flat.main).chain(flat.ctes.iter()) {
+            feed_bytes(&mut h, &[0xfe]);
+            for op in &tree.0 {
+                feed_bytes(&mut h, &op.depth.to_le_bytes());
+                feed_bytes(&mut h, op.origin.tp().as_bytes());
+                feed_bytes(&mut h, &[0xff]);
+                feed_bytes(&mut h, op.origin.explain_info(ctx).as_bytes());
+                feed_bytes(&mut h, &[0xff]);
+            }
+        }
+    }
     h
+}
+
+/// [`subquery_plan_fingerprint`] with redaction off, so the constants are in the explain info.
+// glue: replay identity fingerprint for EvalSubqueryFirstRow across compile passes (#1633)
+fn subquery_plan_fingerprint_in(
+    plan: &tidb_planner::PhysicalPlanRef,
+    base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+    vars: &mut SessionVars,
+) -> u64 {
+    let redact = std::mem::replace(
+        &mut vars.enable_redact_log,
+        tidb_base::errors::RedactLogDisable.to_owned(),
+    );
+    let fp = {
+        let ctx = base_plan_ctx.plan_ctx(vars);
+        subquery_plan_fingerprint(plan, &ctx)
+    };
+    vars.enable_redact_log = redact;
+    fp
 }
 
 /// Replays the kept result of subquery `idx` into `vars` (user variables, warnings, the
@@ -395,7 +432,23 @@ fn mask_start_ts_until_activation(
     };
     let ts = core.sctx.vars.state.txn_ctx.start_ts;
     if ts != start_ts_before {
-        st.masked_start_ts = Some((k, ts));
+        st.masked_start_ts = Some((k, ts, start_ts_before));
+        core.sctx.vars.state.txn_ctx.start_ts = start_ts_before;
+    }
+}
+
+/// Starts a compile pass of the statement: subquery indexes count from 0 again and, once the
+/// read-TS retry resolved the start TS, it is hidden again until this pass reaches the
+/// activating subquery (every pass plans what Go's single pass plans, however many retries of
+/// any kind run after the activation).
+// glue: single-pass @@tidb_current_ts across every compile retry (#1633)
+pub(crate) fn begin_compile_pass(
+    core: &mut SessionCore,
+    state: &parking_lot::Mutex<SubqueryEvalState>,
+) {
+    let mut st = state.lock();
+    st.next_idx = 0;
+    if let Some((_, _, start_ts_before)) = st.masked_start_ts {
         core.sctx.vars.state.txn_ctx.start_ts = start_ts_before;
     }
 }
@@ -403,8 +456,11 @@ fn mask_start_ts_until_activation(
 /// Puts back a start TS still hidden when the compile loop ends (the re-plan failed or stopped
 /// before the activating subquery).
 // glue: single-pass @@tidb_current_ts across the read-TS compile retry (#1633)
-fn unmask_start_ts(core: &mut SessionCore, state: &parking_lot::Mutex<SubqueryEvalState>) {
-    if let Some((_, ts)) = state.lock().masked_start_ts.take() {
+pub(crate) fn unmask_start_ts(
+    core: &mut SessionCore,
+    state: &parking_lot::Mutex<SubqueryEvalState>,
+) {
+    if let Some((_, ts, _)) = state.lock().masked_start_ts.take() {
         core.sctx.vars.state.txn_ctx.start_ts = ts;
     }
 }
@@ -423,10 +479,12 @@ pub(crate) struct SubqueryEvalState {
     /// The index of the subquery of the current pass that needed the statement read TS (it
     /// activates the transaction, so the compile is retried with the TS resolved).
     read_ts_idx: Option<usize>,
-    /// `(k, start_ts)`: the transaction start TS the read-TS retry resolved, hidden from
-    /// `@@tidb_current_ts` / `TIDB_CURRENT_TSO()` until the re-plan reaches subquery `k`, the one
-    /// that activated the transaction (Go plans once: what is planned before it reads 0).
-    masked_start_ts: Option<(usize, u64)>,
+    /// `(k, start_ts, start_ts_before)`: the transaction start TS the read-TS retry resolved,
+    /// hidden from `@@tidb_current_ts` / `TIDB_CURRENT_TSO()` (set back to `start_ts_before`)
+    /// at the start of every later pass until the pass reaches subquery `k`, the one that
+    /// activated the transaction (Go plans once: what is planned before it reads 0). Kept for
+    /// the whole statement; the compile loop's end puts `start_ts` back.
+    masked_start_ts: Option<(usize, u64, u64)>,
 }
 
 impl SubqueryEvalState {
@@ -472,6 +530,14 @@ impl SubqueryEvalState {
             elapsed_nanos: 0,
             user_vars_after: tidb_sessionctx::variable::uservars::UserVars::default(),
         });
+    }
+
+    pub(crate) fn pending_fingerprint_for_test(&self) -> Option<u64> {
+        self.pending.as_ref().map(|p| p.fingerprint)
+    }
+
+    pub(crate) fn set_masked_start_ts_for_test(&mut self, k: usize, ts: u64, before: u64) {
+        self.masked_start_ts = Some((k, ts, before));
     }
 
     pub(crate) fn cache_len_for_test(&self) -> usize {
@@ -1580,7 +1646,8 @@ async fn handle_subquery_async_eval_retry(
                 // reads the start TS of before the activation, as in Go's single pass.
                 let resolved_start_ts = core.sctx.vars.state.txn_ctx.start_ts;
                 if resolved_start_ts != start_ts_before {
-                    state.lock().masked_start_ts = Some((pending.idx, resolved_start_ts));
+                    state.lock().masked_start_ts =
+                        Some((pending.idx, resolved_start_ts, start_ts_before));
                     hide_start_ts = Some(start_ts_before);
                 }
                 {
@@ -4656,16 +4723,15 @@ impl SessionContext for SessionCore {
                 // evaluated, on both runtimes: a retry (lazy read TS, SIEVE miss, stats wait,
                 // schema lag, TiFlash re-plan) replays the kept results instead of running the
                 // bodies again (#1633).
-                let fp = subquery_plan_fingerprint(plan.as_ref());
+                let fp = subquery_plan_fingerprint_in(plan, &sub_shared.plan_ctx, vars);
                 let schema_version = sub_shared.info_schema.schema_meta_version();
                 let mut st = state.lock();
                 let idx = st.next_idx;
                 st.next_idx += 1;
-                if let Some((k, ts)) = st.masked_start_ts
+                if let Some((k, ts, _)) = st.masked_start_ts
                     && idx >= k
                 {
-                    // The re-plan reached the subquery that activated the transaction.
-                    st.masked_start_ts = None;
+                    // This pass reached the subquery that activated the transaction.
                     vars.state.txn_ctx.start_ts = ts;
                 }
                 if let Some(row) = replay_subquery_eval(&mut st, idx, fp, schema_version, vars)? {
@@ -7462,7 +7528,7 @@ impl Session {
         let mut tiflash_replanned = false;
         let mut subquery_read_ts_resolved = false;
         let stmt = loop {
-            subquery_eval_state.lock().next_idx = 0;
+            begin_compile_pass(&mut self.core, &subquery_eval_state);
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
@@ -8204,7 +8270,7 @@ impl Session {
         core.sctx.vars.state.stats_load_async_wait = true;
         core.sctx.vars.state.stats_load_waited_items = None;
         let (prepare_exec, res) = loop {
-            subquery_eval_state.lock().next_idx = 0;
+            begin_compile_pass(core, &subquery_eval_state);
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
             } else {
@@ -9339,7 +9405,7 @@ async fn run_stmt_inner(
             let mut subquery_read_ts_resolved = false;
             let res =
                 loop {
-                    subquery_eval_state.lock().next_idx = 0;
+                    begin_compile_pass(&mut se.core, &subquery_eval_state);
                     match s.exec(&mut se.core).await {
                         Ok(ok) => break Ok(ok),
                         Err(err) => {

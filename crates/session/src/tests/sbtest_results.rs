@@ -6177,6 +6177,141 @@ fn compile_retry_subquery_memo_replay_rule() {
     );
 }
 
+/// The replay fingerprint of a real subquery plan covers its conditions (#1633): plans that
+/// differ only in a constant (`id = 1` / `id = 2`) differ, the same plan does not, and a kept
+/// result of the one is not replayed for the other (an index shift with real plans).
+#[test]
+fn compile_retry_subquery_fingerprint_covers_constants() {
+    use std::sync::atomic::Ordering;
+    type State = Arc<parking_lot::Mutex<crate::session::SubqueryEvalState>>;
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let (_store, mut s) = sysbench_cached_session();
+        let plan_id = s.core.sctx.vars.state.plan_id.0.load(Ordering::SeqCst);
+        let col_id = s
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .load(Ordering::SeqCst);
+        let compiler = tidb_executor::compiler::Compiler;
+        // Plans one pass of `sql` over `state` (IDs counted from the same start, as a retry
+        // does) and returns the planning error (the trampoline's hand-off, or a refusal).
+        let pass = |s: &mut Session, state: &State, sql: &str| -> tidb_base::Error {
+            s.core
+                .sctx
+                .vars
+                .state
+                .plan_id
+                .0
+                .store(plan_id, Ordering::SeqCst);
+            s.core
+                .sctx
+                .vars
+                .state
+                .plan_column_id
+                .0
+                .store(col_id, Ordering::SeqCst);
+            s.core.sctx.subquery_eval_state = Some(Arc::clone(state));
+            let res = compiler.compile(&mut s.core, parse(sql), sql);
+            s.core.sctx.subquery_eval_state = None;
+            match res {
+                Ok(_) => panic!("{sql}: the subquery must be handed to the trampoline"),
+                Err(e) => e,
+            }
+        };
+        let fingerprint = |s: &mut Session, sql: &str| {
+            let state = Arc::new(parking_lot::Mutex::new(
+                crate::session::SubqueryEvalState::default(),
+            ));
+            let err = pass(s, &state, sql);
+            assert!(
+                tidb_executor::select::is_subquery_needs_async_eval(&err),
+                "{sql}: {err}"
+            );
+            let fp = state.lock().pending_fingerprint_for_test();
+            fp.expect("a pending subquery")
+        };
+        let q1 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id = 1)";
+        let q2 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id = 2)";
+        let r1 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id > 1 AND k = 3)";
+        let r2 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id > 1 AND k = 4)";
+        let f1 = fingerprint(&mut s, q1);
+        assert_eq!(fingerprint(&mut s, q1), f1, "{q1}: not deterministic");
+        assert_ne!(fingerprint(&mut s, q2), f1, "{q1} vs {q2}");
+        let g1 = fingerprint(&mut s, r1);
+        assert_ne!(fingerprint(&mut s, r2), g1, "{r1} vs {r2}");
+
+        // Index shift with real plans: the kept result of `q1` at index 0 is not replayed for
+        // `q2`; the subquery is evaluated again and the stale result is dropped.
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        let schema_version = s.core.sctx.get_info_schema().schema_meta_version();
+        state
+            .lock()
+            .push_cache_entry_for_test(f1, schema_version, None, None);
+        let err = pass(&mut s, &state, q2);
+        assert!(
+            tidb_executor::select::is_subquery_needs_async_eval(&err),
+            "{err}"
+        );
+        assert_eq!(state.lock().cache_len_for_test(), 0);
+        // The same kept result is replayed for `q1` (nothing pending: planning goes on).
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state
+            .lock()
+            .push_cache_entry_for_test(f1, schema_version, None, None);
+        s.core
+            .sctx
+            .vars
+            .state
+            .plan_id
+            .0
+            .store(plan_id, Ordering::SeqCst);
+        s.core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .store(col_id, Ordering::SeqCst);
+        s.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let res = compiler.compile(&mut s.core, parse(q1), q1);
+        s.core.sctx.subquery_eval_state = None;
+        assert!(res.is_ok(), "{q1}: the kept result must be replayed");
+        assert_eq!(state.lock().cache_len_for_test(), 1);
+        assert_eq!(state.lock().pending_fingerprint_for_test(), None);
+    });
+}
+
+/// Every compile pass after the read-TS retry hides the start TS again until it reaches the
+/// activating subquery (#1633): a third pass (a SIEVE, stats or TiFlash retry after the
+/// activation) starts with the TS hidden, and the end of the compile loop puts it back.
+#[test]
+fn every_compile_pass_hides_the_start_ts_until_the_activating_subquery() {
+    let (_store, mut s) = sysbench_cached_session();
+    let state = parking_lot::Mutex::new(crate::session::SubqueryEvalState::default());
+    state.lock().set_masked_start_ts_for_test(0, 4242, 0);
+    for _ in 0..3 {
+        // The previous pass reached subquery 0 and showed the TS.
+        s.core.sctx.vars.state.txn_ctx.start_ts = 4242;
+        crate::session::begin_compile_pass(&mut s.core, &state);
+        assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 0);
+    }
+    crate::session::unmask_start_ts(&mut s.core, &state);
+    assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 4242);
+    crate::session::begin_compile_pass(&mut s.core, &state);
+    assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 4242);
+}
+
 /// Microbenchmark comparing multi-subquery planning latency on `steal` (single-pass inline) vs
 /// `no-steal` (async compile trampoline) for `#1277`.
 ///
