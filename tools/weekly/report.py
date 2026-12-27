@@ -409,7 +409,8 @@ def integration(base, expected=None):
     skipped as "session diverged"), "a_only": Counter (the same for statements that ran on A only:
     a session binding, which hides the plan-source reads after it), "settings": Counter (the same
     for reads skipped as "rejected setting in effect" or "privileges diverged", HARNESS_SKIP_KINDS,
-    #749)}, or None when there is none.
+    #749), "repeated": Counter (kind -> reads that agreed only when repeated right after a write on
+    Go, #1643)}, or None when there is none.
     Per test, "skipped" counts the reads skipped as "session diverged" and "skipped_setting"
     those skipped for HARNESS_SKIP_KINDS."""
     expected = expected or {}
@@ -420,6 +421,7 @@ def integration(base, expected=None):
         return None
     totals, tests, reasons, errors, mismatches, known = Counter(), defaultdict(Counter), Counter(), Counter(), [], []
     ran, rejected, causes, a_only, settings = {}, Counter(), Counter(), Counter(), Counter()
+    repeated = Counter()
     for r in read_jsonl(hits[0]):
         v = r.get("verdict", "?")
         if v == "skipped" and r.get("kind") in HARNESS_SKIP_KINDS:
@@ -436,6 +438,8 @@ def integration(base, expected=None):
             # A session binding ran on A only (a write B never runs): not a rejection.
             target = a_only if cause.get("var") == A_ONLY_CAUSE else causes
             target[norm_sql(cause.get("sql", "?"))] += 1
+        if r.get("repeated"):
+            repeated[r.get("kind", "?")] += 1
         if v == "unsupported":
             reasons[reason(r.get("detail") or r.get("kind") or "")] += 1
         elif v == "b_error":
@@ -452,7 +456,7 @@ def integration(base, expected=None):
     return {"totals": totals, "tests": tests, "reasons": reasons, "errors": errors,
             "mismatches": mismatches, "known": known, "fixed": fixed,
             "matched_nondeterministic": matched_nondeterministic, "rejected": rejected,
-            "causes": causes, "a_only": a_only, "settings": settings,
+            "causes": causes, "a_only": a_only, "settings": settings, "repeated": repeated,
             # Results written before ab recorded rejected session statements have none; every
             # real run has some (the tests set plan variables tidb-rs does not know).
             "records_rejected": bool(rejected)}
@@ -1499,6 +1503,10 @@ def section_integration(status, cur, prev, lines, expected=None):
     if cur.get("matched_nondeterministic"):
         lines.append("Nondeterministic entries that matched this run (keep them, they vary between "
                      f"runs): {len(cur['matched_nondeterministic'])}.\n")
+    if cur.get("repeated"):
+        lines.append("Reads that differed right after a write on Go and agreed when repeated within "
+                     "5 s (counted as match): "
+                     + ", ".join(f"{n} {k}" for k, n in sorted(cur["repeated"].items())) + ".\n")
     g = it_unsupported_growth(cur, prev)
     if g:
         lines.append(f"Unsupported over the tests both runs ran: {g[0]} last run, {g[1]} now.\n")

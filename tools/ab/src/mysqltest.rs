@@ -150,8 +150,8 @@ fn query_item(line: usize, q: &str) -> Option<Item> {
 pub enum Class {
     /// Read-only: runs on A and B and is compared. The tag is `select`, `show` or `explain`.
     Read(&'static str),
-    /// Session state (session SET, USE, PREPARE, DEALLOCATE, SELECT ... INTO @var): runs on A
-    /// and is mirrored to B; not compared.
+    /// Session state (session SET, SET ROLE, SET RESOURCE GROUP, USE, PREPARE, DEALLOCATE,
+    /// SELECT ... INTO @var): runs on A and is mirrored to B; not compared.
     Session,
     /// Everything else (DML, DDL, transactions, global settings, locking reads, ADMIN, ...):
     /// A only.
@@ -210,10 +210,7 @@ pub fn classify(sql: &str, prepared_read: impl Fn(&str) -> Option<bool>) -> Clas
             _ => Class::Write,
         },
         "SET" => {
-            if matches!(
-                second,
-                "PASSWORD" | "DEFAULT" | "ROLE" | "RESOURCE" | "CONFIG" | "BINDING"
-            ) {
+            if matches!(second, "PASSWORD" | "DEFAULT" | "CONFIG" | "BINDING") {
                 return Class::Write;
             }
             if w.iter().any(|x| {
@@ -1106,6 +1103,35 @@ pub fn mutates_global_binding(sql: &str) -> bool {
         || (t(0) == "ADMIN" && t(1) == "RELOAD" && t(2) == "BINDINGS")
 }
 
+/// The write on A whose effect B learns about with a delay (`None`: B sees it at once, or never).
+pub fn lagging_write(sql: &str) -> Option<&'static str> {
+    if !global_set_vars(sql).is_empty() {
+        Some("SET GLOBAL")
+    } else if reloads_privileges(sql) {
+        Some("a privilege change")
+    } else if mutates_global_binding(sql) {
+        Some("a global binding change")
+    } else if is_analyze(sql) {
+        Some("ANALYZE")
+    } else {
+        None
+    }
+}
+
+/// Whether running a read a second time on both servers is safe and asks the same question: not
+/// when it depends on the statements before it, or changes state itself (sequences, user locks,
+/// `@x := ..`).
+pub fn repeatable(sql: &str) -> bool {
+    history(sql) == History::None
+        && assigned_user_vars(sql).is_empty()
+        && !words(sql).iter().any(|x| {
+            matches!(
+                x.text.as_str(),
+                "NEXTVAL" | "SETVAL" | "NEXT" | "GET_LOCK" | "SLEEP"
+            )
+        })
+}
+
 /// Session-local SQL binding state change executed on A only (`CREATE [SESSION] BINDING FOR
 /// <orig> USING <bind>`, `DROP [SESSION] BINDING FOR <orig>`), keyed by `(default_db,
 /// normalized_sql)`.
@@ -1456,7 +1482,7 @@ pub fn shows_session_active_roles(sql: &str) -> bool {
     t(3) == "CURRENT_USER" && !w.iter().skip(4).any(|x| x.depth == 0 && x.text == "USING")
 }
 
-/// Session-local active-role state changes executed on A only (`SET ROLE ...`, `DROP ROLE ...`).
+/// Active-role changes of a session: `SET ROLE ...` (mirrored to B) and `DROP ROLE ...` (A only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetRoleEffect {
     /// `SET ROLE DEFAULT`: restores the account's default roles (which B also loaded at login).
@@ -1630,7 +1656,8 @@ pub enum History {
     /// FOUND_ROWS(), @@last_plan_from_cache, ...): comparable if that one also ran on B.
     Previous,
     /// Depends on earlier statements of the session (LAST_INSERT_ID(), @@tidb_last_txn_info,
-    /// @@tidb_last_query_info): never comparable.
+    /// @@tidb_last_query_info; LASTVAL() and RELEASE_LOCK(), whose NEXTVAL() and GET_LOCK() B
+    /// refuses): never comparable.
     Session,
 }
 
@@ -1651,7 +1678,13 @@ pub fn history(sql: &str) -> History {
             .trim_start_matches("@@LOCAL.")
             .trim_start_matches("@@");
         match v {
-            "LAST_INSERT_ID" | "TIDB_LAST_TXN_INFO" | "TIDB_LAST_QUERY_INFO" | "IDENTITY" => {
+            "LAST_INSERT_ID"
+            | "TIDB_LAST_TXN_INFO"
+            | "TIDB_LAST_QUERY_INFO"
+            | "IDENTITY"
+            | "LASTVAL"
+            | "RELEASE_LOCK"
+            | "RELEASE_ALL_LOCKS" => {
                 return History::Session;
             }
             "WARNING_COUNT"
@@ -1680,8 +1713,12 @@ pub fn mentions(sql: &str, names: &std::collections::BTreeSet<String>) -> bool {
     })
 }
 
+/// A dot is part of some names (`validate_password.length`).
 fn is_valid_sysvar_ident(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
 /// System variable names assigned with `GLOBAL` or `@@global.` in a `SET` statement,
@@ -3186,6 +3223,73 @@ mod tests {
                 "planner__cardinality__selectivity".into(),
                 "ct1".into()
             )]))
+        );
+    }
+
+    #[test]
+    fn sequence_and_lock_reads_depend_on_the_session() {
+        for sql in [
+            "select lastval(s)",
+            "SELECT RELEASE_LOCK('a')",
+            "SELECT RELEASE_ALL_LOCKS()",
+        ] {
+            assert_eq!(history(sql), History::Session, "{sql}");
+        }
+        assert_eq!(history("SELECT 'lastval(s)'"), History::None);
+    }
+
+    #[test]
+    fn writes_seen_with_a_delay_and_repeatable_reads() {
+        for (sql, want) in [
+            (
+                "SET GLOBAL validate_password.length = 8",
+                Some("SET GLOBAL"),
+            ),
+            (
+                "/*!80000 SET GLOBAL information_schema_stats_expiry=0 */;",
+                Some("SET GLOBAL"),
+            ),
+            ("GRANT r1 TO u1", Some("a privilege change")),
+            (
+                "drop global binding for select 1",
+                Some("a global binding change"),
+            ),
+            ("analyze table t", Some("ANALYZE")),
+            ("SET @@session.sql_mode = ''", None),
+            ("INSERT INTO t VALUES (1)", None),
+            ("EXPLAIN ANALYZE SELECT 1", None),
+        ] {
+            assert_eq!(lagging_write(sql), want, "{sql}");
+        }
+        for sql in ["SELECT * FROM t", "SHOW STATS_TOPN", "SELECT 'nextval(s)'"] {
+            assert!(repeatable(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT @@last_plan_from_cache",
+            "SHOW WARNINGS",
+            "SELECT nextval(s)",
+            "SELECT NEXT VALUE FOR s",
+            "SELECT GET_LOCK('a', 1)",
+            "SELECT @a := @a + 1",
+        ] {
+            assert!(!repeatable(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn set_role_and_resource_group_are_session_state() {
+        for sql in ["SET ROLE r1", "SET ROLE ALL", "SET RESOURCE GROUP `rg1`"] {
+            assert_eq!(classify(sql, |_| None), Class::Session, "{sql}");
+        }
+        for sql in ["SET DEFAULT ROLE r1 TO u1", "SET PASSWORD = 'x'"] {
+            assert_eq!(classify(sql, |_| None), Class::Write, "{sql}");
+        }
+        // A statement inside an executable comment is that statement.
+        let session = "/*!80000 SET SESSION information_schema_stats_expiry=0 */;";
+        assert_eq!(classify(session, |_| None), Class::Session);
+        assert_eq!(
+            global_set_vars("/*!80000 SET GLOBAL validate_password.enable=0 */;"),
+            ["validate_password.enable"]
         );
     }
 
