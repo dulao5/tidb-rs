@@ -63,6 +63,11 @@ struct Node {
     port: u16,
 }
 
+/// Outside the checkout: the default is `tidb-slow.log` in the working directory.
+fn slow_log(port: u16) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{DB}_{port}_slow.log"))
+}
+
 impl Node {
     fn start(pd: &str) -> Node {
         let port = free_port();
@@ -70,6 +75,8 @@ impl Node {
         let child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
             .args(["--pd", pd, "--host", "127.0.0.1", "-P", &port.to_string()])
             .args(["--status-port", &status_port.to_string()])
+            .arg("--log-slow-query")
+            .arg(slow_log(port))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -90,6 +97,7 @@ impl Drop for Node {
             .args(["-TERM", &self.child.id().to_string()])
             .status();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(slow_log(self.port));
     }
 }
 
