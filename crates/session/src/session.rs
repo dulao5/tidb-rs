@@ -397,40 +397,6 @@ fn strip_stats_annotations(info: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-#[cfg(test)]
-mod strip_stats_annotations_tests {
-    use super::strip_stats_annotations;
-
-    #[test]
-    fn drops_the_stats_annotations() {
-        for (info, want) in [
-            ("keep order:false, stats:pseudo", "keep order:false"),
-            ("keep order:false", "keep order:false"),
-            (
-                "table:t, range:[1,1], keep order:false, stats:pseudo",
-                "table:t, range:[1,1], keep order:false",
-            ),
-            (
-                "keep order:false, stats:partial[idx:allEvicted, a:unInitialized, b:allEvicted...(more: 1 allEvicted, 2 unInitialized)]",
-                "keep order:false",
-            ),
-            (
-                "keep order:true, desc, stats:partial[a:unInitialized]",
-                "keep order:true, desc",
-            ),
-            (
-                "stats:partial[a:unInitialized, b:allEvicted], keep order:false",
-                "keep order:false",
-            ),
-            ("stats:pseudo", ""),
-            // Not an annotation: kept.
-            ("eq(test.t.stats:x, 1)", "eq(test.t.stats:x, 1)"),
-        ] {
-            assert_eq!(strip_stats_annotations(info), want, "{info}");
-        }
-    }
-}
-
 /// [`subquery_plan_fingerprint`] with redaction off, so the constants are in the explain info.
 // glue: replay identity fingerprint for EvalSubqueryFirstRow across compile passes (#1633)
 fn subquery_plan_fingerprint_in(
@@ -10229,4 +10195,38 @@ pub fn get_db_names(vars: &SessionVars) -> Vec<String> {
         names.insert(vars.current_db.clone());
     }
     names.into_iter().collect()
+}
+
+#[cfg(test)]
+mod strip_stats_annotations_tests {
+    use super::strip_stats_annotations;
+
+    #[test]
+    fn drops_the_stats_annotations() {
+        for (info, want) in [
+            ("keep order:false, stats:pseudo", "keep order:false"),
+            ("keep order:false", "keep order:false"),
+            (
+                "table:t, range:[1,1], keep order:false, stats:pseudo",
+                "table:t, range:[1,1], keep order:false",
+            ),
+            (
+                "keep order:false, stats:partial[idx:allEvicted, a:unInitialized, b:allEvicted...(more: 1 allEvicted, 2 unInitialized)]",
+                "keep order:false",
+            ),
+            (
+                "keep order:true, desc, stats:partial[a:unInitialized]",
+                "keep order:true, desc",
+            ),
+            (
+                "stats:partial[a:unInitialized, b:allEvicted], keep order:false",
+                "keep order:false",
+            ),
+            ("stats:pseudo", ""),
+            // Not an annotation: kept.
+            ("eq(test.t.stats:x, 1)", "eq(test.t.stats:x, 1)"),
+        ] {
+            assert_eq!(strip_stats_annotations(info), want, "{info}");
+        }
+    }
 }
