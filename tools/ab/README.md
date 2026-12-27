@@ -269,7 +269,7 @@ Outcome per statement:
   that show them, until the variable is set again on both sides or back to `DEFAULT`:
   - the reads of where the last plan came from (`@@last_plan_from_cache`,
     `@@last_plan_from_binding`), skipped as `session diverged`, also after a session binding
-    (`CREATE [SESSION] BINDING`, mirrored to B) that B refused;
+    change (`CREATE | DROP [SESSION] BINDING`, mirrored to B) that B refused;
   - plans (`EXPLAIN` / `DESC` of a statement, any format), `SHOW [SESSION|LOCAL] BINDINGS` and
     hinted queries (`/*+ ... */`) matching an active A-only session binding (Go ignores the
     query's hints for the binding and emits Warning 1105), and the variable's own value

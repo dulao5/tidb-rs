@@ -1546,12 +1546,17 @@ impl Runner<'_> {
                     b_failed,
                     &agree,
                 );
-                if b_failed && mysqltest::creates_session_binding(sql) {
+                if b_failed && mysqltest::changes_session_binding(sql) {
                     conn.plan_diverged
                         .insert(SESSION_BINDING.into(), (line, sql.to_string()));
                 }
                 match mysqltest::session_binding_effect(sql, &conn.db) {
-                    Some(mysqltest::SessionBindingEffect::Create(key)) if b_failed => {
+                    // Only one of the two has the binding: A if B refused the `CREATE`, B if it
+                    // refused the `DROP`.
+                    Some(
+                        mysqltest::SessionBindingEffect::Create(key)
+                        | mysqltest::SessionBindingEffect::Drop(key),
+                    ) if b_failed => {
                         conn.session_bindings.insert(key, (line, sql.to_string()));
                     }
                     // Both have the new binding, or neither has the dropped one.

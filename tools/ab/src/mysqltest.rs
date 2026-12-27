@@ -1113,12 +1113,10 @@ pub fn is_analyze(sql: &str) -> bool {
     words(sql).first().is_some_and(|w| w.text == "ANALYZE")
 }
 
-/// Whether a statement creates a session binding (`CREATE [SESSION] BINDING ..`; without a
-/// scope a binding is the session's). It is mirrored to B, which can refuse it.
-pub fn creates_session_binding(sql: &str) -> bool {
-    let w = words(sql);
-    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
-    t(0) == "CREATE" && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
+/// Whether a statement creates or drops a session binding (`CREATE | DROP [SESSION] BINDING
+/// ..`; without a scope a binding is the session's). It is mirrored to B, which can refuse it.
+pub fn changes_session_binding(sql: &str) -> bool {
+    is_session_binding_change(&words(sql))
 }
 
 /// Whether a statement mutates or reloads global SQL bindings in `mysql.bind_info` on A
@@ -2658,16 +2656,18 @@ mod tests {
         assert!(affects_results("tidb_enable_new_only_full_group_by_check"));
         assert!(affects_results("tidb_opt_range_max_size"));
         assert!(affects_results("tidb_enable_non_prepared_plan_cache"));
-        assert!(creates_session_binding(
+        assert!(changes_session_binding(
             "create binding for select a from t using select a from t"
         ));
-        assert!(creates_session_binding(
+        assert!(changes_session_binding(
             "CREATE SESSION BINDING FOR select 1 USING select 1"
         ));
-        assert!(!creates_session_binding(
+        assert!(!changes_session_binding(
             "create global binding for select * from t using select * from t"
         ));
-        assert!(!creates_session_binding("create table t (a int)"));
+        assert!(changes_session_binding("drop binding for select 1"));
+        assert!(!changes_session_binding("drop global binding for select 1"));
+        assert!(!changes_session_binding("create table t (a int)"));
     }
 
     #[test]
