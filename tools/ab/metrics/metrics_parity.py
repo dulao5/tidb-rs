@@ -39,7 +39,9 @@ Compared per family that a round's workload moved on A (or moved on B, when A ha
 Series that moved while nothing ran (an idle window of --idle seconds on each side, before its
 run: Go's background sessions and timers, its scrape counter) are left out. The idle window is
 longer than Go's longest background timer the workload's families can see (BACKGROUND_PERIOD), so
-each of those timers fires in it at least once.
+each of those timers fires in it at least once. One check is made on the series left out: if the
+workload moved one on A by at least SILENT_MIN and SILENT_RATIO times as much as the idle window
+did, and B's stayed still, B does not record it (`silent_on_b`).
 
 Every difference is a line `<round> <kind> <family> <detail>`; expected.json allow-lists the
 tolerated ones, each with a one-line reason.
@@ -109,6 +111,10 @@ DELTA_FAMILIES = {
 # (pkg/executor/compiler.go:193), the non-prepared plan cache skips it (pkg/planner/optimize.go:78),
 # and the server families count client connections and commands.
 
+# When a background series counts as moved by the workload: by at least this much, and by this many
+# times what the idle window (which is longer than the workload) moved it.
+SILENT_MIN, SILENT_RATIO = 10, 4
+
 # The kinds that compare series; in the self-check they mark a series unstable instead.
 SERIES_KINDS = ("series_only_a", "series_only_b", "delta", "count")
 # More unstable series than this in the self-check is itself a difference. The most seen so far
@@ -125,6 +131,7 @@ KINDS = {
     "series_only_a": "a series the workload moved on A, not on B",
     "series_only_b": "a series the workload moved on B, not on A",
     "delta": "a deterministic series moved by another amount",
+    "silent_on_b": "a background series the workload clearly moved on A stayed still on B",
     "count": "a histogram's or summary's _count moved by another amount",
     "outcome": "a workload statement ended differently (ok or the error code)",
     "unstable": "self-check: more series differ between Go's two windows than --max-unstable",
@@ -355,6 +362,20 @@ def background_of(*windows):
         for fam, keys in moved(before, after).items():
             out.update((fam, k) for k in keys)
     return frozenset(out)
+
+
+def silent_on_b(a_idle, a_before, a_after, b_before, b_after):
+    """The series that moved in A's idle window (so compare() leaves them out) but that A's
+    workload moved far more, while B, which has the family, did not move them at all."""
+    diffs = []
+    for fam, keys in sorted(moved(a_idle, a_before).items()):
+        if fam not in b_after:
+            continue
+        for k in sorted(keys):
+            idle, da = abs(change(a_idle, a_before, fam, k)), abs(change(a_before, a_after, fam, k))
+            if da >= SILENT_MIN and da >= SILENT_RATIO * idle and change(b_before, b_after, fam, k) == 0:
+                diffs.append(("silent_on_b", fam, f"{render(k)} A: {num(da)} (idle: {num(idle)}) / B: 0"))
+    return diffs
 
 
 def compare_outcomes(a, b):
@@ -712,6 +733,8 @@ def run_round(name, a, b, steps, args, entries, used, calib=None, calibrating=Fa
     diffs, info = compare(a_before, a_after, b_before, b_after, bg, a_end, None if calibrating else calib)
     diffs += compare_outcomes(a_out, b_out)
     out_calib = None
+    if not calibrating:
+        diffs += silent_on_b(a_idle, a_before, a_after, b_before, b_after)
     if calibrating:
         out_calib = calibrate(a_before, a_after, b_before, b_after, bg)
         diffs = [d for d in diffs if d[0] not in SERIES_KINDS]

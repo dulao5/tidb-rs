@@ -1430,6 +1430,7 @@ pub(crate) mod tests {
         // Series of labelled families exist once something was recorded (as in Go).
         let d = std::time::Duration::from_millis(1);
         tidb_metrics::statement(tidb_metrics::StmtType::Select);
+        tidb_metrics::resource_group_query_inc("default");
         tidb_metrics::distsql_query(d, true);
         tidb_metrics::command_finished(0x03, tidb_metrics::StmtType::Select, d, Some("unknown"));
         tidb_metrics::observe_query_rpc_count("general", "", 1.0);

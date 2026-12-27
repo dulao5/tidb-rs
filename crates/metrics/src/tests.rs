@@ -46,6 +46,7 @@ fn exposition_matches_go_definitions() {
     pd_api_execution_observe("GetStores", Duration::from_millis(4));
     pd_api_request_inc("GetStores", "200 OK");
     session_restricted_sql_inc();
+    resource_group_query_inc("default");
     load_privilege_inc(true);
     load_sysvar_cache_inc(true);
     meta_operation_duration(META_GET_SCHEMA_DIFF, true, Duration::from_millis(2));

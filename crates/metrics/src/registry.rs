@@ -273,6 +273,7 @@ pub fn init_session_metrics() {
     LazyLock::force(&crate::STATEMENT_PER_TRANSACTION);
     LazyLock::force(&crate::SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&crate::SESSION_RESTRICTED_SQL_TOTAL);
+    LazyLock::force(&crate::RESOURCE_GROUP_QUERY_TOTAL);
     LazyLock::force(&crate::TXN_STATUS_ENTERING_COUNTER);
     LazyLock::force(&crate::TXN_DURATION_HISTOGRAM);
 }

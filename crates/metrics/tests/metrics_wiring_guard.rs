@@ -547,8 +547,8 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
     (
         "tidb_session_execute_duration_seconds",
         Wired {
-            prod_file: "session/src/metrics.rs",
-            symbol: "init_session_metrics_vars",
+            prod_file: "executor/src/metrics.rs",
+            symbol: "execute_duration_observer",
         },
     ),
     (
@@ -556,6 +556,13 @@ const METRIC_WIRING_AUDIT: &[(&str, MetricWiring)] = &[
         Wired {
             prod_file: "session/src/session.rs",
             symbol: "parse_duration_scoped",
+        },
+    ),
+    (
+        "tidb_session_resource_group_query_total",
+        Wired {
+            prod_file: "session/src/session.rs",
+            symbol: "resource_group_query_inc",
         },
     ),
     (

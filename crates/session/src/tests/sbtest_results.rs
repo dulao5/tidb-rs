@@ -9589,60 +9589,72 @@ fn show_columns_and_desc_view_end_to_end() {
         ..TableInfo::default()
     });
 
-    let v_time = Arc::new(TableInfo {
-        id: 104,
-        name: CIStr::new("v_time"),
-        charset: "utf8mb4".into(),
-        collate: "utf8mb4_bin".into(),
-        state: StatePublic,
-        version: TableInfoVersion5,
-        table_cache_status_type: TableCacheStatusDisable,
-        columns: Some(
-            ["a", "b", "ct", "c", "o", "u", "g", "e", "cid"]
-                .iter()
-                .enumerate()
-                .map(|(idx, col_name)| {
-                    Arc::new(ColumnInfo {
-                        id: (idx + 1) as i64,
-                        name: CIStr::new(col_name),
-                        offset: idx as isize,
-                        field_type: new_field_type(TypeUnspecified),
-                        state: StatePublic,
-                        ..ColumnInfo::default()
+    let view_of = |id: i64, name: &str, col_names: &[&str], select: &str| {
+        Arc::new(TableInfo {
+            id,
+            name: CIStr::new(name),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            version: TableInfoVersion5,
+            table_cache_status_type: TableCacheStatusDisable,
+            columns: Some(
+                col_names
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, col_name)| {
+                        Arc::new(ColumnInfo {
+                            id: (idx + 1) as i64,
+                            name: CIStr::new(col_name),
+                            offset: idx as isize,
+                            field_type: new_field_type(TypeUnspecified),
+                            state: StatePublic,
+                            ..ColumnInfo::default()
+                        })
                     })
-                })
-                .collect(),
-        ),
-        view: Some(Box::new(ViewInfo {
-            algorithm: AlgorithmUndefined,
-            definer: Some(Box::new(UserIdentity {
-                username: "root".into(),
-                hostname: "%".into(),
-                ..UserIdentity::default()
-            })),
-            security: SecurityDefiner,
-            select_stmt: "SELECT NOW() AS `a`, NOW(3) AS `b`, CURRENT_TIMESTAMP() AS `ct`, CURDATE() AS `c`, CURTIME() AS `o`, UTC_TIMESTAMP() AS `u`, UNIX_TIMESTAMP() AS `g`, SYSDATE() AS `e`, CONNECTION_ID() AS `cid` FROM `test`.`t_base`".into(),
-            check_option: tidb_parser::model::CheckOptionLocal,
-            cols: Some(
-                ["a", "b", "ct", "c", "o", "u", "g", "e", "cid"]
-                    .into_iter()
-                    .map(CIStr::new)
                     .collect(),
             ),
-        })),
-        ..TableInfo::default()
-    });
+            view: Some(Box::new(ViewInfo {
+                algorithm: AlgorithmUndefined,
+                definer: Some(Box::new(UserIdentity {
+                    username: "root".into(),
+                    hostname: "%".into(),
+                    ..UserIdentity::default()
+                })),
+                security: SecurityDefiner,
+                select_stmt: select.into(),
+                check_option: tidb_parser::model::CheckOptionLocal,
+                cols: Some(col_names.iter().map(|n| CIStr::new(n)).collect()),
+            })),
+            ..TableInfo::default()
+        })
+    };
+    let v_time = view_of(
+        104,
+        "v_time",
+        &["a", "b", "ct", "c", "o", "u", "g", "e", "cid"],
+        "SELECT NOW() AS `a`, NOW(3) AS `b`, CURRENT_TIMESTAMP() AS `ct`, CURDATE() AS `c`, CURTIME() AS `o`, UTC_TIMESTAMP() AS `u`, UNIX_TIMESTAMP() AS `g`, SYSDATE() AS `e`, CONNECTION_ID() AS `cid` FROM `test`.`t_base`",
+    );
+    // Functions that need more of the session than its variables: a privilege checker, the DDL
+    // owner, the advisory locks and the schema.
+    let v_node = view_of(
+        105,
+        "v_node",
+        &["d", "o", "l", "k"],
+        "SELECT TIDB_DECODE_SQL_DIGESTS(`name`, 4096) AS `d`, TIDB_IS_DDL_OWNER() AS `o`, RELEASE_LOCK('a') AS `l`, TIDB_DECODE_KEY('74') AS `k` FROM `test`.`t_base`",
+    );
 
     db_test.deprecated.tables = Some(vec![
         Arc::clone(&t_base),
         Arc::clone(&v_ok),
         Arc::clone(&v_broken),
         Arc::clone(&v_time),
+        Arc::clone(&v_node),
     ]);
     let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
     rt.block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1))
         .unwrap();
-    for ti in [&t_base, &v_ok, &v_broken, &v_time] {
+    for ti in [&t_base, &v_ok, &v_broken, &v_time, &v_node] {
         let tbl = table_from_meta(
             tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, ti),
             Arc::clone(ti),
@@ -9727,6 +9739,29 @@ fn show_columns_and_desc_view_end_to_end() {
     for row in &is_rows {
         assert_eq!(row[1], "YES", "I_S.COLUMNS.IS_NULLABLE for `{}`", row[0]);
     }
+
+    // TIDB_DECODE_SQL_DIGESTS checks a privilege when it is built, like the system view
+    // `mysql.tidb_mdl_view`: the view must still expand, and the constants must fold.
+    let (_, node_rows) = run_text(&mut s, "DESC v_node").unwrap();
+    let node_cols: Vec<[&str; 3]> = node_rows
+        .iter()
+        .map(|r| [r[0].as_str(), r[1].as_str(), r[2].as_str()])
+        .collect();
+    assert_eq!(
+        node_cols,
+        [
+            ["d", "varchar(5)", "YES"],
+            ["o", "bigint(20)", "NO"],
+            ["l", "bigint(1)", "NO"],
+            ["k", "varchar(5)", "NO"],
+        ]
+    );
+    let (_, node_is_rows) = run_text(
+        &mut s,
+        "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v_node' ORDER BY ORDINAL_POSITION",
+    )
+    .unwrap();
+    assert_eq!(node_is_rows, [["d"], ["o"], ["l"], ["k"]]);
 
     // Broken view surfaces MySQL error 1356 (ErrViewInvalid) on first chunk fetch, matching Go
     // `ShowExec.Next` -> `fetchShowColumns` -> `tryFillViewColumnType`.
