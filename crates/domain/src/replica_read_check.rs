@@ -242,7 +242,7 @@ mod tests {
         assert!(!closest_read_allowed(
             "s1",
             "zone1",
-            &[tiflash.clone()],
+            std::slice::from_ref(&tiflash),
             one
         ));
         let mut removing = store(&[("zone", "zone1")]);
@@ -250,7 +250,7 @@ mod tests {
         assert!(!closest_read_allowed(
             "s1",
             "zone1",
-            &[removing.clone()],
+            std::slice::from_ref(&removing),
             one
         ));
 
