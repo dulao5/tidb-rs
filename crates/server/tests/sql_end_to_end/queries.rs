@@ -242,6 +242,74 @@ async fn a_common_table_expression_spills_to_disk() {
     );
 }
 
+/// The row of a CTE's definition shows the cost of the CTE in every format of EXPLAIN that has a
+/// cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_shows_the_cost_of_a_common_table_expression() {
+    let mut c = Client::new().await;
+    const ONE: &str = "WITH RECURSIVE c AS (SELECT 1 a UNION ALL SELECT a + 1 FROM c WHERE a < 5) \
+                       SELECT * FROM c";
+    const TWO: &str = "WITH RECURSIVE d AS (SELECT 2 b UNION ALL SELECT b + 1 FROM d WHERE b < 4), \
+                       c AS (SELECT 1 a UNION ALL SELECT b FROM c, d WHERE a < b) \
+                       SELECT * FROM c, d";
+    let formula = |rows: &str| format!("cpu({rows}*filters(0.01)*tidb_cpu_factor(49.9))");
+    // (EXPLAIN, statement, name of the definition, its cost, its formula)
+    for (explain, sql, cte, cost, formula) in [
+        ("EXPLAIN FORMAT = 'verbose'", ONE, "CTE_0", "0.90", None),
+        (
+            "EXPLAIN FORMAT = 'cost_trace'",
+            ONE,
+            "CTE_0",
+            "0.90",
+            Some(formula("1.8")),
+        ),
+        (
+            "EXPLAIN ANALYZE FORMAT = 'verbose'",
+            ONE,
+            "CTE_0",
+            "0.90",
+            None,
+        ),
+        // Computed again from the rows the CTE returned.
+        (
+            "EXPLAIN ANALYZE FORMAT = 'true_card_cost'",
+            ONE,
+            "CTE_0",
+            "2.50",
+            Some(formula("5")),
+        ),
+        (
+            "EXPLAIN ANALYZE FORMAT = 'true_card_cost'",
+            TWO,
+            "CTE_0",
+            "1.50",
+            Some(formula("3")),
+        ),
+        (
+            "EXPLAIN ANALYZE FORMAT = 'true_card_cost'",
+            TWO,
+            "CTE_1",
+            "3.99",
+            Some(formula("8")),
+        ),
+    ] {
+        let r = c.run(&format!("{explain} {sql}")).await;
+        let (names, rows) = (r.names(), r.text());
+        let column = |row: &[&str], name: &str| {
+            let i = names.iter().position(|n| *n == name).unwrap();
+            row[i].to_owned()
+        };
+        let row = rows.iter().find(|row| row[0] == cte).unwrap();
+        let shown_formula = formula.is_some().then(|| column(row, "costFormula"));
+        let shown = (column(row, "estCost"), shown_formula);
+        assert_eq!(
+            shown,
+            (cost.to_owned(), formula),
+            "{explain} {sql}: {rows:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn functions() {
     let mut c = Client::new().await;
