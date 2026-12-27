@@ -261,9 +261,10 @@ tidb-server = { path = "crates/server" }
 # without the older read path (`client-rust#182`), and with the health check of a store that is
 # down every second and not every two (`client-rust#183`, `#184`, d49669db), region lookups by
 # the first bytes of the start keys (`client-rust#185`), no busy wait for a batch that already
-# has 8 requests (`client-rust#186`), and the request source in one allocation (`client-rust#187`,
-# a4992573).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "a4992573897f1d3afdcb589f0600c2fea23be5b2", default-features = false, features = ["client-go-metrics"] }
+# has 8 requests (`client-rust#186`), the request source in one allocation (`client-rust#187`,
+# a4992573), and no stream that keeps the receive buffer of its largest response
+# (`client-rust#188`, f932fe0b).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "f932fe0b90eed41dfe51aec78db4137f197ff6a5", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
