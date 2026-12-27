@@ -151,8 +151,8 @@ pub enum Class {
     /// Read-only: runs on A and B and is compared. The tag is `select`, `show` or `explain`.
     Read(&'static str),
     /// Session state (session SET, SET ROLE, SET RESOURCE GROUP, USE, PREPARE, DEALLOCATE,
-    /// SELECT ... INTO @var, CREATE / DROP of a session binding): runs on A and is mirrored to
-    /// B; not compared.
+    /// SELECT ... INTO @var, CREATE / DROP of a session binding) or the state of one server
+    /// (ADMIN RELOAD of a blacklist table): runs on A and is mirrored to B; not compared.
     Session,
     /// Everything else (DML, DDL, transactions, global settings, locking reads, ADMIN, ...):
     /// A only.
@@ -169,6 +169,13 @@ fn is_session_binding_change(w: &[Word]) -> bool {
     let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
     matches!(t(0), "CREATE" | "DROP")
         && (t(1) == "BINDING" || (t(1) == "SESSION" && t(2) == "BINDING"))
+}
+
+/// `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST | OPT_RULE_BLACKLIST`: only the server that runs it
+/// reads the table again.
+fn reloads_blacklist(w: &[Word]) -> bool {
+    has_seq(w, &["ADMIN", "RELOAD", "EXPR_PUSHDOWN_BLACKLIST"])
+        || has_seq(w, &["ADMIN", "RELOAD", "OPT_RULE_BLACKLIST"])
 }
 
 /// Whether a `SET` changes more than its session: one of its targets is a global, persisted or
@@ -243,6 +250,7 @@ pub fn classify(sql: &str, prepared_read: impl Fn(&str) -> Option<bool>) -> Clas
         "DROP" if second == "HYPO" && w.get(2).is_some_and(|x| x.text == "INDEX") => Class::Session,
         "CREATE" if is_create_hypo_index(&w) => Class::Session,
         "CREATE" | "DROP" if is_session_binding_change(&w) => Class::Session,
+        "ADMIN" if reloads_blacklist(&w) => Class::Session,
         "EXECUTE" => match execute_name(sql).and_then(|n| prepared_read(&n)) {
             Some(true) => Class::Read("select"),
             _ => Class::Write,
@@ -2572,6 +2580,8 @@ mod tests {
             "create session binding for select 1 using select 1",
             "drop session binding for select 1",
             "drop binding for sql digest 'x'",
+            "admin reload expr_pushdown_blacklist",
+            "admin reload opt_rule_blacklist",
         ] {
             assert_eq!(classify(sql, none), Class::Session, "{sql}");
         }
