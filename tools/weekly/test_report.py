@@ -467,6 +467,21 @@ class VerdictTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertTrue(first.startswith("**RED**"), first)
 
+    def test_integrationtest_repeated_reads_are_counted_apart(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_records(d, [
+                {"verdict": "match", "query": "select 1", "line": 1},
+                {"verdict": "match", "query": "select 2", "line": 2, "kind": "repeated after ANALYZE", "repeated": True},
+                {"verdict": "match", "query": "select 3", "line": 3, "kind": "repeated after ANALYZE", "repeated": True},
+            ])
+            import report as report_mod
+            cur = report_mod.integration(d)
+            self.assertEqual(cur["totals"]["match"], 3)
+            self.assertEqual(cur["repeated"], {"repeated after ANALYZE": 2})
+            lines = []
+            report_mod.section_integration({}, cur, None, lines)
+            self.assertIn("counted as match): 2 repeated after ANALYZE.", "\n".join(lines))
+
     def test_integrationtest_unsupported_is_not_a_failure(self):
         with tempfile.TemporaryDirectory() as d:
             it_results(d, [("a/t", "match"), ("a/t", "unsupported"), ("b/t", "unsupported")])
