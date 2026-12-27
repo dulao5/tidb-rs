@@ -166,12 +166,29 @@ fn metrics_expose_every_dashboard_family() {
     for q in &queries {
         node.query(q).unwrap();
     }
-    let text = http_get(status_port, "/metrics");
-    let mut problems = tidb_metrics::golden::check(&text, tidb_metrics::golden::TIDB);
-    problems.extend(tidb_metrics::golden::check(
-        &text,
-        tidb_metrics::golden::CLIENT,
-    ));
+    // Reads from PD's HTTP API.
+    node.query("SELECT COUNT(*) FROM information_schema.tikv_store_status")
+        .unwrap();
+    // Like Go, the node counts the reloads of the privileges and of the global variables, not
+    // the first load. Go TiDB tells the other servers about these two statements.
+    mysql(
+        go,
+        "FLUSH PRIVILEGES; SET GLOBAL tidb_replica_read = @@GLOBAL.tidb_replica_read",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (text, problems) = loop {
+        let text = http_get(status_port, "/metrics");
+        let mut problems = tidb_metrics::golden::check(&text, tidb_metrics::golden::TIDB);
+        problems.extend(tidb_metrics::golden::check(
+            &text,
+            tidb_metrics::golden::CLIENT,
+        ));
+        if problems.is_empty() || Instant::now() > deadline {
+            break (text, problems);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(problems.is_empty(), "{problems:#?}");
     for want in [
         r#"tidb_server_query_total{resource_group="default",result="OK",type="Query"}"#,
@@ -209,36 +226,21 @@ fn metrics_expose_every_dashboard_family() {
 /// gRPC services, the coprocessor-based ones (`cluster_processlist`, the `FLUSH STATS_DELTA`
 /// broadcast of `ANALYZE`, ...) took about 40 s per tidb-rs node, because Go's client retries a
 /// failed TiDB RPC with backoff (issue #161, ADR 0006). Now they take Go's own time and get no
-/// warning for this node; only `cluster_config` (HTTP `/config`, not served) still warns.
+/// warning for this node.
 #[test]
 fn cluster_tables_fast_with_status_server() {
     let Some((pd, go)) = cluster() else { return };
     let _serial = serial();
     let queries = [
-        (
-            "SELECT COUNT(*) FROM information_schema.cluster_processlist",
-            false,
-        ),
-        (
-            "SELECT COUNT(*) FROM information_schema.cluster_memory_usage",
-            false,
-        ),
-        ("ANALYZE TABLE mysql.stats_meta", false),
-        (
-            "SELECT COUNT(*) FROM information_schema.cluster_config WHERE type = 'tidb'",
-            true,
-        ),
-        (
-            "SELECT COUNT(*) FROM information_schema.cluster_load WHERE type = 'tidb'",
-            false,
-        ),
-        (
-            "SELECT COUNT(*) FROM information_schema.cluster_info",
-            false,
-        ),
+        "SELECT COUNT(*) FROM information_schema.cluster_processlist",
+        "SELECT COUNT(*) FROM information_schema.cluster_memory_usage",
+        "ANALYZE TABLE mysql.stats_meta",
+        "SELECT COUNT(*) FROM information_schema.cluster_config WHERE type = 'tidb'",
+        "SELECT COUNT(*) FROM information_schema.cluster_load WHERE type = 'tidb'",
+        "SELECT COUNT(*) FROM information_schema.cluster_info",
     ];
     let node = Node::start(&pd, free_port());
-    for (q, warns) in queries {
+    for q in queries {
         let start = Instant::now();
         let out = mysql(go, q).unwrap_or_else(|e| panic!("{q}: {e}"));
         let elapsed = start.elapsed();
@@ -246,7 +248,7 @@ fn cluster_tables_fast_with_status_server() {
         println!("{elapsed:>10.3?}  {q}\n{:>12}{warning}", "");
         // cluster_load samples the load for about 1.5 s on each node.
         assert!(elapsed < Duration::from_secs(5), "{q}: {elapsed:?}");
-        assert_eq!(!warning.is_empty(), warns, "{q}: {out}");
+        assert!(warning.is_empty(), "{q}: {out}");
     }
     drop(node);
 }
