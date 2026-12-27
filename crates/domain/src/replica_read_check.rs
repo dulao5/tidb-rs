@@ -32,18 +32,10 @@ fn is_tiflash(store: &DiagStoreMeta) -> bool {
         .any(|l| l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute"))
 }
 
-/// Whether the server `id` in `zone` may read from its own zone. The answer is no when
-/// - no TiKV store is in the zone, or
-/// - the zone has more servers than another zone with stores, and `id` is one of the surplus
-///   servers with the biggest IDs. This keeps the read traffic of the zones even.
+/// The zones with a TiKV store.
 // go-part: Domain.checkReplicaRead
-fn closest_read_allowed<'a>(
-    id: &str,
-    zone: &str,
-    stores: &[DiagStoreMeta],
-    servers: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
-) -> bool {
-    let store_zones: HashSet<&str> = stores
+fn zones_with_stores(stores: &[DiagStoreMeta]) -> HashSet<&str> {
+    stores
         .iter()
         // skip removed stores and tiflash
         .filter(|s| s.node_state < NODE_STATE_REMOVING && !is_tiflash(s))
@@ -53,12 +45,19 @@ fn closest_read_allowed<'a>(
                 .find(|l| l.key == DC_LABEL_KEY && !l.value.is_empty())
         })
         .map(|l| l.value.as_str())
-        .collect();
-    // no stores in this AZ
-    if !store_zones.contains(zone) {
-        return false;
-    }
+        .collect()
+}
 
+/// Whether the server `id` in `zone` may read from its own zone. The answer is no when the zone
+/// has more servers than another zone with stores, and `id` is one of the surplus servers with
+/// the biggest IDs. This keeps the read traffic of the zones even.
+// go-part: Domain.checkReplicaRead
+fn closest_read_allowed<'a>(
+    id: &str,
+    zone: &str,
+    store_zones: &HashSet<&str>,
+    servers: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> bool {
     let mut servers_of_zone: HashMap<&str, usize> = store_zones.iter().map(|z| (*z, 0)).collect();
     let mut ids_in_this_zone = Vec::new();
     for (server_id, server_zone) in servers {
@@ -76,7 +75,10 @@ fn closest_read_allowed<'a>(
     // Disable the servers with the bigger IDs: an ID never changes, so every server picks the
     // same ones.
     ids_in_this_zone.sort_unstable();
-    !ids_in_this_zone[enabled_count..].contains(&id)
+    !ids_in_this_zone
+        .iter()
+        .skip(enabled_count)
+        .any(|s| *s == id)
 }
 
 fn zone_of(info: &ServerInfo) -> Option<&str> {
@@ -158,11 +160,17 @@ impl Domain {
             return Ok(());
         };
         let stores = pd.get_all_stores(true).await?;
+        let store_zones = zones_with_stores(&stores);
+        // no stores in this AZ
+        if !store_zones.contains(zone) {
+            set_enable_adaptive_replica_read(false);
+            return Ok(());
+        }
         let servers = info.get_all_server_info().await?;
         let enabled = closest_read_allowed(
             &local.ddl_id,
             zone,
-            &stores,
+            &store_zones,
             servers.values().map(|s| (s.ddl_id.as_str(), zone_of(s))),
         );
         if set_enable_adaptive_replica_read(enabled) {
@@ -194,6 +202,17 @@ mod tests {
         }
     }
 
+    /// The decision of `check_replica_read` for a node with a zone.
+    fn allowed<const N: usize>(
+        id: &str,
+        zone: &str,
+        stores: &[DiagStoreMeta],
+        servers: [(&str, Option<&str>); N],
+    ) -> bool {
+        let zones = zones_with_stores(stores);
+        zones.contains(zone) && closest_read_allowed(id, zone, &zones, servers)
+    }
+
     fn stores() -> Vec<DiagStoreMeta> {
         ["zone1", "zone2", "zone3"]
             .map(|z| store(&[("zone", z)]))
@@ -207,13 +226,10 @@ mod tests {
         let stores = stores();
         let two = [("s1", Some("zone1")), ("s2", Some("zone2"))];
         // A store in the zone, and as many servers as in the other zone.
-        assert!(closest_read_allowed("s2", "zone2", &stores[..2], two));
+        assert!(allowed("s2", "zone2", &stores[..2], two));
         // No store at all, no store in zone2, and zone3 without a server.
         for n in [0, 1, 3] {
-            assert!(
-                !closest_read_allowed("s2", "zone2", &stores[..n], two),
-                "{n} stores"
-            );
+            assert!(!allowed("s2", "zone2", &stores[..n], two), "{n} stores");
         }
 
         // zone2 has one server too many (the biggest ID loses), zone4 has no store.
@@ -231,7 +247,7 @@ mod tests {
             ("s3", "zone3", true),
             ("s4", "zone4", false),
         ] {
-            assert_eq!(closest_read_allowed(id, zone, &stores, five), want, "{id}");
+            assert_eq!(allowed(id, zone, &stores, five), want, "{id}");
         }
     }
 
@@ -239,15 +255,10 @@ mod tests {
     fn tiflash_and_removed_stores_do_not_count() {
         let one = [("s1", Some("zone1"))];
         let tiflash = store(&[("engine", "tiflash"), ("zone", "zone1")]);
-        assert!(!closest_read_allowed(
-            "s1",
-            "zone1",
-            std::slice::from_ref(&tiflash),
-            one
-        ));
+        assert!(!allowed("s1", "zone1", std::slice::from_ref(&tiflash), one));
         let mut removing = store(&[("zone", "zone1")]);
         removing.node_state = NODE_STATE_REMOVING;
-        assert!(!closest_read_allowed(
+        assert!(!allowed(
             "s1",
             "zone1",
             std::slice::from_ref(&removing),
@@ -258,6 +269,6 @@ mod tests {
         let mut others = vec![store(&[("zone", "zone1")]), tiflash, removing];
         others[1].labels[1].value = "zone2".to_owned();
         others[2].labels[0].value = "zone3".to_owned();
-        assert!(closest_read_allowed("s1", "zone1", &others, one));
+        assert!(allowed("s1", "zone1", &others, one));
     }
 }
