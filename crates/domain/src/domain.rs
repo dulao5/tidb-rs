@@ -426,6 +426,8 @@ pub struct Domain {
     info_keeper_handle: Mutex<Option<JoinHandle<()>>>,
     /// Background task handle for [`Domain::topology_syncer_keeper`].
     topology_keeper_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for `closest_replica_read_check_loop`.
+    pub(crate) replica_read_check_handle: Mutex<Option<JoinHandle<()>>>,
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
     /// Optional explicit control-plane runtime handle (`ControlRuntime`) for lazy domain tasks
@@ -787,6 +789,7 @@ pub fn new_domain_with_lease_and_guard(
         mdl_check_handle: Mutex::new(None),
         info_keeper_handle: Mutex::new(None),
         topology_keeper_handle: Mutex::new(None),
+        replica_read_check_handle: Mutex::new(None),
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
@@ -2693,6 +2696,7 @@ impl Domain {
                 }
             }
         }
+        self.start_closest_replica_read_check_loop(handle);
         if self.stats_lease().is_some() && self.stats_handle().is_none() {
             self.load_and_update_stats_loop(handle)?;
         }
@@ -2828,6 +2832,7 @@ impl Domain {
             self.min_job_id_handle.lock().take(),
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
+            self.replica_read_check_handle.lock().take(),
             self.ddl_owner_watcher_handle.lock().take(),
             self.server_id_keeper_handle.lock().take(),
             self.gc_old_version_handle.lock().take(),

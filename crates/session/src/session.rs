@@ -6973,6 +6973,18 @@ impl Session {
         pre_guard.disarm();
         drop(pre_guard);
 
+        // `stmtNode.Text()`: the text of an EXECUTE statement itself. The binary protocol has no
+        // such text, so Go gives the node the text of the prepared statement
+        // (`conn_stmt.go:303-313`), which is `original_sql` here.
+        let prepared_text;
+        let text = match &stmt_node {
+            ast::Stmt::Execute(e) if text.is_empty() && e.binary_args.is_some() => {
+                prepared_text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
+                &*prepared_text
+            }
+            _ => text,
+        };
+
         let (normalized_sql, sql_digest) = self.core.sctx.vars.stmt_ctx().sql_digest();
         let digest = sql_digest.string().to_owned();
         let cmd_byte = self.core.sctx.vars.command_value as u8;
@@ -7018,16 +7030,15 @@ impl Session {
         }
 
         // Uncorrelated subqueries will execute once when building plan, so we reset process
-        // info before building plan. Match Go `session.go:2082` (`stmtNode.Text()`, which is
-        // empty for binary `COM_STMT_EXECUTE`): `ExecStmt::exec` / `point_get` later updates
-        // `ProcessInfo` with the unpacked SQL text and `max_execution_time`, resetting `pi.time`
-        // so planning time is not charged to execution time.
+        // info before building plan. Match Go `session.go:2082` (`stmtNode.Text()`):
+        // `ExecStmt::exec` / `point_get` later updates `ProcessInfo` with `max_execution_time`,
+        // resetting `pi.time` so planning time is not charged to execution time.
         guard.se.core.sctx.current_plan = None; // reset current plan
         guard.se.core.set_process_info(text, stmt_sys, cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard
             .se
-            .execute_stmt_started(stmt_node, raw_span_bytes, client_enc)
+            .execute_stmt_started(stmt_node, text, raw_span_bytes, client_enc)
             .await;
         if guard.se.core.sctx.external_read.last_report.is_none() {
             guard
@@ -7614,6 +7625,7 @@ impl Session {
     async fn execute_stmt_started(
         &mut self,
         stmt_node: ast::Stmt,
+        text: &str,
         raw_span_bytes: &[u8],
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
@@ -7639,8 +7651,7 @@ impl Session {
         if stmt_label.is_empty() {
             stmt_label = crate::glue::get_stmt_label(&stmt_node)?;
         }
-        let text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
-        self.core.set_request_source(&stmt_label, &text);
+        self.core.set_request_source(&stmt_label, text);
 
         if matches!(stmt_node, ast::Stmt::SetSessionStates(_)) {
             return Err(
@@ -7650,10 +7661,10 @@ impl Session {
             );
         }
 
-        let stmt = match self.compile_cached_point_get(stmt_node, &text) {
+        let stmt = match self.compile_cached_point_get(stmt_node, text) {
             Ok(stmt) => stmt,
             Err(stmt_node) => {
-                self.compile_stmt(stmt_node, &text, raw_span_bytes, client_enc)
+                self.compile_stmt(stmt_node, text, raw_span_bytes, client_enc)
                     .await?
             }
         };
@@ -7701,7 +7712,7 @@ impl Session {
                     && !tidb_sessionctx::variable::error::ErrUnknownSystemVar.equal(&err)
                 {
                     let sql_log =
-                        tidb_parser::normalize(&text, &self.core.sctx.vars.enable_redact_log);
+                        tidb_parser::normalize(text, &self.core.sctx.vars.enable_redact_log);
                     tidb_base::log_warn!(
                         "compile SQL failed",
                         "conn" => self.core.sctx.vars.connection_id,

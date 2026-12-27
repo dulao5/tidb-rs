@@ -249,3 +249,23 @@ async fn flush_plan_cache() {
         ]]
     );
 }
+
+/// The process list shows the text of a text-protocol EXECUTE itself, and for the binary
+/// protocol, which has no such text, the prepared statement. The scalar subquery reads the
+/// list while the statement is planned, the plain SELECT while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_list_text_of_execute() {
+    const LIST: &str = "SELECT info FROM information_schema.processlist WHERE id = CONNECTION_ID()";
+    let mut c = Client::new().await;
+    for sql in [LIST.to_owned(), format!("SELECT ({LIST}) AS info")] {
+        c.run(&format!("PREPARE s FROM '{sql}'")).await;
+        for _ in 0..2 {
+            assert_eq!(c.rows("EXECUTE s").await, [["EXECUTE s"]], "{sql}");
+        }
+        let p = c.prepare(&sql).await.unwrap();
+        for _ in 0..2 {
+            let r = c.execute(p.id, &[]).await.unwrap();
+            assert_eq!(r.text(), [[sql.as_str()]]);
+        }
+    }
+}
