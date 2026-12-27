@@ -180,6 +180,11 @@ statement cache), as in the sysbench workload. Examples:
   EXECUTE's column definitions (#367, owner ruling pending), so these are expected mismatches;
   their template is the file's name, `prepared_type_change`, for a ruling to match.
 
+## Random queries
+
+`randq/` generates seeded random read-only queries for `ab file` and sorts the mismatches; see
+[randq/README.md](randq/README.md).
+
 ## Integration tests
 
 `integrationtest --dir <tidb>/tests/integrationtest/t [tests...]` runs TiDB's integration tests

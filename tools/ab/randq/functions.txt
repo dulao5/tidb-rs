@@ -1,0 +1,222 @@
+# Expressions of gen.py: <result family>|<template>|<argument families>
+# Families: int dec real str bin dtime date dur json bool; `any` any of them but bool, `num` int/dec/real,
+# `time` dtime/date, `sint` a small integer, `same` the family that
+# the context asks for. The template may contain `|`: the first and the last one on the line separate.
+int|({0} + {1})|num num
+int|({0} - {1})|int int
+int|({0} * {1})|int int
+int|({0} div {1})|num num
+int|({0} % {1})|int int
+dec|({0} % {1})|dec num
+dec|({0} / {1})|dec num
+dec|({0} + {1})|dec dec
+dec|({0} * {1})|dec dec
+real|({0} + {1})|real num
+real|({0} * {1})|real num
+real|({0} / {1})|real num
+int|({0} & {1})|num num
+int|({0} | {1})|int int
+int|({0} ^ {1})|int int
+int|({0} << {1})|int int
+int|({0} >> {1})|int int
+int|(~{0})|int
+num|(-{0})|num
+num|abs({0})|num
+num|sign({0})|num
+num|ceil({0})|num
+num|floor({0})|num
+num|round({0})|num
+num|round({0}, {1})|num sint
+num|truncate({0}, {1})|num sint
+real|sqrt({0})|num
+real|exp({0})|sint
+real|ln({0})|num
+real|log({0}, {1})|num num
+real|log2({0})|num
+real|log10({0})|num
+real|pow({0}, {1})|sint sint
+real|sin({0})|num
+real|atan2({0}, {1})|num num
+real|degrees({0})|num
+real|radians({0})|num
+int|crc32({0})|any
+str|conv({0}, 10, 16)|any
+str|bin({0})|num
+str|oct({0})|num
+str|hex({0})|any
+bin|unhex({0})|str
+int|length({0})|any
+int|char_length({0})|any
+int|bit_length({0})|any
+int|ascii({0})|str
+int|ord({0})|str
+str|upper({0})|str
+str|lower({0})|str
+str|reverse({0})|str
+str|left({0}, {1})|str sint
+str|right({0}, {1})|str sint
+str|substr({0}, {1})|str sint
+str|substr({0}, {1}, {2})|str sint sint
+str|substring_index({0}, {1}, {2})|str str sint
+str|concat({0}, {1})|any any
+str|concat_ws({0}, {1}, {2})|str any any
+str|lpad({0}, {1}, {2})|str sint str
+str|rpad({0}, {1}, {2})|str sint str
+str|repeat({0}, {1})|str sint
+str|replace({0}, {1}, {2})|str str str
+str|insert({0}, {1}, {2}, {3})|str sint sint str
+str|trim({0})|str
+str|trim(both {0} from {1})|str str
+str|ltrim({0})|str
+str|space({0})|sint
+str|quote({0})|str
+str|soundex({0})|str
+str|elt({0}, {1}, {2})|sint str str
+int|field({0}, {1}, {2})|any any any
+int|find_in_set({0}, {1})|str str
+int|instr({0}, {1})|str str
+int|locate({0}, {1}, {2})|str str sint
+int|strcmp({0}, {1})|str str
+str|format({0}, {1})|num sint
+str|to_base64({0})|str
+bin|from_base64({0})|str
+str|md5({0})|any
+str|sha1({0})|any
+str|sha2({0}, 256)|any
+str|export_set({0}, 'Y', 'N', ',', 5)|int
+str|make_set({0}, {1}, {2})|int str str
+str|char({0}, {1} using utf8mb4)|sint sint
+str|date_format({0}, '%Y-%m-%d %H:%i:%s.%f %a %b %j %U %u %V %v %W %x %X %y %p %r %D')|time
+str|time_format({0}, '%H %i %s %f %p')|dur
+date|date({0})|time
+dur|time({0})|time
+dtime|date_add({0}, interval {1} day)|time sint
+dtime|date_add({0}, interval {1} month)|time sint
+dtime|date_sub({0}, interval {1} minute)|time num
+dtime|date_add({0}, interval {1} second)|time dec
+dtime|date_add({0}, interval {1} day_hour)|time str
+dtime|date_sub({0}, interval {1} microsecond)|time int
+dur|addtime({0}, {1})|dur dur
+dtime|addtime({0}, {1})|dtime dur
+dur|subtime({0}, {1})|dur dur
+dur|timediff({0}, {1})|dtime dtime
+int|datediff({0}, {1})|time time
+int|timestampdiff(month, {0}, {1})|time time
+int|timestampdiff(second, {0}, {1})|time time
+int|year({0})|time
+int|quarter({0})|time
+int|month({0})|time
+int|dayofweek({0})|time
+int|dayofyear({0})|time
+int|week({0}, {1})|time sint
+int|yearweek({0}, {1})|time sint
+int|weekday({0})|time
+str|dayname({0})|time
+str|monthname({0})|time
+int|hour({0})|dur
+int|minute({0})|time
+int|second({0})|time
+int|microsecond({0})|time
+date|last_day({0})|time
+int|to_days({0})|time
+int|to_seconds({0})|time
+date|from_days({0})|int
+dur|sec_to_time({0})|num
+int|time_to_sec({0})|dur
+date|makedate({0}, {1})|int sint
+dur|maketime({0}, {1}, {2})|sint sint num
+dtime|str_to_date({0}, '%Y-%m-%d %H:%i:%s')|str
+dtime|str_to_date({0}, '%Y-%m-%d')|any
+dec|unix_timestamp({0})|time
+dtime|from_unixtime({0})|num
+int|extract(year_month from {0})|time
+int|extract(day_microsecond from {0})|time
+int|period_add({0}, {1})|sint sint
+dtime|convert_tz({0}, '+00:00', '+09:00')|time
+dtime|timestamp({0}, {1})|time dur
+bool|({0} = {1})|any any
+bool|({0} <=> {1})|any any
+bool|({0} != {1})|any any
+bool|({0} < {1})|any any
+bool|({0} >= {1})|any any
+bool|({0} = {1})|str str
+bool|({0} < {1})|num num
+bool|({0} > {1})|time time
+bool|({0} = {1})|int str
+bool|({0} between {1} and {2})|any any any
+bool|({0} not between {1} and {2})|num num num
+bool|({0} in ({1}, {2}, {3}))|any any any any
+bool|({0} not in ({1}, {2}))|num num num
+bool|({0} in ({1}, {2}))|str str str
+bool|(({0}, {1}) = ({2}, {3}))|int str int str
+bool|(({0}, {1}) > ({2}, {3}))|int num int num
+bool|({0} like {1})|str str
+bool|({0} not like {1} escape '|')|str str
+bool|({0} regexp '^[a-c]+')|str
+str|regexp_replace({0}, '[a-c]', 'X')|str
+str|regexp_substr({0}, '[0-9]+')|str
+int|regexp_instr({0}, 'b')|str
+bool|({0} is null)|any
+bool|({0} is not null)|any
+bool|({0} is true)|num
+bool|({0} is not false)|num
+bool|({0} and {1})|bool bool
+bool|({0} or {1})|bool bool
+bool|({0} xor {1})|bool bool
+bool|(not {0})|bool
+bool|isnull({0})|any
+same|if({0}, {1}, {2})|bool same same
+same|ifnull({0}, {1})|same same
+same|nullif({0}, {1})|same any
+same|coalesce({0}, {1}, {2})|same same same
+same|case when {0} then {1} when {2} then {3} else {4} end|bool same bool same same
+same|case {0} when {1} then {2} else {3} end|any any same same
+same|greatest({0}, {1})|same same
+same|least({0}, {1}, {2})|same same same
+str|if({0}, {1}, {2})|bool any any
+str|coalesce({0}, {1})|any any
+str|greatest({0}, {1})|any any
+int|interval({0}, {1}, {2})|num num num
+int|cast({0} as signed)|any
+int|cast({0} as unsigned)|any
+dec|cast({0} as decimal(20,5))|any
+dec|cast({0} as decimal(5,1))|any
+real|cast({0} as double)|any
+str|cast({0} as char)|any
+str|cast({0} as char(3))|any
+bin|cast({0} as binary(4))|any
+bin|binary {0}|any
+date|cast({0} as date)|any
+dtime|cast({0} as datetime)|any
+dtime|cast({0} as datetime(3))|any
+dur|cast({0} as time)|any
+dur|cast({0} as time(2))|any
+json|cast({0} as json)|any
+str|convert({0} using gbk)|str
+json|json_extract({0}, '$.a')|json
+json|json_extract({0}, '$[*]')|json
+json|json_extract({0}, '$.b[1]', '$**.b')|json
+str|json_unquote({0})|json
+str|json_type({0})|json
+int|json_valid({0})|any
+int|json_length({0})|json
+int|json_depth({0})|json
+json|json_keys({0})|json
+json|json_array({0}, {1})|any any
+json|json_object('k', {0}, 'l', {1})|any any
+bool|json_contains({0}, {1})|json json
+bool|json_overlaps({0}, {1})|json json
+bool|({0} member of ({1}))|any json
+json|json_merge_patch({0}, {1})|json json
+json|json_merge_preserve({0}, {1})|json json
+json|json_set({0}, '$.a', {1})|json any
+json|json_insert({0}, '$.z', {1})|json any
+json|json_remove({0}, '$.a')|json
+json|json_array_append({0}, '$', {1})|json any
+json|json_search({0}, 'all', {1})|json str
+bool|json_contains_path({0}, 'one', '$.a')|json
+str|json_quote({0})|str
+int|bit_count({0})|int
+int|inet_aton({0})|str
+str|inet_ntoa({0})|int
+int|is_ipv4({0})|str

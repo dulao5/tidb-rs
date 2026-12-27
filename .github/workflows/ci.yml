@@ -163,12 +163,13 @@ jobs:
         timeout-minutes: 5
         run: python3 -I tools/parser-port/check_handport.py
 
-      - name: weekly report verdicts, fault error classification
+      - name: weekly report verdicts, fault error classification, random query generator
         timeout-minutes: 5
         run: |
           python3 tools/weekly/test_report.py
           python3 tools/ab/workloads/imported/test_import_corpus.py
           python3 tools/ab/faults/test_faults.py
+          python3 tools/ab/randq/test_randq.py
 
       # The divergence ledger (#262, docs/testing/rulings.md): schema, and the checks that must
       # go red (a ruling that cannot match, an expired cosmetic ruling, a ruling with no hits).
