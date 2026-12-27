@@ -930,6 +930,41 @@ approver = "pending-owner"
     }
 
     #[test]
+    fn shipped_r85_and_r117_match_only_their_line() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        for (id, unit, line, sql, a, b) in [
+            (
+                "ruled:R85",
+                "expression/builtin",
+                1387,
+                "select password(a) from t",
+                "\"\"",
+                "NULL",
+            ),
+            (
+                "ruled:R117",
+                "executor/explainfor",
+                385,
+                "select @@last_plan_from_cache",
+                "\"1\"",
+                "\"0\"",
+            ),
+        ] {
+            let d = format!("1 row(s) only in A, e.g. ({a}); 1 row(s) only in B, e.g. ({b})");
+            let swapped = format!("1 row(s) only in A, e.g. ({b}); 1 row(s) only in B, e.g. ({a})");
+            let mut kind = |unit: &str, line, detail: &str| {
+                l.rule_at("integrationtest", unit, line, sql, "rows", detail)
+                    .map(|h| h.kind("rows"))
+            };
+            assert_eq!(kind(unit, Some(line), &d).as_deref(), Some(id));
+            assert_eq!(kind(unit, Some(line + 1), &d), None);
+            assert_eq!(kind(unit, None, &d), None);
+            assert_eq!(kind("executor/other", Some(line), &d), None);
+            assert_eq!(kind(unit, Some(line), &swapped), None);
+        }
+    }
+
+    #[test]
     fn shipped_r75_matches_prepare_506_only() {
         let mut l = Ledger::parse(BUILT_IN).unwrap();
         let d = "warnings: count A=1 B=0; warnings: first differing row #0: \
