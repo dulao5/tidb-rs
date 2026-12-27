@@ -538,7 +538,7 @@ fn should_downgrade_hinted_session_binding_warning(
 
 /// Returns `true` when an `EXECUTE` mismatch is solely caused by Go honouring an A-only
 /// `CREATE [SESSION] BINDING ... USING ... /*+ ignore_plan_cache() */ ...` session binding
-/// (`tidb-rs` does not support session bindings yet).
+/// (one that `tidb-rs` refused).
 ///
 /// Go exits the prepared plan cache early with `Warning 1105: skip prepared plan-cache: ignore
 /// plan cache by binding`, whereas B still enters the prepared plan cache path and therefore
@@ -1446,20 +1446,6 @@ impl Runner<'_> {
                             self.last_default_role_reload = Some(now);
                         }
                     }
-                    if mysqltest::creates_session_binding(sql) {
-                        conn.plan_diverged
-                            .insert(SESSION_BINDING.into(), (line, sql.to_string()));
-                    }
-                    if let Some(eff) = mysqltest::session_binding_effect(sql, &conn.db) {
-                        match eff {
-                            mysqltest::SessionBindingEffect::Create(key) => {
-                                conn.session_bindings.insert(key, (line, sql.to_string()));
-                            }
-                            mysqltest::SessionBindingEffect::Drop(key) => {
-                                conn.session_bindings.remove(&key);
-                            }
-                        }
-                    }
                     if let Some(mysqltest::SetRoleEffect::DropRoles(roles)) =
                         mysqltest::set_role_effect(sql)
                     {
@@ -1560,6 +1546,28 @@ impl Runner<'_> {
                     b_failed,
                     &agree,
                 );
+                if b_failed && mysqltest::changes_session_binding(sql) {
+                    conn.plan_diverged
+                        .insert(SESSION_BINDING.into(), (line, sql.to_string()));
+                }
+                match mysqltest::session_binding_effect(sql, &conn.db) {
+                    // Only one of the two has the binding: A if B refused the `CREATE`, B if it
+                    // refused the `DROP`.
+                    Some(
+                        mysqltest::SessionBindingEffect::Create(key)
+                        | mysqltest::SessionBindingEffect::Drop(key),
+                    ) if b_failed => {
+                        conn.session_bindings.insert(key, (line, sql.to_string()));
+                    }
+                    // Both have the new binding, or neither has the dropped one.
+                    Some(
+                        mysqltest::SessionBindingEffect::Create(key)
+                        | mysqltest::SessionBindingEffect::Drop(key),
+                    ) => {
+                        conn.session_bindings.remove(&key);
+                    }
+                    None => {}
+                }
                 track_prepared_divergence(&mut conn.prepared_diverged, line, sql, b_failed);
                 track_user_var_divergence(&mut conn.user_vars_diverged, line, sql, b_failed);
                 if let Some(eff) = mysqltest::set_role_effect(sql) {

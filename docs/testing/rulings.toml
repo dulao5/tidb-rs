@@ -1216,7 +1216,12 @@ id = "R85"
 name = "password-vec-null-returns-null"
 class = "divergence"
 plane = "rows"
-layer = "none"
+layer = "integrationtest"
+unit = '^expression/builtin$'
+stmt = '(?i)^select password\(a\) from t$'
+lines = [1387]
+detail = '^1 row\(s\) only in A, e\.g\. \(""\); 1 row\(s\) only in B, e\.g\. \(NULL\)$'
+example = "expression/builtin:1387"
 test = "crates/expression/tests/builtin_unit.rs::r85_password_vec_null_returns_null"
 source = "#1150 (upstream-pitfall, go-bug-fixed); specs/D08.9-misc-funcs/spec.md §12; Constitution Art. 9.3 (Maya confirmed 2026-12-15)"
 evidence = "In Go TiDB v8.5.8 (8b857efa2), builtinPasswordSig.vecEvalString (pkg/expression/builtin_encryption_vec.go:726-729) calls `result.AppendString(\"\")` instead of `result.AppendNull()` when `buf.IsNull(i)` is true. Reproduced live on Go TiDB v8.5.8 (--store=unistore): `SELECT id, s, PASSWORD(s) IS NULL, LENGTH(PASSWORD(s)), PASSWORD(s) FROM t_pw ORDER BY id` with row `(1, NULL)` returns `pw_is_null=0, pw_len=0, pw=''` under `tidb_enable_vectorized_expression = 1`, whereas Go's own scalar path (`= 0`, `builtin_encryption.go:536-539`), constant folding (`SELECT PASSWORD(NULL)`), and MySQL 5.7 all return `NULL`. `PASSWORD` is not pushed down to TiKV (`infer_pushdown.go`). tidb-rs returns `NULL` for `PASSWORD(NULL)` in both scalar and vectorized evaluation."
@@ -1688,3 +1693,23 @@ rationale = "Owner decision (2026-12-26, #1670 option A): keep the code, SQLSTAT
 approver = "zhigang-du"
 approved = "2026-12-26"
 reopen = "Upstream changes clientConn.writeError to send *mysql.SQLError without wrapping it in 1105 (divergence disappears), or the owner overrides this ruling."
+
+# ---- The instance plan cache does not cache a plan that Go's session plan cache does (A3, R14) ----
+
+[[ruling]]
+id = "R117"
+name = "instance-plan-cache-window-view-385"
+class = "divergence"
+plane = "rows"
+layer = "integrationtest"
+unit = '^executor/explainfor$'
+stmt = '(?i)^select @@last_plan_from_cache$'
+lines = [385]
+detail = '^1 row\(s\) only in A, e\.g\. \("1"\); 1 row\(s\) only in B, e\.g\. \("0"\)$'
+example = "executor/explainfor:385"
+source = "specs/exceptions/A3-plan-cache/spec.md §6 决定 1；R14（同一负责人决定的另一表现，写法同 R75）；#1636"
+evidence = "Go v8.5.8 实测（executor/explainfor:385，第二次执行读一个带窗口函数的视图的预处理语句后读 @@last_plan_from_cache）：默认 tidb_enable_instance_plan_cache = OFF（会话级 plan cache）时为 1；tidb_enable_instance_plan_cache = ON 时为 0。tidb-rs 只实现实例级 plan cache，也为 0。查询结果行一致。"
+rationale = "沿用 R14 的批准，不是新的分歧：tidb-rs 只移植实例级 plan cache（A3 §6 决定 1，负责人 2026-11-23 批准），385 行与 Go 在 tidb_enable_instance_plan_cache = ON 下的行为一致。"
+approver = "zhigang-du"
+approved = "2026-11-23"
+reopen = "tools/ab 以 tidb_enable_instance_plan_cache = ON 运行 Go（差异消失），或 tidb-rs 实现会话级 plan cache，或负责人改变 A3 决定"
