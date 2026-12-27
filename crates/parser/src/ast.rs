@@ -1163,7 +1163,8 @@ pub enum Stmt {
     Unported(Box<Node>),
 }
 
-/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, `ADMIN SHOW` + binding admin subset).
+/// `ast.AdminStmtType` (`pkg/parser/ast/misc.go:2463`, `ADMIN SHOW`, binding and
+/// blacklist reload subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminStmtType {
     #[default]
@@ -1177,6 +1178,8 @@ pub enum AdminStmtType {
     AdminCaptureBindings,
     AdminEvolveBindings,
     AdminReloadBindings,
+    AdminReloadExprPushdownBlacklist,
+    AdminReloadOptRuleBlacklist,
 }
 
 /// `ast.BindingStatusType` (`pkg/parser/ast/misc.go:2243`).

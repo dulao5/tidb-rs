@@ -321,6 +321,8 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::ShowDDLJobQueriesWithRange
                 | PhysicalKind::AdminShowBDRRole
                 | PhysicalKind::ShowSlow
+                | PhysicalKind::ReloadExprPushdownBlacklist
+                | PhysicalKind::ReloadOptRuleBlacklist
                 | PhysicalKind::SQLBindPlan
                 | PhysicalKind::CTEDefinition
                 | PhysicalKind::ScalarSubQuery
@@ -381,6 +383,8 @@ impl FlatPhysicalPlan {
                 | PhysicalKind::ShowDDLJobQueriesWithRange
                 | PhysicalKind::AdminShowBDRRole
                 | PhysicalKind::ShowSlow
+                | PhysicalKind::ReloadExprPushdownBlacklist
+                | PhysicalKind::ReloadOptRuleBlacklist
                 | PhysicalKind::SQLBindPlan
         ) {
             let orig_children = p.children();

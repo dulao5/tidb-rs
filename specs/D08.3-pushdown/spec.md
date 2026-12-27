@@ -41,6 +41,17 @@ Go 的 `conOrCorColToPBExpr` 对相关列求值，读 `CorrelatedColumn.Data`：
 - `storeTypeMask`：Go 的 `1 << storeType`（uint32）在移位不小于 32 时为 0，Rust 用 `checked_shl`（M-INT）。
 - 日志：Go 用 `logutil.BgLogger().Error`，这里用 `log::error!`（`ExplainInfo` 换成 `StringWithCtx`，只影响日志文本）。
 
+### 3.4 两张黑名单表的加载（#1713）
+
+`mysql.expr_pushdown_blacklist` 列出不许下推的函数和类型，`mysql.opt_rule_blacklist` 列出关闭的逻辑优化规则。第一张表是用户绕过"某个函数下推后结果错误"的办法，所以忽略它可能返回错误的行。
+
+- **Go 文件**：`pkg/executor/reload_expr_pushdown_blacklist.go`（`LoadExprPushdownBlacklist`、`isSameExprPushDownBlackList`、`funcName2Alias`、`ReloadExprPushdownBlacklistExec`）和 `pkg/executor/opt_rule_blacklist.go`（`LoadOptRuleBlacklist`、`ReloadOptRuleBlacklistExec`）。Rust 文件与 Go 同名，在 `crates/executor/src/`。
+- **加载时机**与 Go 相同，只有两个：服务器启动时（`pkg/session/session.go:3755-3762`；这里是 `main` 调用的 `TiDBDriver::load_blacklists`，在监听 MySQL 端口之前，先函数表后规则表，出错则启动失败），以及执行 `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST` / `ADMIN RELOAD OPT_RULE_BLACKLIST` 时。`ADMIN RELOAD` 只影响收到语句的那一台服务器；混合集群中要在 tidb-rs 上也执行一次。
+- **权限**：Go 在检查 SUPER 之前就返回这两个计划（`planbuilder.go:1709-1712`），所以普通用户也能执行。照 Go。
+- **别名表**：`funcName2Alias` 的 269 项由脚本从 Go 源码生成，逐项照抄，包括 Go 把 `&&`、`||` 对应到位运算（`bitand`、`bitor`）而不是逻辑运算。
+- **计划缓存**：函数表内容有变化时更新 `ExprPushDownBlackListReloadTimeStamp`，它是计划缓存键的一部分，所以旧计划不再命中。规则表没有这样的时间戳，Go 也没有：重新加载规则表后，已缓存的计划继续使用。
+- **已知差异**：无。
+
 ## 4. 偏离与豁免
 
 1. **测试专用的 failpoint 不移植**：`PushDownTestSwitcher`（`canFuncBePushed`）、`PanicIfPbCodeUnspecified`（`scalarFuncToPBExpr`、`canScalarFuncPushDown`）。这三个函数标 L2。

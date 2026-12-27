@@ -176,6 +176,10 @@ pub enum PhysicalKind {
     AdminShowBDRRole,
     /// `*ShowSlow`.
     ShowSlow,
+    /// `*ReloadExprPushdownBlacklist`.
+    ReloadExprPushdownBlacklist,
+    /// `*ReloadOptRuleBlacklist`.
+    ReloadOptRuleBlacklist,
     /// `*SQLBindPlan`.
     SQLBindPlan,
     /// `*ShowNextRowID`.

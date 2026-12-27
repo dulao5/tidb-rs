@@ -3783,8 +3783,8 @@ AdminStmt -> Stmt:
   | admin show ddl job queries NumList { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueries, job_ids: $6, ..Default::default() })) }
   | admin show ddl job queries AdminStmtLimitOpt { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowDDLJobQueriesWithRange, limit_simple: *$6, ..Default::default() })) }
   | admin show slow AdminShowSlow { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowSlow, show_slow: Some($4), ..Default::default() })) }
-  | admin reload exprPushdownBlacklist { ph("AdminStmt#16", $span, vec![]) }
-  | admin reload optRuleBlacklist { ph("AdminStmt#17", $span, vec![]) }
+  | admin reload exprPushdownBlacklist { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadExprPushdownBlacklist, ..Default::default() })) }
+  | admin reload optRuleBlacklist { Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadOptRuleBlacklist, ..Default::default() })) }
   | admin plugins enable PluginNameList { ph("AdminStmt#18", $span, vec![Box::new($4) as Item]) }
   | admin plugins disable PluginNameList { ph("AdminStmt#19", $span, vec![Box::new($4) as Item]) }
   | admin cleanup tableKwd lock TableNameList { ph("AdminStmt#20", $span, vec![Box::new($5) as Item]) }

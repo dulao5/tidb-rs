@@ -474,6 +474,8 @@ fn get_select_plan(p: &PhysicalPlanRef) -> Option<PhysicalPlanRef> {
         | PhysicalKind::ShowDDLJobQueriesWithRange
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
+        | PhysicalKind::ReloadExprPushdownBlacklist
+        | PhysicalKind::ReloadOptRuleBlacklist
         | PhysicalKind::SQLBindPlan => None,
         _ => Some(PhysicalPlanRef::clone(p)),
     }

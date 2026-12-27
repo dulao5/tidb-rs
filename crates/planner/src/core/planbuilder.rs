@@ -3809,15 +3809,15 @@ impl<'ast> PlanBuilder<'ast> {
     /// Builds a leaf physical plan for read-only `ADMIN SHOW` statements other than
     /// `ADMIN SHOW DDL JOBS` (which goes through [`Self::build_admin_show_ddl_jobs`] so a
     /// `WHERE` clause compiles as a `LogicalSelection`).
-    // go: PlanBuilder.buildAdmin L2 (read-only ADMIN SHOW subset; write/other ADMIN forms remain unported D02.2/X)
+    // go: PlanBuilder.buildAdmin L2 (ADMIN SHOW, binding and blacklist reload forms; the other ADMIN forms remain unported D02.2/X)
     pub fn build_admin(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         admin: &tidb_parser::ast::AdminStmt,
     ) -> Result<PhysicalPlanRef, Error> {
         use crate::core::common_plans::{
-            AdminShowBDRRole, SQLBindOpType, SQLBindPlan, ShowDDL, ShowDDLJobQueries,
-            ShowDDLJobQueriesWithRange, ShowSlow,
+            AdminShowBDRRole, ReloadExprPushdownBlacklist, ReloadOptRuleBlacklist, SQLBindOpType,
+            SQLBindPlan, ShowDDL, ShowDDLJobQueries, ShowDDLJobQueriesWithRange, ShowSlow,
         };
         use crate::core::logical_plan_builder::append_visit_info;
         use tidb_parser::ast::AdminStmtType as A;
@@ -3876,6 +3876,21 @@ impl<'ast> PlanBuilder<'ast> {
                     output_names,
                     show_slow,
                 })
+            }
+            // Go returns both before the SUPER check (`planbuilder.go:1709-1712`).
+            A::AdminReloadExprPushdownBlacklist => {
+                return Ok(Arc::new(ReloadExprPushdownBlacklist {
+                    base: uninitialized_base_plan(),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: NameSlice::new(),
+                }));
+            }
+            A::AdminReloadOptRuleBlacklist => {
+                return Ok(Arc::new(ReloadOptRuleBlacklist {
+                    base: uninitialized_base_plan(),
+                    schema: tidb_expression::Schema::default(),
+                    output_names: NameSlice::new(),
+                }));
             }
             A::AdminFlushBindings => {
                 // Match Go `PlanBuilder.buildAdmin` (`planbuilder.go:1717-1718`): returns early

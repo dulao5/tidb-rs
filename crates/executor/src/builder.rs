@@ -616,6 +616,12 @@ impl ExecutorBuilder {
                     return self.build_show_slow(sctx, v);
                 }
             }
+            PhysicalKind::ReloadExprPushdownBlacklist => {
+                return Some(self.build_reload_expr_pushdown_blacklist(sctx, v.as_ref()));
+            }
+            PhysicalKind::ReloadOptRuleBlacklist => {
+                return Some(self.build_reload_opt_rule_blacklist(sctx, v.as_ref()));
+            }
             PhysicalKind::SQLBindPlan => {
                 if let Some(v) = v
                     .as_any()
@@ -1845,6 +1851,44 @@ impl ExecutorBuilder {
         Some(Box::new(crate::show_bdr_role::AdminShowBDRRoleExec::new(
             base, store,
         )))
+    }
+
+    // go: executorBuilder.buildReloadExprPushdownBlacklist L1
+    fn build_reload_expr_pushdown_blacklist(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &dyn PhysicalPlan,
+    ) -> Box<dyn Executor> {
+        let exec = sctx.get_restricted_sql_executor();
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            None,
+            v.id() as isize,
+            Vec::new(),
+        );
+        Box::new(
+            crate::reload_expr_pushdown_blacklist::ReloadExprPushdownBlacklistExec::new(base, exec),
+        )
+    }
+
+    // go: executorBuilder.buildReloadOptRuleBlacklist L1
+    fn build_reload_opt_rule_blacklist(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &dyn PhysicalPlan,
+    ) -> Box<dyn Executor> {
+        let exec = sctx.get_restricted_sql_executor();
+        let base = new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            None,
+            v.id() as isize,
+            Vec::new(),
+        );
+        Box::new(crate::opt_rule_blacklist::ReloadOptRuleBlacklistExec::new(
+            base, exec,
+        ))
     }
 
     // go: executorBuilder.buildSQLBindExec L1
