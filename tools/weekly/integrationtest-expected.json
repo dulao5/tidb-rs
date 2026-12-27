@@ -66,8 +66,8 @@
   "expression/plan_cache:199": {
     "class": "bug",
     "category": "warning/error",
-    "reason": "same rows and same warnings; Go repeats one truncation warning once more (9 against 8). Cause not found yet",
-    "issue": "#1636"
+    "reason": "same rows and same warnings; Go repeats one truncation warning once more (9 against 8): it renders the plan of the running statement for the process list and evaluates the constant again. Waits for a ruling",
+    "issue": "#1716"
   },
   "expression/time:296": {
     "class": "bug",
@@ -101,12 +101,6 @@
     "category": "harness",
     "reason": "Go shows index datetimes as raw integers until it has the column statistics in memory, and only the server that ran ANALYZE has them at once: a second Go v8.5.8 server answers like tidb-rs (columnStatsFromStorage skips a column that is not in memory, read.go:441-445)",
     "issue": "#1643"
-  },
-  "planner/core/binary_plan:8": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "text of the protobuf decoding error in the warning: Go 'proto: illegal wireType 7', tidb-rs the text of its own protobuf library",
-    "issue": "#1636"
   },
   "planner/core/plan:160": {
     "class": "bug",

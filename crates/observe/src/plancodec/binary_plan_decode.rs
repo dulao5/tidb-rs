@@ -2,7 +2,8 @@
 //!
 //! Binary plan decoder (`DecodeBinaryPlan`) used by `TIDB_DECODE_BINARY_PLAN()` (D08.9 MISC5b-2).
 
-use protobuf::Message as _;
+use protobuf::error::WireError;
+use protobuf::{Message as _, ProtobufError};
 use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::gostd::strconv::format_float;
@@ -37,13 +38,38 @@ const FULL_TITLE_FIELDS: &[&str] = &[
     "disk",
 ];
 
+/// The text of the error that Go's generated `ExplainData.Unmarshal` returns for the same bytes.
+/// Go names the message and the field in some errors (a wrong wire type for a known field, a tag
+/// with field number 0 in a nested message), and checks the length of a nested message before it
+/// reads the message; the Rust library does neither, so those texts differ.
+// glue: Go gets the text from the generated code of tipb (explain.pb.go)
+fn unmarshal_error_text(e: &ProtobufError) -> String {
+    match e {
+        ProtobufError::WireError(WireError::IncorrectTag(tag)) => {
+            let wire_type = tag & 7;
+            if tag >> 3 == 0 {
+                format!("proto: ExplainData: illegal tag 0 (wire type {wire_type})")
+            } else {
+                format!("proto: illegal wireType {wire_type}")
+            }
+        }
+        ProtobufError::WireError(WireError::UnexpectedEof | WireError::TruncatedMessage) => {
+            "unexpected EOF".to_owned()
+        }
+        ProtobufError::WireError(WireError::IncorrectVarint) => {
+            "proto: integer overflow".to_owned()
+        }
+        _ => e.to_string(),
+    }
+}
+
 /// DecodeBinaryPlan decodes the binary plan and displays it similar to EXPLAIN ANALYZE statement.
 // go: DecodeBinaryPlan L2 (guards nil pb.Main instead of panicking; see #1177)
 pub fn decode_binary_plan(binary_plan: &str) -> Result<String, Error> {
     let proto_bytes = decompress(binary_plan)?;
     let mut pb = ExplainData::new();
     pb.merge_from_bytes(&proto_bytes)
-        .map_err(|e| errors::new(e.to_string()))?;
+        .map_err(|e| errors::new(unmarshal_error_text(&e)))?;
     if pb.get_discarded_due_to_too_long() {
         return Ok(planDiscardedDecoded.to_owned());
     }
@@ -360,6 +386,27 @@ mod tests {
     use super::*;
     use crate::plancodec::codec::{BinaryPlanDiscardedEncoded, compress};
     use crate::tipb_explain::marshal_explain_data;
+
+    /// The texts are the output of Go's `tipb.ExplainData.Unmarshal` (the version TiDB v8.5.8
+    /// uses) for the same bytes.
+    #[test]
+    fn invalid_protobuf_bytes_give_the_error_text_of_go() {
+        for (bytes, want) in [
+            (&b"some random bytes"[..], "proto: illegal wireType 7"),
+            (&[0x07], "proto: ExplainData: illegal tag 0 (wire type 7)"),
+            (&[0x00], "proto: ExplainData: illegal tag 0 (wire type 0)"),
+            (&[0x01], "proto: ExplainData: illegal tag 0 (wire type 1)"),
+            (&[0x0a, 0x02, 0x0a, 0x05], "unexpected EOF"),
+            (&[0x0a], "unexpected EOF"),
+            (&[0x18], "unexpected EOF"),
+            (&[0x7a, 0x05, 0x01], "unexpected EOF"),
+            (&[0x79, 0x01], "unexpected EOF"),
+            (&[0x80; 11], "proto: integer overflow"),
+        ] {
+            let err = decode_binary_plan(&compress(bytes)).unwrap_err();
+            assert_eq!(err.to_string(), want, "{bytes:x?}");
+        }
+    }
 
     #[test]
     fn decode_binary_plan_discarded_and_errors() {
