@@ -7984,3 +7984,79 @@ fn misc5b2_tidb_mvcc_info_json_wire_and_temp_index() {
     );
     assert_eq!(store.calls.lock().unwrap().len(), 1);
 }
+
+/// IF, IFNULL, CASE and COALESCE over BIT columns are int signatures whose result type is read as
+/// a string. Go answers with the base error of the missing `evalString`; the vector driver must
+/// not hand the int column to the parent, which reads it as bytes and panics.
+#[test]
+fn control_function_over_bit_read_as_string_is_an_error() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeBit, TypeUnspecified, TypeVarString};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::ast_funcs as ast;
+    use tidb_expression::column::Column;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::{EvalState, Expr, eval_expr};
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_parser::types::ETString;
+    use tidb_types::field_type::new_field_type;
+
+    let ev = es::new_eval_context(vec![]);
+    let ctx = es::new_expr_context(vec![es::with_eval_ctx(Arc::clone(&ev))]);
+    let st = EvalState::new();
+    let mut bit = new_field_type(TypeBit);
+    bit.set_flen(10);
+    let mut string = new_field_type(TypeVarString);
+    string.set_flen(8);
+    let column = |i: usize, tp: &tidb_types::etc::FieldType| {
+        Arc::new(Expr::Column(Column {
+            index: i as isize,
+            unique_id: i as i64 + 1,
+            ret_type: Arc::new(tp.clone()),
+            ..Default::default()
+        }))
+    };
+    let function = |name: &str, args| {
+        new_function_base(&*ctx, name, new_field_type(TypeUnspecified), args).unwrap()
+    };
+    let (b, s) = (column(0, &bit), column(1, &string));
+
+    let mut chk = new_chunk_with_capacity(&[bit.clone(), string.clone()], 2);
+    for _ in 0..2 {
+        chk.append_bytes(0, &[0, 7]);
+        chk.append_bytes(1, b"x");
+    }
+    let eval = |e: &Arc<Expr>, vec_mode| {
+        let mut out = rt::empty_column();
+        eval_expr(
+            &*ev,
+            &st,
+            &mut RpnState::default(),
+            vec_mode,
+            e,
+            ETString,
+            &chk,
+            &mut out,
+        )
+        .map(|()| out.get_string(1).to_owned())
+        .map_err(|e| e.to_string())
+    };
+    let error = |name: &str| {
+        Err(format!(
+            "baseBuiltinFunc.{name}() should never be called, please contact the TiDB team for help"
+        ))
+    };
+    for inner in [
+        function(ast::Ifnull, vec![b.clone(), b.clone()]),
+        function(ast::If, vec![b.clone(), b.clone(), b.clone()]),
+        function(ast::Case, vec![b.clone(), b.clone()]),
+        function(ast::Coalesce, vec![b.clone(), b.clone()]),
+    ] {
+        let concat = function(ast::Concat, vec![inner.clone()]);
+        assert_eq!(eval(&concat, true), error("vecEvalString"), "{inner:?}");
+        assert_eq!(eval(&concat, false), error("evalString"), "{inner:?}");
+        // The row version never reaches the argument when the first one has a value.
+        let coalesce = function(ast::Coalesce, vec![s.clone(), inner]);
+        assert_eq!(eval(&coalesce, true), Ok("x".into()));
+    }
+}
