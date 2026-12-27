@@ -116,6 +116,7 @@ round, the series kinds only for stable series, see above):
 | `type`, `help`, `label_names` | the family's type, help text or label names (without `le` / `quantile`) differ |
 | `series_only_a`, `series_only_b` | a label-value tuple the workload moved on one side only |
 | `delta` | for the deterministic families of `DELTA_FAMILIES` (statements, commands, errors, disconnections, connections, plan cache): a series moved by another amount |
+| `silent_on_b` | a series that also moves while nothing runs (so the other kinds leave it out), that the workload moved on A far more than the idle window did, and that did not move at all on B |
 | `count` | for every histogram and summary: its `_count` moved by another amount (sums and buckets are not compared) |
 | `outcome` | a workload statement ended differently |
 | `unstable` | self-check only: more unstable series than `--max-unstable` |

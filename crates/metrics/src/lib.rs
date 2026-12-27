@@ -780,6 +780,18 @@ pub(crate) static SESSION_RESTRICTED_SQL_TOTAL: LazyLock<IntCounter> = LazyLock:
     ))
 });
 
+/// Go `metrics.ResourceGroupQueryTotalCounter` (`pkg/metrics/session.go:225`).
+pub(crate) static RESOURCE_GROUP_QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "session", "resource_group_query_total"),
+        "Counter of the total number of queries for the resource group",
+        &["name", "resource_group"],
+    )
+});
+static RESOURCE_GROUP_QUERY_TOTAL_DEFAULT: LazyLock<IntCounter> = LazyLock::new(|| {
+    RESOURCE_GROUP_QUERY_TOTAL.with_label_values(&[DEFAULT_RESOURCE_GROUP, DEFAULT_RESOURCE_GROUP])
+});
+
 /// Go `metrics.TxnDurationHistogram` (`pkg/metrics/session.go:198`).
 pub(crate) static TXN_DURATION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
@@ -1442,6 +1454,7 @@ pub(crate) fn register_all_eager_children() {
     init_session_metrics_vars();
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&SESSION_RESTRICTED_SQL_TOTAL);
+    LazyLock::force(&RESOURCE_GROUP_QUERY_TOTAL);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
     LazyLock::force(&LOAD_PRIVILEGE_TOTAL);
@@ -2803,6 +2816,18 @@ pub fn pd_api_request_total(api_type: &str, result: &str) -> u64 {
 /// Increments `tidb_session_restricted_sql_total` (`metrics.SessionRestrictedSQLCounter.Inc()`).
 pub fn session_restricted_sql_inc() {
     SESSION_RESTRICTED_SQL_TOTAL.inc();
+}
+
+/// Increments `tidb_session_resource_group_query_total{name, resource_group}` for a statement
+/// that ran in `resource_group`.
+pub fn resource_group_query_inc(resource_group: &str) {
+    if resource_group == DEFAULT_RESOURCE_GROUP {
+        RESOURCE_GROUP_QUERY_TOTAL_DEFAULT.inc();
+    } else {
+        RESOURCE_GROUP_QUERY_TOTAL
+            .with_label_values(&[resource_group, resource_group])
+            .inc();
+    }
 }
 
 /// Current value of `tidb_session_restricted_sql_total` (tests).
