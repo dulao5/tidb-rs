@@ -1068,9 +1068,15 @@ impl Runner<'_> {
                 "query": r.sql,
                 "line": r.line,
             });
-            if r.verdict != StmtOutcome::Match || r.result.is_some() {
+            if r.verdict != StmtOutcome::Match {
                 rec["kind"] = json!(r.kind);
                 rec["detail"] = json!(truncate(&r.detail, 300));
+            } else if let (Some(rec), Some(extra)) = (
+                rec.as_object_mut(),
+                r.result.and_then(|(_, extra)| extra.as_object()),
+            ) {
+                // A read that agreed only when repeated (`repeat_read`).
+                rec.extend(extra.clone());
             }
             let _ = writeln!(self.w.results, "{rec}");
         } else if let Some((verdict, extra)) = r.result {
@@ -1939,7 +1945,10 @@ impl Runner<'_> {
                     v = StmtOutcome::Match;
                     kind = format!("repeated after {write}");
                     // Goes to results.jsonl, so that the weekly report can count these.
-                    out.result = Some(("match", json!({"kind": kind, "detail": detail})));
+                    out.result = Some((
+                        "match",
+                        json!({"kind": kind, "detail": truncate(&detail, 300), "repeated": true}),
+                    ));
                 }
                 let kind = if out.kind.is_empty() {
                     kind

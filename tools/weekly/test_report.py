@@ -471,8 +471,8 @@ class VerdictTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             it_records(d, [
                 {"verdict": "match", "query": "select 1", "line": 1},
-                {"verdict": "match", "query": "select 2", "line": 2, "kind": "repeated after ANALYZE", "detail": "x"},
-                {"verdict": "match", "query": "select 3", "line": 3, "kind": "repeated after ANALYZE", "detail": "x"},
+                {"verdict": "match", "query": "select 2", "line": 2, "kind": "repeated after ANALYZE", "repeated": True},
+                {"verdict": "match", "query": "select 3", "line": 3, "kind": "repeated after ANALYZE", "repeated": True},
             ])
             import report as report_mod
             cur = report_mod.integration(d)

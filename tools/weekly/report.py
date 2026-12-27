@@ -438,8 +438,8 @@ def integration(base, expected=None):
             # A session binding ran on A only (a write B never runs): not a rejection.
             target = a_only if cause.get("var") == A_ONLY_CAUSE else causes
             target[norm_sql(cause.get("sql", "?"))] += 1
-        if v == "match" and r.get("kind"):
-            repeated[r["kind"]] += 1
+        if r.get("repeated"):
+            repeated[r.get("kind", "?")] += 1
         if v == "unsupported":
             reasons[reason(r.get("detail") or r.get("kind") or "")] += 1
         elif v == "b_error":
