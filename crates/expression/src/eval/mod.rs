@@ -1243,9 +1243,10 @@ pub enum RpnNode {
         func: ExprRef,
         /// The number of arguments.
         nargs: usize,
-        /// Optional explicit target evaluation type when invoking implicit numeric drivers
-        /// (e.g. `CAST(DAYNAME(d) AS SIGNED/DOUBLE)` or nested `CAST(DAYNAME(d) AS SIGNED) + 1`,
-        /// D08.7 spec §12.1).
+        /// The type the parent signature reads (`None`: the function's own type). It selects the
+        /// implicit numeric drivers of DAYNAME (D08.7 spec §12.1). When the signature has no
+        /// driver for it, the call gives Go's base error: a control function over BIT values is
+        /// an int signature whose result type is read as a string.
         as_type: Option<EvalType>,
     },
     /// A function call whose Go vector version evaluates its arguments itself and falls back
@@ -1257,6 +1258,8 @@ pub enum RpnNode {
         args: Vec<RpnProgram>,
         /// The fallback rule of the signature.
         rule: ArgsFallback,
+        /// As in [`RpnNode::Call`].
+        as_type: Option<EvalType>,
     },
 }
 
@@ -1497,17 +1500,20 @@ impl RpnProgram {
                     stack.push(Slot::Temp(col));
                     r?;
                 }
-                RpnNode::RowFallback { func, args, rule } => {
+                RpnNode::RowFallback {
+                    func,
+                    args,
+                    rule,
+                    as_type,
+                } => {
                     let mut out = if pos == last {
                         None
                     } else {
                         Some(scratch.pool.pop().unwrap_or_else(rt::empty_column))
                     };
-                    let own = sig_eval_type(func);
-                    let et = match self.root_as {
-                        Some(et) if pos == last => et,
-                        _ => own,
-                    };
+                    let et = as_type
+                        .or(if pos == last { self.root_as } else { None })
+                        .unwrap_or_else(|| sig_eval_type(func));
                     let r = {
                         let dst = match out.as_mut() {
                             Some(c) => c,
@@ -1579,6 +1585,18 @@ impl RpnProgram {
 
 // glue: N4 §3 evaluation framework (signature descriptors, drivers, RPN; M-EVAL)
 fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
+    compile_arg(e, as_type, None, nodes)
+}
+
+/// Compiles `e`, read as `as_type`. `declared`: the type the parent signature declares for this
+/// argument (`None`: a root, or a parent that reads the argument as its own type).
+// glue: N4 §3 evaluation framework (signature descriptors, drivers, RPN; M-EVAL)
+fn compile_arg(
+    e: &ExprRef,
+    as_type: EvalType,
+    declared: Option<EvalType>,
+    nodes: &mut Vec<RpnNode>,
+) {
     match &**e {
         Expr::Column(c) => nodes.push(match column_read(c, as_type) {
             ColumnRead::Copy => RpnNode::ColumnRef {
@@ -1600,7 +1618,7 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
                     .is_some_and(|de| static_eval_type(de) == ETDecimal) =>
         {
             let deferred = c.deferred_expr.as_ref().expect("checked by the guard");
-            compile_into(deferred, as_type, nodes);
+            compile_arg(deferred, as_type, declared, nodes);
         }
         Expr::Constant(_) | Expr::CorrelatedColumn(_) | Expr::ScalarSubQuery(_) => {
             nodes.push(RpnNode::Constant {
@@ -1648,20 +1666,20 @@ fn compile_into(e: &ExprRef, as_type: EvalType, nodes: &mut Vec<RpnNode>) {
                     })
                     .collect(),
                 rule: sf.function.sig.args_fallback,
+                as_type: declared,
             });
         }
         Expr::ScalarFunction(sf) => {
             let drivers = &sf.function.sig.drivers;
             for (i, a) in sf.function.args.iter().enumerate() {
-                let read = drivers
-                    .arg_eval_type(i)
-                    .unwrap_or_else(|| static_eval_type(a));
-                compile_into(a, read, nodes);
+                let declared = drivers.arg_eval_type(i);
+                let read = declared.unwrap_or_else(|| static_eval_type(a));
+                compile_arg(a, read, declared, nodes);
             }
             nodes.push(RpnNode::Call {
                 func: Arc::clone(e),
                 nargs: sf.function.args.len(),
-                as_type: drivers.supports_implicit(as_type).then_some(as_type),
+                as_type: declared.or(drivers.supports_implicit(as_type).then_some(as_type)),
             });
         }
     }
