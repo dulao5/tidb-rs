@@ -30,6 +30,7 @@ pub mod optimize_trace;
 pub mod plan_cache;
 pub mod privilege;
 pub mod prometheus;
+mod replica_read_check;
 pub mod runaway;
 pub mod runaway_watches;
 pub mod schema_checker;

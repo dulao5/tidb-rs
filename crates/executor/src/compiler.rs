@@ -134,7 +134,13 @@ fn planner_optimize(
         }
     };
     if may_eval_subquery {
-        parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+        let side_effect = match prepared {
+            Some(prepared) => {
+                crate::retry_guard::subquery_side_effect(&prepared.lock().prepared_ast.stmt)
+            }
+            None => crate::retry_guard::subquery_side_effect(node_w.node),
+        };
+        parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts, side_effect);
     }
     // Go requests a timestamp for every statement that has no point plan, also when nothing will
     // read it (`SELECT 1`, `SET`). Without a table there is no reader, so none is requested here.
@@ -714,7 +720,8 @@ impl Compiler {
             OptimizedPlan::Execute(mut exec) => {
                 // One Execute plan, shared by the statement context and the statement (Go
                 // stores the same pointer in both).
-                exec.stmt_text = text.to_owned();
+                // `executePlan.Stmt.Text()`: the prepared statement, not the EXECUTE.
+                exec.stmt_text = sctx.get_session_vars().stmt_ctx().original_sql.to_string();
                 let exec: Arc<Execute> = Arc::from(exec);
                 stmt.execute_plan = Some(Arc::clone(&exec));
                 exec

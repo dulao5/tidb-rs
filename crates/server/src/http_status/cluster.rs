@@ -304,9 +304,7 @@ impl LabelHandler {
                 );
             }
             let labels_for_cfg = merged.clone();
-            let has_zone = labels_for_cfg.get("zone").is_some_and(|v| !v.is_empty());
             tidb_base::config::update_global_config(|c| c.labels = Some(labels_for_cfg));
-            tidb_sessionctx::variable::session_methods::set_enable_adaptive_replica_read(has_zone);
             let labels_json = serde_json::to_string(&merged).unwrap_or_default();
             tidb_base::log_info!("update server labels", "labels" => labels_json.as_str());
         }

@@ -282,6 +282,26 @@ impl<'s> PlanCtx<'s> {
         }
     }
 
+    /// Runs `EvalSubqueryFirstRow`, then rebuilds `self.expr_ctx` when the evaluation changed
+    /// the transaction start TS (the subquery activated the transaction, or a compile retry
+    /// reached the subquery that did, #1633): Go's `@@tidb_current_ts` / `TIDB_CURRENT_TSO()`
+    /// read `TxnCtx.StartTS` through the session, so what is planned after the subquery reads
+    /// the new value.
+    // glue: N2 (the snapshotted SessionExprCtx follows TxnCtx.StartTS across EvalSubqueryFirstRow)
+    pub fn eval_subquery_first_row(
+        &mut self,
+        eval_fn: &EvalSubqueryFirstRowFn,
+        plan: &crate::PhysicalPlanRef,
+        is: Option<&crate::core::preprocess::InfoSchemaHandle>,
+    ) -> Result<Option<Vec<tidb_types::datum::Datum>>, Error> {
+        let start_ts = self.vars.state.txn_ctx.start_ts;
+        let res = eval_fn(self.vars, plan, is);
+        if self.vars.state.txn_ctx.start_ts != start_ts {
+            self.refresh_expr_ctx();
+        }
+        res
+    }
+
     /// Rebuilds `self.expr_ctx` from the current `self.vars` when a refresh hook is bound.
     // glue: N2 (keep snapshotted SessionExprCtx in sync after SET_VAR hints mutate SessionVars)
     pub fn refresh_expr_ctx(&mut self) {

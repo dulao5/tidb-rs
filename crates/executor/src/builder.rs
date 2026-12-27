@@ -2445,7 +2445,8 @@ impl ExecutorBuilder {
         };
         let mut parts = sctx.get_plan_ctx();
         if crate::compiler::stmt_may_eval_subquery(&node_w) {
-            parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts);
+            let side_effect = crate::retry_guard::subquery_side_effect(node_w.node);
+            parts.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&parts, side_effect);
         }
 
         if v.optimizer_trace_target == TRACE_PLAN_TARGET_DEBUG {

@@ -1707,13 +1707,10 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
 
     // tidb-rs's refusal of a retry-unsafe subquery (#1627 R1-S4), a statement Go runs:
     // "unsupported", not "mismatch_err".
-    let stmt = tidb_parser::parse(
-        "SELECT @@tidb_current_ts > 0, (SELECT 1)",
-        &Default::default(),
-    )
-    .unwrap()
-    .stmts
-    .remove(0);
+    let stmt = tidb_parser::parse("SELECT (SELECT GET_LOCK('l', 0))", &Default::default())
+        .unwrap()
+        .stmts
+        .remove(0);
     let guard_err = tidb_executor::retry_guard::check_retry_safe_subqueries(&stmt).unwrap_err();
     let input_guard = ShadowExecInput {
         actual: WireDigest {
