@@ -7,5 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tikv-jemallocator = { workspace = true, features = ["profiling"] }
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+
 [lints]
 workspace = true

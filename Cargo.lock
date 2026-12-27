@@ -4753,6 +4753,10 @@ dependencies = [
 [[package]]
 name = "tidb-prof-conf"
 version = "0.0.0"
+dependencies = [
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
+]
 
 [[package]]
 name = "tidb-query-smoke"
