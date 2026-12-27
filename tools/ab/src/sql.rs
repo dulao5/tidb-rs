@@ -14,10 +14,10 @@ pub struct Word {
 /// executable comments `/*! ... */` are skipped too: they never change what kind of statement
 /// it is.
 pub fn words(sql: &str) -> Vec<Word> {
-    let b = sql.as_bytes();
+    let (mut i, end) = statement_span(sql);
+    let b = &sql.as_bytes()[..end];
     let mut out = Vec::new();
     let mut depth: u32 = 0;
-    let mut i = 0;
     while i < b.len() {
         let c = b[i];
         match c {
@@ -47,6 +47,25 @@ pub fn words(sql: &str) -> Vec<Word> {
         }
     }
     out
+}
+
+/// The part of `sql` that holds the statement: all of it, or the inside of an executable comment
+/// that wraps the whole statement (`/*!80000 SET GLOBAL x = 0 */;`), which both servers run.
+fn statement_span(sql: &str) -> (usize, usize) {
+    let all = (0, sql.len());
+    let start = sql.len() - sql.trim_start().len();
+    let Some(inner) = sql[start..].strip_prefix("/*!") else {
+        return all;
+    };
+    let body = inner.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    // The comment must end at the statement's end, not earlier.
+    match body.find("*/") {
+        Some(p) if p + 2 == body.len() => {
+            let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+            (start + 3 + digits, start + 3 + p)
+        }
+        _ => all,
+    }
 }
 
 fn is_word_byte(c: u8) -> bool {
@@ -146,12 +165,13 @@ impl Token {
 }
 
 /// All tokens of `sql` outside comments (optimizer hints and executable comments included:
-/// they never contain ORDER BY / LIMIT of the statement itself).
+/// they never contain ORDER BY / LIMIT of the statement itself). An executable comment around the
+/// whole statement is not skipped (`statement_span`).
 pub fn tokens(sql: &str) -> Vec<Token> {
-    let b = sql.as_bytes();
+    let (mut i, end) = statement_span(sql);
+    let b = &sql.as_bytes()[..end];
     let mut out = Vec::new();
     let mut depth: u32 = 0;
-    let mut i = 0;
     while i < b.len() {
         let c = b[i];
         let start = i;
@@ -512,6 +532,30 @@ pub fn substitute(sql: &str, literals: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_comment_around_the_statement() {
+        let texts = |sql: &str| words(sql).into_iter().map(|w| w.text).collect::<Vec<_>>();
+        let toks = |sql: &str| {
+            let t = tokens(sql);
+            t.iter()
+                .map(|t| t.text(sql).to_string())
+                .collect::<Vec<_>>()
+        };
+        for sql in [
+            "/*!80000 SET x = 0 */;",
+            " /*! SET x = 0 */",
+            "/*!80000SET x = 0*/",
+        ] {
+            assert_eq!(texts(sql), ["SET", "X", "0"], "{sql}");
+            assert_eq!(toks(sql), ["SET", "x", "=", "0"], "{sql}");
+        }
+        // Only when it wraps the whole statement.
+        assert_eq!(texts("/*!80000 a */ SELECT 1"), ["SELECT", "1"]);
+        assert_eq!(texts("/*!80000 a */ SELECT 1 /* b */"), ["SELECT", "1"]);
+        assert!(texts("/* SET x = 0 */").is_empty());
+        assert!(texts("/*!80000 SET x = 0").is_empty());
+    }
 
     #[test]
     fn classifies() {

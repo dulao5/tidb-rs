@@ -84,6 +84,8 @@ struct FileCounts {
     by: BTreeMap<&'static str, u64>,
     b_set_rejected: u64,
     retried: u64,
+    /// Reads that differed right after a write on A and agreed when repeated (`repeat_read`).
+    repeated: u64,
 }
 
 impl FileCounts {
@@ -124,7 +126,11 @@ struct Conn {
     user_vars_diverged: BTreeMap<String, UserVarDivergence>,
     /// Local temporary tables created in this session.
     temp_tables: BTreeSet<String>,
-    /// Session-local active roles modified by A-only `SET ROLE ...` (`role -> (line, sql)`).
+    /// Roles of the last `SET ROLE ...` that ran on both sides (`"*"` for `ALL` / `NONE`).
+    mirrored_roles: Vec<String>,
+    /// Active roles that differ on B (`role -> (line, sql)`): of a `SET ROLE ...` that B
+    /// rejected, or dropped by this session's `DROP ROLE ...`, which runs on A only (Go takes
+    /// the role out of that session's active roles).
     set_roles: BTreeMap<String, (usize, String)>,
     /// Active A-only session SQL bindings (`(default_db, normalized_sql) -> (line, sql)`).
     session_bindings: BTreeMap<(String, String), (usize, String)>,
@@ -450,6 +456,15 @@ fn apply_ledger(
 const GLOBAL_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const GLOBAL_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// B reloads `mysql.bind_info` once per bind-info lease (3 s by default).
+const BINDING_SYNC_TIMEOUT: Duration = Duration::from_secs(4);
+const BINDING_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long after a write on A that B sees with a delay (`mysqltest::lagging_write`) a differing
+/// read is repeated on both servers, and how often.
+const REPEAT_WINDOW: Duration = Duration::from_secs(5);
+const REPEAT_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Settle window and bounded retry budget after an A-only privilege reload statement (`GRANT`,
 /// `REVOKE`, `FLUSH PRIVILEGES`, `CREATE`/`DROP`/`ALTER`/`RENAME` `USER`/`ROLE`, `SET PASSWORD`):
 /// B's `PrivilegeSync` coalesces `/tidb/privilege` etcd watch bursts for 5 ms (`domain.go:1928`)
@@ -585,6 +600,25 @@ fn single_cell_result(o: &Outcome) -> Result<String, ()> {
     }
 }
 
+/// What identifies the global bindings of a `SHOW GLOBAL BINDINGS` answer: original and bind SQL,
+/// status and update time, sorted. `None`: not rows.
+fn binding_set(o: &Outcome) -> Option<Vec<Vec<String>>> {
+    let Outcome::Rows { rows, .. } = o else {
+        return None;
+    };
+    let mut v: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            [0, 1, 3, 5]
+                .iter()
+                .filter_map(|&i| r.get(i).cloned())
+                .collect()
+        })
+        .collect();
+    v.sort();
+    Some(v)
+}
+
 /// Polls `probe(state)` at `interval` until it returns `Some(true)` (synced), `None`
 /// (unreadable/unsupported — returns `false` immediately without sleeping), or `timeout` elapses.
 async fn wait_until_global_synced<S, F>(
@@ -649,6 +683,9 @@ struct Runner<'a> {
     /// inspect `StatsCache` items populated by `SyncLoad`, so reads covering such a table cannot
     /// agree until the table is re-analyzed, truncated, or dropped.
     stats_syncload_diverged: BTreeMap<(String, String), (usize, String)>,
+    /// The last write on A that B sees with a delay, and what it was
+    /// (`mysqltest::lagging_write`).
+    last_lagging_write: Option<(tokio::time::Instant, &'static str)>,
 }
 
 impl Runner<'_> {
@@ -821,14 +858,70 @@ impl Runner<'_> {
     }
 
     /// After an A-only `CREATE/DROP GLOBAL BINDING`, `SET BINDING`, or `ADMIN RELOAD BINDINGS`
-    /// succeeds on Go, `mysql.bind_info` is already committed in TiKV while `tidb-rs`'s
-    /// background `bind_info_lease` waits up to 3s. `SHOW GLOBAL BINDINGS` on `b_admin` relies
-    /// on `tidb-rs`'s glue-layer reload (`domain.reload_and_list_global_bindings()`) to pull the
-    /// committed rows immediately without touching the test connection's session state or
-    /// warnings (Go's own `SHOW GLOBAL BINDINGS` does not reload, and `ADMIN RELOAD BINDINGS` is
-    /// not yet ported on `tidb-rs`).
+    /// succeeds on Go, waits until B's background loader has read `mysql.bind_info`: until both
+    /// list the same bindings, at most [`BINDING_SYNC_TIMEOUT`] (reached while a binding is there
+    /// that B refuses to list: one for DML). A read after the next statement
+    /// (`@@last_plan_from_binding`) could not be repeated, so waiting here is the only way.
     async fn sync_global_bindings(&mut self) {
-        let _ = self.b_admin.query("SHOW GLOBAL BINDINGS").await;
+        const Q: &str = "SHOW GLOBAL BINDINGS";
+        let Some(want) = binding_set(&self.admin.query(Q).await) else {
+            return;
+        };
+        let synced = wait_until_global_synced(
+            &mut self.b_admin,
+            BINDING_SYNC_TIMEOUT,
+            BINDING_SYNC_POLL_INTERVAL,
+            async |b| Some(binding_set(&b.query(Q).await).as_ref() == Some(&want)),
+        )
+        .await;
+        if !synced {
+            eprintln!("ab: B does not list A's global bindings within {BINDING_SYNC_TIMEOUT:?}");
+        }
+    }
+
+    /// Repeats a read that differed on both servers until the answers agree, for the rest of
+    /// [`REPEAT_WINDOW`] after the last write on A that B sees with a delay. Returns that write
+    /// when they agreed; the first answers stay the reported ones otherwise. It judges like the
+    /// first comparison, without the special cases that need A's full result.
+    async fn repeat_read(
+        &mut self,
+        conn: &mut Conn,
+        sql: &str,
+        class_sql: &str,
+        p: &Pending,
+        result_log: bool,
+    ) -> Option<&'static str> {
+        let (at, write) = self.last_lagging_write?;
+        if !mysqltest::repeatable(sql) || !mysqltest::repeatable(class_sql) {
+            return None;
+        }
+        while at.elapsed() < REPEAT_WINDOW {
+            tokio::time::sleep(REPEAT_INTERVAL).await;
+            let mut oa = conn.a.query(sql).await;
+            let mut ob = conn.b.query(sql).await;
+            let (wa, wb) = if needs_warnings(&oa, &ob) && result_log {
+                (conn.a.warnings().await, conn.b.warnings().await)
+            } else {
+                (None, None)
+            };
+            rewrite(&mut oa, p);
+            rewrite(&mut ob, p);
+            let cols = match &oa {
+                Outcome::Rows { columns, .. } => columns.clone(),
+                _ => Vec::new(),
+            };
+            let (v, ..) = judge_with_diffs(
+                &classify(class_sql, &cols, p.sorted),
+                Observed::new(&oa, wa.as_deref()),
+                Observed::new(&ob, wb.as_deref()),
+                None,
+                !result_log,
+            );
+            if v == StmtOutcome::Match {
+                return Some(write);
+            }
+        }
+        None
     }
 
     async fn show_variables_max_bytes(
@@ -975,7 +1068,7 @@ impl Runner<'_> {
                 "query": r.sql,
                 "line": r.line,
             });
-            if r.verdict != StmtOutcome::Match {
+            if r.verdict != StmtOutcome::Match || r.result.is_some() {
                 rec["kind"] = json!(r.kind);
                 rec["detail"] = json!(truncate(&r.detail, 300));
             }
@@ -1061,6 +1154,7 @@ impl Runner<'_> {
             prepared_diverged: BTreeMap::new(),
             user_vars_diverged: BTreeMap::new(),
             temp_tables: BTreeSet::new(),
+            mirrored_roles: Vec::new(),
             set_roles: BTreeMap::new(),
             session_bindings: BTreeMap::new(),
             rejected: Vec::new(),
@@ -1182,18 +1276,7 @@ impl Runner<'_> {
                         .run_stmt(test, line, &cur, conn, &sql, &p, result_log, &mut counts)
                         .await;
                     let ms = t0.elapsed().as_millis();
-                    let write_succeeded = rec.verdict == StmtOutcome::Write;
                     self.write_stmt(&rec.as_rec(test, line, &cur, &sql, ms), &mut counts);
-                    if write_succeeded
-                        && let Some(mysqltest::SetRoleEffect::DropRoles(roles)) =
-                            mysqltest::set_role_effect(&sql)
-                    {
-                        for c in conns.values_mut() {
-                            for r in &roles {
-                                c.set_roles.remove(r);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1238,7 +1321,13 @@ impl Runner<'_> {
             counts.reads += 1;
         }
         let expect_error = p.error.is_some();
-        let history = mysqltest::history(sql);
+        // An EXECUTE depends on what its text depends on (`PREPARE s FROM 'SELECT ROW_COUNT()'`).
+        let history = match mysqltest::history(sql) {
+            mysqltest::History::None => mysqltest::execute_name(sql)
+                .and_then(|n| conn.prepared_text.get(&n))
+                .map_or(mysqltest::History::None, |t| mysqltest::history(t)),
+            h => h,
+        };
         let prev_on_both = std::mem::replace(&mut conn.last_on_both, false);
 
         if let Some(why) = mysqltest::cluster_hazard(sql) {
@@ -1365,19 +1454,14 @@ impl Runner<'_> {
                             }
                         }
                     }
-                    if let Some(eff) = mysqltest::set_role_effect(sql) {
-                        match eff {
-                            mysqltest::SetRoleEffect::Default => conn.set_roles.clear(),
-                            mysqltest::SetRoleEffect::Set(roles) => {
-                                conn.set_roles.clear();
-                                for r in roles {
-                                    conn.set_roles.insert(r, (line, sql.to_string()));
-                                }
-                            }
-                            mysqltest::SetRoleEffect::DropRoles(roles) => {
-                                for r in roles {
-                                    conn.set_roles.remove(&r);
-                                }
+                    if let Some(mysqltest::SetRoleEffect::DropRoles(roles)) =
+                        mysqltest::set_role_effect(sql)
+                    {
+                        for r in roles {
+                            if conn.mirrored_roles.iter().any(|m| *m == r || m == "*") {
+                                conn.set_roles.insert(r, (line, sql.to_string()));
+                            } else {
+                                conn.set_roles.remove(&r);
                             }
                         }
                     }
@@ -1395,6 +1479,9 @@ impl Runner<'_> {
                     // give it that time before the next statement reads them.
                     if mysqltest::is_analyze(sql) && !self.opts.analyze_wait.is_zero() {
                         tokio::time::sleep(self.opts.analyze_wait).await;
+                    }
+                    if let Some(what) = mysqltest::lagging_write(sql) {
+                        self.last_lagging_write = Some((tokio::time::Instant::now(), what));
                     }
                 }
                 out
@@ -1469,6 +1556,19 @@ impl Runner<'_> {
                 );
                 track_prepared_divergence(&mut conn.prepared_diverged, line, sql, b_failed);
                 track_user_var_divergence(&mut conn.user_vars_diverged, line, sql, b_failed);
+                if let Some(eff) = mysqltest::set_role_effect(sql) {
+                    let roles = match eff {
+                        mysqltest::SetRoleEffect::Set(roles) => roles,
+                        _ => Vec::new(),
+                    };
+                    if b_failed {
+                        let cause = (line, sql.to_string());
+                        conn.set_roles = roles.into_iter().map(|r| (r, cause.clone())).collect();
+                    } else {
+                        conn.set_roles.clear();
+                        conn.mirrored_roles = roles;
+                    }
+                }
                 if b_failed {
                     counts.b_set_rejected += 1;
                     if mysqltest::is_use(sql) {
@@ -1532,7 +1632,7 @@ impl Runner<'_> {
                 {
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = "session-local active roles".into();
-                    out.detail = format!("A-only SET ROLE: `{}` (line {at})", truncate(stmt, 120));
+                    out.detail = format!("A only: `{}` (line {at})", truncate(stmt, 120));
                     return out;
                 }
                 if let Some(filter) = mysqltest::shows_stats_topn_or_buckets(class_sql_for_stats)
@@ -1825,7 +1925,22 @@ impl Runner<'_> {
                     ));
                     return out;
                 }
-                let (v, kind) = apply_ledger(self.ledger, test, line, sql, v, kind, &detail);
+                let (mut v, mut kind) =
+                    apply_ledger(self.ledger, test, line, sql, v, kind, &detail);
+                let class_sql = class_sql.to_string();
+                let mut repeated = false;
+                if matches!(v, StmtOutcome::Mismatch | StmtOutcome::BError)
+                    && let Some(write) =
+                        self.repeat_read(conn, sql, &class_sql, p, result_log).await
+                {
+                    eprintln!("{test}:{line}: differs right after {write}, equal when repeated");
+                    counts.repeated += 1;
+                    repeated = true;
+                    v = StmtOutcome::Match;
+                    kind = format!("repeated after {write}");
+                    // Goes to results.jsonl, so that the weekly report can count these.
+                    out.result = Some(("match", json!({"kind": kind, "detail": detail})));
+                }
                 let kind = if out.kind.is_empty() {
                     kind
                 } else {
@@ -1853,7 +1968,7 @@ impl Runner<'_> {
                 }
                 // Only an identical answer leaves the same warnings behind (B keeps none after
                 // an error, A keeps the error).
-                conn.last_on_both = v == StmtOutcome::Match && !fetched_full;
+                conn.last_on_both = v == StmtOutcome::Match && !fetched_full && !repeated;
                 out.verdict = v;
                 out.kind = kind;
                 out.detail = detail;
@@ -1900,7 +2015,7 @@ impl Owned {
     }
 }
 
-const FILE_COLUMNS: &str = "file\tstatements\treads\tmatch\tmismatch\tunsupported\tb_error\ta_error\tskipped\twrite\tb_set_rejected\tretried\tseconds\truled";
+const FILE_COLUMNS: &str = "file\tstatements\treads\tmatch\tmismatch\tunsupported\tb_error\ta_error\tskipped\twrite\tb_set_rejected\tretried\tseconds\truled\trepeated";
 
 /// The statements (line, text) of a test file, as the runner sees them.
 fn file_queries(dir: &Path, test: &str) -> Result<Vec<(usize, String)>, String> {
@@ -1986,6 +2101,7 @@ pub async fn run(
         last_privilege_reload: None,
         last_default_role_reload: None,
         stats_syncload_diverged: BTreeMap::new(),
+        last_lagging_write: None,
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -2010,7 +2126,7 @@ pub async fn run(
         let secs = t0.elapsed().as_secs_f64();
         let _ = writeln!(
             r.w.files,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}",
             t,
             c.statements,
             c.reads,
@@ -2025,6 +2141,7 @@ pub async fn run(
             c.retried,
             secs,
             c.get("ruled"),
+            c.repeated,
         );
         let _ = r.w.files.flush();
         let _ = r.w.statements.flush();
@@ -2059,6 +2176,7 @@ pub async fn run(
         r.totals.reads += c.reads;
         r.totals.b_set_rejected += c.b_set_rejected;
         r.totals.retried += c.retried;
+        r.totals.repeated += c.repeated;
         for (k, v) in c.by {
             *r.totals.by.entry(k).or_default() += v;
         }
@@ -2089,7 +2207,7 @@ pub async fn run(
     r.b_admin.disconnect().await;
     let t = &r.totals;
     println!(
-        "TOTAL {n} files, {} statements, {} reads: match {} mismatch {} ruled {} unsupported {} b_error {} | a_error {} skipped {} write {} | B rejected {} session statements, {} schema-lag retries; {:.0}s",
+        "TOTAL {n} files, {} statements, {} reads: match {} mismatch {} ruled {} unsupported {} b_error {} | a_error {} skipped {} write {} | B rejected {} session statements, {} schema-lag retries, {} reads equal only when repeated; {:.0}s",
         t.statements,
         t.reads,
         t.get("match"),
@@ -2102,6 +2220,7 @@ pub async fn run(
         t.get("write"),
         t.b_set_rejected,
         t.retried,
+        t.repeated,
         started.elapsed().as_secs_f64()
     );
     Ok(t.get("mismatch") == 0)
@@ -2570,6 +2689,38 @@ mod tests {
         );
         assert_eq!(db_name("executor/aggregate"), "executor__aggregate");
         assert_eq!(tsv("a\tb\nc\\"), "a\\tb\\nc\\\\");
+    }
+
+    #[test]
+    fn global_bindings_compare_by_content() {
+        let row = |orig: &str, update: &str| {
+            ["o", "b", "db", "enabled", "create", "u"]
+                .iter()
+                .map(|c| match *c {
+                    "o" => orig.to_string(),
+                    "u" => update.to_string(),
+                    c => c.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let answer = |rows: Vec<Vec<String>>| Outcome::Rows {
+            columns: Vec::new(),
+            rows,
+            warnings: 0,
+        };
+        let a = binding_set(&answer(vec![row("q1", "t1"), row("q2", "t1")]));
+        assert!(a.is_some());
+        // The order does not matter; a replaced or missing binding does.
+        assert_eq!(
+            a,
+            binding_set(&answer(vec![row("q2", "t1"), row("q1", "t1")]))
+        );
+        assert_ne!(
+            a,
+            binding_set(&answer(vec![row("q2", "t2"), row("q1", "t1")]))
+        );
+        assert_ne!(a, binding_set(&answer(vec![row("q1", "t1")])));
+        assert_eq!(binding_set(&err(1235)), None);
     }
 
     #[test]

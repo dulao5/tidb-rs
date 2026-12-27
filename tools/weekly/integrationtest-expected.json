@@ -118,6 +118,18 @@
     "reason": "column definition charset 28 instead of 46 (utf8mb4_bin) after SET NAMES gbk / utf8mb4",
     "issue": "#279"
   },
+  "planner/cardinality/selectivity:50": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "Go shows index datetimes as raw integers until it has the column statistics in memory, and only the server that ran ANALYZE has them at once: a second Go v8.5.8 server answers like tidb-rs (columnStatsFromStorage skips a column that is not in memory, read.go:441-445)",
+    "issue": "#1643"
+  },
+  "planner/cardinality/selectivity:52": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "Go shows index datetimes as raw integers until it has the column statistics in memory, and only the server that ran ANALYZE has them at once: a second Go v8.5.8 server answers like tidb-rs (columnStatsFromStorage skips a column that is not in memory, read.go:441-445)",
+    "issue": "#1643"
+  },
   "planner/core/physical_plan:51": {
     "class": "bug",
     "category": "existing issue",

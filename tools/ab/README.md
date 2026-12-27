@@ -306,7 +306,15 @@ should not happen because the DDL owner waits for tidb-rs). After `FLUSH PRIVILE
 statement (`GRANT`, `REVOKE`, `CREATE`/`DROP`/`ALTER`/`RENAME` `USER`/`ROLE`, `SET PASSWORD`) on A,
 `ab` waits briefly (30 ms settle, plus up to 500 ms bounded retry on privilege-denial disagreement)
 for B's `/tidb/privilege` etcd watch (5 ms batch window) and `mysql.*` scan to swap in the new
-snapshot before the next connection, session, or read statement.
+snapshot before the next connection, session, or read statement. After a global binding changed on
+A, `ab` waits until both servers list the same bindings (at most 4 s; B reloads them every 3 s).
+
+Any other read that differs within 5 s after a `SET GLOBAL`, an account statement, a global binding
+change or an `ANALYZE` on A is repeated on both servers every 250 ms (#1643). If the answers agree
+before the 5 s are over, it counts as `match` with the kind `repeated after ..`, and the weekly report
+lists the number of such reads; otherwise the first difference is reported. Reads that depend on the
+previous statements or change state themselves (`@@last_plan_from_cache`, `NEXTVAL`, `GET_LOCK`,
+`@x := ..`) are never repeated.
 
 `connect (name, host, user, password, db)` opens a session pair as that user, `connection`
 switches, `disconnect` closes (and falls back to `default`). `--echo`, `--enable_info`,
@@ -319,7 +327,7 @@ Output in `--out-dir`:
   kind, B error code, skip reason, `session`), detail (B's message, the diff, A's error), elapsed
   ms, SQL. Fields are escaped (`\t`, `\n`, `\\`).
 - `files.tsv`: per file: statements, reads, match, mismatch, unsupported, b_error, a_error,
-  skipped, write, b_set_rejected, retried, seconds, ruled.
+  skipped, write, b_set_rejected, retried, seconds, ruled, repeated.
 - `rulings-hits.tsv`: hits per ruling (see above).
 - `mismatches.jsonl`: every mismatch, ruled read and b_error with both answers (columns and up to
   `--report-rows` rows) and the session statements B had rejected in that connection.
