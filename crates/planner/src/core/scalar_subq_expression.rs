@@ -151,7 +151,7 @@ impl ScalarSubqueryEvalCtx {
                 return Err(err);
             }
         };
-        let res = eval_fn(pctx.vars, &self.scalar_sub_query, self.is.as_ref());
+        let res = pctx.eval_subquery_first_row(&eval_fn, &self.scalar_sub_query, self.is.as_ref());
         let mut st = self.state.lock();
         st.evaled = true;
         match res {

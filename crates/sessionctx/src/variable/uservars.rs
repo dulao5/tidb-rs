@@ -100,6 +100,14 @@ impl UserVars {
         *self.inner.write() = snap;
     }
 
+    /// Whether both hold the same snapshot: `false` once either side was written after
+    /// `deep_copy` (a write never reuses a shared snapshot), so a `true` proves nothing was
+    /// written in between.
+    // glue: compile-retry replay of uncorrelated subqueries (#1633)
+    pub fn shares_snapshot_with(&self, other: &UserVars) -> bool {
+        Arc::ptr_eq(&*self.inner.read(), &*other.inner.read())
+    }
+
     /// Copies of the values and types maps, read under one lock (Go reads `values` and
     /// `types` while holding `lock.RLock()`).
     // glue: the RLock-guarded map reads of SessionVars.EncodeSessionStates

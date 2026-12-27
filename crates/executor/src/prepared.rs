@@ -139,7 +139,10 @@ impl PrepareExec {
         let stale_read_inputs = sctx.prefetch_stale_read_inputs(&stmt0).await?;
         // The statement's planning context, built like planner.Optimize's (GetPlanCtx).
         let mut plan_ctx = sctx.get_plan_ctx();
-        plan_ctx.eval_subquery_first_row = sctx.build_eval_subquery_first_row(&plan_ctx);
+        plan_ctx.eval_subquery_first_row = sctx.build_eval_subquery_first_row(
+            &plan_ctx,
+            crate::retry_guard::subquery_side_effect(&stmt0),
+        );
         let (stmt, p, param_cnt) = generate_plan_cache_stmt_with_ast_bytes(
             &mut plan_ctx.into_plan_ctx(sctx.get_session_vars_mut()),
             true,
