@@ -6066,7 +6066,8 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
     drop(_enter);
     drop(rt_steal);
 
-    // 2. Cache fingerprint mismatch returns an internal error on replay.
+    // 2. A kept result that does not match the pass is not replayed: the subquery is evaluated
+    //    again (here: handed to the trampoline) and the stale result is dropped (#1633).
     let ct_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -6078,19 +6079,102 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
         ));
         state
             .lock()
-            .push_mismatched_cache_entry_for_test(0xdead_beef_cafe_babe);
+            .push_cache_entry_for_test(0xdead_beef_cafe_babe, 0, None, None);
         s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
         let compiler = tidb_executor::compiler::Compiler;
         let sql_fp = "SELECT (SELECT 1)";
         let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
-            Ok(_) => panic!("fingerprint mismatch must return an error"),
+            Ok(_) => panic!("a mismatched kept result must not be replayed"),
             Err(e) => e,
         };
         assert!(
-            err.to_string().contains("async subquery replay mismatch"),
-            "unexpected mismatch error: {err}"
+            tidb_executor::select::is_subquery_needs_async_eval(&err),
+            "expected a fresh evaluation: {err}"
         );
+        assert_eq!(state.lock().cache_len_for_test(), 0);
+
+        // A mismatched result whose evaluation ran a side effect refuses the statement with
+        // 1235 instead of running it again.
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state.lock().push_cache_entry_for_test(
+            0xdead_beef_cafe_babe,
+            0,
+            Some("SLEEP() inside a subquery"),
+            None,
+        );
+        s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
+            Ok(_) => panic!("a mismatched kept side effect must refuse the statement"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), 1235, "{err}");
+        assert!(
+            String::from_utf8_lossy(&err.get_msg())
+                .contains("SLEEP() inside a subquery on tidb-rs"),
+            "{err}"
+        );
+        s_fp.core.sctx.subquery_eval_state = None;
     });
+}
+
+/// The replay rule of the compile-retry subquery memo (#1633): a kept result is replayed only
+/// for the same plan fingerprint and schema version; a mismatch drops it and every result after
+/// it (an index shift), and refuses with 1235 if a dropped evaluation ran a side effect.
+#[test]
+fn compile_retry_subquery_memo_replay_rule() {
+    use tidb_types::datum::Datum;
+    let (_store, mut s) = sysbench_cached_session();
+    let vars = &mut s.core.sctx.vars;
+    let row = |v: i64| Some(vec![tidb_types::datum::new_int_datum(v)]);
+    let new_state = |entries: &[(u64, i64, Option<&str>, i64)]| {
+        let mut st = crate::session::SubqueryEvalState::default();
+        for &(fp, ver, se, v) in entries {
+            st.push_cache_entry_for_test(fp, ver, se, row(v));
+        }
+        st
+    };
+    let as_int = |r: Option<Option<Vec<Datum>>>| r.map(|r| r.unwrap()[0].get_int64());
+
+    // Same fingerprint and schema version: replayed, the memo is kept.
+    let mut st = new_state(&[(1, 7, None, 10), (2, 7, None, 20)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 7, vars).unwrap()), Some(10));
+    assert_eq!(as_int(st.replay_for_test(1, 2, 7, vars).unwrap()), Some(20));
+    assert_eq!(st.cache_len_for_test(), 2);
+    // Past the memo: evaluate.
+    assert_eq!(as_int(st.replay_for_test(2, 3, 7, vars).unwrap()), None);
+
+    // Index shift: the re-plan evaluates one subquery fewer before the second, so index 1 now
+    // carries another plan. Its fingerprint differs, so the kept result is not taken and
+    // nothing after it survives.
+    let mut st = new_state(&[(1, 7, None, 10), (2, 7, None, 20), (3, 7, None, 30)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 7, vars).unwrap()), Some(10));
+    assert_eq!(as_int(st.replay_for_test(1, 3, 7, vars).unwrap()), None);
+    assert_eq!(st.cache_len_for_test(), 1);
+
+    // Another schema version: evaluate again.
+    let mut st = new_state(&[(1, 7, None, 10)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 8, vars).unwrap()), None);
+    assert_eq!(st.cache_len_for_test(), 0);
+
+    // A dropped result after the mismatch ran a side effect: 1235.
+    let mut st = new_state(&[
+        (1, 7, None, 10),
+        (
+            2,
+            7,
+            Some("a user variable assignment inside a subquery"),
+            20,
+        ),
+    ]);
+    let err = st.replay_for_test(0, 9, 7, vars).unwrap_err();
+    assert_eq!(err.code(), 1235, "{err}");
+    assert!(
+        String::from_utf8_lossy(&err.get_msg())
+            .contains("a user variable assignment inside a subquery on tidb-rs"),
+        "{err}"
+    );
 }
 
 /// Microbenchmark comparing multi-subquery planning latency on `steal` (single-pass inline) vs

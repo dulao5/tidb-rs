@@ -317,10 +317,15 @@ pub trait SessionContext: Send {
     /// (for statements that contain a subquery, a view, or `EXECUTE`) and `prepared::prepare_stmt`,
     /// keeping `get_plan_ctx()` free of subquery-context overhead on the point-get and execution
     /// paths.
+    ///
+    /// `subquery_side_effect` is the statement's first side effect inside a subquery
+    /// ([`crate::retry_guard::subquery_side_effect`]): a compile retry that cannot replay a
+    /// subquery's kept result refuses the statement instead of running that side effect again.
     // glue: N2 lazy EvalSubqueryFirstRow hook builder
     fn build_eval_subquery_first_row(
         &self,
         _base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+        _subquery_side_effect: Option<String>,
     ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
         None
     }

@@ -4170,7 +4170,7 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
         let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
             tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
         })?;
-        let row = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?;
+        let row = pctx.eval_subquery_first_row(&eval_fn, &physical_plan, pc.builder.is.as_ref())?;
         if (row.is_some() && !v.not) || (row.is_none() && v.not) {
             self.ctx_stack_append(Expr::Constant(new_signed_one()).into_ref(), empty_name());
         } else {
@@ -4468,7 +4468,8 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     let eval_fn = pctx.eval_subquery_first_row.clone().ok_or_else(|| {
                         tidb_base::errors::new("EvalSubqueryFirstRow callback is not configured")
                     })?;
-                    let mut row_iter = eval_fn(pctx.vars, &physical_plan, pc.builder.is.as_ref())?
+                    let mut row_iter = pctx
+                        .eval_subquery_first_row(&eval_fn, &physical_plan, pc.builder.is.as_ref())?
                         .unwrap_or_default()
                         .into_iter();
                     let np_cols = pctx.arena.get(np).schema(&pctx.arena).columns.clone();

@@ -260,11 +260,20 @@ pub struct SessCtx {
 /// Cached `(stmt_read_ts, snapshot)` used by `EvalSubqueryFirstRow` during a single compile.
 type SubqueryReadTsSnapshot = (u64, Result<Arc<dyn tidb_kv::kv::Snapshot>, Error>);
 
-/// Cached outcome of one asynchronously evaluated uncorrelated subquery during a single compile.
+/// Kept outcome of one uncorrelated subquery evaluated during a statement's compile, replayed by
+/// every later compile pass of the same statement so the body runs once, as in Go (#1270,
+/// #1633).
 struct SubqueryEvalCacheEntry {
     /// Deterministic structural fingerprint of the subquery's physical plan, checked on replay so
-    /// a pass that visits subqueries in a different order fails fast with an internal error.
+    /// a pass that visits other subqueries (another plan, an index shift) does not take this
+    /// result.
     fingerprint: u64,
+    /// The schema version the subquery was evaluated under: a pass planning against another
+    /// version does not take this result (Go's single pass never mixes two versions).
+    schema_version: i64,
+    /// The side effect the evaluation ran (`SLEEP`, `@v := ...`), if any: a pass that cannot
+    /// replay this result refuses the statement instead of running it again.
+    side_effect: Option<String>,
     row: Option<Vec<tidb_types::datum::Datum>>,
     warnings: Vec<tidb_base::contextutil::SQLWarn>,
     extra_warnings: Vec<tidb_base::contextutil::SQLWarn>,
@@ -316,6 +325,90 @@ fn subquery_plan_fingerprint(plan: &dyn tidb_planner::PhysicalPlan) -> u64 {
     h
 }
 
+/// Replays the kept result of subquery `idx` into `vars` (user variables, warnings, the
+/// subquery counters), or returns `None` when the subquery must be evaluated. A kept result
+/// that does not match this pass (another plan fingerprint or schema version) is dropped with
+/// every result after it; if one of the dropped evaluations ran a side effect, the statement is
+/// refused with 1235 instead of running it a second time (#1633).
+// glue: compile-retry replay of uncorrelated subqueries (#1270, #1633)
+fn replay_subquery_eval(
+    st: &mut SubqueryEvalState,
+    idx: usize,
+    fingerprint: u64,
+    schema_version: i64,
+    vars: &mut SessionVars,
+) -> Result<Option<Option<Vec<tidb_types::datum::Datum>>>, Error> {
+    let Some(entry) = st.cache.get(idx) else {
+        return Ok(None);
+    };
+    if entry.fingerprint != fingerprint || entry.schema_version != schema_version {
+        let ran = st.cache[idx..].iter().find_map(|e| e.side_effect.clone());
+        st.cache.truncate(idx);
+        return match ran {
+            Some(what) => Err(tidb_executor::retry_guard::side_effect_refusal(&what)),
+            None => Ok(None),
+        };
+    }
+    let row = entry.row.clone();
+    vars.state.user_vars.copy_from(&entry.user_vars_after);
+    let sc = vars.stmt_ctx();
+    if !entry.warnings.is_empty() {
+        sc.append_warnings(&entry.warnings);
+    }
+    if !entry.extra_warnings.is_empty() {
+        sc.extra_warn_handler.append_warnings(&entry.extra_warnings);
+    }
+    sc.plan_cache_tracker
+        .set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
+    vars.preprocess_sub_queries += 1;
+    vars.duration_preprocess_sub_query += entry.elapsed_nanos;
+    Ok(Some(row))
+}
+
+/// The side effect one subquery evaluation ran: the statement's own (its AST has `SLEEP` or
+/// `@v := ...` inside a subquery), or else a user variable written by the evaluation (an
+/// assignment in a view's body, which the statement's AST does not show).
+// glue: compile-retry replay of uncorrelated subqueries (#1633)
+fn subquery_eval_side_effect(
+    ast_side_effect: Option<String>,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+    user_vars_after: &tidb_sessionctx::variable::uservars::UserVars,
+) -> Option<String> {
+    ast_side_effect.or_else(|| {
+        (!user_vars_after.shares_snapshot_with(user_vars_before))
+            .then(|| "a user variable assignment inside a subquery".to_owned())
+    })
+}
+
+/// After the read-TS retry resolved the statement read TS for subquery `read_ts_idx`: hides
+/// the transaction start TS it set from the re-plan until the re-plan reaches that subquery
+/// (see [`SubqueryEvalState::masked_start_ts`]).
+// glue: single-pass @@tidb_current_ts across the read-TS compile retry (#1633)
+fn mask_start_ts_until_activation(
+    core: &mut SessionCore,
+    state: &parking_lot::Mutex<SubqueryEvalState>,
+    start_ts_before: u64,
+) {
+    let mut st = state.lock();
+    let Some(k) = st.read_ts_idx.take() else {
+        return;
+    };
+    let ts = core.sctx.vars.state.txn_ctx.start_ts;
+    if ts != start_ts_before {
+        st.masked_start_ts = Some((k, ts));
+        core.sctx.vars.state.txn_ctx.start_ts = start_ts_before;
+    }
+}
+
+/// Puts back a start TS still hidden when the compile loop ends (the re-plan failed or stopped
+/// before the activating subquery).
+// glue: single-pass @@tidb_current_ts across the read-TS compile retry (#1633)
+fn unmask_start_ts(core: &mut SessionCore, state: &parking_lot::Mutex<SubqueryEvalState>) {
+    if let Some((_, ts)) = state.lock().masked_start_ts.take() {
+        core.sctx.vars.state.txn_ctx.start_ts = ts;
+    }
+}
+
 /// Per-compile state backing the async `EvalSubqueryFirstRow` trampoline (`#1270`).
 #[derive(Default)]
 pub(crate) struct SubqueryEvalState {
@@ -324,6 +417,16 @@ pub(crate) struct SubqueryEvalState {
     plan_column_id_before: i64,
     cache: Vec<SubqueryEvalCacheEntry>,
     pending: Option<PendingSubqueryEval>,
+    /// The statement's first side effect inside a subquery
+    /// (`tidb_executor::retry_guard::subquery_side_effect`), set by the hook builder.
+    side_effect: Option<String>,
+    /// The index of the subquery of the current pass that needed the statement read TS (it
+    /// activates the transaction, so the compile is retried with the TS resolved).
+    read_ts_idx: Option<usize>,
+    /// `(k, start_ts)`: the transaction start TS the read-TS retry resolved, hidden from
+    /// `@@tidb_current_ts` / `TIDB_CURRENT_TSO()` until the re-plan reaches subquery `k`, the one
+    /// that activated the transaction (Go plans once: what is planned before it reads 0).
+    masked_start_ts: Option<(usize, u64)>,
 }
 
 impl SubqueryEvalState {
@@ -343,21 +446,46 @@ impl SubqueryEvalState {
                 .load(std::sync::atomic::Ordering::SeqCst),
             cache: Vec::new(),
             pending: None,
+            side_effect: None,
+            read_ts_idx: None,
+            masked_start_ts: None,
         }
     }
 }
 
 #[cfg(test)]
 impl SubqueryEvalState {
-    pub(crate) fn push_mismatched_cache_entry_for_test(&mut self, fingerprint: u64) {
+    pub(crate) fn push_cache_entry_for_test(
+        &mut self,
+        fingerprint: u64,
+        schema_version: i64,
+        side_effect: Option<&str>,
+        row: Option<Vec<tidb_types::datum::Datum>>,
+    ) {
         self.cache.push(SubqueryEvalCacheEntry {
             fingerprint,
-            row: None,
+            schema_version,
+            side_effect: side_effect.map(str::to_owned),
+            row,
             warnings: Vec::new(),
             extra_warnings: Vec::new(),
             elapsed_nanos: 0,
             user_vars_after: tidb_sessionctx::variable::uservars::UserVars::default(),
         });
+    }
+
+    pub(crate) fn cache_len_for_test(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub(crate) fn replay_for_test(
+        &mut self,
+        idx: usize,
+        fingerprint: u64,
+        schema_version: i64,
+        vars: &mut SessionVars,
+    ) -> Result<Option<Option<Vec<tidb_types::datum::Datum>>>, Error> {
+        replay_subquery_eval(self, idx, fingerprint, schema_version, vars)
     }
 }
 
@@ -1419,6 +1547,8 @@ async fn handle_subquery_async_eval_retry(
     }
 
     let (w0, ew0) = stmt_warn_counts(&core.sctx);
+    let user_vars_at_eval = core.sctx.vars.state.user_vars.deep_copy();
+    let mut hide_start_ts: Option<u64> = None;
     let begin = Instant::now();
     let is_v2 = Arc::clone(&pending.shared.info_schema);
     let mut res = {
@@ -1440,11 +1570,19 @@ async fn handle_subquery_async_eval_retry(
         && tidb_executor::select::is_subquery_needs_read_ts(sub_err)
     {
         *subquery_read_ts_resolved = true;
+        let start_ts_before = core.sctx.vars.state.txn_ctx.start_ts;
         match core.get_stmt_read_ts().await {
             Ok(ts) => {
                 let snap = core.get_snapshot_with_stmt_read_ts().await;
                 core.sctx.subquery_read_ts = Some((ts, snap.clone()));
                 pending.shared.read_ts = Some((ts, snap));
+                // Planning restarts after this evaluation: what it plans before this subquery
+                // reads the start TS of before the activation, as in Go's single pass.
+                let resolved_start_ts = core.sctx.vars.state.txn_ctx.start_ts;
+                if resolved_start_ts != start_ts_before {
+                    state.lock().masked_start_ts = Some((pending.idx, resolved_start_ts));
+                    hide_start_ts = Some(start_ts_before);
+                }
                 {
                     let sc = core.sctx.vars.stmt_ctx();
                     let _ = sc.truncate_warnings(w0);
@@ -1492,6 +1630,10 @@ async fn handle_subquery_async_eval_retry(
         )
     };
     let user_vars_after = core.sctx.vars.state.user_vars.deep_copy();
+    let ast_side_effect = state.lock().side_effect.clone();
+    let side_effect =
+        subquery_eval_side_effect(ast_side_effect, &user_vars_at_eval, &user_vars_after);
+    let schema_version = pending.shared.info_schema.schema_meta_version();
     {
         let mut st = state.lock();
         if pending.idx != st.cache.len() {
@@ -1503,6 +1645,8 @@ async fn handle_subquery_async_eval_retry(
         }
         st.cache.push(SubqueryEvalCacheEntry {
             fingerprint: pending.fingerprint,
+            schema_version,
+            side_effect,
             row,
             warnings,
             extra_warnings,
@@ -1524,6 +1668,9 @@ async fn handle_subquery_async_eval_retry(
     core.sctx.vars.preprocess_sub_queries = preprocess_sub_queries_before;
     core.sctx.vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
     core.sctx.vars.state.user_vars.copy_from(user_vars_before);
+    if let Some(ts) = hide_start_ts {
+        core.sctx.vars.state.txn_ctx.start_ts = ts;
+    }
     let (plan_id_before, plan_column_id_before) = {
         let st = state.lock();
         (st.plan_id_before, st.plan_column_id_before)
@@ -4435,6 +4582,7 @@ impl SessionContext for SessionCore {
     fn build_eval_subquery_first_row(
         &self,
         base_plan_ctx: &tidb_planner::planctx::SessionPlanCtx,
+        subquery_side_effect: Option<String>,
     ) -> Option<tidb_planner::planctx::EvalSubqueryFirstRowFn> {
         let refresh_expr_ctx = base_plan_ctx.refresh_expr_ctx.clone()?;
         let eval_state = self.sctx.subquery_eval_state.as_ref().map(Arc::clone);
@@ -4471,6 +4619,9 @@ impl SessionContext for SessionCore {
                 .config
                 .and_then(|c| c.mode.pinned_ts()),
         };
+        if let Some(state) = &eval_state {
+            state.lock().side_effect = subquery_side_effect;
+        }
         Some(Arc::new(
             move |vars: &mut SessionVars,
                   plan: &tidb_planner::PhysicalPlanRef,
@@ -4480,9 +4631,10 @@ impl SessionContext for SessionCore {
                 // On current-thread (`no-steal`) runtimes where `block_in_place` is unavailable,
                 // hand the subquery to the async compile trampoline so async I/O (memtables and
                 // TiKV) runs natively via `.await` without deadlocking the worker (#1270).
-                if let Ok(handle) = tokio::runtime::Handle::try_current()
-                    && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                {
+                let steal = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .filter(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+                let eval_inline = |vars: &mut SessionVars, handle: tokio::runtime::Handle| {
                     let is_v2 = Arc::clone(&sub_shared.info_schema);
                     let mut sub_sctx = SubquerySessionCtx {
                         vars,
@@ -4492,63 +4644,103 @@ impl SessionContext for SessionCore {
                     };
                     let fut =
                         tidb_executor::select::eval_subquery_first_row(&mut sub_sctx, plan, is_v2);
-                    return tidb_runtime::block_in_place("subquery_eval", || handle.block_on(fut));
-                }
-                let Some(state) = &eval_state else {
-                    return Err(tidb_executor::select::err_subquery_needs_async_eval());
+                    tidb_runtime::block_in_place("subquery_eval", || handle.block_on(fut))
                 };
+                let Some(state) = &eval_state else {
+                    return match steal {
+                        Some(handle) => eval_inline(vars, handle),
+                        None => Err(tidb_executor::select::err_subquery_needs_async_eval()),
+                    };
+                };
+                // Every compile pass of the statement shares one memo of the subqueries it
+                // evaluated, on both runtimes: a retry (lazy read TS, SIEVE miss, stats wait,
+                // schema lag, TiFlash re-plan) replays the kept results instead of running the
+                // bodies again (#1633).
                 let fp = subquery_plan_fingerprint(plan.as_ref());
+                let schema_version = sub_shared.info_schema.schema_meta_version();
                 let mut st = state.lock();
                 let idx = st.next_idx;
                 st.next_idx += 1;
-                if let Some(entry) = st.cache.get(idx) {
-                    if entry.fingerprint != fp {
-                        return Err(tidb_base::errors::new(format!(
-                            "async subquery replay mismatch at index {idx}: expected plan fingerprint {:#x}, got {:#x}",
-                            entry.fingerprint, fp
-                        )));
-                    }
-                    let row = entry.row.clone();
-                    let warnings = entry.warnings.clone();
-                    let extra_warnings = entry.extra_warnings.clone();
-                    let elapsed_nanos = entry.elapsed_nanos;
-                    let user_vars_after = entry.user_vars_after.deep_copy();
-                    drop(st);
-                    vars.state.user_vars.copy_from(&user_vars_after);
-                    let sc = vars.stmt_ctx();
-                    if !warnings.is_empty() {
-                        sc.append_warnings(&warnings);
-                    }
-                    if !extra_warnings.is_empty() {
-                        sc.extra_warn_handler.append_warnings(&extra_warnings);
-                    }
-                    sc.plan_cache_tracker
-                        .set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
-                    vars.preprocess_sub_queries += 1;
-                    vars.duration_preprocess_sub_query += elapsed_nanos;
+                if let Some((k, ts)) = st.masked_start_ts
+                    && idx >= k
+                {
+                    // The re-plan reached the subquery that activated the transaction.
+                    st.masked_start_ts = None;
+                    vars.state.txn_ctx.start_ts = ts;
+                }
+                if let Some(row) = replay_subquery_eval(&mut st, idx, fp, schema_version, vars)? {
                     return Ok(row);
                 }
-                let set_var_overrides = vars
-                    .stmt_ctx()
-                    .set_var_hint_restore
-                    .as_ref()
-                    .map(|m| {
-                        m.keys()
-                            .filter_map(|k| {
-                                let (val, ok) = vars.get_system_var(k);
-                                ok.then(|| (k.clone(), val))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                st.pending = Some(PendingSubqueryEval {
-                    idx,
-                    fingerprint: fp,
-                    plan: Arc::clone(plan),
-                    shared: sub_shared.clone(),
-                    set_var_overrides,
-                });
-                Err(tidb_executor::select::err_subquery_needs_async_eval())
+                let Some(handle) = steal else {
+                    let set_var_overrides = vars
+                        .stmt_ctx()
+                        .set_var_hint_restore
+                        .as_ref()
+                        .map(|m| {
+                            m.keys()
+                                .filter_map(|k| {
+                                    let (val, ok) = vars.get_system_var(k);
+                                    ok.then(|| (k.clone(), val))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    st.pending = Some(PendingSubqueryEval {
+                        idx,
+                        fingerprint: fp,
+                        plan: Arc::clone(plan),
+                        shared: sub_shared.clone(),
+                        set_var_overrides,
+                    });
+                    return Err(tidb_executor::select::err_subquery_needs_async_eval());
+                };
+                let ast_side_effect = st.side_effect.clone();
+                drop(st);
+                let (w0, ew0) = {
+                    let sc = vars.stmt_ctx();
+                    (
+                        sc.warn_handler().warning_count(),
+                        sc.extra_warn_handler.warning_count(),
+                    )
+                };
+                let user_vars_before = vars.state.user_vars.deep_copy();
+                let begin = Instant::now();
+                let res = eval_inline(vars, handle);
+                let elapsed_nanos = begin.elapsed().as_nanos() as i64;
+                let row = match res {
+                    Ok(row) => row,
+                    Err(err) => {
+                        if tidb_executor::select::is_subquery_needs_read_ts(&err) {
+                            state.lock().read_ts_idx = Some(idx);
+                        }
+                        return Err(err);
+                    }
+                };
+                let (warnings, extra_warnings) = {
+                    let sc = vars.stmt_ctx();
+                    let warnings = sc.truncate_warnings(w0);
+                    sc.append_warnings(&warnings);
+                    let extra_warnings = sc.extra_warn_handler.truncate_warnings(ew0);
+                    sc.extra_warn_handler.append_warnings(&extra_warnings);
+                    (warnings, extra_warnings)
+                };
+                let user_vars_after = vars.state.user_vars.deep_copy();
+                let side_effect =
+                    subquery_eval_side_effect(ast_side_effect, &user_vars_before, &user_vars_after);
+                let mut st = state.lock();
+                if st.cache.len() == idx {
+                    st.cache.push(SubqueryEvalCacheEntry {
+                        fingerprint: fp,
+                        schema_version,
+                        side_effect,
+                        row: row.clone(),
+                        warnings,
+                        extra_warnings,
+                        elapsed_nanos,
+                        user_vars_after,
+                    });
+                }
+                Ok(row)
             },
         ))
     }
@@ -7474,18 +7666,23 @@ impl Session {
                         && tidb_executor::select::is_subquery_needs_read_ts(&err)
                     {
                         // Retry planning once with the statement's shared read TS resolved.
-                        // Re-planning re-evaluates any dual subquery planned before the first KV
-                        // subquery; this stays semantically identical to Go because
-                        // `check_retry_safe_subqueries` refuses side-effecting expressions
-                        // (`@var := ...`, `sleep`, `get_lock`/`release_lock`/`release_all_locks`,
-                        // `nextval`) in subqueries and `@@tidb_current_ts`+subquery.
+                        // The re-plan replays the subqueries the first pass evaluated (each body
+                        // runs once) and hides the start TS until it reaches the subquery that
+                        // activated the transaction, so it plans what Go's single pass plans
+                        // (#1633).
                         subquery_read_ts_resolved = true;
+                        let start_ts_before = self.core.sctx.vars.state.txn_ctx.start_ts;
                         let ts = match self.core.get_stmt_read_ts().await {
                             Ok(ts) => ts,
                             Err(e) => break Err(e),
                         };
                         let snap = self.core.get_snapshot_with_stmt_read_ts().await;
                         self.core.sctx.subquery_read_ts = Some((ts, snap));
+                        mask_start_ts_until_activation(
+                            &mut self.core,
+                            &subquery_eval_state,
+                            start_ts_before,
+                        );
                         mdl_before.rollback(&self.core);
                         {
                             let sc = self.core.sctx.vars.stmt_ctx();
@@ -7517,7 +7714,6 @@ impl Session {
                     .await
                     {
                         Some(Ok(())) => {
-                            subquery_eval_state.lock().cache.clear();
                             mdl_before.rollback(&self.core);
                             self.core
                                 .sctx
@@ -7540,7 +7736,6 @@ impl Session {
                             .await
                             {
                                 Some(Ok(())) => {
-                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -7560,7 +7755,6 @@ impl Session {
                                     // anything ran: plan again with TiKV-only access paths
                                     // (ruling R62, D05.3 spec §12).
                                     tiflash_replanned = true;
-                                    subquery_eval_state.lock().cache.clear();
                                     self.core
                                         .sctx
                                         .vars
@@ -7594,6 +7788,7 @@ impl Session {
                 }
             }
         };
+        unmask_start_ts(&mut self.core, &subquery_eval_state);
         // Release statement-local pinned tables immediately once compile ends (before execution).
         self.core.sctx.stmt_pinned.lock().clear();
         drop(_clear_pinned);
@@ -8062,12 +8257,14 @@ impl Session {
                 // Retry PREPARE once with the statement's shared read TS resolved (see retry
                 // safety invariant in `Session::execute_stmt_started`).
                 subquery_read_ts_resolved = true;
+                let start_ts_before = core.sctx.vars.state.txn_ctx.start_ts;
                 let ts = match core.get_stmt_read_ts().await {
                     Ok(ts) => ts,
                     Err(e) => break (prepare_exec, Err(e)),
                 };
                 let snap = core.get_snapshot_with_stmt_read_ts().await;
                 core.sctx.subquery_read_ts = Some((ts, snap));
+                mask_start_ts_until_activation(core, &subquery_eval_state, start_ts_before);
                 mdl_before.rollback(core);
                 {
                     let sc = core.sctx.vars.stmt_ctx();
@@ -8100,6 +8297,7 @@ impl Session {
                 None => break (prepare_exec, Err(err)),
             }
         };
+        unmask_start_ts(core, &subquery_eval_state);
         core.sctx.stmt_pinned.lock().clear();
         drop(_clear_pinned);
         core.sctx.nonexistent_domain_tables.clear();
@@ -9187,12 +9385,18 @@ async fn run_stmt_inner(
                                 && tidb_executor::select::is_subquery_needs_read_ts(&err)
                             {
                                 subquery_read_ts_resolved = true;
+                                let start_ts_before = se.core.sctx.vars.state.txn_ctx.start_ts;
                                 let ts = match se.core.get_stmt_read_ts().await {
                                     Ok(ts) => ts,
                                     Err(e) => break Err(e),
                                 };
                                 let snap = se.core.get_snapshot_with_stmt_read_ts().await;
                                 se.core.sctx.subquery_read_ts = Some((ts, snap));
+                                mask_start_ts_until_activation(
+                                    &mut se.core,
+                                    &subquery_eval_state,
+                                    start_ts_before,
+                                );
                                 mdl_before.rollback(&se.core);
                                 {
                                     let sc = se.core.sctx.vars.stmt_ctx();
@@ -9241,7 +9445,6 @@ async fn run_stmt_inner(
                             .await
                             {
                                 Some(Ok(())) => {
-                                    subquery_eval_state.lock().cache.clear();
                                     mdl_before.rollback(&se.core);
                                     se.core
                                         .sctx
@@ -9274,6 +9477,7 @@ async fn run_stmt_inner(
                         }
                     }
                 };
+            unmask_start_ts(&mut se.core, &subquery_eval_state);
             se.core.sctx.stmt_pinned.lock().clear();
             drop(_clear_pinned);
             se.core.sctx.nonexistent_domain_tables.clear();

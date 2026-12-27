@@ -9498,22 +9498,120 @@ fn set_subquery_and_multi_row_user_vars() {
         assert_eq!(read_i64_col(&mut s, &check, var), vec![1], "{sql}");
     }
 
-    // 8. The same assignment in a scalar subquery would run once per plan: refused before
-    //    planning (`tidb_executor::retry_guard`), and the variable is untouched.
+    // 8. #1633: the same assignment in a scalar subquery planned before the KV subquery runs
+    //    once: the read-TS retry replays the first pass's result instead of evaluating it again.
+    let rows_of = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+            .expect("result set");
+        let _enter = rt.enter();
+        let out = sbtest_results::rows_of(s, &mut rs);
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
     rt.block_on(s.execute_stmt(parse("SET @r = 0"), "SET @r = 0"))
         .unwrap();
     let sql = "SELECT (SELECT @r := @r + 1), EXISTS (SELECT 1 FROM sbtest1)";
-    let err = rt
-        .block_on(s.execute_stmt(parse(sql), sql))
-        .err()
-        .expect("retry-unsafe subquery must be refused");
-    assert_eq!(err.code(), 1235, "{err}");
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["1", "1"]], "{sql}");
+    assert_eq!(read_i64_col(&mut s, "SELECT @r", "@r"), vec![1]);
+    // The same in `SET`.
+    let sql = "SET @x = (SELECT @r := @r + 1) + EXISTS (SELECT 1 FROM sbtest1)";
+    rt.block_on(s.execute_stmt(parse(sql), sql)).unwrap();
+    assert_eq!(read_i64_col(&mut s, "SELECT @r", "@r"), vec![2]);
+    assert_eq!(read_i64_col(&mut s, "SELECT @x", "@x"), vec![3]);
+
+    // 9. #1633: `SLEEP` in a subquery planned before the KV subquery sleeps once.
+    let sql = "SELECT (SELECT SLEEP(0.4)), EXISTS (SELECT 1 FROM sbtest1)";
+    let begin = std::time::Instant::now();
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["0", "1"]], "{sql}");
+    let took = begin.elapsed();
     assert!(
-        String::from_utf8_lossy(&err.get_msg())
-            .contains("a user variable assignment inside a subquery on tidb-rs"),
-        "{err}"
+        took >= std::time::Duration::from_millis(400)
+            && took < std::time::Duration::from_millis(790),
+        "{sql}: slept {took:?}"
     );
-    assert_eq!(read_i64_col(&mut s, "SELECT @r", "@r"), vec![0]);
+
+    // 10. #1633: `@@tidb_current_ts` and `TIDB_CURRENT_TSO()` planned before the subquery that
+    //     activates the transaction read 0, as in Go's single pass; planned after it, the start
+    //     TS.
+    let sql = "SELECT @@tidb_current_ts, TIDB_CURRENT_TSO(), EXISTS (SELECT 1 FROM sbtest1)";
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["0", "0", "1"]], "{sql}");
+    let sql = "SELECT EXISTS (SELECT 1 FROM sbtest1), @@tidb_current_ts, TIDB_CURRENT_TSO()";
+    let rows = rows_of(&mut s, sql);
+    assert_eq!(rows.len(), 1, "{sql}");
+    assert_eq!(rows[0][0], "1", "{sql}");
+    assert_ne!(rows[0][1], "0", "{sql}: {rows:?}");
+    assert_eq!(rows[0][1], rows[0][2], "{sql}: {rows:?}");
+    // Nothing stays hidden after the statement: the transaction of a later statement is not
+    // affected, and an autocommit statement's start TS is cleared as usual.
+    let sql = "SELECT @@tidb_current_ts, EXISTS (SELECT 1 FROM sbtest1), @@tidb_current_ts";
+    let rows = rows_of(&mut s, sql);
+    assert_eq!(rows[0][0], "0", "{sql}: {rows:?}");
+    assert_eq!(rows[0][1], "1", "{sql}: {rows:?}");
+    assert_ne!(rows[0][2], "0", "{sql}: {rows:?}");
+    assert_eq!(rows_of(&mut s, "SELECT @@tidb_current_ts"), vec![vec!["0"]]);
+}
+
+/// #1633 on the async subquery trampoline (a current-thread runtime): the
+/// read-TS resolution inside the trampoline keeps the first pass's subquery results and hides
+/// the start TS from what is planned before the activating subquery.
+#[test]
+fn compile_retry_replays_subqueries_on_the_trampoline() {
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+    // A current-thread runtime (`no-steal`): subqueries go through the trampoline.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rows_of = |s: &mut Session, sql: &str| -> Vec<Vec<String>> {
+        let mut rs = rt
+            .block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+            .expect("result set");
+        let _enter = rt.enter();
+        let out = sbtest_results::rows_of(s, &mut rs);
+        rt.block_on(rs.close(s)).unwrap();
+        out
+    };
+    let run = |s: &mut Session, sql: &str| {
+        rt.block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+    };
+
+    run(&mut s, "SET @r = 0");
+    let sql = "SELECT (SELECT @r := @r + 1), EXISTS (SELECT 1 FROM sbtest1)";
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["1", "1"]], "{sql}");
+    assert_eq!(rows_of(&mut s, "SELECT @r"), vec![vec!["1"]]);
+
+    let sql = "SELECT (SELECT SLEEP(0.4)), EXISTS (SELECT 1 FROM sbtest1)";
+    let begin = std::time::Instant::now();
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["0", "1"]], "{sql}");
+    let took = begin.elapsed();
+    assert!(
+        took >= std::time::Duration::from_millis(400)
+            && took < std::time::Duration::from_millis(790),
+        "{sql}: slept {took:?}"
+    );
+
+    let sql = "SELECT @@tidb_current_ts, TIDB_CURRENT_TSO(), EXISTS (SELECT 1 FROM sbtest1)";
+    assert_eq!(rows_of(&mut s, sql), vec![vec!["0", "0", "1"]], "{sql}");
+    let sql = "SELECT @@tidb_current_ts, EXISTS (SELECT 1 FROM sbtest1), @@tidb_current_ts";
+    let rows = rows_of(&mut s, sql);
+    assert_eq!(rows[0][0], "0", "{sql}: {rows:?}");
+    assert_ne!(rows[0][2], "0", "{sql}: {rows:?}");
+    assert_eq!(rows_of(&mut s, "SELECT @@tidb_current_ts"), vec![vec!["0"]]);
+
+    // The same through `SHOW ... WHERE`: the subquery's side effect runs once.
+    run(&mut s, "SET @w = 0");
+    let sql = "SHOW TABLES WHERE (SELECT @w := @w + 1) > 0 AND EXISTS (SELECT 1 FROM sbtest1)";
+    let _ = rows_of(&mut s, sql);
+    assert_eq!(rows_of(&mut s, "SELECT @w"), vec![vec!["1"]], "{sql}");
 }
 
 #[test]

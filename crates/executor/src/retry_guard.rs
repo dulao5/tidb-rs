@@ -1,52 +1,63 @@
-//! glue: refusal of the statements whose uncorrelated subqueries are unsafe to evaluate more
-//! than once (#1627 R1-S4; support tracked in #1633).
+//! glue: side effects in uncorrelated subqueries across compile retries (#1627 R1-S4, #1633).
 //!
 //! Go plans a statement once. tidb-rs may plan it again before anything runs: the lazy
 //! statement read-TS (the first subquery that reads TiKV activates the transaction and the
-//! statement is planned again), a SIEVE table-cache miss, an external schema lag, and the TiFlash
-//! re-plan. An uncorrelated subquery is evaluated while planning (`EvalSubqueryFirstRow`), so
-//! each retry evaluates it again. That is harmless for a pure read, but not for:
+//! statement is planned again), a SIEVE table-cache miss, a stats-load wait, an external schema
+//! lag, and the TiFlash re-plan. An uncorrelated subquery is evaluated while planning
+//! (`EvalSubqueryFirstRow`). The session keeps the result of every subquery evaluated during
+//! the statement's first pass and replays it on later passes (#1633), so a subquery body runs
+//! once, as in Go, and `@@tidb_current_ts` keeps its single-pass value.
 //!
-//! - a function with a side effect inside a subquery (`SLEEP`, `GET_LOCK`, `RELEASE_LOCK`,
-//!   `RELEASE_ALL_LOCKS`): it would sleep twice or take and release a lock twice;
-//! - a user-variable assignment (`@v := ...`) inside a subquery: the second evaluation sees the
-//!   value the first one wrote;
-//! - `@@tidb_current_ts` (or `TIDB_CURRENT_TSO()`) in a statement with a subquery: an expression
-//!   planned before the subquery activated the transaction reads Go's 0 on the first plan and
-//!   the start TS on the retry.
+//! This module finds what still matters for that:
 //!
-//! Such statements are refused with 1235 before planning, in text and prepared form (at
-//! `PREPARE`, which also plans the statement). An assignment or a side-effect function outside
-//! any subquery is not affected: it runs in the executor, after every retry.
+//! - [`subquery_side_effect`]: a side effect inside a subquery (`SLEEP`, `@v := ...`, and the
+//!   lock functions). When a re-plan cannot reuse a kept result (the plan or the schema
+//!   version changed), a body without a side effect is evaluated again; one whose side effect
+//!   already ran is refused with 1235 instead of running it twice.
+//! - [`check_retry_safe_subqueries`]: the user-level lock functions (`GET_LOCK`,
+//!   `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`) inside a subquery stay refused with 1235 before
+//!   planning, in text and prepared form (at `PREPARE`, which also plans the statement). A
+//!   lock function outside any subquery is not affected: it runs in the executor, after every
+//!   retry.
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_parser::ast;
 
-/// The refusal of a statement whose subqueries are not safe to plan more than once, or
-/// `None`. Only statements with a subquery can be refused, so callers may skip the walk when
-/// the statement has none.
+/// The refusal of a statement that takes or releases a user-level lock inside a subquery.
 // glue: compile-retry safety of uncorrelated subqueries (#1633)
 pub fn check_retry_safe_subqueries(stmt: &ast::Stmt) -> Result<(), Error> {
     let mut w = Walker::default();
     w.stmt(stmt);
-    let what = match w.unsafe_in_subquery {
-        Some(what) => what,
-        None if w.has_subquery && w.reads_current_ts => {
-            "@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery".to_owned()
-        }
-        None => return Ok(()),
-    };
-    Err(blocked("D05.3", &format!("{what} on tidb-rs")))
+    match w.lock_in_subquery {
+        Some(what) => Err(side_effect_refusal(&what)),
+        None => Ok(()),
+    }
+}
+
+/// The first side effect inside one of the statement's subqueries (`SLEEP`, a user variable
+/// assignment, a lock function), described for [`side_effect_refusal`], or `None`.
+// glue: compile-retry safety of uncorrelated subqueries (#1633)
+pub fn subquery_side_effect(stmt: &ast::Stmt) -> Option<String> {
+    let mut w = Walker::default();
+    w.stmt(stmt);
+    w.unsafe_in_subquery
+}
+
+/// The 1235 refusal of a statement whose subquery side effect `what` already ran and would run
+/// again.
+// glue: compile-retry safety of uncorrelated subqueries (#1633)
+pub fn side_effect_refusal(what: &str) -> Error {
+    blocked("D05.3", &format!("{what} on tidb-rs"))
 }
 
 #[derive(Default)]
 struct Walker {
     in_subquery: usize,
-    has_subquery: bool,
-    reads_current_ts: bool,
     /// The first side effect found inside a subquery.
     unsafe_in_subquery: Option<String>,
+    /// The first lock function found inside a subquery.
+    lock_in_subquery: Option<String>,
 }
 
 impl Walker {
@@ -178,7 +189,6 @@ impl Walker {
     }
 
     fn subquery(&mut self, f: impl FnOnce(&mut Self)) {
-        self.has_subquery = true;
         self.in_subquery += 1;
         f(self);
         self.in_subquery -= 1;
@@ -201,19 +211,21 @@ impl Walker {
             ast::Expr::FuncCall(f) => {
                 let name = f.fn_name.l();
                 match name.as_str() {
-                    "sleep" | "get_lock" | "release_lock" | "release_all_locks" => {
+                    "sleep" => {
                         self.side_effect(|| format!("{}() inside a subquery", name.to_uppercase()));
                     }
-                    "tidb_current_tso" => self.reads_current_ts = true,
+                    "get_lock" | "release_lock" | "release_all_locks" => {
+                        let what = || format!("{}() inside a subquery", name.to_uppercase());
+                        self.side_effect(what);
+                        if self.in_subquery > 0 && self.lock_in_subquery.is_none() {
+                            self.lock_in_subquery = Some(what());
+                        }
+                    }
                     _ => {}
                 }
                 f.args.iter().for_each(|a| self.expr(a));
             }
-            ast::Expr::Variable(v) if v.is_system => {
-                if v.name.eq_ignore_ascii_case("tidb_current_ts") {
-                    self.reads_current_ts = true;
-                }
-            }
+            ast::Expr::Variable(v) if v.is_system => {}
             ast::Expr::Variable(v) => {
                 if let Some(val) = &v.value {
                     self.side_effect(|| "a user variable assignment inside a subquery".to_owned());
@@ -283,17 +295,20 @@ impl Walker {
 
 #[cfg(test)]
 mod tests {
-    use super::check_retry_safe_subqueries;
+    use super::{check_retry_safe_subqueries, subquery_side_effect};
+
+    fn parse(sql: &str) -> tidb_parser::ast::Stmt {
+        let mut parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+        parsed.stmts.remove(0)
+    }
 
     fn check(sql: &str) -> Result<(), tidb_base::Error> {
-        let parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
-        check_retry_safe_subqueries(&parsed.stmts[0])
+        check_retry_safe_subqueries(&parse(sql))
     }
 
     #[test]
-    fn refuses_side_effects_inside_subqueries() {
+    fn refuses_lock_functions_inside_subqueries() {
         for (sql, what) in [
-            ("SELECT (SELECT SLEEP(0))", "SLEEP() inside a subquery"),
             (
                 "SELECT 1 FROM t WHERE a IN (SELECT GET_LOCK('l', 0))",
                 "GET_LOCK() inside a subquery",
@@ -307,45 +322,12 @@ mod tests {
                 "RELEASE_ALL_LOCKS() inside a subquery",
             ),
             (
-                "SELECT * FROM (SELECT (SELECT SLEEP(0))) d",
-                "SLEEP() inside a subquery",
-            ),
-            (
-                "SELECT (SELECT @v := 1)",
-                "a user variable assignment inside a subquery",
-            ),
-            (
-                "SET @a = (SELECT @v := 1)",
-                "a user variable assignment inside a subquery",
-            ),
-            ("DO (SELECT SLEEP(0))", "SLEEP() inside a subquery"),
-            (
-                "SHOW TABLES WHERE Tables_in_test IN (SELECT SLEEP(0))",
-                "SLEEP() inside a subquery",
-            ),
-            (
                 "ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT GET_LOCK('l', 0))",
                 "GET_LOCK() inside a subquery",
             ),
             (
-                "EXPLAIN SELECT (SELECT SLEEP(0))",
-                "SLEEP() inside a subquery",
-            ),
-            (
-                "SELECT 1 UNION SELECT (SELECT SLEEP(0))",
-                "SLEEP() inside a subquery",
-            ),
-            (
-                "WITH c AS (SELECT (SELECT SLEEP(0)) x) SELECT * FROM c",
-                "SLEEP() inside a subquery",
-            ),
-            (
-                "SELECT @@tidb_current_ts, (SELECT 1)",
-                "@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery",
-            ),
-            (
-                "SELECT TIDB_CURRENT_TSO() FROM t WHERE EXISTS (SELECT 1)",
-                "@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery",
+                "SELECT (SELECT SLEEP(0)), (SELECT GET_LOCK('l', 0))",
+                "GET_LOCK() inside a subquery",
             ),
         ] {
             let err = check(sql).expect_err(sql);
@@ -362,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_what_runs_after_every_retry() {
+    fn admits_what_a_compile_retry_replays() {
         for sql in [
             "SELECT SLEEP(0)",
             "SELECT GET_LOCK('l', 0), RELEASE_LOCK('l')",
@@ -371,14 +353,65 @@ mod tests {
             "SELECT @@tidb_current_ts",
             "SELECT TIDB_CURRENT_TSO()",
             "SELECT (SELECT @v)",
-            // A derived table runs in the executor, not while planning.
             "SELECT * FROM (SELECT SLEEP(0), @v := 1) d",
             "WITH c AS (SELECT SLEEP(0)) SELECT * FROM c",
             "SELECT (SELECT @@sql_mode)",
             "SET @a = SLEEP(0)",
             "DO SLEEP(0)",
+            // Replayed from the first pass's results since #1633.
+            "SELECT (SELECT SLEEP(0))",
+            "SELECT (SELECT @v := 1)",
+            "SET @a = (SELECT @v := 1)",
+            "SELECT @@tidb_current_ts, (SELECT 1)",
+            "SELECT TIDB_CURRENT_TSO() FROM t WHERE EXISTS (SELECT 1)",
+            "SHOW TABLES WHERE Tables_in_test IN (SELECT SLEEP(0))",
         ] {
             assert_eq!(check(sql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn finds_side_effects_inside_subqueries() {
+        for (sql, what) in [
+            (
+                "SELECT (SELECT SLEEP(0))",
+                Some("SLEEP() inside a subquery"),
+            ),
+            (
+                "SELECT (SELECT @v := 1)",
+                Some("a user variable assignment inside a subquery"),
+            ),
+            (
+                "SET @a = (SELECT @v := 1)",
+                Some("a user variable assignment inside a subquery"),
+            ),
+            ("DO (SELECT SLEEP(0))", Some("SLEEP() inside a subquery")),
+            (
+                "SHOW TABLES WHERE Tables_in_test IN (SELECT SLEEP(0))",
+                Some("SLEEP() inside a subquery"),
+            ),
+            (
+                "EXPLAIN SELECT (SELECT SLEEP(0))",
+                Some("SLEEP() inside a subquery"),
+            ),
+            (
+                "SELECT 1 UNION SELECT (SELECT SLEEP(0))",
+                Some("SLEEP() inside a subquery"),
+            ),
+            (
+                "WITH c AS (SELECT (SELECT SLEEP(0)) x) SELECT * FROM c",
+                Some("SLEEP() inside a subquery"),
+            ),
+            (
+                "SELECT EXISTS (SELECT RELEASE_LOCK('l'))",
+                Some("RELEASE_LOCK() inside a subquery"),
+            ),
+            ("SELECT @@tidb_current_ts, (SELECT 1)", None),
+            ("SELECT SLEEP(0), (SELECT 1)", None),
+            ("SELECT @v := 1, (SELECT @v)", None),
+            ("SELECT * FROM (SELECT SLEEP(0)) d", None),
+        ] {
+            assert_eq!(subquery_side_effect(&parse(sql)).as_deref(), what, "{sql}");
         }
     }
 }

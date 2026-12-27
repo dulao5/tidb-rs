@@ -610,6 +610,105 @@ async fn sieve_miss_warms_domain_table_and_retries_execute_and_prepare() {
     ));
 }
 
+/// #1633: a statement with a user variable assignment in a scalar subquery that takes the
+/// SIEVE-miss retry runs the assignment once, on both runtimes. (Here the miss is met before
+/// the subquery is evaluated; the replay after a mid-plan retry is covered by the read-TS
+/// retry tests and `compile_retry_subquery_memo_replay_rule`.)
+async fn sieve_miss_retry_runs_a_subquery_side_effect_once() {
+    let store = Arc::new(MvccStore::default());
+    let t1_v1 = table_with_unique_index(110, "t1", 1);
+    let t1_v2 = table_with_unique_index(110, "t1", 2);
+    let d1 = create_diff(1, 110);
+    let d2 = create_diff(2, 110);
+    store.states.write().push((
+        10,
+        Arc::new(build_meta_state(1, &[&t1_v1], std::slice::from_ref(&d1))),
+    ));
+    store
+        .states
+        .write()
+        .push((20, Arc::new(build_meta_state(2, &[&t1_v2], &[d1, d2]))));
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    let r1 = domain.reload_at(10).await.unwrap();
+    r1.is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &CIStr::new("t1"),
+        )
+        .await
+        .unwrap();
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&domain)));
+    session.set_domain_info_schema(Arc::clone(&r1.is));
+    session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
+    session
+        .vars_mut()
+        .set_system_var("tx_isolation", "READ-COMMITTED")
+        .unwrap();
+    let prep = session
+        .prepare_stmt("SELECT (SELECT @n := @n + 1) AS x, id FROM test.t1 WHERE u = ?")
+        .await
+        .unwrap();
+
+    let fresh_domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    fresh_domain.reload_at(20).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(110),
+        LatestTableLookup::NotResident { table_id: 110, .. }
+    ));
+    session.set_domain(Some(Arc::clone(&fresh_domain)));
+    let run = |sql: &str| {
+        parse(sql, &ParseOptions::default())
+            .unwrap()
+            .stmts
+            .remove(0)
+    };
+    session
+        .execute_stmt(run("SET @n = 0"), "SET @n = 0")
+        .await
+        .unwrap();
+    if let Some(rs) = session
+        .execute_prepared_stmt(prep.stmt_id, vec![new_int_datum(7)])
+        .await
+        .unwrap()
+    {
+        rs.close(&mut session).await.unwrap();
+    }
+    assert!(
+        matches!(
+            fresh_domain.latest_table_by_id_resident(110),
+            LatestTableLookup::Found(_)
+        ),
+        "the SIEVE-miss retry must have run"
+    );
+    let mut rs = session
+        .execute_stmt(run("SELECT @n"), "SELECT @n")
+        .await
+        .unwrap()
+        .expect("rows");
+    let mut chk = rs.new_chunk().unwrap();
+    rs.next(&mut session, &mut chk).await.unwrap();
+    assert_eq!(chk.get_row(0).get_int64(0), 1);
+    rs.close(&mut session).await.unwrap();
+}
+
+#[tokio::test]
+async fn sieve_miss_retry_replays_subqueries_no_steal() {
+    sieve_miss_retry_runs_a_subquery_side_effect_once().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sieve_miss_retry_replays_subqueries_steal() {
+    sieve_miss_retry_runs_a_subquery_side_effect_once().await;
+}
+
 #[tokio::test]
 async fn dropped_table_sieve_miss_follows_not_exist_path_without_error_leak() {
     let store = Arc::new(MvccStore::default());

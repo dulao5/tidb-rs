@@ -75,12 +75,12 @@ async fn what_is_not_ported() {
             ("SHOW TABLES WHERE coercibility(`nextval`()) = 1", nextval),
             ("SELECT VALUES(c) FROM e2e", "blocked-by:D09.15"),
             (
-                "ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT @@tidb_current_ts)",
-                "@@tidb_current_ts or TIDB_CURRENT_TSO() together with a subquery on tidb-rs",
+                "ADMIN SHOW DDL JOBS WHERE JOB_ID = (SELECT get_lock(\"l\", 0))",
+                "GET_LOCK() inside a subquery on tidb-rs",
             ),
             (
-                "SHOW TABLES WHERE Tables_in_test IN (SELECT sleep(0))",
-                "SLEEP() inside a subquery on tidb-rs",
+                "SHOW TABLES WHERE Tables_in_test IN (SELECT release_lock(\"l\"))",
+                "RELEASE_LOCK() inside a subquery on tidb-rs",
             ),
         ] {
             assert_refused(&c.fail(sql).await, 1235, what);
