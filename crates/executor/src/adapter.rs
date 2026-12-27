@@ -1510,14 +1510,16 @@ impl ExecStmt {
         // a.recordAffectedRows2Metrics(): DML affected rows (write path).
         let internal = sctx.get_session_vars().in_restricted_sql;
         self.observe_phase_durations(internal, None, Duration::ZERO);
-        // SessionExecuteRunDuration{Internal,General}.Observe(sessVars.GetExecuteDuration()):
-        // GetExecuteDuration is D05.2's, not in tidb-sessionctx yet.
-        let (vars, _) = &*METRICS;
-        let _: &Observer = if internal {
-            &vars.session_execute_run_duration_internal
-        } else {
-            &vars.session_execute_run_duration_general
-        };
+        if !stopped_at_boundary {
+            let (vars, _) = &*METRICS;
+            let observer: &Observer = if internal {
+                &vars.session_execute_run_duration_internal
+            } else {
+                &vars.session_execute_run_duration_general
+            };
+            let duration = sctx.get_session_vars().get_execute_duration();
+            observer.observe(tidb_base::gostd::time::duration_seconds(duration));
+        }
         let sess_vars = sctx.get_session_vars_mut();
         // Reset DurationParse due to the next statement may not need to be parsed (not a text
         // protocol query).

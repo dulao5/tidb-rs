@@ -1227,7 +1227,8 @@ pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Erro
 }
 
 /// Whether `p` is a `base.PhysicalPlan` in Go (`Explain`, `Simple`, `Set`, `Prepare`,
-/// `Deallocate`, `DDL`, `ShowNextRowID`, and `CTEDefinition` implement only `base.Plan`).
+/// `Deallocate`, `DDL`, and `ShowNextRowID` implement only `base.Plan`). `CTEDefinition` is one:
+/// `type CTEDefinition PhysicalCTE` keeps the methods of the embedded `physicalSchemaProducer`.
 // glue: Go type assertion `p.(base.PhysicalPlan)`
 pub(crate) fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
     !matches!(
@@ -1248,7 +1249,6 @@ pub(crate) fn is_physical_plan(p: &dyn PhysicalPlan) -> bool {
             | PhysicalKind::ReloadExprPushdownBlacklist
             | PhysicalKind::ReloadOptRuleBlacklist
             | PhysicalKind::SQLBindPlan
-            | PhysicalKind::CTEDefinition
             | PhysicalKind::ScalarSubQuery
     )
 }
@@ -1482,7 +1482,18 @@ impl ExplainRendered {
                         }
                     }
                 }
+                // Go copies a PhysicalCTE into its CTEDefinition after the recalculation, so the
+                // definition shows the recalculated cost of the plan with the same ID. Here the
+                // copy is older; the row of the PhysicalCTE comes first.
+                let mut cte_costs: HashMap<isize, (String, String)> = HashMap::new();
                 for (row_idx, op_ref) in &tcc.cost_slots {
+                    if op_ref.kind() == PhysicalKind::CTEDefinition
+                        && let Some((cost, formula)) = cte_costs.get(&(op_ref.id() as isize))
+                    {
+                        self.rows[*row_idx][2] = cost.clone();
+                        self.rows[*row_idx][3] = formula.clone();
+                        continue;
+                    }
                     if cost_ctx.vars.cost_model_version == MODEL_VER2 {
                         let cost_ver2 = op_ref
                             .get_plan_cost_ver2(&cost_ctx, RootTaskType, &default_opt)
@@ -1497,6 +1508,10 @@ impl ExplainRendered {
                             get_plan_cost(&cost_ctx, op_ref.as_ref(), RootTaskType, &default_opt)
                                 .unwrap_or(0.0);
                         self.rows[*row_idx][2] = format_float(plan_cost, b'f', 2, 64);
+                    }
+                    if op_ref.kind() == PhysicalKind::CTE {
+                        let row = &self.rows[*row_idx];
+                        cte_costs.insert(op_ref.id() as isize, (row[2].clone(), row[3].clone()));
                     }
                 }
             } else {

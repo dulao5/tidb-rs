@@ -2064,6 +2064,7 @@ impl ExecutorBuilder {
                         view_is_ref,
                         &tidb_parser::model::CIStr::new(&v.contents.db_name),
                         tb.meta(),
+                        &expr_ctx,
                         &tz,
                         &parse_opts,
                     )

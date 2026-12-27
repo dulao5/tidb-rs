@@ -306,27 +306,7 @@ impl FlatPhysicalPlan {
         if p.tp().is_empty() && p.id() == 0 {
             return None;
         }
-        let is_physical_plan = !matches!(
-            p.kind(),
-            PhysicalKind::Explain
-                | PhysicalKind::Simple
-                | PhysicalKind::Set
-                | PhysicalKind::Prepare
-                | PhysicalKind::Deallocate
-                | PhysicalKind::DDL
-                | PhysicalKind::ShowNextRowID
-                | PhysicalKind::Trace
-                | PhysicalKind::ShowDDL
-                | PhysicalKind::ShowDDLJobQueries
-                | PhysicalKind::ShowDDLJobQueriesWithRange
-                | PhysicalKind::AdminShowBDRRole
-                | PhysicalKind::ShowSlow
-                | PhysicalKind::ReloadExprPushdownBlacklist
-                | PhysicalKind::ReloadOptRuleBlacklist
-                | PhysicalKind::SQLBindPlan
-                | PhysicalKind::CTEDefinition
-                | PhysicalKind::ScalarSubQuery
-        );
+        let is_physical_plan = crate::core::common_plans::is_physical_plan(p.as_ref());
         Some(FlatOperator {
             origin: Arc::clone(p),
             children_idx: Vec::new(),

@@ -203,6 +203,35 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(mp.supported(probe), ["text point get", "syntax error"])
 
 
+class SilentTest(unittest.TestCase):
+    FAM = "tidb_session_execute_duration_seconds"
+    KEY = '{sql_type="general"}'
+
+    def pages(self, *counts):
+        return [page(f"# HELP {self.FAM} d\n# TYPE {self.FAM} histogram\n"
+                     f'{self.FAM}_bucket{{sql_type="general",le="+Inf"}} {n}\n'
+                     f'{self.FAM}_sum{{sql_type="general"}} {n / 100}\n'
+                     f'{self.FAM}_count{{sql_type="general"}} {n}\n') for n in counts]
+
+    def silent(self, a, b):
+        return mp.silent_on_b(*self.pages(*a), *self.pages(*b))
+
+    def test_a_background_series_that_b_never_records_is_reported(self):
+        # Weekly run 52058328116: Go's own sessions moved it by 4 while idle, the workload by 40.
+        self.assertEqual(self.silent((200, 204, 244), (0, 0)),
+                         [("silent_on_b", self.FAM, self.KEY + " A: 40 (idle: 4) / B: 0")])
+
+    def test_b_that_records_it_is_not_silent(self):
+        self.assertEqual(self.silent((200, 204, 244), (0, 38)), [])
+
+    def test_a_move_the_timers_can_explain_is_ignored(self):
+        self.assertEqual(self.silent((200, 220, 260), (0, 0)), [])
+        self.assertEqual(self.silent((200, 201, 209), (0, 0)), [])
+
+    def test_a_family_b_lacks_is_left_to_missing_on_b(self):
+        self.assertEqual(mp.silent_on_b(*self.pages(200, 204, 244), {}, {}), [])
+
+
 class ExpectedTest(unittest.TestCase):
     def test_shipped_allow_list_loads(self):
         entries = mp.load_expected(os.path.join(HERE, "expected.json"))

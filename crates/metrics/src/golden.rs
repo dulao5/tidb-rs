@@ -286,6 +286,13 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:357",
     ),
     m(
+        "tidb_session_resource_group_query_total",
+        Counter,
+        &["name", "resource_group"],
+        None,
+        "R:pkg/metrics/session.go:225",
+    ),
+    m(
         "tidb_session_restricted_sql_total",
         Counter,
         &[],

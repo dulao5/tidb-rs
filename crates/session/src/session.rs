@@ -8116,7 +8116,18 @@ impl Session {
 
         self.core.finalize_external_read_report(r.as_ref().err());
 
-        // ResourceGroupQueryTotalCounter: resource control (N10).
+        // Observe the resource group query total counter if the resource control is enabled and the
+        // current session is attached with a resource group.
+        // glue: Go runs a statement that stops at a boundary stub (`blocked`), so it is not counted.
+        let resource_group = &self.core.sctx.vars.stmt_ctx().resource_group_name;
+        if !resource_group.is_empty()
+            && !r
+                .as_ref()
+                .err()
+                .is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some())
+        {
+            tidb_metrics::resource_group_query_inc(resource_group);
+        }
 
         if let Err(err) = &r
             && !err_is_noisy(err)
