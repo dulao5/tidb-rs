@@ -12,7 +12,7 @@ tools/ab/randq/run.sh setup                      # (re)creates database randq th
 tools/ab/randq/run.sh 2000 1 2 3 4               # 2000 queries for each seed, seeds in parallel
 VARS=1 tools/ab/randq/run.sh 2000 5 6            # with random session variables
 tools/ab/randq/triage.py target/randq/{1,2,3,4}  # what is worth reading
-tools/ab/randq/triage.py --warnings target/randq/1
+tools/ab/randq/triage.py --group warnings target/randq/1
 
 # parameters and the plan cache (PREPARE, EXECUTE three times); EXPLAIN text
 tools/ab/randq/params.py -a $A -b $B 500 target/randq-params 1 2
@@ -26,10 +26,12 @@ nonclustered, prefix, expression and unique indexes and a range-partitioned tabl
 
 ## Reading the result
 
-- `triage.py` only sorts. Its groups `equal` and `other row` hold differences that random queries
-  cause by themselves (its `--help` says which); a hidden mismatch is not proof of equality.
+- `triage.py` only sorts. `equal` and `other row` hold differences that random queries cause by
+  themselves (its `--help` says which); that is not proof of equality, so read them now and then.
+- `shown` still has some noise: which of two equal decimals of different scale a tie or a group
+  returns (#1721), and which of two failing rows gives the error.
 - Reduce a finding by hand on both servers before you call it a bug. Check Go against the MySQL
-  manual too: several differences were Go bugs (#1720, #1721, #1722).
+  manual too: several differences were Go bugs (#1720, #1721, #1722, #1727).
 - `@@last_plan_from_cache` 0 on tidb-rs only: plans with window functions or `ROLLUP` are not cached
   there. For other statements first check that the instance plan cache is not full.
 - Known text differences of `EXPLAIN` are listed in #1723.

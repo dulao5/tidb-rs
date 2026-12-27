@@ -29,8 +29,8 @@ one() { # one <seed>
   mkdir -p "$dir"
   python3 "$here/gen.py" queries "$1" "$count" ${VARS:+--vars} >"$dir/q.sql"
   # shellcheck disable=SC2086 # AB_FLAGS is a list of words
-  timeout "${LIMIT:-600}" "$AB" -a "$A" -b "$B" -D randq --timeout 20 --out-dir "$dir" ${AB_FLAGS:-} \
-    file "$dir/q.sql" >"$dir/log" 2>&1 || rc=$?
+  timeout "${LIMIT:-600}" "$AB" -a "$A" -b "$B" -D randq --timeout 20 --out-dir "$dir" \
+    --report-rows 100000 ${AB_FLAGS:-} file "$dir/q.sql" >"$dir/log" 2>&1 || rc=$?
   echo "seed $1: ab exit $rc"
   [ "$rc" -le 1 ] || { tail -4 "$dir/log"; return 1; }
 }

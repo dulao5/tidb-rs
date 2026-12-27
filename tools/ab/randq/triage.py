@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Sort the mismatches of random-query runs and print the ones worth reading.
 
-    triage.py [--warnings] [-n N] <run.sh output dir>/<seed>...
+    triage.py [--group NAME] [-n N] <run.sh output dir>/<seed>...
 
 Random queries often have more than one right answer, for example which of 'a' and 'A' a GROUP BY
-returns. This hides such differences, so a hidden mismatch is NOT proof that the two sides agree;
-`ab`'s mismatches.jsonl keeps them all. Groups:
+returns. Such a mismatch goes to another group than `shown`. That is not proof that the two sides
+agree: read those groups too now and then (--group). Groups:
 
-  shown         printed, one per statement
-  repeated      the same statement again (the other protocol)
-  equal         the same rows once values that MySQL treats as equal are made equal, or more than 20
-                rows of which ab names no row that only one side has
-  other row     the same error, about the value of another row
-  warnings      only the warnings differ (--warnings prints these instead)
+  shown         everything that no other group takes
+  equal         rows that may differ by the rules of `same_rows`
+  other row     an error about a value ("Truncated incorrect ... value: 'x'"), same code, other value
+  warnings      only the warnings differ
   warning order the same warnings in another order
+
+Each group counts a statement once per different diff, `repeated` is the rest (usually the same
+difference in the other protocol).
 """
 
 import argparse
@@ -22,56 +23,79 @@ import json
 import os
 import re
 
-NUMBER = re.compile(r"-?\d+\.\d+(e[+-]?\d+)?(f64)?|-?\d+(\.\d+)?e[+-]?\d+(f64)?")
+# Statements that return one of several values that compare equal under the column's collation (the
+# result's metadata has the connection's collation, so the column's own is not known here), or
+# whose ORDER BY has such ties at the LIMIT.
+PICKS_ONE = re.compile(r"\b(group by|distinct|union|except|intersect|limit)\b|\b(min|max|greatest|least)\(")
+VALUE_ERROR = re.compile(r"((?:Truncated incorrect|Incorrect) [\w ]*value: )'")
 
 
-def cell(v):
-    """`v` in a form that is the same for values that compare equal: case, accents, trailing
-    spaces, the last digits of a DOUBLE, negative zero."""
-    v = v.strip('"').lower().replace("ß", "ss").replace("é", "e").rstrip(" ")
-    if NUMBER.fullmatch(v):
-        v = "%.12g" % float(v.replace("f64", ""))
-    return "0" if v in ("-0", "-0.0", "0.0") else re.sub(r"\s+", " ", v)
+def fold(v):
+    """A string value (in quotes) without what collations ignore: case, accents, trailing spaces."""
+    return v[1:-1].lower().replace("ß", "ss").replace("é", "e").rstrip(" ")
 
 
-def rows(side):
-    return collections.Counter(tuple(cell(c) for c in r) for r in side["rows"])
+def rows(side, fold_strings):
+    """The rows with a form of each value that is the same for values that may stand for each other:
+    DOUBLE and FLOAT with 12 digits, and with `fold_strings` character strings as `fold` gives them.
+    Everything else, DECIMAL with its scale too, stays as it is."""
+    kinds = []
+    for c in side["columns"]:
+        if c["type"].startswith(("DOUBLE", "FLOAT")):
+            kinds.append("float")
+        elif c["type"].startswith(("VAR_STRING", "STRING", "BLOB")) and not c["charset"].startswith("63("):
+            kinds.append("string")
+        else:
+            kinds.append("exact")
+
+    def cell(v, kind):
+        if v == "NULL" or kind == "exact":
+            return v
+        if kind == "float":
+            return float("%.12g" % float(re.sub(r"f(32|64)$", "", v.strip('"'))))
+        return fold(v) if fold_strings and v.startswith('"') else v
+
+    return [tuple(cell(v, k) for v, k in zip(r, kinds)) for r in side["rows"]]
 
 
-def same_error_other_value(line):
-    """`error: message A=... B=...` where only the quoted value differs."""
-    if not line.startswith("error: message") or "B=" not in line:
+def same_rows(m):
+    """The rows are equal in the form of `rows`; strings are folded only when the statement picks one
+    of several equal values. When ab reports a position, the order must be equal too: the rows that
+    an ORDER BY over all columns, as gen.py writes it, may swap are those that are equal when folded."""
+    a, b = m["a"], m["b"]
+    for side in (a, b):  # ab wrote only the first --report-rows rows
+        if side.get("rows") is None or len(side["rows"]) != side["row_count"]:
+            return False
+    folded = bool(PICKS_ONE.search(m["query"]))
+    ra, rb = rows(a, folded), rows(b, folded)
+    if collections.Counter(ra) != collections.Counter(rb):
         return False
-    a, b = line.split("B=", 1)
-    a = a.split("A=", 1)[-1]
-    return a.split("'")[0].strip(' "') == b.split("'")[0].strip(' "')
+    ordered = any(d.startswith("first differing row") for d in m["diff"])
+    return not ordered or rows(a, True) == rows(b, True)
 
 
 def group(m):
     """The group of one record of mismatches.jsonl."""
-    diff, a, b = m["diff"], m["a"], m["b"]
-    if all(d.startswith("warning") for d in diff):
-        reordered = any("same rows in a different order" in d for d in diff)
+    diff = [d for d in m["diff"] if not d.startswith("warning")]
+    if not diff:
+        reordered = any("same rows in a different order" in d for d in m["diff"])
         return "warning order" if reordered else "warnings"
-    first = diff[0]
-    if same_error_other_value(first):
-        return "other row"
-    if first.startswith("error"):
-        return "shown"
-    has_rows = a.get("rows") is not None and b.get("rows") is not None
-    if has_rows and "col[" not in first and a.get("row_count") == b.get("row_count"):
-        if rows(a) == rows(b) or (a["row_count"] > 20 and "only in" not in first):
-            return "equal"
+    if len(diff) == 1 and diff[0].startswith("error: message"):
+        a, b = (VALUE_ERROR.match(m[side]["error"]["message"]) for side in "ab")
+        if a and b and a[1] == b[1]:
+            return "other row"
+    row_diff = ("first differing row", "same rows in a different order")
+    if all(d.startswith(row_diff) or re.match(r"\d+ row\(s\) only in", d) for d in diff) and same_rows(m):
+        return "equal"
     return "shown"
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--warnings", action="store_true", help="print the warning differences instead")
+    p.add_argument("--group", default="shown", help="the group to print (default: shown)")
     p.add_argument("-n", type=int, default=100, help="print at most N statements")
     p.add_argument("dirs", nargs="+")
     args = p.parse_args()
-    wanted = "warnings" if args.warnings else "shown"
     counts = collections.Counter()
     printed = 0
     for d in args.dirs:
@@ -80,12 +104,11 @@ def main():
             for line in f:
                 m = json.loads(line)
                 kind = group(m)
-                if kind == wanted and m["source"] in seen:
-                    kind = "repeated"
-                counts[kind] += 1
-                if kind != wanted:
+                key = (m["source"], kind, m["diff"][0])
+                counts["repeated" if key in seen else kind] += 1
+                if key in seen or kind != args.group:
                     continue
-                seen.add(m["source"])
+                seen.add(key)
                 if printed < args.n:
                     printed += 1
                     print(f"## {m['source']} {m['protocol']}\n  {m['query'][:800]}")
