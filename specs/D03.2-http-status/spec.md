@@ -333,7 +333,7 @@ Go `handler.WriteData` 使用标准库 `encoding/json.MarshalIndent(data, "", " 
      ```rust
      #[cfg(all(feature = "heap-prof", unix))]
      #[unsafe(export_name = "_rjem_malloc_conf")]
-     pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:21\0";
+     pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:21,background_thread:true\0";
      ```
      必须在 `crates/server-bin/src/main.rs` 中显式引用 `prof-conf`（如 `use prof_conf as _;` 并配合 `#[used]` 活跃符号引用或调用 `prof_conf::ensure_linked()`），防止 `rustc`/`lld` 丢弃该 crate 或裁剪 `_rjem_malloc_conf`。
      **关键链接与符号验证**：`tikv-jemallocator` 默认使用 `_rjem_` 符号前缀，不会覆盖 libc `malloc`。S4a 实施时必须执行 `nm` 确认 `_rjem_malloc_conf` 确实出现在最终二进制中，并执行 `nm -D target/release/tidb-server | grep -E 'malloc$|_rjem_malloc'` 确认与 `grpcio-sys` / `openssl` / `tikv_util` 零符号冲突。
