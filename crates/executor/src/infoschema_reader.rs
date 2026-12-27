@@ -98,9 +98,12 @@ use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_privilege::cache::priv_to_string;
 use tidb_privilege::{PrivilegeManager, new_user_attr_filter};
 use tidb_sessionctx::exprctx::{
-    ExprContextRef, OptPropAdvisoryLock, OptPropDDLOwnerInfo, OptPropInfoSchema, OptPropKVStore,
+    ExprContextRef, OptPropAdvisoryLock, OptPropDDLOwnerInfo, OptPropKVStore,
 };
-use tidb_sessionctx::expropt::{PrivilegeChecker, PrivilegeCheckerProvider, PrivilegeCheckerRef};
+use tidb_sessionctx::expropt::{
+    InfoSchemaPropProvider, InfoSchemaPropReader, PrivilegeChecker, PrivilegeCheckerProvider,
+    PrivilegeCheckerRef,
+};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
@@ -4115,17 +4118,21 @@ pub(crate) async fn expand_view_for_columns(
             Arc::clone(&privileges)
         }))),
     ];
-    // These describe the node, not the session, so the ones of the statement's session serve.
     let session_eval_ctx = session_expr_ctx.get_eval_ctx();
+    // Go's system session reads the newest schema, also when the statement reads an old one.
+    if let Ok(Some(newest)) = InfoSchemaPropReader.get_domain_info_schema(&*session_eval_ctx) {
+        props.push(Arc::new(InfoSchemaPropProvider(Arc::new(move |_| {
+            Some(Arc::clone(&newest))
+        }))));
+    }
+    // These describe the node, not the session, so the ones of the statement's session serve.
+    // The advisory locks do too only as long as GET_LOCK() is not supported and no session holds
+    // one: RELEASE_LOCK() is folded here, so with GET_LOCK() the view needs a lock context of
+    // its own, or describing a view would release the locks of the user.
     props.extend(
-        [
-            OptPropInfoSchema,
-            OptPropKVStore,
-            OptPropDDLOwnerInfo,
-            OptPropAdvisoryLock,
-        ]
-        .into_iter()
-        .filter_map(|key| session_eval_ctx.get_optional_prop_provider(key)),
+        [OptPropKVStore, OptPropDDLOwnerInfo, OptPropAdvisoryLock]
+            .into_iter()
+            .filter_map(|key| session_eval_ctx.get_optional_prop_provider(key)),
     );
     let wh = Arc::new(new_static_warn_handler(0));
     let ev = es::new_eval_context(vec![
