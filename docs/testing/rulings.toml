@@ -1713,3 +1713,19 @@ rationale = "沿用 R14 的批准，不是新的分歧：tidb-rs 只移植实例
 approver = "zhigang-du"
 approved = "2026-11-23"
 reopen = "tools/ab 以 tidb_enable_instance_plan_cache = ON 运行 Go（差异消失），或 tidb-rs 实现会话级 plan cache，或负责人改变 A3 决定"
+
+# ---- SET tidb_cloud_storage_uri is redacted in every letter case (go-bug-fixed, security) ----
+
+[[ruling]]
+id = "R118"
+name = "set-storage-uri-redacted-in-any-case"
+class = "divergence"
+plane = "observability"
+layer = "none"
+test = "crates/executor/src/adapter/tests.rs::set_stmt_uses_secure_text_across_all_four_adapter_paths"
+source = "Constitution Article 1 item 2 and Article 9.3 (security, maintainer decision on #1402); docs/compatibility.md go-fix table"
+evidence = "Go TiDB v8.5.8 VariableAssignment.Restore (pkg/parser/ast/misc.go:840) compares the name as written with tidb_cloud_storage_uri. Recorded with the Go parser (crates/parser/tests/data/restore_read_paths.jsonl): set TiDB_Cloud_Storage_URI = 's3://bucket/p?access-key=a' restores with access-key=a in clear, the lower-case spelling with access-key=xxxxxx. The restored text is SetStmt.SecureText, which the process list, the slow log and the statement summary show. Variable names are case-insensitive, so the statement does set the variable. Not fixed on upstream master when the issue was written (2026-12-21)."
+rationale = "Security fix (credentials shown to everyone who can read the process list, the slow log or the statement summary). tidb-rs compares the name without regard to case, for system variables of every scope and for the user variable of the same name, which Go redacts too in lower case. The spelling of the name in the text is kept."
+approver = "maintainer-9.3"
+approved = "2026-12-21"
+reopen = "Upstream compares the name without regard to case and the baseline is upgraded to that version (difference disappears, delete this ruling), or the owner overrides Art. 9.3."

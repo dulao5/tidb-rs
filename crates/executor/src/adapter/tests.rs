@@ -1081,14 +1081,26 @@ async fn mock_plan_and_test_plan_survive_slow_log_encoding() {
 /// (redacting `tidb_cloud_storage_uri` credentials and emitting restored SQL for ordinary `SET`).
 #[test]
 fn set_stmt_uses_secure_text_across_all_four_adapter_paths() {
-    let raw_secret = "SET tidb_cloud_storage_uri = 's3://bucket/path?access-key=AKIASECRET&secret-access-key=TOPSECRET&region=us-east-1'";
+    // Go redacts only the lower-case name (ruling R118).
+    for name in ["tidb_cloud_storage_uri", "TiDB_Cloud_Storage_URI"] {
+        check_storage_uri_is_redacted(name);
+    }
+}
+
+fn check_storage_uri_is_redacted(name: &str) {
+    let raw_secret = &format!(
+        "SET {name} = 's3://bucket/path?access-key=AKIASECRET&secret-access-key=TOPSECRET&region=us-east-1'"
+    );
     let parsed = tidb_parser::parse(raw_secret, &tidb_parser::ParseOptions::default()).unwrap();
     let mut stmt = ExecStmt::new(raw_secret.to_owned(), None, None);
     stmt.stmt_node = Some(Arc::new(parsed.stmts.into_iter().next().unwrap()));
 
     let mut s = MockSession::new(77);
     s.vars.stmt_ctx_mut().original_sql = raw_secret.to_owned();
-    let expected_redacted = "SET @@SESSION.`tidb_cloud_storage_uri`=s3://bucket/path?access-key=xxxxxx&region=us-east-1&secret-access-key=xxxxxx";
+    let expected_redacted = format!(
+        "SET @@SESSION.`{name}`=s3://bucket/path?access-key=xxxxxx&region=us-east-1&secret-access-key=xxxxxx"
+    );
+    let expected_redacted = expected_redacted.as_str();
 
     for rmode in [
         tidb_base::errors::RedactLogDisable,
