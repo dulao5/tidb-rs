@@ -3,6 +3,7 @@
 //! Binary plan decoder (`DecodeBinaryPlan`) used by `TIDB_DECODE_BINARY_PLAN()` (D08.9 MISC5b-2).
 
 use protobuf::error::WireError;
+use protobuf::wire_format::WireType;
 use protobuf::{Message as _, ProtobufError};
 use tidb_base::Error;
 use tidb_base::errors;
@@ -40,11 +41,17 @@ const FULL_TITLE_FIELDS: &[&str] = &[
 
 /// The text of the error that Go's generated `ExplainData.Unmarshal` returns for the same bytes.
 /// Go names the message and the field in some errors (a wrong wire type for a known field, a tag
-/// with field number 0 in a nested message), and checks the length of a nested message before it
+/// with field number 0 or an end group in a nested message), and checks the length of a nested message before it
 /// reads the message; the Rust library does neither, so those texts differ.
 // glue: Go gets the text from the generated code of tipb (explain.pb.go)
 fn unmarshal_error_text(e: &ProtobufError) -> String {
+    let end_group = || "proto: ExplainData: wiretype end group for non-group".to_owned();
     match e {
+        // Go checks for an end group before it checks the field number.
+        ProtobufError::WireError(WireError::IncorrectTag(tag)) if tag & 7 == 4 => end_group(),
+        ProtobufError::WireError(WireError::UnexpectedWireType(WireType::WireTypeEndGroup)) => {
+            end_group()
+        }
         ProtobufError::WireError(WireError::IncorrectTag(tag)) => {
             let wire_type = tag & 7;
             if tag >> 3 == 0 {
@@ -394,6 +401,18 @@ mod tests {
         for (bytes, want) in [
             (&b"some random bytes"[..], "proto: illegal wireType 7"),
             (&[0x07], "proto: ExplainData: illegal tag 0 (wire type 7)"),
+            (
+                &[0x04],
+                "proto: ExplainData: wiretype end group for non-group",
+            ),
+            (
+                &[0x0c],
+                "proto: ExplainData: wiretype end group for non-group",
+            ),
+            (
+                &[0x7c],
+                "proto: ExplainData: wiretype end group for non-group",
+            ),
             (&[0x00], "proto: ExplainData: illegal tag 0 (wire type 0)"),
             (&[0x01], "proto: ExplainData: illegal tag 0 (wire type 1)"),
             (&[0x0a, 0x02, 0x0a, 0x05], "unexpected EOF"),
