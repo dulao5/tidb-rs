@@ -335,12 +335,100 @@ fn subquery_plan_fingerprint(
                 feed_bytes(&mut h, &op.depth.to_le_bytes());
                 feed_bytes(&mut h, op.origin.tp().as_bytes());
                 feed_bytes(&mut h, &[0xff]);
-                feed_bytes(&mut h, op.origin.explain_info(ctx).as_bytes());
+                let info = op.origin.explain_info(ctx);
+                feed_bytes(&mut h, strip_stats_annotations(&info).as_bytes());
                 feed_bytes(&mut h, &[0xff]);
             }
         }
     }
     h
+}
+
+/// `explain_info` without the stats-load annotations of the scans (`stats:pseudo`,
+/// `stats:partial[...]`, `UsedStatsInfoForTable.FormatForExplain`) and the `, ` before them:
+/// they follow the statistics loaded, not the plan's meaning, and a stats-load wait retry
+/// changes them between passes. No other part of `explain_info` comes from estimates (the
+/// estimated rows and costs are separate EXPLAIN columns; `TableDual`'s `rows:` is the plan's).
+// glue: replay identity fingerprint for EvalSubqueryFirstRow across compile passes (#1633)
+fn strip_stats_annotations(info: &str) -> std::borrow::Cow<'_, str> {
+    if !info.contains("stats:") {
+        return std::borrow::Cow::Borrowed(info);
+    }
+    let mut out = String::with_capacity(info.len());
+    let mut rest = info;
+    while let Some(pos) = rest.find("stats:") {
+        let after = &rest[pos..];
+        let len = if after.starts_with("stats:pseudo") {
+            "stats:pseudo".len()
+        } else if after.starts_with("stats:partial[") {
+            // Up to the matching `]` (the list holds commas and a `(more: ...)` group).
+            let mut depth = 0usize;
+            let mut end = after.len();
+            for (i, c) in after.char_indices() {
+                match c {
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && c == ']' {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            end
+        } else {
+            out.push_str(&rest[..pos + "stats:".len()]);
+            rest = &rest[pos + "stats:".len()..];
+            continue;
+        };
+        let mut head = &rest[..pos];
+        let mut tail = &after[len..];
+        if let Some(h) = head.strip_suffix(", ") {
+            head = h;
+        } else if let Some(t) = tail.strip_prefix(", ") {
+            tail = t;
+        }
+        out.push_str(head);
+        rest = tail;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod strip_stats_annotations_tests {
+    use super::strip_stats_annotations;
+
+    #[test]
+    fn drops_the_stats_annotations() {
+        for (info, want) in [
+            ("keep order:false, stats:pseudo", "keep order:false"),
+            ("keep order:false", "keep order:false"),
+            (
+                "table:t, range:[1,1], keep order:false, stats:pseudo",
+                "table:t, range:[1,1], keep order:false",
+            ),
+            (
+                "keep order:false, stats:partial[idx:allEvicted, a:unInitialized, b:allEvicted...(more: 1 allEvicted, 2 unInitialized)]",
+                "keep order:false",
+            ),
+            (
+                "keep order:true, desc, stats:partial[a:unInitialized]",
+                "keep order:true, desc",
+            ),
+            (
+                "stats:partial[a:unInitialized, b:allEvicted], keep order:false",
+                "keep order:false",
+            ),
+            ("stats:pseudo", ""),
+            // Not an annotation: kept.
+            ("eq(test.t.stats:x, 1)", "eq(test.t.stats:x, 1)"),
+        ] {
+            assert_eq!(strip_stats_annotations(info), want, "{info}");
+        }
+    }
 }
 
 /// [`subquery_plan_fingerprint`] with redaction off, so the constants are in the explain info.
