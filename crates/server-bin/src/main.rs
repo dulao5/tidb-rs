@@ -1126,6 +1126,10 @@ fn main() {
             tidb_server::route_trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
         }
+        driver
+            .load_blacklists()
+            .await
+            .map_err(|e| std::io::Error::other(format!("load mysql.*_blacklist tables: {e}")))?;
         // Go `pkg/server/server.go:449-455`: wait for initial stats load before binding the
         // MySQL protocol listener when `performance.force-init-stats` is enabled.
         if tidb_cfg.performance.force_init_stats

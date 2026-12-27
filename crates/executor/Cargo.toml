@@ -30,6 +30,7 @@ tidb-sessiontxn = { workspace = true }
 # VS1-13 (D12.0): schemas, field types and names, runtime stats, the SQL killer, the info
 # schema of ExecStmt, the parser AST, the DAG request types, the prepared statement cache lock.
 tidb-expression = { workspace = true }
+tidb-expr-pushdown = { workspace = true }
 tidb-parser = { workspace = true }
 tidb-types = { workspace = true }
 tidb-execdetails = { workspace = true }

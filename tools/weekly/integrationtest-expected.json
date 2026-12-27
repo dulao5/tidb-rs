@@ -108,12 +108,6 @@
     "reason": "hypothetical TiFlash replica (ALTER TABLE ... SET HYPO TIFLASH REPLICA, needs D10.1 MPP) is out of scope",
     "issue": "#809"
   },
-  "planner/core/plan_cache:1601": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "mysql.expr_pushdown_blacklist is not loaded and ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST is refused, so the cached plan stays valid",
-    "issue": "#1713"
-  },
   "planner/core/plan_cache:589": {
     "class": "bug",
     "category": "existing issue",

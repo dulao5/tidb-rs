@@ -4412,6 +4412,7 @@ dependencies = [
  "tidb-codec",
  "tidb-domain",
  "tidb-execdetails",
+ "tidb-expr-pushdown",
  "tidb-expression",
  "tidb-infoschema",
  "tidb-kv",

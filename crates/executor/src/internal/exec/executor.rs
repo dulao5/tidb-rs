@@ -231,6 +231,13 @@ pub trait Executor: Send {
     fn is_sql_bind(&self) -> bool {
         false
     }
+    /// Returns `true` for the executors of `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST` and `ADMIN
+    /// RELOAD OPT_RULE_BLACKLIST` so `ExecStmt::handle_no_delay` runs them inside pessimistic
+    /// transactions.
+    // glue: M-IFACE (type assertion to the two reload executors)
+    fn is_reload_blacklist(&self) -> bool {
+        false
+    }
     /// Returns `true` for [`crate::show::ShowExec`] so `ExecStmt::handle_no_delay`
     /// classifies 0-column `SHOW` executors (such as `SHOW PROFILE`) as non-DML statements
     /// allowed inside pessimistic transactions.

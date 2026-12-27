@@ -1090,6 +1090,10 @@ impl AdminStmt {
             AdminStmtType::AdminCaptureBindings => out.push_str("CAPTURE BINDINGS"),
             AdminStmtType::AdminEvolveBindings => out.push_str("EVOLVE BINDINGS"),
             AdminStmtType::AdminReloadBindings => out.push_str("RELOAD BINDINGS"),
+            AdminStmtType::AdminReloadExprPushdownBlacklist => {
+                out.push_str("RELOAD EXPR_PUSHDOWN_BLACKLIST")
+            }
+            AdminStmtType::AdminReloadOptRuleBlacklist => out.push_str("RELOAD OPT_RULE_BLACKLIST"),
         }
         Ok(())
     }

@@ -624,6 +624,8 @@ impl HeapSizer {
             | PhysicalKind::ShowDDLJobQueriesWithRange
             | PhysicalKind::AdminShowBDRRole
             | PhysicalKind::ShowSlow
+            | PhysicalKind::ReloadExprPushdownBlacklist
+            | PhysicalKind::ReloadOptRuleBlacklist
             | PhysicalKind::SQLBindPlan
             | PhysicalKind::Explain
             | PhysicalKind::MemTable

@@ -214,7 +214,7 @@ What happens to a statement:
 | class | statements | A | B |
 |---|---|---|---|
 | read | SELECT/TABLE/VALUES/WITH without locking or INTO OUTFILE/DUMPFILE/@var and without a data-changing WITH; SHOW; EXPLAIN/DESC/DESCRIBE (EXPLAIN ANALYZE only of a read); EXECUTE of a prepared read | runs | runs, compared |
-| session | session SET, USE, PREPARE, DEALLOCATE, SELECT ... INTO @var | runs | mirrored (not compared); a rejection is counted in `b_set_rejected` |
+| session | session SET, USE, PREPARE, DEALLOCATE, SELECT ... INTO @var, CREATE / DROP SESSION BINDING, ADMIN RELOAD of a blacklist table | runs | mirrored (not compared); a rejection is counted in `b_set_rejected` |
 | write | everything else: DML, DDL, transactions, SET GLOBAL, ADMIN, locking reads, ... | runs | - |
 
 B loads the statistics an `ANALYZE` on A wrote on its next stats lease (`[performance]
