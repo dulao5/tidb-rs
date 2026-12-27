@@ -6066,7 +6066,8 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
     drop(_enter);
     drop(rt_steal);
 
-    // 2. Cache fingerprint mismatch returns an internal error on replay.
+    // 2. A kept result that does not match the pass is not replayed: the subquery is evaluated
+    //    again (here: handed to the trampoline) and the stale result is dropped (#1633).
     let ct_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -6078,19 +6079,237 @@ fn no_steal_subquery_bridge_over_64_subqueries_and_fingerprint_mismatch() {
         ));
         state
             .lock()
-            .push_mismatched_cache_entry_for_test(0xdead_beef_cafe_babe);
+            .push_cache_entry_for_test(0xdead_beef_cafe_babe, 0, None, None);
         s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
         let compiler = tidb_executor::compiler::Compiler;
         let sql_fp = "SELECT (SELECT 1)";
         let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
-            Ok(_) => panic!("fingerprint mismatch must return an error"),
+            Ok(_) => panic!("a mismatched kept result must not be replayed"),
             Err(e) => e,
         };
         assert!(
-            err.to_string().contains("async subquery replay mismatch"),
-            "unexpected mismatch error: {err}"
+            tidb_executor::select::is_subquery_needs_async_eval(&err),
+            "expected a fresh evaluation: {err}"
         );
+        assert_eq!(state.lock().cache_len_for_test(), 0);
+
+        // A mismatched result whose evaluation ran a side effect refuses the statement with
+        // 1235 instead of running it again.
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state.lock().push_cache_entry_for_test(
+            0xdead_beef_cafe_babe,
+            0,
+            Some("SLEEP() inside a subquery"),
+            None,
+        );
+        s_fp.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let err = match compiler.compile(&mut s_fp.core, parse(sql_fp), sql_fp) {
+            Ok(_) => panic!("a mismatched kept side effect must refuse the statement"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), 1235, "{err}");
+        assert!(
+            String::from_utf8_lossy(&err.get_msg())
+                .contains("SLEEP() inside a subquery on tidb-rs"),
+            "{err}"
+        );
+        s_fp.core.sctx.subquery_eval_state = None;
     });
+}
+
+/// The replay rule of the compile-retry subquery memo (#1633): a kept result is replayed only
+/// for the same plan fingerprint and schema version; a mismatch drops it and every result after
+/// it (an index shift), and refuses with 1235 if a dropped evaluation ran a side effect.
+#[test]
+fn compile_retry_subquery_memo_replay_rule() {
+    use tidb_types::datum::Datum;
+    let (_store, mut s) = sysbench_cached_session();
+    let vars = &mut s.core.sctx.vars;
+    let row = |v: i64| Some(vec![tidb_types::datum::new_int_datum(v)]);
+    let new_state = |entries: &[(u64, i64, Option<&str>, i64)]| {
+        let mut st = crate::session::SubqueryEvalState::default();
+        for &(fp, ver, se, v) in entries {
+            st.push_cache_entry_for_test(fp, ver, se, row(v));
+        }
+        st
+    };
+    let as_int = |r: Option<Option<Vec<Datum>>>| r.map(|r| r.unwrap()[0].get_int64());
+
+    // Same fingerprint and schema version: replayed, the memo is kept.
+    let mut st = new_state(&[(1, 7, None, 10), (2, 7, None, 20)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 7, vars).unwrap()), Some(10));
+    assert_eq!(as_int(st.replay_for_test(1, 2, 7, vars).unwrap()), Some(20));
+    assert_eq!(st.cache_len_for_test(), 2);
+    // Past the memo: evaluate.
+    assert_eq!(as_int(st.replay_for_test(2, 3, 7, vars).unwrap()), None);
+
+    // Index shift: the re-plan evaluates one subquery fewer before the second, so index 1 now
+    // carries another plan. Its fingerprint differs, so the kept result is not taken and
+    // nothing after it survives.
+    let mut st = new_state(&[(1, 7, None, 10), (2, 7, None, 20), (3, 7, None, 30)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 7, vars).unwrap()), Some(10));
+    assert_eq!(as_int(st.replay_for_test(1, 3, 7, vars).unwrap()), None);
+    assert_eq!(st.cache_len_for_test(), 1);
+
+    // Another schema version: evaluate again.
+    let mut st = new_state(&[(1, 7, None, 10)]);
+    assert_eq!(as_int(st.replay_for_test(0, 1, 8, vars).unwrap()), None);
+    assert_eq!(st.cache_len_for_test(), 0);
+
+    // A dropped result after the mismatch ran a side effect: 1235.
+    let mut st = new_state(&[
+        (1, 7, None, 10),
+        (
+            2,
+            7,
+            Some("a user variable assignment inside a subquery"),
+            20,
+        ),
+    ]);
+    let err = st.replay_for_test(0, 9, 7, vars).unwrap_err();
+    assert_eq!(err.code(), 1235, "{err}");
+    assert!(
+        String::from_utf8_lossy(&err.get_msg())
+            .contains("a user variable assignment inside a subquery on tidb-rs"),
+        "{err}"
+    );
+}
+
+/// The replay fingerprint of a real subquery plan covers its conditions (#1633): plans that
+/// differ only in a constant (`id = 1` / `id = 2`) differ, the same plan does not, and a kept
+/// result of the one is not replayed for the other (an index shift with real plans).
+#[test]
+fn compile_retry_subquery_fingerprint_covers_constants() {
+    use std::sync::atomic::Ordering;
+    type State = Arc<parking_lot::Mutex<crate::session::SubqueryEvalState>>;
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct_rt.block_on(async {
+        let (_store, mut s) = sysbench_cached_session();
+        let plan_id = s.core.sctx.vars.state.plan_id.0.load(Ordering::SeqCst);
+        let col_id = s
+            .core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .load(Ordering::SeqCst);
+        let compiler = tidb_executor::compiler::Compiler;
+        // Plans one pass of `sql` over `state` (IDs counted from the same start, as a retry
+        // does) and returns the planning error (the trampoline's hand-off, or a refusal).
+        let pass = |s: &mut Session, state: &State, sql: &str| -> tidb_base::Error {
+            s.core
+                .sctx
+                .vars
+                .state
+                .plan_id
+                .0
+                .store(plan_id, Ordering::SeqCst);
+            s.core
+                .sctx
+                .vars
+                .state
+                .plan_column_id
+                .0
+                .store(col_id, Ordering::SeqCst);
+            s.core.sctx.subquery_eval_state = Some(Arc::clone(state));
+            let res = compiler.compile(&mut s.core, parse(sql), sql);
+            s.core.sctx.subquery_eval_state = None;
+            match res {
+                Ok(_) => panic!("{sql}: the subquery must be handed to the trampoline"),
+                Err(e) => e,
+            }
+        };
+        let fingerprint = |s: &mut Session, sql: &str| {
+            let state = Arc::new(parking_lot::Mutex::new(
+                crate::session::SubqueryEvalState::default(),
+            ));
+            let err = pass(s, &state, sql);
+            assert!(
+                tidb_executor::select::is_subquery_needs_async_eval(&err),
+                "{sql}: {err}"
+            );
+            let fp = state.lock().pending_fingerprint_for_test();
+            fp.expect("a pending subquery")
+        };
+        let q1 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id = 1)";
+        let q2 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id = 2)";
+        let r1 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id > 1 AND k = 3)";
+        let r2 = "SELECT EXISTS (SELECT c FROM sbtest1 WHERE id > 1 AND k = 4)";
+        let f1 = fingerprint(&mut s, q1);
+        assert_eq!(fingerprint(&mut s, q1), f1, "{q1}: not deterministic");
+        assert_ne!(fingerprint(&mut s, q2), f1, "{q1} vs {q2}");
+        let g1 = fingerprint(&mut s, r1);
+        assert_ne!(fingerprint(&mut s, r2), g1, "{r1} vs {r2}");
+
+        // Index shift with real plans: the kept result of `q1` at index 0 is not replayed for
+        // `q2`; the subquery is evaluated again and the stale result is dropped.
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        let schema_version = s.core.sctx.get_info_schema().schema_meta_version();
+        state
+            .lock()
+            .push_cache_entry_for_test(f1, schema_version, None, None);
+        let err = pass(&mut s, &state, q2);
+        assert!(
+            tidb_executor::select::is_subquery_needs_async_eval(&err),
+            "{err}"
+        );
+        assert_eq!(state.lock().cache_len_for_test(), 0);
+        // The same kept result is replayed for `q1` (nothing pending: planning goes on).
+        let state = Arc::new(parking_lot::Mutex::new(
+            crate::session::SubqueryEvalState::default(),
+        ));
+        state
+            .lock()
+            .push_cache_entry_for_test(f1, schema_version, None, None);
+        s.core
+            .sctx
+            .vars
+            .state
+            .plan_id
+            .0
+            .store(plan_id, Ordering::SeqCst);
+        s.core
+            .sctx
+            .vars
+            .state
+            .plan_column_id
+            .0
+            .store(col_id, Ordering::SeqCst);
+        s.core.sctx.subquery_eval_state = Some(Arc::clone(&state));
+        let res = compiler.compile(&mut s.core, parse(q1), q1);
+        s.core.sctx.subquery_eval_state = None;
+        assert!(res.is_ok(), "{q1}: the kept result must be replayed");
+        assert_eq!(state.lock().cache_len_for_test(), 1);
+        assert_eq!(state.lock().pending_fingerprint_for_test(), None);
+    });
+}
+
+/// Every compile pass after the read-TS retry hides the start TS again until it reaches the
+/// activating subquery (#1633): a third pass (a SIEVE, stats or TiFlash retry after the
+/// activation) starts with the TS hidden, and the end of the compile loop puts it back.
+#[test]
+fn every_compile_pass_hides_the_start_ts_until_the_activating_subquery() {
+    let (_store, mut s) = sysbench_cached_session();
+    let state = parking_lot::Mutex::new(crate::session::SubqueryEvalState::default());
+    state.lock().set_masked_start_ts_for_test(0, 4242, 0);
+    for _ in 0..3 {
+        // The previous pass reached subquery 0 and showed the TS.
+        s.core.sctx.vars.state.txn_ctx.start_ts = 4242;
+        crate::session::begin_compile_pass(&mut s.core, &state);
+        assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 0);
+    }
+    crate::session::unmask_start_ts(&mut s.core, &state);
+    assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 4242);
+    crate::session::begin_compile_pass(&mut s.core, &state);
+    assert_eq!(s.core.sctx.vars.state.txn_ctx.start_ts, 4242);
 }
 
 /// Microbenchmark comparing multi-subquery planning latency on `steal` (single-pass inline) vs

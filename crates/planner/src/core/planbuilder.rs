@@ -786,7 +786,11 @@ impl<'ast> PlanBuilder<'ast> {
                                     .to_owned(),
                             )
                         })?;
-                        let row = eval_fn(ctx.vars, &physical_plan, self.is.as_ref())?;
+                        let row = ctx.eval_subquery_first_row(
+                            &eval_fn,
+                            &physical_plan,
+                            self.is.as_ref(),
+                        )?;
                         let val = row
                             .and_then(|mut r| (!r.is_empty()).then(|| r.remove(0)))
                             .unwrap_or_default();
