@@ -97,7 +97,10 @@ use tidb_planner::core::preprocess::InfoSchemaHandle;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_privilege::cache::priv_to_string;
 use tidb_privilege::{PrivilegeManager, new_user_attr_filter};
-use tidb_sessionctx::exprctx::ExprContextRef;
+use tidb_sessionctx::exprctx::{
+    ExprContextRef, OptPropAdvisoryLock, OptPropDDLOwnerInfo, OptPropInfoSchema, OptPropKVStore,
+};
+use tidb_sessionctx::expropt::{PrivilegeChecker, PrivilegeCheckerProvider, PrivilegeCheckerRef};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
@@ -4053,6 +4056,22 @@ pub(crate) enum ViewExpandResult {
     Warning(Option<Error>),
 }
 
+/// The privilege checker of Go's system session, which has no privilege manager: every check
+/// passes. The privileges of the statement's user on the view are checked by the callers.
+struct SystemSessionPrivileges;
+
+impl PrivilegeChecker for SystemSessionPrivileges {
+    // glue: EvalContext.RequestVerification of a session without a privilege manager
+    fn request_verification(&self, _: &str, _: &str, _: &str, _: mysql::PrivilegeType) -> bool {
+        true
+    }
+
+    // glue: EvalContext.RequestDynamicVerification of a session without a privilege manager
+    fn request_dynamic_verification(&self, _: &str, _: bool) -> bool {
+        true
+    }
+}
+
 /// Expands `view_tbl` using a fresh system session (`privilege_manager = None`,
 /// `in_explain_stmt = false`, `current_db = ""`), mirroring Go `runWithSystemSession` +
 /// `PlanBuilder.BuildDataSourceFromView` (`infoschema_reader.go:1130-1143`).
@@ -4065,6 +4084,7 @@ pub(crate) async fn expand_view_for_columns(
     is: &InfoSchemaRef,
     schema: &CIStr,
     view_tbl: &Arc<TableInfo>,
+    session_expr_ctx: &ExprContextRef,
     time_zone: &Arc<Location>,
     parse_opts: &ParseOptions,
 ) -> Result<ViewExpandResult, Error> {
@@ -4087,6 +4107,26 @@ pub(crate) async fn expand_view_for_columns(
     let curr_user_prov: tidb_sessionctx::exprctx::OptionalEvalPropProviderRef = Arc::new(
         tidb_sessionctx::expropt::CurrentUserPropProvider(Arc::new(|| (None, Vec::new()))),
     );
+    let privileges: PrivilegeCheckerRef = Arc::new(SystemSessionPrivileges);
+    let mut props: Vec<tidb_sessionctx::exprctx::OptionalEvalPropProviderRef> = vec![
+        sess_vars_prov,
+        curr_user_prov,
+        Arc::new(PrivilegeCheckerProvider(Arc::new(move || {
+            Arc::clone(&privileges)
+        }))),
+    ];
+    // These describe the node, not the session, so the ones of the statement's session serve.
+    let session_eval_ctx = session_expr_ctx.get_eval_ctx();
+    props.extend(
+        [
+            OptPropInfoSchema,
+            OptPropKVStore,
+            OptPropDDLOwnerInfo,
+            OptPropAdvisoryLock,
+        ]
+        .into_iter()
+        .filter_map(|key| session_eval_ctx.get_optional_prop_provider(key)),
+    );
     let wh = Arc::new(new_static_warn_handler(0));
     let ev = es::new_eval_context(vec![
         es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -4097,8 +4137,9 @@ pub(crate) async fn expand_view_for_columns(
         es::with_user_vars_reader(uv as _),
         // Mirror Go's fresh system session optional eval properties so foldable session-info
         // functions (`CONNECTION_ID()`, `CURRENT_RESOURCE_GROUP()`, `LAST_INSERT_ID()`,
-        // `ROW_COUNT()`, `CURRENT_ROLE()`) fold during view expansion and keep `NotNullFlag`.
-        es::with_optional_property(vec![sess_vars_prov, curr_user_prov]),
+        // `ROW_COUNT()`, `CURRENT_ROLE()`) fold during view expansion and keep `NotNullFlag`, and
+        // functions that check a privilege when they are built (`TIDB_DECODE_SQL_DIGESTS()`) work.
+        es::with_optional_property(props),
     ]);
     let cache_tracker = Arc::new(tidb_base::contextutil::new_plan_cache_tracker(None));
     let sys_expr_ctx: ExprContextRef = es::new_expr_context(vec![
@@ -4296,9 +4337,15 @@ impl HugeMemTableRetriever {
                 // latest domain InfoSchema (`view_is`), matching Go's `runWithSystemSession`
                 // (`infoschema_reader.go:1130-1134`).
                 if tbl.is_view() && !view_results.contains_key(&tbl.id) {
-                    let res =
-                        expand_view_for_columns(&view_is, &schema, &tbl, &time_zone, &parse_opts)
-                            .await?;
+                    let res = expand_view_for_columns(
+                        &view_is,
+                        &schema,
+                        &tbl,
+                        &expr_ctx,
+                        &time_zone,
+                        &parse_opts,
+                    )
+                    .await?;
                     view_results.insert(tbl.id, res);
                 }
 

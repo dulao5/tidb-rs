@@ -323,6 +323,7 @@ pub(crate) async fn try_fill_view_column_type(
     is: &InfoSchemaRef,
     db_name: &CIStr,
     table_info: &Arc<TableInfo>,
+    session_expr_ctx: &ExprContextRef,
     time_zone: &Arc<tidb_base::gostd::time::Location>,
     parse_opts: &tidb_parser::ParseOptions,
 ) -> Result<Option<Arc<TableInfo>>, Error> {
@@ -330,7 +331,12 @@ pub(crate) async fn try_fill_view_column_type(
         return Ok(None);
     }
     match crate::infoschema_reader::expand_view_for_columns(
-        is, db_name, table_info, time_zone, parse_opts,
+        is,
+        db_name,
+        table_info,
+        session_expr_ctx,
+        time_zone,
+        parse_opts,
     )
     .await?
     {
@@ -942,7 +948,15 @@ impl ShowExec {
                     sql_mode: self.sql_mode,
                     ..tidb_parser::ParseOptions::default()
                 };
-                try_fill_view_column_type(is, &self.db_name, tb.meta(), &tz, &parse_opts).await?
+                try_fill_view_column_type(
+                    is,
+                    &self.db_name,
+                    tb.meta(),
+                    &self.expr_ctx,
+                    &tz,
+                    &parse_opts,
+                )
+                .await?
             } else {
                 None
             };
