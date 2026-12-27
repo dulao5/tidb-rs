@@ -402,7 +402,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   2. `IsTempIndexKey` 切片越界 panic（`pkg/tablecodec/tablecodec.go:1305`）：对 12–18 字节的索引键（如 `tidb_mvcc_info('7480000000000002e65f6980')`），`IsIndexKey` 仅检查 `len >= 11`，紧接着 `IsTempIndexKey` 切片 `[11:19]` 触发 `slice bounds out of range`；`tidb-rs` 补 `encoded_key.len() >= 19` 守卫并返回正常 MVCC JSON。
   3. `tidbMVCCInfoFunctionClass.getFunction` 漏调 `verifyArgs` panic（`pkg/expression/builtin_info.go:910-917`、`builtin.go:174,972`）：Go 已将 `TiDBMVCCInfo` 注册为 `minArgs=1, maxArgs=1`，但漏写 `c.verifyArgs(args)`，参数个数错误（如 `tidb_mvcc_info('74','x')`）落入 `newBaseBuiltinFuncWithTp` 触发 `panic("unexpected length of args and argTps")`（被 Go 会话 recover 转为 `ERROR 1105`）。Rust 若移除 `verify_args` 将在 `builtin.rs:215` 直接触发 `panic!`；`tidb-rs` 保留 `self.base.verify_args(&args)?`，与其余 25 个 `builtin_info` 函数一致返回标准 `ERROR 1582 (42000): Incorrect parameter count`。
   - 三者均为畸形/非法输入下的 Go 非预期 panic，不改变存储/线协议交互，`tidb-rs` 保持非 panic 行为，已在 `#1177` 登记。
-- **`TIDB_DECODE_BINARY_PLAN()` 对损坏 protobuf 的警告文字（`#1636`）**：Go 的文字来自 tipb 生成代码 `ExplainData.Unmarshal`（调用处 `pkg/util/plancodec/binary_plan_decode.go:42`）。`tidb-rs` 对非法 wire type、字段号 0、数据截断、varint 溢出给出与 Go 相同的文字；以下情况文字仍不同，结果（返回空串加一条 1105 警告）相同：Go 写出消息名或字段名的错误（如 `proto: wrong wireType = 0 for field Main`、嵌套消息内的字段号 0），以及嵌套消息的长度超出数据时（Go 先检查长度，报 `unexpected EOF`）。原因是 Rust protobuf 库的错误不带这些信息。
+- **`TIDB_DECODE_BINARY_PLAN()` 对损坏 protobuf 的警告文字（`#1636`）**：Go 的文字来自 tipb 生成代码 `ExplainData.Unmarshal`（调用处 `pkg/util/plancodec/binary_plan_decode.go:33`）。`tidb-rs` 对非法 wire type、字段号 0、数据截断、varint 溢出给出与 Go 相同的文字；以下情况文字仍不同，结果（返回空串加一条 1105 警告）相同：Go 写出消息名或字段名的错误（如 `proto: wrong wireType = 0 for field Main`、嵌套消息内的字段号 0），以及嵌套消息的长度超出数据时（Go 先检查长度，报 `unexpected EOF`）。原因是 Rust protobuf 库的错误不带这些信息。
 
 ## 本文所用 ID
 
