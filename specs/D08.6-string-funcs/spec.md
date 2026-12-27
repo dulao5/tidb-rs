@@ -48,7 +48,7 @@ TiKV 对 LIKE 的实现与 Go 一致的部分由 `copr_eval_oracle` 比对（新
   - `mathclone`（来源 `likeinclone`）：见 §2.3。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `likebuild` 交给 `arbuild`）。
 - `copr_eval_oracle`：见 §2.4。
-- 会话级测试 `like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata`（`crates/session/src/tests/sbtest_results.rs`）：选择列表与 WHERE 中的 `LIKE`、`NOT LIKE`，逐行比对结果和列元数据（类型 BIGINT、flen 1、flag `BinaryFlag|IsBooleanFlag`、collation `binary`）。
+- 会话级测试 `like_and_in_run_with_exact_rows_and_column_metadata`（`crates/session/src/tests/sbtest_results.rs`）：选择列表与 WHERE 中的 `LIKE`、`NOT LIKE`，逐行比对结果和列元数据（类型 BIGINT、flen 1、flag `BinaryFlag|IsBooleanFlag`、collation `binary`）。
 
 ## 4. 已知差异
 

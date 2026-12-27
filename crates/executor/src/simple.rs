@@ -89,7 +89,8 @@ pub fn parse_set_session_states(session_states_json: &str) -> Result<SessionStat
     Ok(states)
 }
 
-/// Shared `KILL` statement execution used by both [`SimpleExec`] (new stack) and `--new-stack=off`.
+/// Shared `KILL` statement execution used by [`SimpleExec`] and by the coprocessor endpoint of the
+/// status port (a `KILL` another node sends).
 // go: SimpleExec.executeKillStmt L2 (delegates cross-node kill via SessionManager::kill_remote_conn and guards unleased cluster server_id)
 pub async fn execute_kill_stmt(
     stmt_ctx: Option<&StatementContext>,
@@ -656,7 +657,7 @@ impl Executor for SimpleExec {
 /// The collation `USE` gives the session's `collation_database` (and through its `SetSession`
 /// hook `character_set_database`): the database's own collation, the default collation of
 /// its charset when it has none, switched to the default collation when new collations do
-/// not support it. Called by [`SimpleExec::execute_use`] and by the PoC fallback `use_db` path.
+/// not support it.
 // go-part: SimpleExec.executeUse (from `dbCollate := dbinfo.Collate` to the end)
 pub fn use_db_collate(db_charset: &str, db_collate: &str) -> String {
     let mut db_collate = db_collate.to_owned();

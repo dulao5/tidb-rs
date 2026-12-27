@@ -101,7 +101,7 @@ svg .nt{stroke:none}
 
 <header class="band top"><div class="in">
 <h1>tidb-rs 工程工作流图</h1>
-<p>Go v8.5.8 就是规格，连 bug 一起。tracker 把 Go 源码拆成函数、块和真实行为向量；tidb-rs 按 spec → PR 对 → 评审 → CI → 合并 → QA 一块一块移植；进度只按一个口径算：新栈在 strict 模式下运行、结果与 Go 相同的语句。</p>
+<p>Go v8.5.8 就是规格，连 bug 一起。tracker 把 Go 源码拆成函数、块和真实行为向量；tidb-rs 按 spec → PR 对 → 评审 → CI → 合并 → QA 一块一块移植；进度只按一个口径算：tidb-rs 执行、结果与 Go 相同的语句。</p>
 <div class="kpi">
 <div><b>28,214</b><span>Go 函数（pkg/ 下）</span></div>
 <div><b>109</b><span>移植块，38 块已关闭</span></div>
@@ -201,7 +201,7 @@ svg .nt{stroke:none}
 <path class="ar" d="M626 282L650 316"/><path class="ar" d="M690 318V131H734"/><text x="698" y="240" class="s">绿</text>
 <path class="ar" d="M832 131H894V316"/><path class="ar" d="M876 318V260H784V226"/>
 </svg></div>
-<figcaption>合并顺序：先确认 tracker PR 已 MERGED，再合 tidb-rs PR；逐个核对检查项为 COMPLETED/SUCCESS，空的状态汇总不算绿。会把语句新路由到新栈的 PR，合并前要跑一次 <code>tools/weekly/run.sh ab</code>：fallback 匹配数不降，strict 不新增不一致、panic 或 1105。每个切片 PR 同时勾选自己的 tasks.md 项和 block_parts 行。</figcaption>
+<figcaption>合并顺序：先确认 tracker PR 已 MERGED，再合 tidb-rs PR；逐个核对检查项为 COMPLETED/SUCCESS，空的状态汇总不算绿。会让原来被拒绝的语句改为执行的 PR，合并前要跑一次 <code>tools/weekly/run.sh ab</code>：一致数不降，不新增不一致、panic 或 1105。每个切片 PR 同时勾选自己的 tasks.md 项和 block_parts 行。</figcaption>
 </figure>
 </div></section>
 

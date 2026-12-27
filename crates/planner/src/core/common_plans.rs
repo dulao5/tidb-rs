@@ -2029,7 +2029,7 @@ impl Explain {
         {
             // true_card_cost mode is used to calibrate the cost model (common_plans.go:931-969).
             // Cost model v1 (`tidb_cost_model_version=1`) is exception EXC.B; surface its
-            // boundary error before the executor opens so the router can fall back cleanly.
+            // boundary error before the executor opens.
             if is_physical_plan(target_plan.as_ref()) && ctx.vars.cost_model_version != MODEL_VER2 {
                 get_plan_cost(
                     ctx,
@@ -2633,7 +2633,7 @@ impl Explain {
 
 /// BinaryPlanStrFromFlatPlan generates the compressed and encoded binary plan from a FlatPhysicalPlan.
 ///
-/// An error is a boundary stub of a branch Go takes and the new stack cannot follow yet (the
+/// An error is a boundary stub of a branch Go takes and tidb-rs cannot follow yet (the
 /// cost model v1, the partitions a partitioned table reader accesses); Go's own errors are
 /// handled as Go handles them (a failed `Marshal` gives "").
 // go: BinaryPlanStrFromFlatPlan L1 [M-CTX]

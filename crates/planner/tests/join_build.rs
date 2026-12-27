@@ -1074,7 +1074,7 @@ fn join_privilege_errors_before_the_boundary() {
     assert!(msg(&err).contains("for table 't2'"), "{}", msg(&err));
     // With the privileges, the join passes the check: it either plans (the logical rules and
     // the physical HashJoin / MergeJoin are ported) or stops at a later block's boundary stub
-    // (1235, e.g. the index join candidates), so that the router falls back. It never answers
+    // (1235, e.g. the index join candidates). It never answers
     // a privilege error.
     for (user, sql) in [
         ("u_cola", "SELECT t1.a FROM t1 JOIN t2 USING (a)"),

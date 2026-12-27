@@ -43,15 +43,15 @@ autocommit"）。显式只读事务的例外 N11 D8 已由负责人批准（#146
 
 ## 其余条目（今天从 SQL 走不到围栏，或还没有围栏）
 
-下面的例外"原则同意"或 spec 还在草案阶段。tidb-rs 今天照 Go 移植（新栈）或由原型的通用
-"不支持"挡住（原型），**还没有专门的围栏代码**。定稿实现时按模板补五段和测试：
+下面的例外"原则同意"或 spec 还在草案阶段。tidb-rs 今天照 Go 移植，或由 `blocked-by`
+桩挡住，**还没有专门的围栏代码**。定稿实现时按模板补五段和测试：
 
 | 例外 / X | 计划中的用户可见行为 | 现状 |
 |---|---|---|
-| B1 静态分区裁剪 | `tidb_partition_prune_mode = 'static'` 在使用该取值的语句上报错（N8 §3.3） | 新栈照 Go 接受（`ss_tidb_partition_prune_mode`），没有围栏；原型对该 SET 报通用的 `setting system variable '…'` |
+| B1 静态分区裁剪 | `tidb_partition_prune_mode = 'static'` 在使用该取值的语句上报错（N8 §3.3） | 照 Go 接受（`ss_tidb_partition_prune_mode`），没有围栏 |
 | B2 v1 统计信息 | 只读 v2，v1 表按无统计处理 | 不报错，无围栏（行为差异，定稿时进台账） |
-| B3 / B4 cascades 优化器 | 不移植；设置 `tidb_enable_cascades_planner` 的处理待 spec | 新栈照 Go 接受该变量；`go-exception: EXC.B3` 标注的函数不移植 |
-| B5 代价模型 v1 | `tidb_cost_model_version = 1` 在使用时报错 | 新栈照 Go 接受，没有围栏 |
-| D1 TiFlash / MPP | 只读阶段不做，边界桩隔开 | 读 TiFlash 副本的路径由 `blocked-by` 桩和原型的通用"不支持"挡住 |
+| B3 / B4 cascades 优化器 | 不移植；设置 `tidb_enable_cascades_planner` 的处理待 spec | 照 Go 接受该变量；`go-exception: EXC.B3` 标注的函数不移植 |
+| B5 代价模型 v1 | `tidb_cost_model_version = 1` 在使用时报错 | 照 Go 接受，没有围栏 |
+| D1 TiFlash / MPP | 只读阶段不做，边界桩隔开 | 读 TiFlash 副本的路径由 `blocked-by` 桩挡住 |
 | N11 D10 | `tidb_replica_read` 非 leader 值报错 | 草案；现状见 `docs/compatibility.md` "TiKV client gaps"（显式只读事务的 D8 已定稿并实现，见 F2） |
-| X：`SET GLOBAL`（原型会话） | 原型会话不支持 | 临时缺口（D05.3 之前），不是永久围栏：`crates/poc/session/src/lib.rs:1202` |
+| X：`SET GLOBAL` | 存放在 `mysql.global_variables` 里的变量报 1235，在同集群的 Go TiDB 上设置。实例变量只改本进程，照 Go 接受；所控制的子系统不在 tidb-rs 里的（如 `tidb_enable_ddl`）报 1235 | `SessionVars::set_global_sys_var`（`crates/sessionctx/src/variable/session.rs`）和 `crates/executor/src/set.rs` 的 `blocked("X", …)`；测试 `d053_c1_set_global_instance_scope_and_privileges` |

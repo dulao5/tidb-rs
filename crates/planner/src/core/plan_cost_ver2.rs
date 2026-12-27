@@ -80,7 +80,7 @@ pub fn get_plan_cost(
 /// cost, which callers ignore.
 ///
 /// The cost model v1 (`tidb_cost_model_version=1`) is exception B5: not ported. Go calls
-/// `p.GetPlanCostVer1`; here it is a boundary error (the router falls back), never the base
+/// `p.GetPlanCostVer1`; here it is a boundary error (1235), never the base
 /// implementation's sum of the children (which no operator of Go uses).
 // go: getPlanCost L1 [M-CTX]
 pub fn get_plan_cost_impl(

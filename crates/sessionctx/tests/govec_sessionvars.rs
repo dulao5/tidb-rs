@@ -928,7 +928,7 @@ fn is_r44_sessionvars_diff(
 enum CheckOutcome {
     Match,
     RuledR44,
-    /// Go accepted a `tidb_slow_log_rules` value with a rule on a field the new stack does
+    /// Go accepted a `tidb_slow_log_rules` value with a rule on a field tidb-rs does
     /// not collect; tidb-rs rejects it with `blocked` (D14.2 spec §5.4).
     BlockedUncollectedRule,
     Diff(String),
@@ -1074,7 +1074,7 @@ fn replay(path: &str) -> (usize, usize, usize) {
 }
 
 /// The records of the committed vectors that set `tidb_slow_log_rules` to a rule on a field
-/// the new stack does not collect: 0 since all slow-log rule fields supported by Go (including
+/// tidb-rs does not collect: 0 since all slow-log rule fields supported by Go (including
 /// `Parse_time`, `KV_total`, `PD_total`, `Mem_max`, `Disk_max`) are now collected (D14.2 spec §5.4).
 const EXPECTED_BLOCKED_UNCOLLECTED_RULES: usize = 0;
 

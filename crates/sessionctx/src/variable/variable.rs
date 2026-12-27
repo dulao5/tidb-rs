@@ -335,7 +335,7 @@ impl SysVar {
             )]);
             return (normalized_value, Err(err));
         }
-        // D14.2 spec §5.4: a `SET` on tidb-rs of a slow log rule on a field the new stack does
+        // D14.2 spec §5.4: a `SET` on tidb-rs of a slow log rule on a field tidb-rs does
         // not collect returns 1235. Only here, the strict validation of a `SET`: the relaxed
         // validation of a value loaded from the cluster (session load, the sysvar cache
         // rebuild) accepts it as Go does, and the statement boundary stops what it would judge.

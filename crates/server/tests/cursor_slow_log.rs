@@ -931,7 +931,7 @@ async fn com_query_multi_stmt_and_execute_emit_parse_kv_pd_backoff_timing() {
 }
 
 /// Wire-level `COM_INIT_DB` routes through `ClientConn::use_db_bytes` -> `execute_stmt`
-/// (`SimpleExec::execute_use`) on the new stack, tracking `current_db_changed` and emitting
+/// (`SimpleExec::execute_use`) on tidb-rs, tracking `current_db_changed` and emitting
 /// `use <db>;` in the slow log without listing `use` in `# Blocked_fields:`.
 #[tokio::test]
 async fn com_init_db_and_use_emit_slow_log_use_line() {

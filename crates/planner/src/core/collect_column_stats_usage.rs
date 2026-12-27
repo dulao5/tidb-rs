@@ -6,10 +6,9 @@
 //! `PruneIndexesByWhereAndOrder`).
 //!
 //! The operators of the walk are the ported ones (DataSource, Selection, Projection, Sort,
-//! TopN, Limit, TableDual, Aggregation, Window, Join); applies, unions and CTEs are not ported
-//! (their arms come with the operators). The predicate columns are collected as Go does, but
-//! nothing reads them: the statistics usage record (`UpdateColStatsUsage`) and the loading
-//! are the statistics cache (D11.2), which the new stack does not have.
+//! TopN, Limit, TableDual, Aggregation, Window, Join, Apply, UnionAll). The predicate columns
+//! are collected as Go does and drive the loading of statistics; their usage record
+//! (`UpdateColStatsUsage`) is a write, which the read-only node omits.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

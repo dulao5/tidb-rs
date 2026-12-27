@@ -1,5 +1,5 @@
 //! Live playground E2E comparison of `kvrpcpb::Context.resource_group_tag` bytes received by
-//! patched TiKV from Go TiDB v8.5.8 vs `tidb-rs --new-stack=strict` across PointGet (PK + unique
+//! patched TiKV from Go TiDB v8.5.8 vs tidb-rs across PointGet (PK + unique
 //! index), BatchPointGet (PK + unique index), and Coprocessor range queries.
 //!
 //! Subscribes directly to TiKV's `ResourceMeteringPubSub::Subscribe` gRPC stream so the test
@@ -196,7 +196,7 @@ async fn live_playground_resource_group_tag_matches_go_byte_for_byte() {
         .is_ok()
     {}
 
-    // 4. Run the exact same workload on tidb-rs (--new-stack=strict) and collect tags from TiKV.
+    // 4. Run the exact same workload on tidb-rs and collect tags from TiKV.
     let rs_out = run_mysql(rs_port, workload_sql);
     assert_eq!(rs_out, go_out, "query results must match Go TiDB");
     let rs_tags = collect_tags_for_table(

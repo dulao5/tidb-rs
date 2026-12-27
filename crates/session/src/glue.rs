@@ -50,9 +50,8 @@ impl<'a> PhysicalPlanInfo<'a> {
 }
 
 impl PlanInfo for PhysicalPlanInfo<'_> {
-    /// The new stack's plans are physical; `PointGetPlan.Lock` comes with D10.8 (VS1-11),
-    /// and `FOR UPDATE` never reaches the new stack (the router's AST pre-check), so it is
-    /// false. `PhysicalLock` is not a VS1 operator.
+    /// The plans are physical; `PointGetPlan.Lock` comes with D10.8 (VS1-11),
+    /// and `FOR UPDATE` is refused, so it is false. `PhysicalLock` is not a VS1 operator.
     // glue: Go type switch on the plan (M-IFACE)
     fn plan_kind(&self) -> PlanKind<'_> {
         match self.plan.kind() {
@@ -90,7 +89,7 @@ impl PlanInfo for PhysicalPlanInfo<'_> {
     }
 }
 
-/// The statement kind for logs and events (Go's statement label for the kinds the new stack
+/// The statement kind for logs and events (Go's statement label for the kinds tidb-rs
 /// runs; `stmtctx.GetStmtLabel` is not ported, spec §6 item 3).
 // glue: stand-in for stmtctx.GetStmtLabel (D12.0)
 pub fn stmt_kind(node: &ast::Stmt) -> &'static str {

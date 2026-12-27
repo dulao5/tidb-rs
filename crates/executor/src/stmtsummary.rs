@@ -180,11 +180,11 @@ impl StmtSummaryRetriever {
 
     /// Whether the reader can be created, checked when the executor is built: the cluster tables
     /// and uncollected columns stop at a boundary stub. Go creates the reader at the first
-    /// `retrieve`; reporting `blocked` there, after Open, would leave the router unable to fall
-    /// back, so the same checks run here first and `retrieve` then repeats them unchanged.
-    /// Privilege checks (`1227`) for `STATEMENTS_SUMMARY_EVICTED` intentionally stay in
-    /// `init_evicted_rows_reader` (execution time), matching Go (`EXPLAIN` / `LIMIT 0` succeed).
-    // glue: the boundary checks of ensureRowsReader / initSummaryRowsReader / NewStmtSummaryReader, before Open (router fallback)
+    /// `retrieve`; reporting `blocked` there would refuse the statement after Open, so the same
+    /// checks run here first and `retrieve` then repeats them unchanged. Privilege checks (`1227`)
+    /// for `STATEMENTS_SUMMARY_EVICTED` intentionally stay in `init_evicted_rows_reader`
+    /// (execution time), matching Go (`EXPLAIN` / `LIMIT 0` succeed).
+    // glue: the boundary checks of ensureRowsReader / initSummaryRowsReader / NewStmtSummaryReader, before Open
     fn check_boundaries(&self) -> Result<(), Error> {
         let instance_addr =
             cluster_table_instance_addr(&self.table.name.o, self.session.instance_addr.as_deref())?;

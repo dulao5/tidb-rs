@@ -74,7 +74,7 @@ pub(crate) struct MockSession {
     pub expr_ctx: tidb_sessionctx::exprctx::ExprContextRef,
     /// The snapshot `GetSnapshotWithStmtReadTS` gives (`None`: an error).
     pub snapshot: Option<Arc<dyn tidb_kv::kv::Snapshot>>,
-    /// `GetPlanReplayerHandle()` (`None`: no handle, as in the new stack).
+    /// `GetPlanReplayerHandle()` (`None`: no handle, as in tidb-rs).
     pub plan_replayer_handle: Option<Arc<dyn crate::glue::PlanReplayerHandle>>,
     /// Optional `DistSQLContext` override for tests.
     pub dist_sql_ctx: Option<Arc<tidb_sessionctx::distsql_ctx::DistSQLContext>>,
@@ -808,10 +808,10 @@ impl crate::glue::PlanReplayerHandle for MockPlanReplayerHandle {
 
 /// The plan replayer capture check of `Exec` / `PointGet` (Go's `checkPlanReplayerCapture`
 /// of `FinishExecuteStmt`, run before the statement executes). With the capture on (Go's
-/// default) and no handle (the new stack) or a handle without tasks, the statement runs. A
+/// default) and no handle (tidb-rs) or a handle without tasks, the statement runs. A
 /// task matching the statement's SQL digest and plan digest (or `*`) sends the dump task, which
 /// is a boundary: the statement stops there before any executor is built or the start ts is
-/// read, so the router can fall back. A task that does not match lets it run. Restricted SQL
+/// read, so the refusal has no effect. A task that does not match lets it run. Restricted SQL
 /// is never captured.
 #[tokio::test]
 async fn plan_replayer_capture_stops_only_with_a_matching_task() {

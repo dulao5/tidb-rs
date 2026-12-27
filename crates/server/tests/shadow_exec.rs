@@ -1705,7 +1705,7 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
         "unsupported"
     );
 
-    // The new stack's refusal of a retry-unsafe subquery (#1627 R1-S4), a statement Go runs:
+    // tidb-rs's refusal of a retry-unsafe subquery (#1627 R1-S4), a statement Go runs:
     // "unsupported", not "mismatch_err".
     let stmt = tidb_parser::parse(
         "SELECT @@tidb_current_ts > 0, (SELECT 1)",

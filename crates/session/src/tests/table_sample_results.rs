@@ -437,7 +437,7 @@ fn table_sample_temporary_tables() {
 
 /// Regression test for #1337: binary `COM_STMT_PREPARE` + `COM_STMT_EXECUTE` on a global
 /// temporary table (`TempTableGlobal`) with MDL and prepared plan cache enabled must succeed
-/// on the new stack (never returning `blocked-by:D06.3`), emit Go's plan-cache warning
+/// on tidb-rs (never returning `blocked-by:D06.3`), emit Go's plan-cache warning
 /// `skip prepared plan-cache: query accesses temporary tables is un-cacheable` on both
 /// PREPARE and EXECUTE, and skip MDL locking.
 #[test]

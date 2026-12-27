@@ -732,15 +732,14 @@ pub fn parse_global_priv_value_json(priv_data: &str) -> Result<GlobalPrivValue, 
 pub struct GlobalPrivRecord {
     pub base: BaseRecord,
     pub priv_: GlobalPrivValue,
-    /// Legacy summary flag preserved for PoC auth compatibility (`true` if any SSL/X509/SAN
+    /// Summary flag (`true` if any SSL/X509/SAN
     /// requirement is configured or the record is broken).
     pub require_ssl: bool,
     pub broken: bool,
 }
 
 impl GlobalPrivRecord {
-    /// Legacy constructor preserved for PoC tests and callers that only specify `require_ssl`
-    /// and `broken`.
+    /// Constructor for callers that only specify `require_ssl` and `broken`.
     // glue: constructor
     pub fn new(
         user: impl Into<String>,

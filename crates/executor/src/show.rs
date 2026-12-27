@@ -370,8 +370,8 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
 
 /// Build-time preflight check invoked by `ExecutorBuilder::build_show` before `Executor::open`
 /// for `SHOW [FULL] [EXTENDED] COLUMNS` / `DESC <tbl> [col]`: stops on visible/selected
-/// `TIMESTAMP` columns with expression defaults (`blocked-by:D09.2`) so `--new-stack=fallback`
-/// restores `StmtCheckpoint` cleanly without post-`open` `1235` errors.
+/// `TIMESTAMP` columns with expression defaults (`blocked-by:D09.2`), so that no `1235` comes
+/// after `open`.
 // glue: pre-open build-time preflight for ShowColumns / DESC
 pub(crate) fn check_show_columns_supported(
     expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,
@@ -1923,8 +1923,7 @@ fn default_value_raw_bytes(default_value: &DefaultValueRef<'_>) -> Option<Vec<u8
 
 /// Build-time preflight check invoked by `ExecutorBuilder::build_show` before `Executor::open`
 /// so any unported dependency reached by `SHOW CREATE TABLE` (an `AUTO_ID_CACHE = 1`
-/// `SinglePointAlloc` or a `TIMESTAMP` column with an expression default) fails before `open`
-/// and allows `--new-stack=fallback` to restore `StmtCheckpoint` cleanly.
+/// `SinglePointAlloc` or a `TIMESTAMP` column with an expression default) fails before `open`.
 // glue: pre-open build-time preflight for ShowCreateTable
 pub(crate) fn check_show_create_table_supported(
     expr_ctx: &dyn tidb_sessionctx::exprctx::BuildContext,

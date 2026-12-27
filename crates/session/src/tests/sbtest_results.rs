@@ -1,6 +1,6 @@
 //! Statements over the sysbench table run through the session (spec
 //! `specs/D12.2-basic-executors/spec.md` §6, the regressions of the first port, issue #328):
-//! the rows and the result columns of each statement that runs on the new stack are what Go
+//! the rows and the result columns of each statement that runs on tidb-rs are what Go
 //! v8.5.8 returns, and a statement that cannot run yet falls back before any executor opened.
 //!
 //! The table is `test.sbtest1` as Go v8.5.8 stores it after
@@ -686,13 +686,13 @@ fn process_info_explain_rows_are_those_of_the_statement_start() {
     );
 }
 
-/// Ranges over the primary key now run end-to-end on the new stack (`TableReaderExecutor` +
+/// Ranges over the primary key now run end-to-end on tidb-rs (`TableReaderExecutor` +
 /// `distsql` + `SortExec` / `TopNExec` / `LimitExec` / `SelectionExec` / `ProjectionExec`),
 /// as text queries and as prepared statements (both plan cache miss and plan cache hit with
 /// rebuilt ranges), verifying exact rows AND exact column metadata (names, types, flen,
 /// decimal, flags, charset) matching Go v8.5.8.
 #[test]
-fn ranges_run_on_new_stack_with_exact_rows_and_column_metadata() {
+fn ranges_run_with_exact_rows_and_column_metadata() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -786,7 +786,7 @@ fn ranges_run_on_new_stack_with_exact_rows_and_column_metadata() {
 /// rows AND exact column metadata across text protocol and `PREPARE`/`EXECUTE` (plan cache
 /// miss and hit with varying bounds).
 #[test]
-fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+fn index_reader_runs_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{MultipleKeyFlag, NotNullFlag, PriKeyFlag, TypeLong};
     use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
@@ -1043,12 +1043,12 @@ fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
     assert_eq!(rows, texts(&[&["1", "70"], &["3", "50"], &["1", "40"]]));
 }
 
-/// `SUM(k)` over a range (sysbench's sum range) now executes end-to-end on the new stack
+/// `SUM(k)` over a range (sysbench's sum range) now executes end-to-end on tidb-rs
 /// (StreamAgg partial+final pushed down to TiKV, single-point `StreamAgg > Projection > Point_Get`,
 /// and instance-level plan cache hit with range rebuild) with rows and column metadata matching
 /// Go TiDB v8.5.8.
 #[test]
-fn sum_range_runs_on_new_stack() {
+fn sum_range_runs() {
     let (_store, mut s) = sysbench_cached_session();
     let expected_sum_col = vec![Col {
         name: "SUM(k)".to_owned(),
@@ -1339,11 +1339,11 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
 }
 
 /// End-to-end aggregation (`COUNT`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) and
-/// `DISTINCT c ... ORDER BY c` execution on the new stack, verifying rows, column metadata,
+/// `DISTINCT c ... ORDER BY c` execution on tidb-rs, verifying rows, column metadata,
 /// and prepared plan cache hits/rebuilds against Go TiDB v8.5.8 (including `GROUP BY id`
 /// with `COUNT(*)`, eliminated via `rewriteCount -> ast.If`).
 #[test]
-fn aggregates_and_distinct_run_on_new_stack() {
+fn aggregates_and_distinct_run() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1511,7 +1511,7 @@ fn aggregates_and_distinct_run_on_new_stack() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
 
-    // 6. GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9) and runs on the new stack.
+    // 6. GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9) and runs on tidb-rs.
     let pk_cnt_sql =
         "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id ORDER BY id";
     let (cols, rows) = run_text(&mut s, pk_cnt_sql).unwrap();
@@ -1615,7 +1615,7 @@ fn multi_thread_runtime() -> tokio::runtime::Runtime {
 
 /// `ORDER BY` over the table dual and over a point get, and `ORDER BY ... LIMIT` (a top-n),
 /// on the text protocol: with the parallel sort (#362) and the basic executors both on
-/// main, these plans run to the end on the new stack. The rows and the columns are what a
+/// main, these plans run to the end on tidb-rs. The rows and the columns are what a
 /// Go v8.5.8 server (unistore, the same table and rows) returned for each statement; its
 /// plans (`EXPLAIN`) are in the comments. Each input holds at most one row, so the order of
 /// the rows is fixed and `ORDER BY RAND()` is checked by its rows and columns alone.
@@ -2303,7 +2303,7 @@ fn signed_zero_minus_min_bigint_is_out_of_range() {
 }
 
 /// VS2-04a / issue #605: `SET @@tidb_mem_quota_query = 1; SELECT sum(b) FROM t GROUP BY a`
-/// returns Go's `8175` (`ErrMemoryExceedForQuery`) cleanly on the new stack without panicking
+/// returns Go's `8175` (`ErrMemoryExceedForQuery`) cleanly on tidb-rs without panicking
 /// or returning a boundary stub, and subsequent queries succeed once the quota is restored.
 #[test]
 fn issue_605_group_by_mem_quota_query_returns_8175() {
@@ -3106,9 +3106,9 @@ fn d0110_sp5a_sort_spill_e2e() {
 }
 
 /// VS2-04a: verify `Expr::Aggregate` with `DISTINCT` inside the aggregate (`COUNT(DISTINCT k)`,
-/// `SUM(DISTINCT k)`, `AVG(DISTINCT k)`) executes cleanly on the new stack (text and prepared).
+/// `SUM(DISTINCT k)`, `AVG(DISTINCT k)`) executes cleanly on tidb-rs (text and prepared).
 #[test]
-fn aggregate_with_distinct_runs_on_new_stack() {
+fn aggregate_with_distinct_runs() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -3152,7 +3152,7 @@ fn aggregate_with_distinct_runs_on_new_stack() {
 /// - `SELECT DISTINCT c FROM sbtest1 ORDER BY k` returning Go's 3065 error under default
 ///   `ONLY_FULL_GROUP_BY`.
 #[test]
-fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
+fn select_distinct_edge_cases_run() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -3815,10 +3815,8 @@ fn executors_record_into_the_statement_contexts_runtime_stats_coll() {
 }
 
 /// `LIKE` and `IN` (the LIKE function class, D08.6, and the IN function class, D08.9) run on
-/// the new stack, in the select list and in the filter, over the text protocol and over
-/// `PREPARE` / `EXECUTE` of `k IN (?, ?)` (the binary-protocol path the PoC lowering rejects:
-/// the router answers with the new stack whenever it prepares the statement, so the prepared
-/// IN path is reachable without changing the frozen PoC IR).
+/// tidb-rs, in the select list and in the filter, over the text protocol and over
+/// `PREPARE` / `EXECUTE` of `k IN (?, ?)`.
 ///
 /// The column of a LIKE or IN expression is the type Go v8.5.8 gives the function:
 /// `newBaseBuiltinFuncWithTp` returns `BIGINT BINARY`, `getFunction` sets the length to 1,
@@ -3826,7 +3824,7 @@ fn executors_record_into_the_statement_contexts_runtime_stats_coll() {
 /// `adjustNullFlagForReturnType`, so it stays nullable even over NOT NULL columns. The same
 /// type is in Go's govec `rewrite` records of `in` and `like` (`[8, 524416, 1, 0, ...]`).
 #[test]
-fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
+fn like_and_in_run_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, IsBooleanFlag, TypeLonglong};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
@@ -4337,7 +4335,7 @@ fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
     }
 }
 
-/// `CASE WHEN` (the CASE WHEN function class, D08.9) runs on the new stack, in the select list
+/// `CASE WHEN` (the CASE WHEN function class, D08.9) runs on tidb-rs, in the select list
 /// and in the filter (pushed to the coprocessor as `CaseWhenString` / `CaseWhenInt`), with the
 /// column type Go v8.5.8 gives it: `InferType4ControlFuncs` over the THENs and the ELSE, then
 /// `caseWhenFunctionClass.getFunction` clears `NotNullFlag` (no WHEN may be true).
@@ -4349,7 +4347,7 @@ fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
 /// - two INT columns (the simple CASE form, `CASE k WHEN ..`): INT of length 10 + 1 (signed),
 ///   decimal 0, charset `binary` and `BinaryFlag` (`AggregateEvalType` of a non-string type).
 #[test]
-fn case_when_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+fn case_when_runs_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, TypeLong, TypeVarchar};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
@@ -4397,7 +4395,7 @@ fn case_when_runs_on_new_stack_with_exact_rows_and_column_metadata() {
     }
 }
 
-/// `EXTRACT` (the EXTRACT function class, D08.7) runs on the new stack, in the select list and
+/// `EXTRACT` (the EXTRACT function class, D08.7) runs on tidb-rs, in the select list and
 /// in the filter (EXTRACT is not pushed to TiKV, so the filter stays in TiDB), with the column
 /// type Go v8.5.8 gives it: `newBaseBuiltinFuncWithTp(.., ETInt, ..)`, BIGINT of length 20
 /// (`MaxIntWidth`), decimal 0, `BinaryFlag`, charset `binary`, nullable. One statement reaches
@@ -4419,7 +4417,7 @@ fn case_when_runs_on_new_stack_with_exact_rows_and_column_metadata() {
 /// minutes overflow, the CAST to TIME warns and `ParseDuration` in
 /// `builtinExtractDatetimeFromStringSig` returns its error, as in Go.
 #[test]
-fn extract_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+fn extract_runs_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, TypeLonglong};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
@@ -4481,7 +4479,7 @@ fn extract_runs_on_new_stack_with_exact_rows_and_column_metadata() {
 }
 
 /// `DATE_ADD` / `DATE_SUB` / `ADDDATE` / `SUBDATE` (the DATE_ADD / DATE_SUB function class,
-/// D08.7) run on the new stack with the rows and column types Go v8.5.8 gives them
+/// D08.7) run on tidb-rs with the rows and column types Go v8.5.8 gives them
 /// (`addSubDateFunctionClass.getFunction`), one statement per signature (k is 10 * id):
 ///
 /// - a string or an integer date is `builtinAddSubDateAsStringSig`: `VARCHAR` of length 29
@@ -4498,7 +4496,7 @@ fn extract_runs_on_new_stack_with_exact_rows_and_column_metadata() {
 /// date string gives NULL and one `Incorrect datetime value` warning per row, with the date
 /// written as `checkMonthDay` writes it (`%d-%d-%d`, so `'2020-13-1'`).
 #[test]
-fn date_add_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+fn date_add_runs_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, TypeDate, TypeDatetime, TypeDuration, TypeVarString};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
@@ -4849,9 +4847,9 @@ fn tiflash_replan_guard_takes_only_tiflash_boundaries() {
 }
 
 /// Issue #882: porting Go's `rowFunctionClass` / `builtinRowSig` (block D08.9) unblocks
-/// multi-column row `IN` lists on the new stack. Verifies both TPC-C statements from
+/// multi-column row `IN` lists on tidb-rs. Verifies both TPC-C statements from
 /// `tools/weekly/plan-digest-expected.json` (`stock` edge batch and `del_order_line_sum_batch`)
-/// plan on the new stack with whole-line `EXPLAIN` and `EXPLAIN FORMAT = 'brief'` output
+/// plan on tidb-rs with whole-line `EXPLAIN` and `EXPLAIN FORMAT = 'brief'` output
 /// identical to Go TiDB v8.5.8, and that mismatched row arity raises error 1241
 /// (`ErrOperandColumns`).
 #[test]
@@ -5178,7 +5176,7 @@ fn tpcc_row_in_statements_explain_matches_go() {
         ]
     );
 
-    // 3. Row comparison / row IN evaluation (rows + column metadata) on the new stack.
+    // 3. Row comparison / row IN evaluation (rows + column metadata) on tidb-rs.
     for (sql, want_name, want_val) in [
         (
             "SELECT (1, 2) IN ((1, 2), (3, 4))",
@@ -5220,14 +5218,14 @@ fn tpcc_row_in_statements_explain_matches_go() {
 }
 
 #[test]
-fn substring_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+fn substring_runs_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{BinaryFlag, NotNullFlag, TypeVarString};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
     let (_store, mut s) = sysbench_cached_session();
 
     // Exercise SUBSTRING(col FROM pos FOR len) (TPC-H Q22 shape), SUBSTR, MID, negative
-    // positions, multibyte UTF-8, binary strings, and NULL propagation on the new stack.
+    // positions, multibyte UTF-8, binary strings, and NULL propagation on tidb-rs.
     for (sql, want_name, want_flen, want_flags, want_cs, want_val) in [
         (
             "SELECT SUBSTRING('13-727-687-7367' FROM 1 FOR 2)",
@@ -5341,7 +5339,7 @@ fn substring_runs_on_new_stack_with_exact_rows_and_column_metadata() {
 }
 
 #[test]
-fn view_expansion_runs_end_to_end_on_new_stack() {
+fn view_expansion_runs_end_to_end() {
     use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo, ViewInfo};
     use tidb_parser::auth::UserIdentity;
     use tidb_parser::model::{AlgorithmUndefined, CIStr, SecurityDefiner};
@@ -5501,7 +5499,7 @@ fn subqueries_in_window_and_union_clauses() {
 }
 
 #[test]
-fn eval_subquery_first_row_runs_end_to_end_on_new_stack() {
+fn eval_subquery_first_row_runs_end_to_end() {
     let rt = multi_thread_runtime();
     let _enter = rt.enter();
     let (_store, mut s) = sysbench_cached_session();
@@ -6369,9 +6367,9 @@ fn view_with_uncorrelated_exists_and_definer_runs_end_to_end() {
 }
 
 /// `DATE '...'`, `TIME '...'`, `TIMESTAMP '...'` and ODBC `{d/t/ts '...'}` literals (D08.7 TIME1)
-/// run on the new stack with Go v8.5.8 exact values, `FieldType` metadata, and `NO_ZERO_DATE` errors.
+/// run on tidb-rs with Go v8.5.8 exact values, `FieldType` metadata, and `NO_ZERO_DATE` errors.
 #[test]
-fn temporal_literals_run_on_new_stack_with_exact_rows_and_column_metadata() {
+fn temporal_literals_run_with_exact_rows_and_column_metadata() {
     use tidb_base::mysql::{
         BinaryFlag, ModeNoZeroDate, NotNullFlag, TypeDate, TypeDatetime, TypeDuration,
     };
@@ -6436,10 +6434,10 @@ fn temporal_literals_run_on_new_stack_with_exact_rows_and_column_metadata() {
     assert_eq!(zerr.code(), 1292, "expected 1292 ErrWrongValue, got {zerr}");
 }
 
-/// `STR_TO_DATE`, `DATE_FORMAT`, `TIME_FORMAT`, and `GET_FORMAT` (D08.7 TIME2) run on the new
-/// stack with Go v8.5.8 exact rows and column metadata (`flen`, `charset`, `tp`, `decimal`).
+/// `STR_TO_DATE`, `DATE_FORMAT`, `TIME_FORMAT`, and `GET_FORMAT` (D08.7 TIME2) run on tidb-rs
+/// with Go v8.5.8 exact rows and column metadata (`flen`, `charset`, `tp`, `decimal`).
 #[test]
-fn time_format_and_str_to_date_run_on_new_stack_with_exact_metadata() {
+fn time_format_and_str_to_date_run_with_exact_metadata() {
     use tidb_base::mysql::{TypeDate, TypeDatetime, TypeDuration, TypeVarString};
     let rt = multi_thread_runtime();
     let _enter = rt.enter();

@@ -334,9 +334,9 @@ fn get_plan_from_non_prepared_plan_cache(
 ///
 /// `domain_is` is the domain's newest InfoSchema, for the metadata lock of the plan cache's
 /// preprocessing (`OptimizeExecStmt`, `getPlanFromNonPreparedPlanCache`). Differences, all
-/// boundaries or recorded in the spec: Go's `recover` of a panic is the router's (it answers
-/// error 1105, port-block rules); the session keeps no `PointPlanKey` value (multi-statement
-/// point plans are not routed to the new stack); global SQL bindings from `mysql.bind_info`
+/// boundaries or recorded in the spec: Go's `recover` of a panic is the connection's (it answers
+/// error 1105); the session keeps no `PointPlanKey` value (multi-statement
+/// point plans are not ported); global SQL bindings from `mysql.bind_info`
 /// are matched and applied in `optimize_stmt_plan` (`#832`).
 // glue: drop guard recording planner.Optimize on exit, matching Go pkg/planner/optimize.go:139-140
 struct OptimizeExitTraceGuard(Option<tidb_execdetails::tracing::util::SpanHandle>);
@@ -350,7 +350,7 @@ impl Drop for OptimizeExitTraceGuard {
     }
 }
 
-// go: Optimize L2 (panics: the router's recovery; global SQL bindings applied, session bindings stay on Go)
+// go: Optimize L2 (panics: the connection's recovery; global SQL bindings applied, session bindings stay on Go)
 pub fn optimize_stmt(
     ctx: &mut PlanCtx<'_>,
     node: &mut NodeW<'_>,

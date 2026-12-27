@@ -1,4 +1,4 @@
-//! Derived tables (`FROM (SELECT ...) AS d`) run through the session on the new stack: the
+//! Derived tables (`FROM (SELECT ...) AS d`) run through the session on tidb-rs: the
 //! rows, the result columns and the EXPLAIN text of each statement are what Go v8.5.8 returns.
 //!
 //! The tables and their rows are those of [`super::join_results`] (`sbtest1`, `t2`). The
@@ -52,7 +52,7 @@ fn col(
 /// joined with a base table (inner and left outer, also as the inner side of an index join)
 /// or with each other, nested, with aggregation, DISTINCT, ORDER BY, LIMIT or a join inside,
 /// and filtered, grouped and ordered outside: the rows and the result columns of Go v8.5.8.
-/// Each statement runs on the new stack (no fallback) and leaves the session idle.
+/// Each statement runs on tidb-rs (no fallback) and leaves the session idle.
 #[test]
 fn derived_tables_return_go_rows_and_columns() {
     let rt = runtime();

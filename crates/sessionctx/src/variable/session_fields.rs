@@ -472,11 +472,11 @@ pub struct SessionVarsFields {
     /// Go: `DurationCompile time.Duration`
     pub duration_compile: i64,
     /// True once `Compiler::compile` incremented `tidb_executor_statement_total` for the current
-    /// statement (cleared at `Session::execute_stmt` entry; read by the dual-stack router to avoid
-    /// double-counting on the PoC side).
+    /// statement (cleared at `Session::execute_stmt` entry; tests read it to compare the two
+    /// compile paths).
     pub last_stmt_node_counted: bool,
     /// True once `Session::execute_stmt` observed `tidb_session_compile_duration_seconds` for the
-    /// current statement (cleared at `Session::execute_stmt` entry; read by the dual-stack router).
+    /// current statement (cleared at `Session::execute_stmt` entry; tests read it, too).
     pub last_compile_duration_recorded: bool,
     /// DurationRewrite is the duration of rewriting the SQL.
     /// Go: `RewritePhaseInfo.DurationRewrite time.Duration`

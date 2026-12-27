@@ -71,7 +71,7 @@ Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extra
   - `mathclone`（来源 `extractclone`，300 条）：克隆后交替求值原表达式和克隆。
   - `extractbuild`（来源 `extractyear0`，60 条，追加在最后）：定向记录，4 个 `DAY_*` 单位作用于 `'0000-01-01 10:11:12'`、`'0000-01-02 03:04:05.5'`、`'0000-00-00 10:11:12'`、`'0001-01-02 03:04:05'`，串分别是常量和 VARCHAR 列，固定 `builtinExtractDatetimeFromStringSig` 的年份检查（`builtin_time.go:2691`：DATETIME 读法的年份为 0 时保留 TIME 读法，例如 `DAY_SECOND` 得 101112、30405、101112、2030405）。去掉 `dt.year() > 0` 的变异在本地生成的向量上有 36 条记录不同（Lucky 评审 #790）。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `extractbuild` 交给 `arbuild`）。
-- 会话级测试 `extract_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中分别走到 3 个签名的 EXTRACT（`DAY` / `YEAR_MONTH` 读整数为 DATETIME，`MINUTE` 读整数为 TIME，`DAY_MINUTE` / `DAY_SECOND` 读整数转成的字符串），以及 WHERE 中的 EXTRACT（不下推，在 TiDB 中过滤），逐行比对结果、列元数据，并要求 warning 数为 0。
+- 会话级测试 `extract_runs_with_exact_rows_and_column_metadata`：选择列表中分别走到 3 个签名的 EXTRACT（`DAY` / `YEAR_MONTH` 读整数为 DATETIME，`MINUTE` 读整数为 TIME，`DAY_MINUTE` / `DAY_SECOND` 读整数转成的字符串），以及 WHERE 中的 EXTRACT（不下推，在 TiDB 中过滤），逐行比对结果、列元数据，并要求 warning 数为 0。
 - `distsql_builtin::gen_tests`：pb 边界桩 299 个。
 - 规划器的向量回放：以前在 `extract` 处返回 `blocked-by:D08.7` 的记录现在能构建并与 Go 比对：`govec_rewrite` 中 D08.7 的边界记录 20 → 18（0 differ），`govec_selectbuild`、`govec_findbest`、`govec_optdriver` 的 2 条仍停在其他时间函数，不变。
 - `copr_eval_oracle`：EXTRACT 不能下推到 TiKV，不在覆盖的签名中，无变化。
@@ -141,7 +141,7 @@ Go 的向量版与逐行版的求值顺序不同，照 Go 移植：
   - `dateaddbuild`（来源 `dateaddedge`，80 条）：定向记录，4 个名字 × 20 个单位，日期为 DATETIME(6) 列的边界值（0 年、1 年、9999-12-31 23:59:59.999999、月末、闰日、1000 年），间隔为 VARCHAR 列（溢出、0 年结果、负的复合间隔、不能解析的串）。
   - `mathclone`（来源 `dateaddclone`，300 条）：克隆后交替求值原表达式和克隆（不用 TIME 日期：挂钟；只用数值间隔：池化 warning）。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `dateaddbuild` 交给 `cast_arith::arbuild`，并传入 §8 第 1、2 条的两个屏蔽规则）。本地生成的 amd64 向量（只用于本地验证，不提交）全部回放通过：5,380 条 DATE_ADD 记录，其中 57 条向量 panic 两边一致，142 条按 `<clock>` 屏蔽，235 条屏蔽了池化 warning 参数。正式向量由 tracker CI 生成后提交，在那之前 tracker 的 `TestDomains/cast` 报 stale。
-- 会话级测试 `date_add_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中走到 3 个签名类型的 DATE_ADD / DATE_SUB / ADDDATE / SUBDATE（字符串与整数日期得 VARCHAR(29)；DATETIME 日期得 DATETIME，`INTERVAL id + 0.5 SECOND` 得 DATETIME(1)；DATE 日期配月单位得 DATE；TIME 日期配分钟单位得 TIME），逐行比对结果与列元数据（类型、长度、decimal、flag、charset），NULL 日期得 NULL，无效日期串得 NULL 与每行一条 `Incorrect datetime value: '2020-13-1'` warning（`checkMonthDay` 用 `%d-%d-%d` 写日期）。
+- 会话级测试 `date_add_runs_with_exact_rows_and_column_metadata`：选择列表中走到 3 个签名类型的 DATE_ADD / DATE_SUB / ADDDATE / SUBDATE（字符串与整数日期得 VARCHAR(29)；DATETIME 日期得 DATETIME，`INTERVAL id + 0.5 SECOND` 得 DATETIME(1)；DATE 日期配月单位得 DATE；TIME 日期配分钟单位得 TIME），逐行比对结果与列元数据（类型、长度、decimal、flag、charset），NULL 日期得 NULL，无效日期串得 NULL 与每行一条 `Incorrect datetime value: '2020-13-1'` warning（`checkMonthDay` 用 `%d-%d-%d` 写日期）。
 - `distsql_builtin::gen_tests`：pb 边界桩 243 个。
 - 规划器的向量回放：以前停在 DATE_ADD / DATE_SUB 的记录现在能构建并与 Go 比对：`govec_rewrite` 中 D08.7 的边界记录 18 → 14；`govec_selectbuild`、`govec_findbest`、`govec_optdriver` 中窗口 `RANGE INTERVAL` 边界的 2 条记录不再停在 D08.7，前两者分别多出 2 条精确比对的 `R29` 记录（2,547 → 2,549）与 2 条停在窗口的 `ExhaustPhysicalPlans`（D10.3，52 → 54）。规划器单元测试 `window_range_compound_decimal_interval_uses_decimal_date_func` 的完整构建现在成功。
 - `copr_eval_oracle`：时间函数不在覆盖的函数族中（`COVERED_FAMILIES`），78 个可下推的时间签名都未覆盖，无新的不一致，`rulings_pushdown.tsv` 不变。

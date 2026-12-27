@@ -506,7 +506,7 @@ pub fn is_supported_instance_scope_set(sv: &tidb_sessionctx::variable::SysVar) -
         )
 }
 
-/// The `SET` assignment syntax the new stack does not build yet: `(block, reason)`, or `None`.
+/// The `SET` assignment syntax tidb-rs does not build yet: `(block, reason)`, or `None`.
 /// A `SET GLOBAL` that would write is built and refused by `SetExecutor`, after Go's own checks.
 // glue: boundary of the SET syntax the parser marks unported
 pub fn set_stmt_unported(

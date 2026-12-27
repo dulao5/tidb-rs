@@ -71,7 +71,7 @@ pub const SHADOW_MAX_SAMPLE_BYTES: usize = 4 * 1024;
 pub const SHADOW_STREAMING_FORWARD_THRESHOLD: u64 = mysql::MaxPayloadLen as u64;
 
 /// Prefix identifying internal shadow-execution `1235` (`ErrNotSupportedYet`) boundary errors
-/// (non-read statement in envelope, missing new-stack session, or non-shadowable router condition).
+/// (non-read statement in envelope, no TiDB session, or a condition that cannot be shadowed).
 const SHADOW_UNSUPPORTED_PREFIX: &str = "shadow execution: ";
 
 /// Constructs a MySQL `1235` (`ErrNotSupportedYet`) error for statements or routes rejected by
@@ -1292,7 +1292,7 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
         }
     } else if input.external_report.is_none() {
         // Fail closed if execution produced a non-error result without going through the
-        // new-stack external read-TS session path (never report a false match).
+        // session's external read-TS path (never report a false match).
         "unsupported"
     } else if expected.result_kind == SHADOW_RESULT_KIND_ERR {
         "mismatch_err"

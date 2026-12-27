@@ -20,8 +20,7 @@ pub struct TiDBServerEndpoint {
 
 /// Async provider for discovering all TiDB server endpoints registered in `/tidb/server/info`.
 ///
-/// Implemented by `tidb_domain::infosync::InfoSyncer` (and PoC cluster adapters during the
-/// transition period).
+/// Implemented by `tidb_domain::infosync::InfoSyncer`.
 pub trait ServerInfoProvider: Send + Sync {
     /// Returns all currently registered TiDB server endpoints.
     // glue: interface inversion for infosync.GetAllServerInfo (N0 §4 rule 2)

@@ -269,8 +269,9 @@ pub fn plan_cache_preprocess(
         ) {
             Ok(t) => t,
             Err(err) => {
-                // A boundary stub or SIEVE-miss sentinel stops the statement (the PoC or async
-                // warm-up retry handles it) instead of being logged like Go's errors (D13.1 spec §3.3).
+                // A boundary stub or SIEVE-miss sentinel stops the statement (it is refused, or an
+                // async warm-up retry handles it) instead of being logged like Go's errors (D13.1
+                // spec §3.3).
                 if blocked_by(&err).is_some()
                     || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()

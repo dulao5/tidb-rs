@@ -84,7 +84,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `inbuild` 交给 `arbuild`）。
 - `copr_eval_oracle`：6 个签名对 TiKV 比对（每种 PAIR_TYPE 的三列 IN；BIGINT、BIGINT UNSIGNED、DOUBLE 对常量 0、-1、1、NULL；BIGINT、BIGINT UNSIGNED 对 `18446744073709551615, -1` 的两种顺序，#765：TiKV 的常量哈希表也按 int64 位作键、保留第一个，与 Go 相同，见 §4 第 7 条）。
 - 规划器的向量回放：IN 不再计入 `EXPECTED_BLOCKED`（`govec_rangerbuild`、`govec_logicalrules`、`govec_cardinality`、`govec_selectbuild`、`govec_postprocess`、`govec_findbest`、`govec_optdriver`、`govec_rewrite` 的计数已按实际结果更新）；`rule_max_min_eliminate` 与 `null_misc` 的单元测试改为期望能构建 IN。
-- 会话级测试 `like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata`：选择列表与 WHERE 中的 `IN`、`NOT IN`，以及二进制协议的预处理 `k IN (?, ?)`（三组参数，第二次起命中计划缓存，warning 数为 0），逐行比对结果和列元数据。
+- 会话级测试 `like_and_in_run_with_exact_rows_and_column_metadata`：选择列表与 WHERE 中的 `IN`、`NOT IN`，以及二进制协议的预处理 `k IN (?, ?)`（三组参数，第二次起命中计划缓存，warning 数为 0），逐行比对结果和列元数据。
 
 ## 7. CASE WHEN（工作项"CASE WHEN 表达式函数"，#713）
 
@@ -139,7 +139,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 - 单元测试（`crates/expression/tests/builtin_unit.rs`）：`case_when_vector_version_falls_back_when_an_unchosen_branch_fails`（两个驱动：没走到的 ELSE 出错时结果不出错，走到时出错，没有 ELSE 时为 NULL）；`cast_of_case_with_enum_branch_is_pushed_into_the_branches`（§7.4 与 §7.5 第 1 条）。
 - `copr_eval_oracle`：7 个可下推的签名对 TiKV 比对（§7.5 第 4 条）。
 - 规划器的向量回放：`govec_rewrite` 的 `EXPECTED_BLOCKED` 与 `KNOWN_ALIASING_DIFFS` 已按实际结果更新（§7.5 第 5 条）；其他规划器向量测试不变。
-- 会话级测试 `case_when_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中的字符串 CASE（VARCHAR(5)，flag 0，utf8mb4）与简单 CASE 形式的整数 CASE（INT(11)，`BinaryFlag`，binary），以及 WHERE 中下推到协处理器的 `CaseWhenString` / `CaseWhenInt`，逐行比对结果和列元数据（测试的 MockClient 按 TiKV 的 `case_when` 求值）。
+- 会话级测试 `case_when_runs_with_exact_rows_and_column_metadata`：选择列表中的字符串 CASE（VARCHAR(5)，flag 0，utf8mb4）与简单 CASE 形式的整数 CASE（INT(11)，`BinaryFlag`，binary），以及 WHERE 中下推到协处理器的 `CaseWhenString` / `CaseWhenInt`，逐行比对结果和列元数据（测试的 MockClient 按 TiKV 的 `case_when` 求值）。
 
 ## 8. ROW 构造函数（#882）
 

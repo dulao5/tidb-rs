@@ -1619,7 +1619,7 @@ impl ExecutorBuilder {
         )))
     }
 
-    // go: executorBuilder.buildShowNextRowID L2 (preflights allocator read support before Executor::open so fallback restores StmtCheckpoint cleanly)
+    // go: executorBuilder.buildShowNextRowID L2 (preflights allocator read support before Executor::open)
     async fn build_show_next_row_id(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -1893,7 +1893,7 @@ impl ExecutorBuilder {
         )))
     }
 
-    // go: executorBuilder.buildShow L2 (unported ShowStmtType variants and unported table dependencies stop here before Executor::open so fallback restores StmtCheckpoint cleanly)
+    // go: executorBuilder.buildShow L2 (unported ShowStmtType variants and unported table dependencies stop here before Executor::open)
     async fn build_show(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -4899,7 +4899,7 @@ impl ExecutorBuilder {
     ///
     /// Unsupported branches (static/dynamic partitioned tables, cached tables, correlated
     /// columns in access conditions) stop here before any `StatementContext` mutation or
-    /// executor open so the router can fall back cleanly (spec §11.1, §11.2).
+    /// executor open, so that the refusal has no effect (spec §11.1, §11.2).
     // go: executorBuilder.buildIndexReader L2 (static/dynamic partition pruning, cached tables, and corColInAccess stop at pre-Open boundary guards before mutating StatementContext)
     pub async fn build_index_reader(
         &mut self,
@@ -5068,7 +5068,7 @@ impl ExecutorBuilder {
     ///
     /// Unsupported branches (static/dynamic partitioned tables, cached tables, correlated
     /// columns in access conditions) stop here before any `StatementContext` or `TelemetryInfo`
-    /// mutation so the router can fall back cleanly (spec §11.1, §11.2).
+    /// mutation, so that the refusal has no effect (spec §11.1, §11.2).
     // go: executorBuilder.buildIndexLookUpReader L2 (pre-Open boundary guards for static/dynamic partition, cached table, corColInAccess before mutating StatementContext/TelemetryInfo)
     pub async fn build_index_look_up_reader(
         &mut self,
@@ -5232,7 +5232,7 @@ impl ExecutorBuilder {
     ///
     /// Unsupported branches (static partitioned tables, cached tables) stop here
     /// before mutating `StatementContext` or `TelemetryInfo` (and roll back on later error) so
-    /// the router can fall back cleanly.
+    /// that the refusal has no effect.
     // go: executorBuilder.buildIndexMergeReader L2 (pre-Open boundary guard for static partition blocked-by:EXC.B (B1) before mutating StatementContext/TelemetryInfo)
     pub async fn build_index_merge_reader(
         &mut self,

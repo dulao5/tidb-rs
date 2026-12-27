@@ -523,7 +523,7 @@ pub fn new_allocators_from_tbl_info(
 /// in Go `MutateContext.AlternativeAllocators` (`pkg/table/tblsession/table.go:50-61`),
 /// `TempTableGlobal` always obtains the session's `TempTable` via `SessionVars.GetTemporaryTable`,
 /// whose `autoIDAllocator` comes from [`new_allocator_from_temp_tbl_info`] (`SepAutoInc = false`).
-// TODO(D06.4/D12): once DML runs on the new stack, a transaction that has already inserted into a
+// TODO(D06.4/D12): once DML runs on tidb-rs, a transaction that has already inserted into a
 // `TempTableGlobal` must reuse the txn-cached `InMemoryAllocator` (`pkg/table/tblsession/table.go:50-58`)
 // rather than constructing a fresh one per read.
 // glue: Go tbl.Allocators(e.Ctx().GetTableCtx()) for read-only node

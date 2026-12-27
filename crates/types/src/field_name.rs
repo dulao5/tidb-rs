@@ -1,7 +1,7 @@
 //! go-file: pkg/types/field_name.go
 //!
 //! `NameSlice.FindAstColName` takes `*ast.ColumnName`, a parser AST node that is not yet
-//! faithfully ported (the PoC AST is a stand-in): it is exempted, blocked by D02.2.
+//! faithfully ported (the AST of tidb-parser is a stand-in): it is exempted, blocked by D02.2.
 
 #![allow(non_upper_case_globals)]
 

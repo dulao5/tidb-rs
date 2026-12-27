@@ -646,8 +646,8 @@ fn get_group_ndvs(ds: &DataSource, col_groups: &[Vec<Arc<Column>>]) -> Vec<Group
 ///
 /// L2: resolves via [`crate::core::plan_cache_utils::InfoSchemaLookup::find_table_by_tbl_or_part_id`]
 /// on `ctx.domain_info_schema` (returns `("tableID <id>", None)` when `domain_info_schema` is
-/// absent in unit/PoC contexts, whereas Go type-asserts `domain.GetDomain(sctx).InfoSchema()`).
-// go: getTblInfoForUsedStatsByPhysicalID L2 (via InfoSchemaLookup::find_table_by_tbl_or_part_id; domain_info_schema may be None in unit/PoC contexts)
+/// absent in unit tests, whereas Go type-asserts `domain.GetDomain(sctx).InfoSchema()`).
+// go: getTblInfoForUsedStatsByPhysicalID L2 (via InfoSchemaLookup::find_table_by_tbl_or_part_id; domain_info_schema may be None in unit tests)
 pub(crate) fn get_tbl_info_for_used_stats_by_physical_id(
     ctx: &PlanCtx<'_>,
     id: i64,

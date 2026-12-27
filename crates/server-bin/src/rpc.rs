@@ -476,7 +476,7 @@ fn build_dag_executor(req: &CopRequest) -> Result<DagRequest, String> {
     Ok(dag)
 }
 
-// glue: temporary PoC executor type checker (real PBPlanBuilder lives in crates/planner/src/core/pb_to_plan.rs)
+// glue: the executor types a DAG request may have (Go: PBPlanBuilder's switch, ported in crates/planner/src/core/pb_to_plan.rs)
 fn build(executors: &[Executor]) -> Result<(), String> {
     if executors.is_empty() {
         // glue: Go dereferences the nil plan and answers with its recovered panic.

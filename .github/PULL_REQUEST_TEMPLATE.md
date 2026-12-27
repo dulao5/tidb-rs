@@ -2,8 +2,6 @@
 
 <!-- Describe what changed and why. Reference the tracked issue(s), e.g. `Refs #...` or `Closes #...`. -->
 
-PoC replaced: <!-- Describe what PoC behavior is replaced, or `N/A (...)` per CLAUDE.md Rule 13. -->
-
 ## Plan Stability (#856)
 
 <!-- If this PR intentionally changes query plans on TPC-H, TPC-C, or sysbench:

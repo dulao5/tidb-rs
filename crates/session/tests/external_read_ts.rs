@@ -1942,7 +1942,7 @@ async fn as_of_autocommit_select_reads_at_its_ts() {
     assert_eq!(fields, v_column());
     assert_eq!(oracle.requests.load(Ordering::SeqCst), 0);
     // The autocommit statement ended its transaction (`CommitTxn` → `TxnCtx.Cleanup`): no
-    // stale-read state is left for the router's refusal of PoC table reads, and the session
+    // stale-read state is left, and the session
     // is not in a transaction.
     assert!(!session.vars().state.txn_ctx.is_staleness);
     assert!(!session.vars().in_txn());

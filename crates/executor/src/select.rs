@@ -9,7 +9,7 @@
 //! computed, `parser.NormalizeDigest`), Top SQL and pprof labels (D14.2), the index usage collector (D11.2), the CTE / union-scan maps (their
 //! executors are not ported: nothing to clear), and the plan cache switches (D13.1). Statements outside the
 //! Rust AST (`Stmt::Unported`: INSERT, UPDATE, DELETE, EXPLAIN, ...) are a boundary stub
-//! (D02.2): the new stack only runs SELECT (VS1 router).
+//! (D02.2).
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]

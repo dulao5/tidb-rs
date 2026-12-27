@@ -4,8 +4,8 @@
 //! `STATEMENTS_SUMMARY_HISTORY` (one factory per column, `columnValueFactoryMap`).
 //!
 //! Carriers: Go's factories return `any`, which `types.NewDatum` turns into a datum; here a
-//! factory returns the [`GoValue`] that Go's value would be. A column whose input the new
-//! stack does not collect (spec §3.4) is refused when the reader is created, with the boundary
+//! factory returns the [`GoValue`] that Go's value would be. A column whose input tidb-rs
+//! does not collect (spec §3.4) is refused when the reader is created, with the boundary
 //! error naming what is missing — except the `commitCount` averages, which Go computes as 0
 //! while no statement of the row committed: those return 0 then (as Go) and the boundary
 //! error otherwise.
@@ -52,7 +52,7 @@ pub struct StmtSummaryReader {
 }
 
 /// NewStmtSummaryReader return a new statement summaries reader. `cols` are the upper-case
-/// column names (`col.Name.O`). A column the new stack cannot fill is a boundary error here.
+/// column names (`col.Name.O`). A column tidb-rs cannot fill is a boundary error here.
 // go: NewStmtSummaryReader L2 (a column of spec §3.4 is refused with a boundary error; the reader reads the global map, or ss_map in tests)
 pub fn new_stmt_summary_reader(
     user: Option<String>,

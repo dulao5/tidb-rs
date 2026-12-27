@@ -326,8 +326,7 @@ pub struct SessionState {
     /// AnalyzeSkipColumnTypes indicates the column types whose statistics would not be collected when executing the ANALYZE command.
     ///
     /// Performance deviation: shared (`Arc`) and replaced as a whole by its SET hook, the only
-    /// writer. The router's statement checkpoint copies this state for every statement, and
-    /// the set's six strings were most of that copy's allocations
+    /// writer. A copy of this state then does not allocate the set's six strings
     /// (specs/VS1-vertical-slice/perf-point-select.md §4).
     pub analyze_skip_column_types: Arc<std::collections::BTreeSet<String>>,
     /// SlowLogRules holds the slow log rules of the session.
@@ -445,8 +444,6 @@ impl Default for SessionState {
         }
     }
 }
-
-impl SessionState {}
 
 impl std::ops::Deref for SessionVars {
     type Target = super::session_fields::SessionVarsFields;

@@ -61,7 +61,7 @@ impl ClusterGlobals {
     }
 
     /// The error of a read while the cache was never built (the loader has not read
-    /// `mysql.global_variables` yet): the session that gets it stays on the PoC.
+    /// `mysql.global_variables` yet): the statement that gets it fails.
     fn not_loaded() -> Error {
         tidb_base::errors::new(
             "the global variables of the cluster are not loaded yet (mysql.global_variables)",
@@ -87,7 +87,7 @@ impl GlobalVarAccessor for ClusterGlobals {
     /// Go's `GetGlobalVar` rebuilds a cache that was never built and, when that fails or
     /// the variable has no entry, reads the table row (`getTableValue`), falling back to the
     /// default. Here the new session cannot block on TiKV: a cache that was never built is
-    /// an error (the router keeps the session on the PoC), and a variable without an entry
+    /// an error (the statement fails), and a variable without an entry
     /// (a variable without global scope; a built cache has every global one) has its
     /// default, as Go's table read finds no row for it (D06.5 spec §8.2).
     // go: pkg/session/session.go session.GetGlobalSysVar L2 (no bootstrap branch; no rebuild or table read from a session, see the doc comment)
