@@ -50,7 +50,7 @@ information_schema.parameters: empty
 information_schema.partitions: rows
 information_schema.placement_policies: empty
 information_schema.plugins: empty
-information_schema.processlist: empty
+information_schema.processlist: rows
 information_schema.profiling: empty
 information_schema.referential_constraints: empty
 information_schema.resource_groups: 1105 failed to access resource group manager, error message is resource group client is not initialized
