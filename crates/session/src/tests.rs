@@ -7135,6 +7135,7 @@ mod derived_table_results;
 mod join_results;
 mod non_prepared_plan_cache;
 mod prepared_show;
+mod reload_blacklists;
 mod sbtest_results;
 mod table_sample_results;
 mod window_results;

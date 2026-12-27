@@ -1681,6 +1681,10 @@ act("AdminStmt", "admin evolve bindings",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminEvolveBindings, ..Default::default() }))")
 act("AdminStmt", "admin reload bindings",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadBindings, ..Default::default() }))")
+act("AdminStmt", "admin reload exprPushdownBlacklist",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadExprPushdownBlacklist, ..Default::default() }))")
+act("AdminStmt", "admin reload optRuleBlacklist",
+    "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminReloadOptRuleBlacklist, ..Default::default() }))")
 act("AdminStmt", "admin show slow AdminShowSlow",
     "Stmt::Admin(Box::new(AdminStmt { tp: AdminStmtType::AdminShowSlow, show_slow: Some($4), ..Default::default() }))")
 act("AdminShowSlow", "recent NUM",

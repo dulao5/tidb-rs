@@ -111,6 +111,8 @@ pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
         | PhysicalKind::ShowDDLJobQueriesWithRange
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
+        | PhysicalKind::ReloadExprPushdownBlacklist
+        | PhysicalKind::ReloadOptRuleBlacklist
         | PhysicalKind::SQLBindPlan
         | PhysicalKind::MemTable
         | PhysicalKind::ScalarSubQuery => false,

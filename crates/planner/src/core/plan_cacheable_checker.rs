@@ -935,6 +935,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::ShowDDLJobQueriesWithRange
         | PhysicalKind::AdminShowBDRRole
         | PhysicalKind::ShowSlow
+        | PhysicalKind::ReloadExprPushdownBlacklist
+        | PhysicalKind::ReloadOptRuleBlacklist
         | PhysicalKind::SQLBindPlan
         | PhysicalKind::Explain
         | PhysicalKind::Show

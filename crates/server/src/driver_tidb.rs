@@ -937,6 +937,22 @@ impl TiDBDriver {
         ctx.reload_privileges_hook = self.reload_privileges_hook.as_ref().map(Arc::clone);
         Ok(ctx)
     }
+
+    /// Loads `mysql.expr_pushdown_blacklist` and `mysql.opt_rule_blacklist` into the process, as
+    /// Go does when the server starts (`pkg/session/session.go:3755-3762`). An error stops the
+    /// start.
+    // glue: the two loads of bootstrapSessionImpl, with an internal session
+    pub async fn load_blacklists(&self) -> Result<(), Error> {
+        let mut ctx =
+            self.open_tidb_ctx(0, 0, tidb_base::mysql::DefaultCollationID as u8, "", None)?;
+        // A new session gets the domain's schema with its first statement; this one runs none.
+        if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema()) {
+            ctx.session_mut().set_domain_info_schema(is);
+        }
+        let exec = ctx.session().restricted_sql_executor();
+        tidb_executor::reload_expr_pushdown_blacklist::load_expr_pushdown_blacklist(&exec).await?;
+        tidb_executor::opt_rule_blacklist::load_opt_rule_blacklist(&exec).await
+    }
 }
 
 #[async_trait]
