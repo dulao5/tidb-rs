@@ -1726,7 +1726,8 @@ test = "crates/executor/src/adapter/tests.rs::set_stmt_uses_secure_text_across_a
 source = "Constitution Article 1 item 2 and Article 9.1(a) (security, #1402); docs/compatibility.md go-fix table"
 evidence = "Go TiDB v8.5.8 VariableAssignment.Restore (pkg/parser/ast/misc.go:840) compares the name as written with tidb_cloud_storage_uri. Recorded with the Go parser (crates/parser/tests/data/restore_read_paths.jsonl): set TiDB_Cloud_Storage_URI = 's3://bucket/p?access-key=a' restores with access-key=a in clear, the lower-case spelling with access-key=xxxxxx. The restored text is SetStmt.SecureText, which the process list, the slow log and the statement summary show. Variable names are case-insensitive, so the statement does set the variable. Not fixed on upstream master when the issue was written (2026-12-21)."
 rationale = "Security fix (credentials shown to everyone who can read the process list, the slow log or the statement summary). tidb-rs compares the name without regard to case, for system variables of every scope and for the user variable of the same name, which Go redacts too in lower case. The spelling of the name in the text is kept."
-approver = "pending-owner"
+approver = "zhigang-du"
+approved = "2026-12-28"
 reopen = "Upstream compares the name without regard to case and the baseline is upgraded to that version (difference disappears, delete this ruling), or the owner overrides this ruling."
 
 # ---- Statements that can carry a credential are redacted in the logs of failed statements (security) ----
@@ -1741,5 +1742,6 @@ test = "crates/server/tests/cmdloop_log_parity.rs::part2c_command_loop_and_err_s
 source = "Constitution Article 1 item 2 (security exception); #1731; docs/compatibility.md go-fix table"
 evidence = "Go v8.5.8 and tidb-rs on the same cluster with tidb_redact_log = OFF (#1731). Go getLastStmtInConn.String (pkg/server/conn.go:2742) logs the received text of a failed statement in 'command dispatched failed' without SecureText: CREATE USER for an existing user (1396) and SET tidb_cloud_storage_uri without GLOBAL (1229) leave the password / access key in clear. tidb-rs refuses CREATE USER, ALTER USER and SET PASSWORD (1235), so it logged the password of every such statement, where Go logs nothing because they succeed. The logs 'parse SQL failed' and 'compile SQL failed' of the session use the same received text."
 rationale = "Security fix (credentials in the server log). A statement whose words show that it can carry a credential (CREATE / ALTER USER, IDENTIFIED BY, SET of a password (also the LDAP bind passwords, *_pwd), tidb_cloud_storage_uri or an embedding API key, PREPARE, CHANGE, IMPORT, LOAD, BACKUP, RESTORE, INTO OUTFILE) is logged as with tidb_redact_log = ON, and so is the syntax error that quotes it. Other statements are logged as in Go. The words are used because the statement may not parse."
-approver = "pending-owner"
+approver = "zhigang-du"
+approved = "2026-12-28"
 reopen = "Upstream hides credentials in these logs and the baseline is upgraded to that version (compare the format again), or the owner overrides this ruling."
