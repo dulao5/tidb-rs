@@ -17,7 +17,7 @@ use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::CIStr;
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::conn::ClientConn;
-use tidb_server::driver::IDriver;
+use tidb_server::driver::{IDriver, QueryCtx};
 use tidb_server::driver_tidb::TiDBDriver;
 use tidb_server::server::Server;
 use tidb_server::session_mgr::ServerSessionManager;
@@ -303,11 +303,9 @@ impl Client {
         ctx.session_mut().vars_mut().current_db = setup.db.to_owned();
         (setup.session)(ctx.session_mut());
 
-        let server = Server::new(
-            driver as Arc<dyn IDriver>,
-            ServerSessionManager::new_simple(),
-            None,
-        );
+        let sessions = ServerSessionManager::new_simple();
+        ctx.set_session_manager(Some(Arc::clone(&sessions) as _));
+        let server = Server::new(driver as Arc<dyn IDriver>, sessions, None);
         let (server_io, io) = tokio::io::duplex(64 * 1024);
         let mut cc = ClientConn::with_server(
             1,

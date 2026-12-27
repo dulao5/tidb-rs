@@ -714,7 +714,8 @@ impl Compiler {
             OptimizedPlan::Execute(mut exec) => {
                 // One Execute plan, shared by the statement context and the statement (Go
                 // stores the same pointer in both).
-                exec.stmt_text = text.to_owned();
+                // `executePlan.Stmt.Text()`: the prepared statement, not the EXECUTE.
+                exec.stmt_text = sctx.get_session_vars().stmt_ctx().original_sql.to_string();
                 let exec: Arc<Execute> = Arc::from(exec);
                 stmt.execute_plan = Some(Arc::clone(&exec));
                 exec
