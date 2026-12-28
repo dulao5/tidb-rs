@@ -997,6 +997,28 @@ approver = "pending-owner"
     }
 
     #[test]
+    fn shipped_r122_matches_only_the_plan_made_again() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let sql = "select @@last_plan_from_cache";
+        let mut kind = |line, a: &str, b: &str| {
+            let d =
+                format!("1 row(s) only in A, e.g. (\"{a}\"); 1 row(s) only in B, e.g. (\"{b}\")");
+            l.rule_at(
+                "integrationtest",
+                "planner/core/plan_cache",
+                Some(line),
+                sql,
+                "rows",
+                &d,
+            )
+            .map(|h| h.kind("rows"))
+        };
+        assert_eq!(kind(589, "1", "0").as_deref(), Some("ruled:R122"));
+        assert_eq!(kind(589, "0", "1"), None);
+        assert_eq!(kind(590, "1", "0"), None);
+    }
+
+    #[test]
     fn shipped_r75_matches_prepare_506_only() {
         let mut l = Ledger::parse(BUILT_IN).unwrap();
         let d = "warnings: count A=1 B=0; warnings: first differing row #0: \

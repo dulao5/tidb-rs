@@ -91,6 +91,7 @@ Go：`COM_STMT_CLOSE`（`DropPreparedStmt`）只登记，语句在事务结束�
 - `Router::close`：归属为 both / new 时把 CLOSE 交给新会话（只登记）；PoC 的副本**不关**；语句记入 `closed`，归属保留。路由器不认识的 id 仍立即交给 PoC（它报 Go 的错误）。
 - 每个命令（`COM_QUERY`、`COM_STMT_EXECUTE`、`COM_STMT_PREPARE`）结束时，如果这次有语句执行过（任一方）、两边都不在事务中，事务就结束了：关闭 PoC 的副本、让新会话执行 `cleanRetryInfo`（`clean_closed_prepared_stmts`；若语句由新栈执行，新会话已自行做过，再做一次无影响）、忘掉归属。解析失败的 `COM_QUERY` 不算语句结束（Go 不会走到 `finishStmt`）。PREPARE 无论成败都算：Go 的 `PrepareStmt` 在预处理执行器之后总是调用 `rollbackOnError`，事务外即 `RollbackTxn` → `cleanRetryInfo`（解析在执行器内部，所以解析失败也算）。
 - 已知的提前一步：EXECUTE 一个不存在的 id 时，Go 在任何事务操作之前就返回（不清理），路由器却把 PoC 的每个结果都记为语句结束，所以这种情况下已关闭的语句会比 Go 早一个命令被删除。只影响"关闭之后、事务结束之前执行一个不存在的语句"这一种顺序，记为已知差异。
+- 表被 `TRUNCATE`，或 `DROP` 后重新 `CREATE` 之后再 `ANALYZE`：Go 的缓存键用第一次执行时的表（`PlanCacheStmt.tables`，`pkg/planner/core/plan_cache_utils.go:382-388`）计算统计信息版本，所以继续用旧计划；tidb-rs 只有一份会更新的表列表（`stmt.tbls`），会按新的统计信息重新生成计划。查询结果相同，`@@last_plan_from_cache` 不同。负责人 2026-12-28 决定保持现状（裁决 R122，#1712）。
 - 测试：`autocommit_close_then_prepare`（autocommit 下 `CLOSE 1; PREPARE; EXECUTE 1` 报 1243，与 Go 相同）；`closed_stmt_lives_until_txn_end`（`BEGIN; PREPARE; CLOSE; EXECUTE` 在事务中成功，COMMIT 之后两边都没有了，EXECUTE 报 1243）；`autocommit_close_then_poc_statement`（autocommit 下 CLOSE 之后由 PoC 执行一条语句，结束时 PoC 关闭副本、新会话删掉语句，不再计入上限）；`close_by_owner` 改为下一条语句结束时才关闭。
 - `--new-stack=off`（没有路由器）时 PoC 仍立即关闭：那是 PoC 本身的行为，不在本项。
 

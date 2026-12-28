@@ -102,12 +102,6 @@
     "reason": "hypothetical TiFlash replica (ALTER TABLE ... SET HYPO TIFLASH REPLICA, needs D10.1 MPP) is out of scope",
     "issue": "#809"
   },
-  "planner/core/plan_cache:589": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "Go keeps the cached plan after ANALYZE because the table was recreated earlier in the session (stale table list in its cache key); tidb-rs plans again. Owner decision open",
-    "issue": "#1712"
-  },
   "planner/core/plan_cache:719": {
     "class": "nondeterministic",
     "category": "warning/error",

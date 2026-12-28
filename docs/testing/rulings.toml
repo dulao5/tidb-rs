@@ -1782,3 +1782,24 @@ rationale = "The extra copies are a side effect of preparing diagnostics and tel
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "Go stops rendering the plan in every statement or evaluating constants there (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- New statistics invalidate cached plans also after the table was recreated ----
+
+[[ruling]]
+id = "R122"
+name = "fresh-stats-invalidate-plan-of-recreated-table"
+class = "divergence"
+plane = "rows"
+layer = "integrationtest"
+unit = '^planner/core/plan_cache$'
+stmt = '(?i)^select @@last_plan_from_cache$'
+lines = [589]
+detail = '^1 row\(s\) only in A, e\.g\. \("1"\); 1 row\(s\) only in B, e\.g\. \("0"\)$'
+example = "planner/core/plan_cache:589"
+test = "crates/session/src/tests/non_prepared_plan_cache.rs::new_statistics_invalidate_the_plan_of_a_recreated_table"
+source = "#1712; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8, one session, a prepared statement on a table that is then truncated (or dropped and created again) and analyzed: the next execution still uses the plan made before ANALYZE in 23 of 24 runs, and in 24 of 24 runs after more rows and a second ANALYZE; without the TRUNCATE the plan is made again in 12 of 12 runs. The statistics version in the cache key is computed from PlanCacheStmt.tables (pkg/planner/core/plan_cache_utils.go:382-388), which is filled at the first execution only (plan_cache_utils.go:525); the list that follows a new table ID is PlanCacheStmt.tbls (pkg/planner/core/plan_cache.go:117-141)."
+rationale = "tidb_plan_cache_invalidation_on_fresh_stats is ON by default, and Go makes the plan again after ANALYZE when the table was not recreated. tidb-rs has one table list, which follows the new table ID, so it does so in both cases. Rows are the same; visible are @@last_plan_from_cache and a plan made with the statistics."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The baseline is upgraded to a version where Go computes the statistics version from the refreshed tables (difference disappears, delete this ruling), or the owner overrides this ruling."
