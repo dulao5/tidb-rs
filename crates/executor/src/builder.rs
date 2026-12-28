@@ -2153,9 +2153,10 @@ impl ExecutorBuilder {
                 }
                 let Some(tables) = tidb_parser::collect_table_names_checked(&parsed.stmts[0])
                 else {
-                    // Unported AST node (e.g. DML binding owned by D09.15, or unported SELECT AST
-                    // owned by D02.2): record the real owning block explicitly rather than
-                    // returning `None` with `self.err == None` (which previously fell through to
+                    // A placeholder node whose table names are unknown (not one of a plain DML
+                    // binding, see `collect_table_names_checked`): the visibility check cannot be
+                    // made. Record the real owning block explicitly rather than returning `None`
+                    // with `self.err == None` (which previously fell through to
                     // `blocked("D12.15", ...)` in `build_show`).
                     self.err = Some(tidb_planner::bindinfo::unported_binding_ast_error(
                         &hint.bind_sql,
