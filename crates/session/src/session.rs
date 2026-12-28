@@ -2201,6 +2201,43 @@ fn begin_replan_without_tiflash(
     core.reset_plan_ctx();
 }
 
+/// Decides the TiKV-only re-plan for a PREPARE or TRACE PLAN whose planning failed with `err`
+/// ([`should_replan_without_tiflash`]) and prepares it: `true` when the caller must plan again.
+/// Everything the failed pass wrote is put back first, as the other compile retries do.
+// glue: TiFlash / MPP boundary re-plan (ruling R62, no Go counterpart)
+#[allow(clippy::too_many_arguments)]
+fn handle_tiflash_replan_in_prepare(
+    core: &mut SessionCore,
+    err: &Error,
+    already_replanned: &mut bool,
+    mdl_before: &MdlRollbackSnapshot,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    preprocess_sub_queries_before: i64,
+    duration_preprocess_sub_query_before: i64,
+    user_vars_before: &tidb_sessionctx::variable::uservars::UserVars,
+    plan_id_before: i32,
+    plan_column_id_before: i64,
+) -> bool {
+    if !should_replan_without_tiflash(&core.sctx.vars, err, *already_replanned) {
+        return false;
+    }
+    *already_replanned = true;
+    mdl_before.rollback(core);
+    let vars = &mut core.sctx.vars;
+    vars.preprocess_sub_queries = preprocess_sub_queries_before;
+    vars.duration_preprocess_sub_query = duration_preprocess_sub_query_before;
+    vars.state.user_vars.copy_from(user_vars_before);
+    vars.state.plan_id.0.store(plan_id_before, Ordering::SeqCst);
+    vars.state
+        .plan_column_id
+        .0
+        .store(plan_column_id_before, Ordering::SeqCst);
+    vars.state.map_hash_code_to_unique_id_4_extended_col.clear();
+    begin_replan_without_tiflash(core, warn_count_before, extra_warn_count_before);
+    true
+}
+
 /// Puts back the isolation read engines a TiKV-only re-plan replaced (no-op otherwise).
 // glue: TiFlash / MPP boundary re-plan (ruling R62, no Go counterpart)
 fn restore_tiflash_replan_engines(sctx: &mut SessCtx) {
@@ -8265,6 +8302,8 @@ impl Session {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
         let core = &mut self.core;
+        // A re-plan whose planning panicked did not restore the engines (ruling R62).
+        restore_tiflash_replan_engines(&mut core.sctx);
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
             // information schema will do (Go: pkg/session/session.go:2491).
@@ -8346,6 +8385,7 @@ impl Session {
         let duration_preprocess_sub_query_before = core.sctx.vars.duration_preprocess_sub_query;
         let mdl_before = MdlRollbackSnapshot::capture(core);
         let mut retries = 0usize;
+        let mut tiflash_replanned = false;
         let mut subquery_read_ts_resolved = false;
         let user_vars_before = core.sctx.vars.state.user_vars.deep_copy();
         let subquery_eval_state = Arc::new(parking_lot::Mutex::new(
@@ -8449,10 +8489,26 @@ impl Session {
                     continue;
                 }
                 Some(Err(mapped)) => break (prepare_exec, Err(mapped)),
+                // PREPARE plans the statement, and runs its uncorrelated subqueries to do so
+                // (ruling R62, D05.3 spec §12).
+                None if handle_tiflash_replan_in_prepare(
+                    core,
+                    &err,
+                    &mut tiflash_replanned,
+                    &mdl_before,
+                    warn_count_before,
+                    extra_warn_count_before,
+                    preprocess_sub_queries_before,
+                    duration_preprocess_sub_query_before,
+                    &user_vars_before,
+                    plan_id_before,
+                    plan_column_id_before,
+                ) => {}
                 None => break (prepare_exec, Err(err)),
             }
         };
         unmask_start_ts(core, &subquery_eval_state);
+        restore_tiflash_replan_engines(&mut core.sctx);
         core.sctx.stmt_pinned.lock().clear();
         drop(_clear_pinned);
         core.sctx.nonexistent_domain_tables.clear();
@@ -9491,6 +9547,7 @@ async fn run_stmt_inner(
             se.core.sctx.vars.state.stats_load_async_wait = true;
             se.core.sctx.vars.state.stats_load_waited_items = None;
             let mut retries = 0usize;
+            let mut tiflash_replanned = false;
             let mut subquery_read_ts_resolved = false;
             let res =
                 loop {
@@ -9627,12 +9684,27 @@ async fn run_stmt_inner(
                                     continue;
                                 }
                                 Some(Err(mapped)) => break Err(mapped),
+                                // As in `prepare_stmt_tracked` (ruling R62).
+                                None if handle_tiflash_replan_in_prepare(
+                                    &mut se.core,
+                                    &err,
+                                    &mut tiflash_replanned,
+                                    &mdl_before,
+                                    warn_count_before,
+                                    extra_warn_count_before,
+                                    preprocess_sub_queries_before,
+                                    duration_preprocess_sub_query_before,
+                                    &user_vars_before,
+                                    plan_id_before,
+                                    plan_column_id_before,
+                                ) => {}
                                 None => break Err(err),
                             }
                         }
                     }
                 };
             unmask_start_ts(&mut se.core, &subquery_eval_state);
+            restore_tiflash_replan_engines(&mut se.core.sctx);
             se.core.sctx.stmt_pinned.lock().clear();
             drop(_clear_pinned);
             se.core.sctx.nonexistent_domain_tables.clear();
