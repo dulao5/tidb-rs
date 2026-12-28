@@ -5236,7 +5236,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/dulao5/client-rust.git?rev=f932fe0b90eed41dfe51aec78db4137f197ff6a5#f932fe0b90eed41dfe51aec78db4137f197ff6a5"
+source = "git+https://github.com/dulao5/client-rust.git?rev=3a5e29a8acaa1171df85c5aef968384f9a0805e9#3a5e29a8acaa1171df85c5aef968384f9a0805e9"
 dependencies = [
  "arc-swap 1.9.3",
  "async-recursion",

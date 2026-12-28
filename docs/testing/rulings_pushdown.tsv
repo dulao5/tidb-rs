@@ -140,3 +140,4 @@ R121	-	none	R121 (#1716): a warning of a constant evaluated at execution is not 
 R122	-	none	R122 (#1712): new statistics invalidate the cached plan of a recreated table; changes when a plan is made again, no scalar function evaluation or TiKV pushdown.
 R123	-	none	R123 (#1708): the columns of a view that calls AES_ENCRYPT / AES_DECRYPT are described with the default block_encryption_mode; metadata of views only, no scalar function evaluation or TiKV pushdown.
 R124	-	none	R124 (#1640): the declared length of a TO_BASE64 column is the planned one; result metadata only, no scalar function evaluation or TiKV pushdown.
+R125	-	none	R125 (#1737): the error of a statement that is stopped while it waits for the tokens of its resource group; changes no scalar function evaluation or TiKV pushdown.

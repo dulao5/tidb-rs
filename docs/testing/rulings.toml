@@ -1840,3 +1840,18 @@ rationale = "Neither value is the real maximum (1733056972 is what is left after
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "The planned length is corrected or no longer changed while the statement runs (difference disappears, delete this ruling), a client is found that needs Go's value, or the owner overrides this ruling."
+
+# ---- A statement stopped while it waits for RU gets the usual error ----
+
+[[ruling]]
+id = "R125"
+name = "stopped-during-ru-wait-usual-error"
+class = "divergence"
+plane = "error"
+layer = "none"
+source = "#1737; owner decision 2026-12-28 (keep 1317 / 3024)"
+evidence = "Go v8.5.8 and tidb-rs on one cluster, a resource group with ru_per_sec = 20, a scan that waits for tokens: KILL QUERY gives 1105 `context canceled` on Go (2 of 2) and 1317 on tidb-rs, max_execution_time(300) gives 1105 `context canceled` on Go (2 of 2) and 3024 on tidb-rs. The wait of the PD client returns ctx.Err() (resource_group/controller/limiter.go:563, controller.go:1436) and ToTiDBErr (pkg/store/driver/error/error.go) has no case for it."
+rationale = "1105 `context canceled` does not tell the client why the statement ended. Outside this wait both servers give 1317 and 3024."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "Go gives the usual errors here as well (difference disappears, delete this ruling), or the owner overrides this ruling."

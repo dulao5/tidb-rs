@@ -263,8 +263,9 @@ tidb-server = { path = "crates/server" }
 # the first bytes of the start keys (`client-rust#185`), no busy wait for a batch that already
 # has 8 requests (`client-rust#186`), the request source in one allocation (`client-rust#187`,
 # a4992573), and no stream that keeps the receive buffer of its largest response
-# (`client-rust#188`, f932fe0b).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "f932fe0b90eed41dfe51aec78db4137f197ff6a5", default-features = false, features = ["client-go-metrics"] }
+# (`client-rust#188`, f932fe0b); requests that wait for the tokens of their resource group
+# (`client-rust#189`, 3a5e29a8, tidb-rs#1518).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "3a5e29a8acaa1171df85c5aef968384f9a0805e9", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
