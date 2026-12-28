@@ -1936,7 +1936,14 @@ impl ClientConn {
                         let cmd_name = mysql::Command2Str.get(&cmd).copied().unwrap_or("");
                         let status_str = self.session_status_to_string();
                         let last_sql = GetLastStmtInConn::new(self).format();
-                        let err_bytes = err_str_for_log(&err, &redact_mode);
+                        // The text of a syntax error quotes the statement.
+                        let err_redact_mode = match self.last_packet.split_first() {
+                            Some((&(mysql::ComQuery | mysql::ComStmtPrepare), sql)) => {
+                                tidb_parser::failed_stmt_redact_mode(sql, &redact_mode)
+                            }
+                            _ => &redact_mode,
+                        };
+                        let err_bytes = err_str_for_log(&err, err_redact_mode);
                         tidb_base::log_info!(
                             "command dispatched failed",
                             "conn" => self.connection_id,
@@ -4458,7 +4465,7 @@ impl<'a> GetLastStmtInConn<'a> {
     }
 
     /// Formats the connection's last command packet for redacted logging.
-    // go: getLastStmtInConn.String L1
+    // go: getLastStmtInConn.String L2 (hides the literals of a statement that can carry a credential, R119)
     pub fn format(&self) -> String {
         if self.cc.last_packet.is_empty() {
             return String::new();
@@ -4482,7 +4489,8 @@ impl<'a> GetLastStmtInConn<'a> {
                     .as_ref()
                     .map(|c| c.enable_redact_log())
                     .unwrap_or_default();
-                let normalized = tidb_parser::normalize_bytes(trimmed, &redact);
+                let mode = tidb_parser::failed_stmt_redact_mode(trimmed, &redact);
+                let normalized = tidb_parser::normalize_bytes(trimmed, mode);
                 tidb_executor::adapter::format_sql(&normalized)
             }
             mysql::ComStmtExecute | mysql::ComStmtFetch if data.len() >= 4 => {

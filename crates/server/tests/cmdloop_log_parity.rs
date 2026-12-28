@@ -263,6 +263,10 @@ impl QueryCtx for LogParityCtx {
                 tidb_kv::error::ErrKeyExists.gen_with_stack_by_args(go_args!["1", "t.PRIMARY"])
             );
         }
+        if sql.starts_with("CREATE USER") {
+            return Err(tidb_infoschema::error::ErrTableNotExists
+                .gen_with_stack_by_args(go_args!["test", "refused"]));
+        }
         if sql == "ERR OVERFLOW" {
             return Err(terror::ClassTypes
                 .new_std(errno::ErrDataOutOfRange)
@@ -433,6 +437,48 @@ async fn part2c_command_loop_and_err_str_for_log_whole_line_parity() {
              [err=\"fail to parse SQL, and must redact the whole error when enable log redaction\"]"
         ]
     );
+
+    // 2b-credential. A statement that can carry a credential is logged as with redact ON, both
+    // the statement and the syntax error that quotes it (ruling R119).
+    for redact in ["OFF", "MARKER"] {
+        let set = format!("\x03SET REDACT {redact}");
+        write_client_packet(&mut client_io, 0, set.as_bytes()).await;
+        let _ = read_server_packet(&mut client_io).await;
+        for (stmt, sql, err) in [
+            (
+                "CREATE USER u IDENTIFIED BY 'pw'",
+                "create user `u` identified by ?",
+                "[schema:1146]Table 'test.refused' doesn't exist",
+            ),
+            (
+                "CREATE USER u IDENTIFED BY 'pw' BAD SYNTAX",
+                "create user `u` `identifed` by ? `bad` `syntax`",
+                "fail to parse SQL, and must redact the whole error when enable log redaction",
+            ),
+        ] {
+            let _ = sink.take();
+            let packet = format!("\x03{stmt}");
+            write_client_packet(&mut client_io, 0, packet.as_bytes()).await;
+            let (_, resp) = read_server_packet(&mut client_io).await;
+            assert_eq!(resp[0], mysql::ErrHeader);
+            let lines: Vec<String> = String::from_utf8(sink.take())
+                .unwrap()
+                .lines()
+                .map(normalize_line)
+                .collect();
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "[INFO] [conn.rs:<LINE>] [\"command dispatched failed\"] [conn=7] [session_alias=app_ro] \
+                     [connInfo=\"id:7, addr:127.0.0.1:54321 status:10, collation:utf8mb4_bin, user:root\"] \
+                     [command=Query] [status=\"inTxn:0, autocommit:1\"] [sql=\"{sql}\"] \
+                     [txn_mode=PESSIMISTIC] [timestamp=445566] \
+                     [err=\"{err}\"]"
+                )],
+                "{redact}"
+            );
+        }
+    }
 
     // 2c. 1690 overflow -> includes escaped stack trace in [err="...\n..."], and multiline SQL
     //     folds newlines to single spaces.

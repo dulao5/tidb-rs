@@ -6,13 +6,20 @@
 use tidb_parser::{ParseError, ParseOptions, parse};
 
 /// Statements whose restore text differs from v8.5.8 on purpose, with the text we expect.
-const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[(
-    "set session tidb_cloud_storage_uri = 'gcs://bucket/prefix?credentials-file=/a/b'",
-    "SET @@SESSION.`tidb_cloud_storage_uri`=gcs://bucket/prefix?credentials-file=xxxxxx",
-    "RedactURL carries the upstream security fixes after v8.5.8 (ruling R5 \
+const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = &[
+    (
+        "set session tidb_cloud_storage_uri = 'gcs://bucket/prefix?credentials-file=/a/b'",
+        "SET @@SESSION.`tidb_cloud_storage_uri`=gcs://bucket/prefix?credentials-file=xxxxxx",
+        "RedactURL carries the upstream security fixes after v8.5.8 (ruling R5 \
      redact-url-credentials in docs/testing/rulings.toml): v8.5.8 redacts no option of a \
      gcs URL",
-)];
+    ),
+    (
+        "set TiDB_Cloud_Storage_URI = 's3://bucket/p?access-key=a'",
+        "SET @@SESSION.`TiDB_Cloud_Storage_URI`=s3://bucket/p?access-key=xxxxxx",
+        "v8.5.8 redacts only the lower-case spelling of the name (ruling R118)",
+    ),
+];
 
 fn restore_all(src: &str) -> Result<String, ParseError> {
     let out = parse(src, &ParseOptions::default())?;

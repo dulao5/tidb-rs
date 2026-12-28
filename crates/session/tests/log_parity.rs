@@ -220,6 +220,42 @@ async fn general_log_and_prepared_stmt_not_found_match_go_whole_line() {
         "[ERROR] [session.rs:<LINE>] [\"prepared statement not found\"] [stmtID=99]"
     );
 
+    // 2b. The logs of statements that do not parse or compile hide a credential, whatever
+    //     tidb_redact_log is (ruling R119).
+    assert!(
+        s.parse_bytes(b"CREATE USER u IDENTIFED BY 'pw'").is_err(),
+        "syntax error expected"
+    );
+    let main_out = String::from_utf8(main_sink.take()).unwrap();
+    assert_eq!(
+        normalize_caller(main_out.trim_end_matches('\n')),
+        "[WARN] [session.rs:<LINE>] [\"parse SQL failed\"] [error=\"fail to parse SQL, the error is hidden because the statement can carry a credential\"] [SQL=]"
+    );
+    for (sql, error, logged) in [
+        (
+            "SELECT nocol INTO OUTFILE 's3://b/p?access-key=pw'",
+            "[blocked-by:D09.15]This version of TiDB doesn't yet support 'SELECT ... INTO OUTFILE (blocked-by:D09.15)'",
+            "select `nocol` into outfile ?",
+        ),
+        // Any other statement is logged as received, like Go.
+        (
+            "SELECT nocol, 'pw'",
+            "[planner:1054]Unknown column 'nocol' in 'field list'",
+            "SELECT nocol, 'pw'",
+        ),
+    ] {
+        let parsed = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default()).unwrap();
+        let stmt = parsed.stmts.into_iter().next().unwrap();
+        assert!(s.execute_stmt(stmt, sql).await.is_err());
+        let main_out = String::from_utf8(main_sink.take()).unwrap();
+        assert_eq!(
+            normalize_caller(main_out.trim_end_matches('\n')),
+            format!(
+                "[WARN] [session.rs:<LINE>] [\"compile SQL failed\"] [conn=7] [session_alias=s1] [error=\"{error}\"] [SQL=\"{logged}\"]"
+            )
+        );
+    }
+
     // 3. LazyTxn::go_string matches Go LazyTxn.GoString format.
     assert_eq!(
         tidb_session::txn::LazyTxn::default().go_string(),

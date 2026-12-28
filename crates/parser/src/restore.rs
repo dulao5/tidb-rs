@@ -1695,7 +1695,7 @@ const EMBEDDING_API_KEY_SYS_VARS: &[&str] = &[
 ];
 
 impl VariableAssignment {
-    // go: VariableAssignment.Restore L2 (masks embedding API key variables, which v8.5.8 does not; a TiDBCloudStorageURI value that is not a ValueExpr, or whose bytes are not UTF-8, returns Err where Go panics or writes the bytes)
+    // go: VariableAssignment.Restore L2 (masks embedding API key variables, which v8.5.8 does not; redacts TiDBCloudStorageURI in every letter case, R118; a TiDBCloudStorageURI value that is not a ValueExpr, or whose bytes are not UTF-8, returns Err where Go panics or writes the bytes)
     fn restore(&self, out: &mut String) -> R {
         if let Some(kind) = self.unported {
             return Err(format!("unported variable assignment {kind}"));
@@ -1718,7 +1718,9 @@ impl VariableAssignment {
         let lower = self.name.to_lowercase();
         if self.is_system && EMBEDDING_API_KEY_SYS_VARS.contains(&lower.as_str()) {
             string(out, "******");
-        } else if self.name == TIDB_CLOUD_STORAGE_URI {
+        } else if self.name.eq_ignore_ascii_case(TIDB_CLOUD_STORAGE_URI) {
+            // Variable names are case-insensitive. Go compares the name as written, so another
+            // spelling shows the credentials (ruling R118).
             // need to redact the url for safety when `show processlist;`
             let value = match &self.value {
                 Expr::Value(v) => value_expr_get_string(v)?,
@@ -4393,6 +4395,49 @@ mod raw_restore_tests {
             set_plain.secure_text(),
             "SET @`x`=42, @@SESSION.`sql_mode`=_UTF8MB4''"
         );
+
+        // 2. Every spelling of the name is redacted, for system and user variables (R118).
+        for name in [
+            "tidb_cloud_storage_uri",
+            "TIDB_CLOUD_STORAGE_URI",
+            "TiDB_Cloud_Storage_URI",
+        ] {
+            for prefix in [
+                "",
+                "GLOBAL ",
+                "SESSION ",
+                "LOCAL ",
+                "@@",
+                "@@GLOBAL.",
+                "@@SESSION.",
+                "@@LOCAL.",
+                "@",
+                "NAMES utf8mb4, ",
+                "@x = 1, ",
+            ] {
+                for value in [
+                    "'s3://b/p?access-key=AKIA&secret-access-key=SECRET'",
+                    // Not a literal: the text ends after the `=`.
+                    "concat('s3://b/p?access-key=AKIA', '&secret-access-key=SECRET')",
+                ] {
+                    let sql = format!("SET {prefix}{name} = {value}");
+                    let out = parse(&sql, &ParseOptions::default()).unwrap();
+                    let ast::Stmt::Set(set_stmt) = &out.stmts[0] else {
+                        panic!("expected set");
+                    };
+                    let sec = set_stmt.secure_text();
+                    assert!(
+                        !sec.contains("AKIA") && !sec.contains("SECRET"),
+                        "secrets leaked for {sql}: {sec}"
+                    );
+                    assert_eq!(
+                        sec.contains("s3://b/p?access-key=xxxxxx&secret-access-key=xxxxxx"),
+                        value.starts_with('\''),
+                        "{sql}: {sec}"
+                    );
+                }
+            }
+        }
 
         // 3. DropQueryWatchStmt.Restore round-trip.
         let out_qw = parse("QUERY WATCH REMOVE 42", &ParseOptions::default()).unwrap();
