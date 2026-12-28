@@ -61,7 +61,7 @@
 
 ### 3.1 新栈执行器与计划（移植部分）
 
-- `SetExecutor.Next` 补全 `SET NAMES/CHARSET` 与系统变量分支（L1）；`setSysVariable` 会话分支、`setCharset`、`getVarValue` 按 Go 移植。`RequireDynamicPrivileges` 只有扩展注册的变量才有，tidb-rs 不注册扩展变量，标 L2 说明。SEM 不在本节点启用（与 `rewriteSystemVariable` 已有的 L2 一致）。
+- `SetExecutor.Next` 补全 `SET NAMES/CHARSET` 与系统变量分支（L1）；`setSysVariable` 会话分支、`setCharset`、`getVarValue` 按 Go 移植。`RequireDynamicPrivileges` 只有扩展注册的变量才有，tidb-rs 不注册扩展变量，标 L2 说明。开启安全增强模式（SEM）时，被隐藏的变量需要 `RESTRICTED_VARIABLES_ADMIN`，与 Go 相同（见 [D04.1](../D04.1-privilege/spec.md) §8）。
 - 计划期边界函数 `set_stmt_unported(assignment)`（`planbuilder.rs`，规划器与路由器共用同一个函数）对下列赋值返回拒绝理由；规划器据此返回 `blocked("D12.12", ...)`，保证语句在执行器打开之前被拒，不会"执行到一半再被拦"：
   1. `SET GLOBAL`，以及**任何**实例作用域变量的赋值（不看 `tidb_enable_legacy_instance_scope`）。Go 在 `set.go:139-144` 按该开关把非 GLOBAL 的实例作用域赋值改成 GLOBAL；同一条语句若先改开关、再改实例作用域变量，Go 按赋值顺序生效，而路由与计划期只能看到语句之前的开关值。为避免这一顺序问题，凡实例作用域变量一律不放行（它们的 `SET GLOBAL` 也要留在原型，见 §7.2），路由与计划期结论与开关无关；
   2. stale-read 四个变量：`tidb_snapshot`、`tx_read_ts`（含 `SET TRANSACTION READ ONLY AS OF`）、`tidb_read_staleness`、`tidb_enable_external_ts_read`——归 stale-read 切片（见 §5.4）。

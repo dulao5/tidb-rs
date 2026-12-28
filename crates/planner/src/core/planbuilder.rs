@@ -102,12 +102,48 @@ impl VisitInfo {
     }
 }
 
-/// `appendVisitInfoIsRestrictedUser` appends additional `VisitInfo` when SEM is enabled and the
-/// target user holds `RESTRICTED_USER_ADMIN`. SEM is not enabled in `tidb-rs`, so this is a no-op
-/// returning `visit_info` unchanged (matching Go `if !sem.IsEnabled() { return visitInfo }`).
-// go: appendVisitInfoIsRestrictedUser L2 (SEM is disabled in tidb-rs; returns visit_info unchanged)
-pub fn append_visit_info_is_restricted_user(visit_info: Vec<VisitInfo>) -> Vec<VisitInfo> {
-    visit_info
+/// appendVisitInfoIsRestrictedUser appends additional visitInfo if the user has a
+/// special privilege called "RESTRICTED_USER_ADMIN". It only applies when SEM is enabled.
+// go: appendVisitInfoIsRestrictedUser L1
+pub fn append_visit_info_is_restricted_user(
+    visit_info: &mut Vec<VisitInfo>,
+    checker: Option<&dyn tidb_privilege::PrivilegeManager>,
+    user: &tidb_parser::auth::UserIdentity,
+    priv_: &str,
+) {
+    if !tidb_base::sem::is_enabled() {
+        return;
+    }
+    if checker.is_some_and(|c| {
+        c.request_dynamic_verification_with_user("RESTRICTED_USER_ADMIN", false, Some(user))
+    }) {
+        let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+            .gen_with_stack_by_args(tidb_base::go_args![priv_.to_owned()]);
+        crate::core::logical_plan_builder::append_dynamic_visit_info(
+            visit_info,
+            vec![priv_.to_owned()],
+            false,
+            Some(err),
+        );
+    }
+}
+
+/// The visit info of reading or setting `name_in_lower`, a system variable hidden by SEM.
+// go-part: PlanBuilder.buildSet, expressionRewriter.rewriteSystemVariable (the SEM check)
+pub(crate) fn append_visit_info_of_invisible_sys_var(
+    visit_info: &mut Vec<VisitInfo>,
+    name_in_lower: &str,
+) {
+    if tidb_base::sem::is_enabled() && tidb_base::sem::is_invisible_sys_var(name_in_lower) {
+        let err = tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+            .gen_with_stack_by_args(tidb_base::go_args!["RESTRICTED_VARIABLES_ADMIN"]);
+        crate::core::logical_plan_builder::append_dynamic_visit_info(
+            visit_info,
+            vec!["RESTRICTED_VARIABLES_ADMIN".to_owned()],
+            false,
+            Some(err),
+        );
+    }
 }
 
 /// GetDBTableInfo gets the accessed dbs and tables info.
@@ -449,9 +485,10 @@ pub fn new_plan_builder<'ast>(opts: &[&dyn PlanBuilderOpt]) -> PlanBuilder<'ast>
 
 /// Collects `CONNECTION_ADMIN` dynamic privilege visit info for `KILL <id>` when targeting
 /// another user's session (matching Go `PlanBuilder.Build` `*ast.KillStmt`).
-// go-part: PlanBuilder.Build (KillStmt; auto-analyze & SEM checks omitted until ported)
+// go-part: PlanBuilder.Build (KillStmt; auto-analyze check omitted until ported)
 pub fn collect_kill_visit_info(
     sm: Option<&dyn tidb_sessionctx::session_mgr::SessionManager>,
+    checker: Option<&dyn tidb_privilege::PrivilegeManager>,
     login_user: Option<&str>,
     connection_id: u64,
     has_expr: bool,
@@ -470,6 +507,16 @@ pub fn collect_kill_visit_info(
             vec!["CONNECTION_ADMIN".to_owned()],
             false,
             Some(err),
+        );
+        append_visit_info_is_restricted_user(
+            &mut visit_info,
+            checker,
+            &tidb_parser::auth::UserIdentity {
+                username: pi.user.clone(),
+                hostname: pi.host.clone(),
+                ..Default::default()
+            },
+            "RESTRICTED_CONNECTION_ADMIN",
         );
     }
     visit_info
@@ -568,6 +615,10 @@ impl<'ast> PlanBuilder<'ast> {
         match node {
             Stmt::Select(x) => {
                 if x.select_into_opt.is_some() {
+                    if tidb_base::sem::is_enabled() {
+                        return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedWithSem
+                            .gen_with_stack_by_args(tidb_base::go_args!["SELECT INTO"]));
+                    }
                     // glue: blocked-by:D09.15 (SELECT ... INTO OUTFILE: buildSelectInto)
                     return Err(blocked("D09.15", "SELECT ... INTO OUTFILE"));
                 }
@@ -694,7 +745,7 @@ impl<'ast> PlanBuilder<'ast> {
     /// `SET @@session.x = ...`, including stale-read variables), instance-scope `SET GLOBAL`
     /// (with `SYSTEM_VARIABLES_ADMIN` / `SUPER` privilege enforcement), and `SET NAMES` /
     /// `SET CHARSET` are built. A `SET GLOBAL` that would write is refused by `SetExecutor`.
-    // go: PlanBuilder.buildSet L2 (no SEM check: SEM is not enabled on this node)
+    // go: PlanBuilder.buildSet L2 (the SEM check is append_visit_info_of_invisible_sys_var)
     pub fn build_set(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -716,6 +767,7 @@ impl<'ast> PlanBuilder<'ast> {
                     Some(err),
                 );
             }
+            append_visit_info_of_invisible_sys_var(&mut self.visit_info, &var.name.to_lowercase());
             let mut assign = tidb_expression::VarAssignment {
                 name: var.name.clone(),
                 expr: None,
@@ -930,10 +982,11 @@ impl<'ast> PlanBuilder<'ast> {
     }
 
     /// Privilege-checked `KILL` builder (Go `PlanBuilder.buildSimple` `*ast.KillStmt` arm).
-    // go-part: PlanBuilder.buildSimple (KillStmt; auto-analyze & SEM checks omitted until ported)
+    // go-part: PlanBuilder.buildSimple (KillStmt; auto-analyze check omitted until ported)
     pub fn build_kill(&mut self, ctx: &PlanCtx<'_>, raw: &KillStmt) -> Simple {
         self.visit_info.extend(collect_kill_visit_info(
             ctx.session_manager.as_deref(),
+            ctx.privilege_manager.as_deref(),
             ctx.vars.user.as_ref().map(|u| u.username.as_str()),
             raw.connection_id,
             raw.expr.is_some(),

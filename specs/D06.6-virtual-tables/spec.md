@@ -25,7 +25,7 @@ Paired follow-up block: `D10.11` (`buildMemTable` allowlist removal after `D06.6
 ### 1.1 Breakdown of the 52 Remaining `D06.6` Functions
 
 1. **Already implemented in `tidb-rs`, needing `// go:` tags / minor extraction (`18` functions)**:
-   - `pkg/infoschema/cluster.go:151` `GetInstanceAddr` — already implemented at `crates/session/src/session.rs:4122` (`SessionCore::get_instance_addr`, `L2`: SEM fails closed at startup `#1499`).
+   - `pkg/infoschema/cluster.go:151` `GetInstanceAddr` — already implemented at `crates/session/src/session.rs:4122` (`SessionCore::get_instance_addr`, `L2`: the Security Enhanced Mode check is the shared function `tidb_executor::glue::hides_instance_details`).
    - `pkg/infoschema/tables.go:1017` `GetTableTiDBHotRegionsHistoryCols` — already implemented at `crates/infoschema/src/memtables.rs:2257` (`L1`).
    - `pkg/infoschema/tables.go:1100` `GetTableTiKVRegionPeersCols` — already implemented at `crates/infoschema/src/memtables.rs:2354` (`L1`).
    - `pkg/infoschema/tables.go` in `crates/executor/src/cluster_info.rs` (**11 functions**, currently `// glue: D06.6`):
@@ -55,7 +55,7 @@ Paired follow-up block: `D10.11` (`buildMemTable` allowlist removal after `D06.6
    - `GetTiFlashServerInfo` (`:2616`) — filters `get_store_server_info` to `"tiflash"` (returns `ErrUnsupportedOp` if `disaggregated_tiflash` is set).
 
 3. **New read-side virtual-table data providers (`6` functions + `15` `INFORMATION_SCHEMA` table schemas)**:
-   - `pkg/infoschema/tables.go:2253` `SysVarHiddenForSem` (`L2`: SEM fails closed at startup `#1499`, so returns `false`).
+   - `pkg/infoschema/tables.go:2253` `SysVarHiddenForSem` (`sys_var_hidden_for_sem`; the privilege check is `tidb_executor::glue::sees_restricted_sys_vars`).
    - `pkg/infoschema/tables.go:2265` `GetDataFromSessionVariables` (`L1`): iterates `variable::get_sys_vars()`, skips `sys_var_hidden_for_sem`, resolves each via `get_session_or_global_system_var`, returns `[VARIABLE_NAME, VARIABLE_VALUE]` rows (shared by both `INFORMATION_SCHEMA.SESSION_VARIABLES` and `PERFORMANCE_SCHEMA.SESSION_VARIABLES`).
    - `pkg/infoschema/tables.go:2285` `GetDataFromSessionConnectAttrs` (`L1`): reads `SessionManager::get_con_attrs(user)` (already implemented in `crates/server/src/session_mgr.rs:827`), sorts keys per connection ID, emits `(PROCESSLIST_ID, ATTR_NAME, ATTR_VALUE, ORDINAL_POSITION)` (shared by `PERFORMANCE_SCHEMA.SESSION_CONNECT_ATTRS` and `PERFORMANCE_SCHEMA.SESSION_ACCOUNT_CONNECT_ATTRS`).
    - `pkg/infoschema/perfschema/tables.go:236` `perfSchemaTable.getRows`

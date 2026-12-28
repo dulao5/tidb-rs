@@ -31,6 +31,7 @@ pub mod panic_guard;
 pub mod rate;
 pub mod redact;
 pub mod selection;
+pub mod sem;
 pub mod structured_log;
 pub mod terror;
 mod terror_registry;

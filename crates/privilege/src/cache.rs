@@ -20,6 +20,7 @@ use tidb_base::mysql::{
     InsertPriv, Priv2SetStr, Priv2Str, PrivilegeType, ProcessPriv, ReferencesPriv, SQLMode,
     SelectPriv, ShowDBPriv, ShowViewPriv, SuperPriv, SystemDB, TriggerPriv, UpdatePriv, UsagePriv,
 };
+use tidb_base::sem;
 use tidb_base::tls::SanType;
 use tidb_parser::auth::RoleIdentity;
 use tidb_types::datum::{Datum, new_string_datum};
@@ -1523,7 +1524,7 @@ impl MySQLPrivilege {
         false
     }
 
-    // go: MySQLPrivilege.RequestDynamicVerification L2 (SEM is not ported yet)
+    // go: MySQLPrivilege.RequestDynamicVerification L1
     pub fn request_dynamic_verification(
         &self,
         active_roles: &[RoleIdentity],
@@ -1541,6 +1542,11 @@ impl MySQLPrivilege {
             with_grant,
         ) {
             return true;
+        }
+        // If SEM is enabled, and the privilege is of type restricted, do not fall through
+        // to using SUPER as a replacement privilege.
+        if sem::is_enabled() && sem::is_restricted_privilege(&priv_name) {
+            return false;
         }
         if with_grant && !self.request_verification(active_roles, user, host, "", "", "", GrantPriv)
         {

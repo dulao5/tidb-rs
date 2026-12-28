@@ -53,6 +53,33 @@ pub trait PlanReplayerHandle: Send + Sync {
     fn get_tasks(&self) -> Vec<PlanReplayerTaskKey>;
 }
 
+/// Whether the session sees the system variables that Security Enhanced Mode hides: SEM is off,
+/// there is no privilege manager, or the user has `RESTRICTED_VARIABLES_ADMIN`.
+// go-part: SysVarHiddenForSem (the privilege check)
+pub(crate) fn sees_restricted_sys_vars(sctx: &dyn SessionContext) -> bool {
+    !tidb_base::sem::is_enabled()
+        || sctx.get_privilege_manager().is_none_or(|c| {
+            c.request_dynamic_verification(
+                &sctx.get_session_vars().active_roles,
+                "RESTRICTED_VARIABLES_ADMIN",
+                false,
+            )
+        })
+}
+
+/// Whether Security Enhanced Mode hides addresses and other details of the cluster's instances:
+/// SEM is on and the user lacks `RESTRICTED_TABLES_ADMIN`, or there is no privilege manager.
+// go-part: GetInstanceAddr, memtableRetriever.{dataForTiKVStoreStatus,dataForTiDBClusterInfo,setDataForServersInfo} (the SEM check)
+pub fn hides_instance_details(
+    checker: Option<&dyn tidb_privilege::PrivilegeManager>,
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+) -> bool {
+    tidb_base::sem::is_enabled()
+        && !checker.is_some_and(|c| {
+            c.request_dynamic_verification(active_roles, "RESTRICTED_TABLES_ADMIN", false)
+        })
+}
+
 /// The `sessionctx.Context` surface of the executor framework (see the module comment).
 pub trait SessionContext: Send {
     /// `GetSessionVars()`.

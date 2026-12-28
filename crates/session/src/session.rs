@@ -4739,6 +4739,7 @@ impl SessionContext for SessionCore {
                 .external_read
                 .config
                 .and_then(|c| c.mode.pinned_ts()),
+            instance_addr: self.sctx.instance_addr.clone(),
         };
         if let Some(state) = &eval_state {
             state.lock().side_effect = subquery_side_effect;
@@ -4942,17 +4943,13 @@ impl SessionContext for SessionCore {
         *self.sctx.cached_expr_ctx.lock() = None;
         *self.sctx.cached_refresh_expr_ctx.lock() = None;
     }
-    /// `infoschema.GetInstanceAddr` (`pkg/infoschema/cluster.go:151-164`).
-    // go: pkg/infoschema/cluster.go GetInstanceAddr L2 (SEM fails closed at startup, #1499; supports explicit override or global InfoSyncer)
+    // glue: infoschema.GetInstanceAddr
     fn get_instance_addr(&self) -> Result<String, Error> {
-        if let Some(addr) = &self.sctx.instance_addr {
-            return Ok(addr.clone());
-        }
-        let info = tidb_domain::infosync::get_server_info_global()?;
-        Ok(tidb_infoschema::cluster::join_host_port(
-            &info.ip,
-            info.status_port as u64,
-        ))
+        get_instance_addr(
+            self.sctx.instance_addr.as_deref(),
+            self.sctx.privilege_manager.as_deref(),
+            &self.sctx.vars.active_roles,
+        )
     }
     // glue: interface method BindHandle.GetAllGlobalBindings for ShowExec.fetchShowBind (reads cache, zero KV scan)
     fn get_all_global_bindings(
@@ -5214,7 +5211,7 @@ impl SessionContext for SessionCore {
     }
     /// Encodes the session-layer `SessionStates` fields for `SHOW SESSION_STATES`
     /// (Go `session.EncodeSessionStates`, `pkg/session/session.go:4665-4743`).
-    // go: session.EncodeSessionStates L2 (read-only node: no temporary tables, advisory locks, LOCK TABLES, or SEM; prepared_stmts/token encoded in executor show.rs)
+    // go: session.EncodeSessionStates L2 (read-only node: no temporary tables, advisory locks or LOCK TABLES; prepared_stmts/token encoded in executor show.rs)
     fn encode_session_states(
         &mut self,
         states: &mut tidb_sessionctx::sessionstates::SessionStates,
@@ -5235,6 +5232,9 @@ impl SessionContext for SessionCore {
             handle.encode_session_states(states)?;
         }
         // Encode session system variables (Go session.go:4705-4743).
+        let has_restrict_var_priv = self.sctx.privilege_manager.as_ref().is_none_or(|c| {
+            c.request_dynamic_verification(&vars.active_roles, "RESTRICTED_VARIABLES_ADMIN", false)
+        });
         let mut sys_vars = HashMap::new();
         for sv in get_sys_vars() {
             if sv.has_none_scope() || !sv.has_session_scope() || sv.read_only {
@@ -5242,6 +5242,30 @@ impl SessionContext for SessionCore {
             }
             let (val, keep) = vars.get_session_states_system_var(sv.name)?;
             if !keep {
+                continue;
+            }
+            if !has_restrict_var_priv
+                && tidb_base::sem::is_enabled()
+                && tidb_base::sem::is_invisible_sys_var(sv.name)
+            {
+                // If the variable has a global scope, it should be the same with the global one.
+                // Otherwise, it should be the same with the default value.
+                let default_val = if sv.has_global_scope() {
+                    vars.get_global_system_var(sv.name)?
+                } else {
+                    sv.value.clone()
+                };
+                if val != default_val {
+                    // Case 1: the RESTRICTED_VARIABLES_ADMIN is revoked after setting the session variable.
+                    // Case 2: the global variable is updated after the session is created.
+                    // In any case, the variable can't be set in the new session, so give up.
+                    return Err(
+                        ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(format!(
+                            "session has set invisible variable '{}'",
+                            sv.name
+                        ))),
+                    );
+                }
                 continue;
             }
             sys_vars.insert(sv.name.to_owned(), val);
@@ -5629,6 +5653,29 @@ async fn fetch_ticdc_server_info_from_domain(
     Ok(entries)
 }
 
+/// `infoschema.GetInstanceAddr` (`pkg/infoschema/cluster.go:151-164`), for `SessionCore` and
+/// [`SubquerySessionCtx`]. `addr` is an explicit address that replaces the global InfoSyncer's.
+// go: pkg/infoschema/cluster.go GetInstanceAddr L2 (supports explicit override or global InfoSyncer)
+fn get_instance_addr(
+    addr: Option<&str>,
+    checker: Option<&dyn tidb_privilege::PrivilegeManager>,
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+) -> Result<String, Error> {
+    if tidb_executor::glue::hides_instance_details(checker, active_roles) {
+        return Ok(tidb_domain::infosync::get_server_info_global()?
+            .ddl_id
+            .clone());
+    }
+    if let Some(addr) = addr {
+        return Ok(addr.to_owned());
+    }
+    let info = tidb_domain::infosync::get_server_info_global()?;
+    Ok(tidb_infoschema::cluster::join_host_port(
+        &info.ip,
+        info.status_port as u64,
+    ))
+}
+
 /// Cloned session handles shared by [`SubquerySessionCtx`] when executing an uncorrelated
 /// subquery during planning (`EvalSubqueryFirstRow`).
 // glue: N2 subquery evaluation context parts without cyclic Arc or &mut SessionCore alias
@@ -5657,6 +5704,7 @@ struct SubquerySessionShared {
     read_ts: Option<SubqueryReadTsSnapshot>,
     process_info: Arc<ProcessInfoSlot>,
     ext_pinned_ts: Option<u64>,
+    instance_addr: Option<String>,
 }
 
 /// Starts a timestamp request without waiting for it, so that PD answers while this thread
@@ -5694,6 +5742,18 @@ struct SubquerySessionCtx<'a> {
 }
 
 impl SessionContext for SubquerySessionCtx<'_> {
+    // The default of these two is "none", which Security Enhanced Mode would take for a session
+    // that may see everything.
+    fn get_privilege_manager(&self) -> Option<tidb_privilege::PrivilegeManagerRef> {
+        self.shared.plan_ctx.privilege_manager.clone()
+    }
+    fn get_instance_addr(&self) -> Result<String, Error> {
+        get_instance_addr(
+            self.shared.instance_addr.as_deref(),
+            self.shared.plan_ctx.privilege_manager.as_deref(),
+            &self.vars.active_roles,
+        )
+    }
     fn trace_span(&self) -> Option<tidb_execdetails::tracing::util::SpanHandle> {
         self.trace_span.clone()
     }
