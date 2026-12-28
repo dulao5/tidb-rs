@@ -1819,3 +1819,24 @@ rationale = "The view is valid and its columns are known; tools that read INFORM
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "The baseline is upgraded to a version with the upstream fix (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- The declared length of a TO_BASE64 column does not depend on the data ----
+
+[[ruling]]
+id = "R124"
+name = "to-base64-column-length-as-planned"
+class = "divergence"
+plane = "metadata"
+layer = "integrationtest"
+unit = '^expression/issues$'
+stmt = '(?i)^select to_base64\(title\), to_base64\(content\) from papers$'
+lines = [739, 741]
+detail = '^col\[1\]\.length: A=67108864 B=1733056972$'
+example = "expression/issues:739"
+test = "tools/ab/src/rulings.rs::shipped_r124_matches_only_the_length_go_lowers"
+source = "#1640 item 4; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8 plans the length 1733056972 for `to_base64(longtext)`, as tidb-rs does. While it evaluates the first value that is not NULL it lowers the length of the column to MaxBlobWidth (builtinToBase64Sig, pkg/expression/builtin_string.go:3578 and builtin_string_vec.go:2520), before the column definitions are sent: 67108864 when the table has a value, 1733056972 when it is empty. The rows are equal."
+rationale = "Neither value is the real maximum (1733056972 is what is left after an overflow of 32 bits). In tidb-rs the metadata of a statement does not depend on its data, and execution does not change a plan."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The planned length is corrected or no longer changed while the statement runs (difference disappears, delete this ruling), a client is found that needs Go's value, or the owner overrides this ruling."

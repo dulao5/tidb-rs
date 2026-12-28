@@ -1019,6 +1019,29 @@ approver = "pending-owner"
     }
 
     #[test]
+    fn shipped_r124_matches_only_the_length_go_lowers() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let sql = "select to_base64(title), to_base64(content) from papers";
+        let mut kind = |line, detail: &str| {
+            l.rule_at(
+                "integrationtest",
+                "expression/issues",
+                Some(line),
+                sql,
+                "metadata",
+                detail,
+            )
+            .map(|h| h.kind("metadata"))
+        };
+        let d = "col[1].length: A=67108864 B=1733056972";
+        assert_eq!(kind(739, d).as_deref(), Some("ruled:R124"));
+        assert_eq!(kind(741, d).as_deref(), Some("ruled:R124"));
+        assert_eq!(kind(740, d), None);
+        assert_eq!(kind(739, "col[1].length: A=67108864 B=1"), None);
+        assert_eq!(kind(739, "col[0].length: A=67108864 B=1733056972"), None);
+    }
+
+    #[test]
     fn shipped_r75_matches_prepare_506_only() {
         let mut l = Ledger::parse(BUILT_IN).unwrap();
         let d = "warnings: count A=1 B=0; warnings: first differing row #0: \
