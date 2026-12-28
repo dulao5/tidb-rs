@@ -16,6 +16,7 @@ use tidb_base::mysql::{
     InsertPriv, LockTablesPriv, PrivilegeType, ProcessPriv, ReferencesPriv, SelectPriv,
     ShowViewPriv, UpdatePriv,
 };
+use tidb_base::sem;
 use tidb_base::tls::{SanType, TlsConnectionState, tls_cipher_to_string};
 use tidb_base::{Error, errno, errors, go_args};
 use tidb_parser::auth::{RoleIdentity, UserIdentity, get_user_and_host_name};
@@ -1236,7 +1237,7 @@ impl UserPrivileges {
 }
 
 impl PrivilegeManager for UserPrivileges {
-    // go: UserPrivileges.RequestVerification L2 (SEM / extensionAccessCheckFuncs / authPlugin hook not ported yet)
+    // go: UserPrivileges.RequestVerification L2 (extensionAccessCheckFuncs / authPlugin hook not ported yet)
     fn request_verification(
         &self,
         active_roles: &[RoleIdentity],
@@ -1253,6 +1254,30 @@ impl PrivilegeManager for UserPrivileges {
         }
 
         let db_lower = db.to_ascii_lowercase();
+        // If SEM is enabled and the user does not have the RESTRICTED_TABLES_ADMIN privilege
+        // there are some hard rules which overwrite system tables and schemas as read-only at most.
+        if sem::is_enabled()
+            && !self.request_dynamic_verification(active_roles, "RESTRICTED_TABLES_ADMIN", false)
+        {
+            if sem::is_invisible_table(&db_lower, &table.to_lowercase()) {
+                return false;
+            }
+            if (is_mem_db(&db_lower) || db_lower == mysql::SystemDB || db_lower == mysql::SysDB)
+                && matches!(
+                    priv_,
+                    CreatePriv
+                        | AlterPriv
+                        | DropPriv
+                        | IndexPriv
+                        | CreateViewPriv
+                        | InsertPriv
+                        | UpdatePriv
+                        | DeletePriv
+                )
+            {
+                return false;
+            }
+        }
         if is_mem_db(&db_lower) {
             if matches!(
                 priv_,
@@ -1297,7 +1322,7 @@ impl PrivilegeManager for UserPrivileges {
         )
     }
 
-    // go: UserPrivileges.RequestVerificationWithUser L2 (SEM not ported yet)
+    // go: UserPrivileges.RequestVerificationWithUser L1
     fn request_verification_with_user(
         &self,
         db: &str,
@@ -1408,6 +1433,14 @@ impl PrivilegeManager for UserPrivileges {
     fn db_is_visible(&self, active_roles: &[RoleIdentity], db: &str) -> bool {
         if self.skip_with_grant {
             return true;
+        }
+        // If SEM is enabled, respect hard rules about certain schemas being invisible
+        // before checking if the user has permissions granted to them.
+        if sem::is_enabled()
+            && !self.request_dynamic_verification(active_roles, "RESTRICTED_TABLES_ADMIN", false)
+            && sem::is_invisible_schema(db)
+        {
+            return false;
         }
         let mysql_priv = self.handle.get();
         if mysql_priv.db_is_visible(&self.user, &self.host, db) {

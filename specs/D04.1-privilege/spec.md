@@ -246,7 +246,7 @@ Go TiDB 将需要检验的权限需求收集到 `PlanBuilder.visitInfo`（`[]vis
 
 1. **基表与分区表**：在 `build_data_source` 完成表名解析与 `table_by_name`、确认非视图非内存表非 CTE 后、甚至可以紧随表类型分发各自登记，确保分支路径（无论静态/动态分区裁剪、`PARTITION(p0)` 显式分区指定、本地临时表、缓存表、`TABLESAMPLE`）统一生成 `VisitInfo`；本地临时表由后续 `VisitInfo4PrivCheck` 自动免检，与 Go 语义一致。
 2. **序列（`table_info.is_sequence()`）**：在 `build_data_source` 提前转换为 `build_table_dual` 之前（`logical_plan_builder.rs:2452-2459`），同样登记表读 `SelectPriv`，防止 `SELECT 1 FROM seq` 泄露序列存在性。
-3. **内存表（`build_mem_table`，`logical_plan_builder.rs:2415`）**：当 `D10.11` 落地移植 `build_mem_table` 时，同样在该函数内统一登记 `(db_name, table_info.name, SelectPriv)`（`column = "*"`）。配合 D04.1 `UserPrivileges::request_verification` 复刻 `privileges.go:174-189` 规则——`information_schema` 允许通过（开启 SEM 时不可见表除外）、`metrics_schema` 要求 `SelectPriv | ProcessPriv`、`performance_schema` 走标准表/列授权检验——即可系统性堵住 `SELECT 1 FROM performance_schema.*` 漏洞，同时不影响 `INFORMATION_SCHEMA` 的公开元数据查询。
+3. **内存表（`build_mem_table`，`logical_plan_builder.rs:2415`）**：在该函数内统一登记（2026-12-28 随 §8 落地） `(db_name, table_info.name, SelectPriv)`（`column = "*"`）。配合 D04.1 `UserPrivileges::request_verification` 复刻 `privileges.go:174-189` 规则——`information_schema` 允许通过（开启 SEM 时不可见表除外）、`metrics_schema` 要求 `SelectPriv | ProcessPriv`、`performance_schema` 走标准表/列授权检验——即可系统性堵住 `SELECT 1 FROM performance_schema.*` 漏洞，同时不影响 `INFORMATION_SCHEMA` 的公开元数据查询。
 
 #### （3）视图（规划用于 `D09.1` 第 2 部分 `BuildDataSourceFromView`）
 
@@ -431,7 +431,45 @@ spec 已由项目负责人确认（2026-11-26），按块边界分批落地（�
 
 ---
 
-## 8. 本文所用 ID
+## 8. 安全增强模式（SEM，`security.enable-sem = true`）
+
+状态：已实现读路径（2026-12-28，`#1499`；项目负责人要求支持，因为 TiDB Cloud 默认开启）。此前 tidb-rs 在该配置下拒绝启动。
+
+### 8.1 行为（与 Go v8.5.8 相同）
+
+启动时读一次配置，运行中不能切换。开启后，`SUPER` 不再代替 `RESTRICTED_*` 动态权限，必须显式授予。
+
+| 范围 | 没有对应权限时 | 需要的权限 | Go 位置 | tidb-rs 位置 |
+|---|---|---|---|---|
+| 启动 | `tidb_enable_enhanced_security = ON`，`hostname = localhost`，写一行 INFO 日志 | — | `cmd/tidb-server/main.go:787`、`sem.go` `Enable` | `apply_startup_global_vars` → `enable_security_enhanced_mode` |
+| `SUPER` 的含义 | 不满足 `RESTRICTED_*` | 显式授予 | `cache.go:1605` | `cache.rs` `request_dynamic_verification` |
+| 敏感系统表（`mysql.tidb`、`information_schema.cluster_config`、`performance_schema.*_profile_*`、整个 `metrics_schema` 等） | 报 1142；`SHOW DATABASES` 等看不到 `metrics_schema` | `RESTRICTED_TABLES_ADMIN` | `privileges.go:160`、`:908` | `privileges.rs` `request_verification`、`db_is_visible` |
+| 敏感系统变量（24 个，见 `sem.rs`） | `SELECT @@x`、`SET` 报 1227；`SHOW VARIABLES`、`VARIABLES_INFO` 不列出 | `RESTRICTED_VARIABLES_ADMIN` | `expression_rewriter.go:1815`、`planbuilder.go:743`、`infoschema/tables.go:2254` | `append_visit_info_of_invisible_sys_var`、`sys_var_hidden_for_sem` |
+| 状态变量 `tidb_gc_leader_desc` | `SHOW STATUS` 不列出 | `RESTRICTED_STATUS_ADMIN` | `show.go:1046` | `show.rs` |
+| 实例地址等（`CLUSTER_*` 的 `INSTANCE`、`CLUSTER_INFO`、`TIDB_SERVERS_INFO`、`TIKV_STORE_STATUS`） | 地址换成编号或 `NULL`，启动时间、运行时长、容量等置 `NULL`，与 Go 逐列相同 | `RESTRICTED_TABLES_ADMIN` | `cluster.go:157`、`infoschema_reader.go:1668`、`:1843`、`:2732` | `hides_instance_details` |
+| `KILL` 持有 `RESTRICTED_USER_ADMIN` 的用户的连接 | 报 1227 | `RESTRICTED_CONNECTION_ADMIN` | `planbuilder.go:3938`、`:4056` | `collect_kill_visit_info`、`append_visit_info_is_restricted_user` |
+| `SELECT ... INTO OUTFILE` | 一律报 8132 | 无 | `planbuilder.go:5912` | `planbuilder.rs` |
+| `SET GLOBAL require_secure_transport = ON` | 一律报错 | 无 | `sysvar.go:1291` | `variable/hooks.rs` |
+| `SHOW SESSION_STATES` | 会话里改过被隐藏的变量时报错 | `RESTRICTED_VARIABLES_ADMIN` | `session.go:4701`、`:4724` | `encode_session_states` |
+
+### 8.2 同时修复的两个问题
+
+1. **内存表没有登记表级 `SELECT` 检查**：§5.2（2）第 3 条要求登记，但 `build_mem_table` 一直没有做，所以 `SELECT 1 FROM performance_schema.<表>` 不检查权限。裁定 `R29`（每个数据源都做表级 `SELECT` 检查）本来就包含内存表。这个问题与 SEM 是否开启无关。
+2. **子查询用的会话包装没有转发权限管理器**：`SubquerySessionCtx` 使用默认实现（没有权限管理器），子查询里的检查会当作“全部可见”。现在转发 `get_privilege_manager` 与 `get_instance_addr`。
+
+### 8.3 维护者已定
+
+- 开关与名单放在最低层 `tidb-base`（`sem.rs`），因为权限管理器要读；修改两个系统变量的部分放在 `tidb-sessionctx`，因为 `tidb-base` 不能依赖它。
+- 如果配置要求 SEM，而启动流程没有开启它，`Server::new_server` 报错，不提供服务。Go 没有这一步；它只防止以后改启动流程时漏掉开关，用户不会遇到。
+
+### 8.4 未包含
+
+- 写路径：`CREATE/ALTER/DROP USER`、`GRANT/REVOKE`、`SET PASSWORD` 对受限用户的检查（`planbuilder.go:3876`–`:3958`、`:4043`，`simple.go:1825`、`:2331`）、`IMPORT INTO`（`planbuilder.go:4913`）、`BACKUP/RESTORE`（`brie.go:310`、`:316`）。这些语句现在整体被拒绝，移植时一起做。
+- 扩展注册的变量与函数（`set.go:123`、`expression/extension.go:132`）：tidb-rs 没有扩展。
+
+---
+
+## 9. 本文所用 ID
 
 | ID | 含义 |
 |---|---|

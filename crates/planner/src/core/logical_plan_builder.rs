@@ -9299,6 +9299,10 @@ impl<'ast> PlanBuilder<'ast> {
             TableTiKVRegionPeers, TableTiKVRegionStatus, TableViews,
         };
 
+        // R29 (specs/D04.1-privilege/spec.md §5.2 item 3): without it a query that names no
+        // column (`SELECT 1 FROM performance_schema.t`) would read the table unchecked.
+        self.append_table_select_visit_info(&db_name.l, &table_info.name.l);
+
         let up_tbl = table_info.name.o.to_uppercase();
         let mut query_time_range = crate::util::misc::QueryTimeRange::default();
         let extractor_opt: Option<Box<dyn MemTablePredicateExtractor>> = if db_name.l

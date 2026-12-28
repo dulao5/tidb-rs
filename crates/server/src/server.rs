@@ -381,11 +381,11 @@ impl Server {
     /// capability flags, `init()`, `setTxnScope()`, `setSystemTimeZoneVariable()`, TLS certificate
     /// loading + optional 30-day auto-TLS rotation on `ctrl_handle`, `setSSLVariable()`,
     /// `ClientSSL` capability bit, and `variable.RegisterStatistics`.
-    // glue: fail-closed check for unsupported security config options (#1499)
-    fn check_unsupported_server_config(cfg: &Config) -> Result<(), Error> {
-        if cfg.security.enable_sem {
+    // glue: never serve without the Security Enhanced Mode the config asks for (#1499)
+    fn check_security_enhanced_mode(cfg: &Config) -> Result<(), Error> {
+        if cfg.security.enable_sem && !tidb_base::sem::is_enabled() {
             return Err(tidb_base::errors::new(
-                tidb_base::config::ERR_ENABLE_SEM_UNSUPPORTED,
+                "security.enable-sem = true, but Security Enhanced Mode was not enabled at startup",
             ));
         }
         Ok(())
@@ -398,7 +398,7 @@ impl Server {
         session_mgr: Arc<ServerSessionManager>,
         ctrl_handle: Option<tokio::runtime::Handle>,
     ) -> Result<Arc<Self>, Error> {
-        Self::check_unsupported_server_config(&cfg)?;
+        Self::check_security_enhanced_mode(&cfg)?;
         init();
         crate::metrics::init();
         tidb_session::metrics::init();
@@ -590,7 +590,7 @@ impl Server {
         tls_config: Option<Arc<TlsServerConfig>>,
         sysvar_ready: Arc<AtomicBool>,
     ) -> Result<Arc<Self>, Error> {
-        Self::check_unsupported_server_config(&cfg)?;
+        Self::check_security_enhanced_mode(&cfg)?;
         init();
         crate::metrics::init();
         tidb_session::metrics::init();
@@ -2084,7 +2084,7 @@ mod tests {
     }
 
     #[test]
-    fn new_server_rejects_enable_sem_true() {
+    fn new_server_needs_security_enhanced_mode_enabled() {
         let mut cfg = Config::default();
         cfg.security.enable_sem = true;
         let err = Server::new_server(
@@ -2094,16 +2094,15 @@ mod tests {
             None,
         )
         .err()
-        .expect("Server::new_server must fail closed when security.enable-sem = true");
+        .expect("Server::new_server must not serve without the configured mode");
         assert!(
-            err.to_string().contains("security.enable-sem")
-                && err.to_string().contains("enable-sem = false"),
+            err.to_string().contains("was not enabled at startup"),
             "unexpected error message: {err}"
         );
     }
 
     #[test]
-    fn new_with_config_and_sysvar_ready_rejects_enable_sem_true() {
+    fn new_with_config_and_sysvar_ready_needs_security_enhanced_mode_enabled() {
         let mut cfg = Config::default();
         cfg.security.enable_sem = true;
         let err = Server::new_with_config_and_sysvar_ready(
@@ -2115,11 +2114,10 @@ mod tests {
         )
         .err()
         .expect(
-            "Server::new_with_config_and_sysvar_ready must fail closed when security.enable-sem = true",
+            "Server::new_with_config_and_sysvar_ready must not serve without the configured mode",
         );
         assert!(
-            err.to_string().contains("security.enable-sem")
-                && err.to_string().contains("enable-sem = false"),
+            err.to_string().contains("was not enabled at startup"),
             "unexpected error message: {err}"
         );
     }
