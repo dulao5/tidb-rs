@@ -1135,6 +1135,17 @@ pub fn set_sys_var(name: &str, value: &str) {
     OVERLAY.write().insert(tmp.name, Arc::new(tmp));
 }
 
+/// Enable enables Security Enhanced Mode (SEM). The server calls it once, at startup: changing it
+/// while users are connected may be a security risk.
+// go: pkg/util/sem/sem.go Enable L1
+pub fn enable_security_enhanced_mode() {
+    tidb_base::sem::set_enabled(true);
+    set_sys_var("tidb_enable_enhanced_security", On);
+    set_sys_var("hostname", super::tidb_defs::DefHostname);
+    // write to log so users understand why some operations are weird.
+    tidb_base::log_info!("tidb-server is operating with security enhanced mode (SEM) enabled");
+}
+
 /// GetSysVars returns every registered variable (Go deep-copies the map; the registry is
 /// immutable here, so this iterates it).
 // go: GetSysVars L2 (an iterator over the registry instead of a copied map)

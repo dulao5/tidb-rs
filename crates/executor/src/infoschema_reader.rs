@@ -443,7 +443,7 @@ impl MemTableRetriever {
     /// [`build_variables_info_rows`] because `GetSessionOrGlobalSystemVar` requires
     /// `&mut SessionVars` (N2). Rust outputs variables in deterministic `REGISTRY.vars`
     /// registration order rather than Go's random map iteration order (`[M-MAPORDER]`).
-    // go: memtableRetriever.setDataForVariablesInfo L2 (rows materialized in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars, N2; SEM disabled; deterministic REGISTRY order, M-MAPORDER)
+    // go: memtableRetriever.setDataForVariablesInfo L2 (rows materialized in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars, N2; deterministic REGISTRY order, M-MAPORDER)
     fn set_data_for_variables_info(&mut self) -> Result<(), Error> {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {
@@ -2136,8 +2136,8 @@ impl MemTableRetriever {
     ///
     /// Server info entries are fetched via `SessionContext::fetch_all_server_info` in
     /// [`crate::memtable_reader::build_mem_table`] (N2, with `--schema-sync=false` local fallback).
-    /// Row order is deterministic by `ddl_id` (`[M-MAPORDER]`), and SEM is disabled in `tidb-rs`.
-    // go: memtableRetriever.setDataForServersInfo L2 ([M-MAPORDER] fetched via SessionContext::fetch_all_server_info in build_mem_table, N2; sorted by ddl_id; SEM disabled)
+    /// Row order is deterministic by `ddl_id` (`[M-MAPORDER]`).
+    // go: memtableRetriever.setDataForServersInfo L2 ([M-MAPORDER] fetched via SessionContext::fetch_all_server_info in build_mem_table, N2; sorted by ddl_id)
     fn set_data_for_servers_info(&mut self) -> Result<(), Error> {
         let rows = self.precomputed_rows.take().unwrap_or_default();
         for row in &rows {
@@ -2148,7 +2148,7 @@ impl MemTableRetriever {
     }
 
     /// `memtableRetriever.dataForTiKVStoreStatus` (`infoschema_reader.go:1620-1684`).
-    // go: memtableRetriever.dataForTiKVStoreStatus L2 (uses Storage::diag_storage PD HTTP facade via Helper::from_storage; SEM disabled)
+    // go: memtableRetriever.dataForTiKVStoreStatus L2 (uses Storage::diag_storage PD HTTP facade via Helper::from_storage)
     async fn data_for_tikv_store_status(&mut self) -> Result<(), Error> {
         let Some(store) = self
             .store
@@ -2163,6 +2163,10 @@ impl MemTableRetriever {
         let tikv_helper = tidb_store::driver::helper::Helper::from_storage(store);
         let pd_cli = tikv_helper.try_get_pd_http_client()?;
         let stores_stat = pd_cli.get_stores().await?;
+        let hide = crate::glue::hides_instance_details(
+            self.privilege_manager.as_deref(),
+            &self.active_roles,
+        );
         for store_stat in stores_stat.stores {
             let label_json_bytes = store_stat.store.labels_json_bytes()?;
             let mut bj = tidb_types::json::BinaryJSON::default();
@@ -2173,7 +2177,7 @@ impl MemTableRetriever {
             let start_ts = parse_pd_rfc3339_datetime(&store_stat.status.start_ts)?;
             let last_hb_ts = parse_pd_rfc3339_datetime(&store_stat.status.last_heartbeat_ts)?;
 
-            let row = vec![
+            let mut row = vec![
                 new_int_datum(store_stat.store.id),
                 str_datum(&store_stat.store.address),
                 new_int_datum(store_stat.store.state),
@@ -2194,6 +2198,13 @@ impl MemTableRetriever {
                 new_time_datum(last_hb_ts),
                 str_datum(&store_stat.status.uptime),
             ];
+            if hide {
+                // Patch out IP addresses etc if the user does not have the RESTRICTED_TABLES_ADMIN
+                // privilege: ADDRESS, CAPACITY, AVAILABLE, START_TS, UPTIME.
+                for i in [1, 6, 7, 16, 18] {
+                    row[i] = Datum::default();
+                }
+            }
             self.record_memory_consume(&row)?;
             self.rows.push(row);
         }
@@ -2442,7 +2453,7 @@ impl MemTableRetriever {
     }
 
     /// `memtableRetriever.dataForTiDBClusterInfo` (`infoschema_reader.go:1814-1857`).
-    // go: memtableRetriever.dataForTiDBClusterInfo L2 (uses Storage::diag_storage + etcd topology captured in build_mem_table, N2; SEM disabled)
+    // go: memtableRetriever.dataForTiDBClusterInfo L2 (uses Storage::diag_storage + etcd topology captured in build_mem_table, N2)
     async fn data_for_tidb_cluster_info(
         &mut self,
         stmt_ctx: Option<&tidb_sessionctx::stmtctx::StatementContext>,
@@ -2461,6 +2472,10 @@ impl MemTableRetriever {
                 return Err(err);
             }
         };
+        let hide = crate::glue::hides_instance_details(
+            self.privilege_manager.as_deref(),
+            &self.active_roles,
+        );
         let mut rows = Vec::with_capacity(servers.len());
         let now_sys = SystemTime::now();
         let now_go = system_time_to_go_time_local(now_sys);
@@ -2491,7 +2506,7 @@ impl MemTableRetriever {
             } else {
                 server.server_type.as_str()
             };
-            let row = vec![
+            let mut row = vec![
                 str_datum(server_type),
                 str_datum(&server.address),
                 str_datum(&server.status_addr),
@@ -2501,6 +2516,13 @@ impl MemTableRetriever {
                 str_datum(&uptime_str),
                 new_int_datum(server.server_id as i64),
             ];
+            if hide {
+                // INSTANCE becomes the server ID; STATUS_ADDRESS, START_TIME, UPTIME are NULL.
+                row[1] = str_datum(&server.server_id.to_string());
+                for i in [2, 5, 6] {
+                    row[i] = Datum::default();
+                }
+            }
             self.record_memory_consume(&row)?;
             rows.push(row);
         }
@@ -3502,13 +3524,18 @@ fn build_string_from_labels(labels: &BTreeMap<String, String>) -> String {
 // glue: row datum builder for setDataForServersInfo
 pub(crate) fn build_servers_info_rows(
     mut servers: Vec<crate::glue::ServerInfoEntry>,
+    hide_ip: bool,
 ) -> Vec<Vec<Datum>> {
     servers.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
     let mut rows = Vec::with_capacity(servers.len());
     for info in servers {
         rows.push(vec![
             str_datum(&info.ddl_id),
-            str_datum(&info.ip),
+            if hide_ip {
+                Datum::default()
+            } else {
+                str_datum(&info.ip)
+            },
             new_int_datum(info.port as i64),
             new_int_datum(info.status_port as i64),
             str_datum(&info.lease),
@@ -3604,12 +3631,14 @@ fn get_auto_increment_id(is: &InfoSchemaRef, tbl_info: &TableInfo) -> i64 {
 /// while `&mut SessionVars` is available (N2).
 ///
 /// Output order is deterministic (`REGISTRY.vars` registration order), whereas Go iterates a map
-/// in random order (`[M-MAPORDER]`). When the session has no authenticated user (`vars.user == None`),
-/// all rows are returned matching Go (`SysVarHiddenForSem` is false since SEM is disabled).
+/// in random order (`[M-MAPORDER]`). `sees_restricted`: see `sys_var_hidden_for_sem`.
 // glue: materialize VARIABLES_INFO rows in build_mem_table because GetSessionOrGlobalSystemVar needs &mut SessionVars (N2)
-pub(crate) fn build_variables_info_rows(vars: &mut SessionVars) -> Vec<Vec<Datum>> {
+pub(crate) fn build_variables_info_rows(
+    vars: &mut SessionVars,
+    sees_restricted: bool,
+) -> Vec<Vec<Datum>> {
     let store = tidb_base::config::get_global_config().store.clone();
-    build_variables_info_rows_with_store(vars, &store, false)
+    build_variables_info_rows_with_store(vars, &store, false, sees_restricted)
 }
 
 /// Testable core of [`build_variables_info_rows`] with explicit `store` and `in_test` arguments.
@@ -3618,11 +3647,14 @@ pub(crate) fn build_variables_info_rows_with_store(
     vars: &mut SessionVars,
     store: &str,
     in_test: bool,
+    sees_restricted: bool,
 ) -> Vec<Vec<Datum>> {
     let sys_vars: Vec<_> = get_sys_vars().collect();
     let mut rows = Vec::with_capacity(sys_vars.len());
     for sv in sys_vars {
-        // SEM is disabled on tidb-rs (`enable_sem = false`), so `SysVarHiddenForSem` is false.
+        if tidb_infoschema::memtables::sys_var_hidden_for_sem(sees_restricted, sv.name) {
+            continue;
+        }
         let current_val = vars
             .get_session_or_global_system_var(sv.name)
             .unwrap_or_default();
@@ -6936,8 +6968,8 @@ mod tests {
             Some(Arc::new(|| Ok(0)));
         let mut vars = SessionVars::new(Box::new(NoopGlobalVarAccessor));
         assert!(vars.user.is_none());
-        let vi_rows_tikv = build_variables_info_rows_with_store(&mut vars, "tikv", false);
-        let vi_rows_uni = build_variables_info_rows_with_store(&mut vars, "unistore", false);
+        let vi_rows_tikv = build_variables_info_rows_with_store(&mut vars, "tikv", false, true);
+        let vi_rows_uni = build_variables_info_rows_with_store(&mut vars, "unistore", false, true);
         *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext_ts;
 
         assert_eq!(vi_rows_tikv.len(), get_sys_vars().count());
@@ -7485,30 +7517,33 @@ mod tests {
         let mut labels_b = BTreeMap::new();
         labels_b.insert("zone".to_owned(), "us-east".to_owned());
         labels_b.insert("role".to_owned(), "read-only".to_owned());
-        let precomputed = build_servers_info_rows(vec![
-            crate::glue::ServerInfoEntry {
-                ddl_id: "node-b".to_owned(),
-                ip: "10.0.0.2".to_owned(),
-                port: 4001,
-                status_port: 10081,
-                lease: "45s".to_owned(),
-                version: "8.5.8".to_owned(),
-                git_hash: "abc123".to_owned(),
-                labels: labels_b,
-                ..crate::glue::ServerInfoEntry::default()
-            },
-            crate::glue::ServerInfoEntry {
-                ddl_id: "node-a".to_owned(),
-                ip: "10.0.0.1".to_owned(),
-                port: 4000,
-                status_port: 10080,
-                lease: "45s".to_owned(),
-                version: "8.5.8".to_owned(),
-                git_hash: "def456".to_owned(),
-                labels: BTreeMap::new(),
-                ..crate::glue::ServerInfoEntry::default()
-            },
-        ]);
+        let precomputed = build_servers_info_rows(
+            vec![
+                crate::glue::ServerInfoEntry {
+                    ddl_id: "node-b".to_owned(),
+                    ip: "10.0.0.2".to_owned(),
+                    port: 4001,
+                    status_port: 10081,
+                    lease: "45s".to_owned(),
+                    version: "8.5.8".to_owned(),
+                    git_hash: "abc123".to_owned(),
+                    labels: labels_b,
+                    ..crate::glue::ServerInfoEntry::default()
+                },
+                crate::glue::ServerInfoEntry {
+                    ddl_id: "node-a".to_owned(),
+                    ip: "10.0.0.1".to_owned(),
+                    port: 4000,
+                    status_port: 10080,
+                    lease: "45s".to_owned(),
+                    version: "8.5.8".to_owned(),
+                    git_hash: "def456".to_owned(),
+                    labels: BTreeMap::new(),
+                    ..crate::glue::ServerInfoEntry::default()
+                },
+            ],
+            false,
+        );
         let mut srv_ret = MemTableRetriever::new(
             srv_meta,
             srv_cols,
