@@ -9704,6 +9704,12 @@ fn show_columns_and_desc_view_end_to_end() {
         &["d", "o", "l", "k"],
         "SELECT TIDB_DECODE_SQL_DIGESTS(`name`, 4096) AS `d`, TIDB_IS_DDL_OWNER() AS `o`, RELEASE_LOCK('a') AS `l`, TIDB_DECODE_KEY('74') AS `k` FROM `test`.`t_base`",
     );
+    let v_aes = view_of(
+        106,
+        "v_aes",
+        &["e", "d"],
+        "SELECT AES_ENCRYPT(`name`, 'k') AS `e`, AES_DECRYPT(`name`, 'k') AS `d` FROM `test`.`t_base`",
+    );
 
     db_test.deprecated.tables = Some(vec![
         Arc::clone(&t_base),
@@ -9711,11 +9717,12 @@ fn show_columns_and_desc_view_end_to_end() {
         Arc::clone(&v_broken),
         Arc::clone(&v_time),
         Arc::clone(&v_node),
+        Arc::clone(&v_aes),
     ]);
     let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
     rt.block_on(b.init_with_db_infos(vec![db_test], vec![], vec![], 1))
         .unwrap();
-    for ti in [&t_base, &v_ok, &v_broken, &v_time, &v_node] {
+    for ti in [&t_base, &v_ok, &v_broken, &v_time, &v_node, &v_aes] {
         let tbl = table_from_meta(
             tidb_infoschema::autoid::new_allocators_from_tbl_info(None, 1, ti),
             Arc::clone(ti),
@@ -9823,6 +9830,28 @@ fn show_columns_and_desc_view_end_to_end() {
     )
     .unwrap();
     assert_eq!(node_is_rows, [["d"], ["o"], ["l"], ["k"]]);
+
+    // Go fails here with 1356 (ErrViewInvalid), because `block_encryption_mode` is empty in the
+    // internal session that expands the view; tidb-rs uses its default (ruling R123).
+    let (_, aes_rows) = run_text(&mut s, "DESC v_aes").unwrap();
+    let aes_cols: Vec<[&str; 3]> = aes_rows
+        .iter()
+        .map(|r| [r[0].as_str(), r[1].as_str(), r[2].as_str()])
+        .collect();
+    assert_eq!(
+        aes_cols,
+        [["e", "varbinary(48)", "YES"], ["d", "varbinary(32)", "YES"]]
+    );
+    let (_, aes_is_rows) = run_text(
+        &mut s,
+        "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'v_aes' ORDER BY ORDINAL_POSITION",
+    )
+    .unwrap();
+    // COLUMN_TYPE is not normalized to `varbinary`, as in Go for every view.
+    assert_eq!(
+        aes_is_rows,
+        [["e", "var_string(48)"], ["d", "var_string(32)"]]
+    );
 
     // Broken view surfaces MySQL error 1356 (ErrViewInvalid) on first chunk fetch, matching Go
     // `ShowExec.Next` -> `fetchShowColumns` -> `tryFillViewColumnType`.

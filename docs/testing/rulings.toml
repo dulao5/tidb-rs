@@ -1803,3 +1803,19 @@ rationale = "tidb_plan_cache_invalidation_on_fresh_stats is ON by default, and G
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "The baseline is upgraded to a version where Go computes the statistics version from the refreshed tables (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- Views that call AES_ENCRYPT / AES_DECRYPT can be described ----
+
+[[ruling]]
+id = "R123"
+name = "describe-view-with-aes-functions"
+class = "divergence"
+plane = "b_error"
+layer = "none"
+test = "crates/session/src/tests/sbtest_results.rs::show_columns_and_desc_view_end_to_end"
+source = "#1708; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8: `create view v as select aes_encrypt(a, 'k') c from tk` can be read, but `desc v` fails with 1356 and INFORMATION_SCHEMA.COLUMNS has no row for it, with warning 1356; the same for AES_DECRYPT. The view is expanded in a session of the system session pool (pkg/executor/show.go:2616, pkg/executor/infoschema_reader.go:1130), where block_encryption_mode is empty, and aesEncryptFunctionClass.getFunction (pkg/expression/builtin_encryption.go:263) refuses an empty mode. tidb-rs answers `c varbinary(32)`."
+rationale = "The view is valid and its columns are known; tools that read INFORMATION_SCHEMA.COLUMNS miss it on Go. The upstream master branch uses the default mode when none is set (upstream PR `65538`, merged 2026-01-13, not in release-8.5 on 2026-12-28), which is what tidb-rs does."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The baseline is upgraded to a version with the upstream fix (difference disappears, delete this ruling), or the owner overrides this ruling."
