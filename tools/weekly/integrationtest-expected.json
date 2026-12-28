@@ -63,12 +63,6 @@
     "reason": "declared length of to_base64(longtext): Go lowers it to 67108864 while it evaluates the first row, tidb-rs keeps the planned length; the rows are equal",
     "issue": "#1640"
   },
-  "expression/plan_cache:199": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "same rows and same warnings; Go repeats one truncation warning once more (9 against 8): it renders the plan of the running statement for the process list and evaluates the constant again. Waits for a ruling",
-    "issue": "#1716"
-  },
   "expression/time:296": {
     "class": "bug",
     "category": "existing issue",
