@@ -2252,9 +2252,16 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
     /// newFunctionWithInit chooses which expression.NewFunctionImpl() will be used.
     ///
     /// `BuiltinFunctionUsageInc` is telemetry (spec §5 item 2).
-    // go: expressionRewriter.rewriteSystemVariable L2 (no SEM check: SEM is not enabled on this node)
+    // go: expressionRewriter.rewriteSystemVariable L2 (the SEM check is append_visit_info_of_invisible_sys_var)
     fn rewrite_system_variable(&mut self, v: &ast::VariableExpr) -> Result<(), Error> {
         let name = v.name.to_lowercase();
+        // Go appends this after the unknown-variable error, which drops the visit info anyway.
+        if let Some(pc) = self.plan_ctx.as_mut() {
+            crate::core::planbuilder::append_visit_info_of_invisible_sys_var(
+                &mut pc.builder.visit_info,
+                &name,
+            );
+        }
         let Some(vars) = self.plan_ctx.as_mut().and_then(|pc| pc.vars_mut()) else {
             return Err(tidb_base::errors::new(
                 "session vars required for system variable rewrite",
@@ -2280,7 +2287,6 @@ impl<'a, 'b, 's, 'ast> ExpressionRewriter<'a, 'b, 's, 'ast> {
                     .fast_gen_by_args(go_args![sys_var.name.to_owned()]),
             );
         }
-        // sem.IsEnabled() && sem.IsInvisibleSysVar: SEM is not enabled on tidb-rs.
         if v.explicit_scope && !sys_var.has_none_scope() {
             if v.is_global && !(sys_var.has_global_scope() || sys_var.has_instance_scope()) {
                 return Err(tidb_sessionctx::variable::error::ErrIncorrectScope

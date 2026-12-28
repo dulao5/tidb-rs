@@ -456,10 +456,16 @@ pub async fn build_mem_table(
             .ok_or_else(|| tidb_base::errors::new("InfoSchema is not available"))?;
         let plan_ctx = sctx.get_plan_ctx();
         let precomputed_rows = if v.table.name.o.as_str() == TableVariablesInfo {
-            Some(build_variables_info_rows(sctx.get_session_vars_mut()))
+            let sees_restricted = crate::glue::sees_restricted_sys_vars(sctx);
+            Some(build_variables_info_rows(
+                sctx.get_session_vars_mut(),
+                sees_restricted,
+            ))
         } else if v.table.name.o.as_str() == TableSessionVar {
+            let sees_restricted = crate::glue::sees_restricted_sys_vars(sctx);
             Some(get_data_from_session_variables(
                 sctx.get_session_vars_mut(),
+                sees_restricted,
             )?)
         } else if v.table.name.o.as_str() == TableUserAttributes {
             let raw_rows = sctx.fetch_user_attributes().await?;
@@ -475,7 +481,11 @@ pub async fn build_mem_table(
             Some(build_runaway_watches_rows(raw_rows))
         } else if v.table.name.o.as_str() == TableTiDBServersInfo {
             let servers = sctx.fetch_all_server_info().await?;
-            Some(build_servers_info_rows(servers))
+            let hide_ip = crate::glue::hides_instance_details(
+                plan_ctx.privilege_manager.as_deref(),
+                &sctx.get_session_vars().active_roles,
+            );
+            Some(build_servers_info_rows(servers, hide_ip))
         } else {
             None
         };
@@ -1224,8 +1234,10 @@ pub async fn build_mem_table(
     if v.db_name.l == tidb_infoschema::metadef::PerformanceSchemaName.l {
         let precomputed_session_vars =
             if v.table.name.l == tidb_infoschema::perfschema::tables::tableNameSessionVariables {
+                let sees_restricted = crate::glue::sees_restricted_sys_vars(sctx);
                 Some(get_data_from_session_variables(
                     sctx.get_session_vars_mut(),
+                    sees_restricted,
                 )?)
             } else {
                 None

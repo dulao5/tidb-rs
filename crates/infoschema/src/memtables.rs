@@ -3837,23 +3837,27 @@ impl PhysicalTable for DummyVirtualTable {
 }
 
 /// Checks if a given sysvar is hidden according to SEM and privileges
-/// (`pkg/infoschema/tables.go:2253-2262`).
-// go: SysVarHiddenForSem L2 (SEM fails closed at startup, #1499, so always returns false)
-pub fn sys_var_hidden_for_sem(_sys_var_name_in_lower: &str) -> bool {
-    false
+/// (`pkg/infoschema/tables.go:2253-2262`). `sees_restricted` is whether the user has
+/// `RESTRICTED_VARIABLES_ADMIN`, or the session has no privilege manager.
+// go: SysVarHiddenForSem L2 (the caller, which has the session, checks the privilege)
+pub fn sys_var_hidden_for_sem(sees_restricted: bool, sys_var_name_in_lower: &str) -> bool {
+    tidb_base::sem::is_enabled()
+        && tidb_base::sem::is_invisible_sys_var(sys_var_name_in_lower)
+        && !sees_restricted
 }
 
 /// Returns the `[VARIABLE_NAME, VARIABLE_VALUE]` rows of all system variables for
 /// `INFORMATION_SCHEMA.SESSION_VARIABLES` and `PERFORMANCE_SCHEMA.SESSION_VARIABLES`
 /// (`pkg/infoschema/tables.go:2265-2282`).
-// go: GetDataFromSessionVariables L2 (no context arg; SEM disabled; deterministic REGISTRY order, M-MAPORDER)
+// go: GetDataFromSessionVariables L2 (no context arg; deterministic REGISTRY order, M-MAPORDER)
 pub fn get_data_from_session_variables(
     session_vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    sees_restricted: bool,
 ) -> Result<Vec<Vec<tidb_types::datum::Datum>>, Error> {
     let sys_vars: Vec<_> = tidb_sessionctx::variable::get_sys_vars().collect();
     let mut rows = Vec::with_capacity(sys_vars.len());
     for v in sys_vars {
-        if sys_var_hidden_for_sem(v.name) {
+        if sys_var_hidden_for_sem(sees_restricted, v.name) {
             continue;
         }
         let value = session_vars.get_session_or_global_system_var(v.name)?;
@@ -4995,7 +4999,7 @@ mod tests {
             }
         }
 
-        assert!(!sys_var_hidden_for_sem("hostname"));
+        assert!(!sys_var_hidden_for_sem(false, "hostname"));
         let prev_ext_ts = tidb_sessionctx::variable::hook_state::GetExternalTimestamp
             .read()
             .clone();
@@ -5003,7 +5007,7 @@ mod tests {
             Some(Arc::new(|| Ok(0)));
         let mut sv =
             tidb_sessionctx::variable::session::SessionVars::new(Box::new(TestGlobalVarAccessor));
-        let rows = get_data_from_session_variables(&mut sv).unwrap();
+        let rows = get_data_from_session_variables(&mut sv, true).unwrap();
         *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext_ts;
         assert!(rows.len() > 100);
         assert!(rows.iter().any(|r| {

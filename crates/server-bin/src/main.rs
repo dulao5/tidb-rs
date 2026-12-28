@@ -1846,6 +1846,9 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
         bool_to_on_off(cfg.pessimistic_txn.constraint_check_in_place_pessimistic),
     );
     set_sys_var("hostname", &system_hostname());
+    if cfg.security.enable_sem {
+        tidb_sessionctx::variable::enable_security_enhanced_mode();
+    }
     // `cmd/tidb-server/main.go:823`: hides the integer display width in `FieldType` strings
     // (EXPLAIN casts print `bigint BINARY`, not `bigint(20) BINARY`).
     tidb_parser::types::TiDBStrictIntegerDisplayWidth

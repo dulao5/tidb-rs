@@ -1724,6 +1724,7 @@ pub(crate) fn collect_show_variables(
         None => (String::new(), None),
     };
     let enable_noop = EnableNoopVariables.load(SeqCst);
+    let sees_restricted = crate::glue::sees_restricted_sys_vars(sctx);
     let vars = sctx.get_session_vars_mut();
     let mut rows = Vec::new();
     for sv in get_sys_vars() {
@@ -1733,15 +1734,15 @@ pub(crate) fn collect_show_variables(
         if sv.is_noop && !enable_noop {
             continue;
         }
-        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
-        // `SysVarHiddenForSem` filter is always false (matching `infoschema_reader.rs`
-        // `VARIABLES_INFO` and `expression_rewriter.rs`).
         if !field_filter.is_empty() && sv.name != field_filter {
             continue;
         }
         if let Some(ref pat) = field_patterns_like
             && !pat.do_match(sv.name.as_bytes())
         {
+            continue;
+        }
+        if tidb_infoschema::memtables::sys_var_hidden_for_sem(sees_restricted, sv.name) {
             continue;
         }
         let value = if global_scope {
@@ -1767,14 +1768,21 @@ pub(crate) fn collect_show_status(
 
     let vars = sctx.get_session_vars();
     let status_vars = get_status_vars(Some(vars))?;
+    let checker = sctx.get_privilege_manager();
     let mut rows = Vec::with_capacity(status_vars.len());
     for (name, val) in status_vars {
         if global_scope && val.scope == ScopeSession {
             continue;
         }
-        // SEM (`D00.3`) is disabled on tidb-rs (`enable_sem = false`), so Go's
-        // `sem.IsEnabled() && sem.IsInvisibleStatusVar(name)` / `RESTRICTED_STATUS_ADMIN`
-        // privilege filter is never active.
+        // Skip invisible status vars if permission fails.
+        if tidb_base::sem::is_enabled()
+            && tidb_base::sem::is_invisible_status_var(&name)
+            && !checker.as_ref().is_some_and(|c| {
+                c.request_dynamic_verification(&vars.active_roles, "RESTRICTED_STATUS_ADMIN", false)
+            })
+        {
+            continue;
+        }
         rows.push((name, val.value.to_string()));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
