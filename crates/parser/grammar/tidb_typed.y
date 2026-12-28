@@ -2817,12 +2817,12 @@ TableNameList -> Vec<TableName>:
   | TableNameList ',' TableName { { let mut v = $1; v.push(*$3); v } }
   ;
 TableNameOptWild -> Box<TableName>:
-    Identifier OptWild { ph("TableNameOptWild#0", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
-  | Identifier '.' Identifier OptWild { ph("TableNameOptWild#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item, Box::new($4) as Item]) }
+    Identifier OptWild { Box::new(TableName { name: CIStr::new($1), ..Default::default() }) }
+  | Identifier '.' Identifier OptWild { Box::new(TableName { schema: CIStr::new($1), name: CIStr::new($3), ..Default::default() }) }
   ;
 TableAliasRefList -> Vec<TableName>:
-    TableNameOptWild { ph("TableAliasRefList#0", $span, vec![Box::new($1) as Item]) }
-  | TableAliasRefList ',' TableNameOptWild { ph("TableAliasRefList#1", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+    TableNameOptWild { vec![*$1] }
+  | TableAliasRefList ',' TableNameOptWild { { let mut v = $1; v.push(*$3); v } }
   ;
 OptWild -> Item:
      %prec empty { ph("OptWild#0", $span, vec![]) }
@@ -3289,7 +3289,7 @@ CrossOpt -> String:
   ;
 LimitClause -> Option<Box<Limit>>:
      { None }
-  | limit LimitOption { ph("LimitClause#1", $span, vec![Box::new($2) as Item]) }
+  | limit LimitOption { Some(Box::new(Limit { count: $2, offset: None })) }
   ;
 LimitOption -> Expr:
     LengthNum { val(Datum::Uint($1), p) }
