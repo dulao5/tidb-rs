@@ -1128,6 +1128,54 @@ group by cntrycode order by cntrycode";
             );
         }
 
+        // The prepared protocol: the same with the plan cache's warning in front (A=4 B=2). Go's two
+        // extra warnings must both repeat the DECIMAL warning of B.
+        let skip_w = vec![
+            "\"Warning\"".to_string(),
+            "\"1105\"".to_string(),
+            "\"skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable\""
+                .to_string(),
+        ];
+        let other_dec_w = vec![
+            "\"Warning\"".to_string(),
+            "\"1292\"".to_string(),
+            "\"Truncated incorrect DECIMAL value: '1.5'\"".to_string(),
+        ];
+        let (s, w, o) = (&skip_w, &dec_w, &other_dec_w);
+        for (wa, wb, want) in [
+            (vec![s, w, w, w], vec![s, w], Some("ruled:R76")),
+            (vec![s, w, w, s], vec![s, w], None),
+            (vec![s, w, w, o], vec![s, w], None),
+            (vec![s, w, o, o], vec![s, w], None),
+            (vec![s, w, s, s], vec![s, w], None),
+            (vec![w, w, w, w], vec![s, w], None),
+            (vec![s, w, w], vec![s, w], None),
+            (vec![s, w, w, w, w], vec![s, w], None),
+        ] {
+            let wa: Vec<_> = wa.into_iter().cloned().collect();
+            let wb: Vec<_> = wb.into_iter().cloned().collect();
+            let a = rows_outcome(same_rows.clone(), wa.len() as u16);
+            let b = rows_outcome(same_rows.clone(), wb.len() as u16);
+            let Verdict::Mismatch(d) = compare(
+                &StmtClass::Ordered(vec![0]),
+                Observed::new(&a, Some(&wa)),
+                Observed::new(&b, Some(&wb)),
+                None,
+            ) else {
+                panic!();
+            };
+            let k = mismatch_kind(&a, &b, &d);
+            let detail = d.join("; ");
+            for (layer, want) in [("tiflash", want), ("workload", None)] {
+                let hit = l.rule(layer, "select", q22, k, &detail);
+                assert_eq!(
+                    hit.as_ref().map(|h| h.kind(k)).as_deref(),
+                    want,
+                    "{layer}: {detail}"
+                );
+            }
+        }
+
         // Negative 1: non-tiflash layers (e.g. tpch without TiFlash, workload, integrationtest).
         for layer in ["workload", "integrationtest"] {
             assert_eq!(

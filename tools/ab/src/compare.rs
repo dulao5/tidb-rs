@@ -681,6 +681,23 @@ fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
                 wb[0].join(", ")
             ));
         }
+        // The same when B has more warnings (R76 in the prepared protocol, after the plan cache's
+        // warning): A starts with B's rows, and every row after them repeats one and the same row
+        // of B.
+        if nb > 1
+            && na > nb
+            && wa.len() == na as usize
+            && wb.len() == nb as usize
+            && wa.starts_with(wb)
+            && let Some(i) = wb.iter().position(|w| w == &wa[wb.len()])
+            && wa[wb.len()..].iter().all(|w| w == &wb[i])
+        {
+            d.push(format!(
+                "warnings: A rows #{nb}..#{} equal B row #{i}: {}",
+                na - 1,
+                wb[i].join(", ")
+            ));
+        }
     }
     d
 }
