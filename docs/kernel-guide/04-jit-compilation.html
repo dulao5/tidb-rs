@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>04 JIT 即时编译亲和度 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 04 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill active" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 4 行 · JIT 即时编译亲和度（JIT Compilation &amp; Fusion）</div>
+      <h1>为什么向量化之后还要 JIT？揭秘“5 微秒机器码填空拼图”黑科技</h1>
+      <p>
+        本章从零讲清：数据库为什么不能提前把用户的 SQL 编译好、解释器执行复杂表达式时交了哪两笔隐形重税（分派税与中间列物化税）、什么是跨算子寄存器融合，以及为什么 <strong><code>pgrust</code> 的 <code>5µs</code> Copy-and-Patch（拷贝打补丁）JIT</strong> 比传统 LLVM 快上千倍！
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>照着菜谱一步步念菜名 vs 肌肉记忆连招 vs 乐高预制块秒拼</h2>
+      <div class="grid-3">
+        <div class="card">
+          <h4>🐢 向量解释器（现状）</h4>
+          <p>
+            算 <code>(单价 * 数量) * (1 - 折扣) + 运费</code>：<br/>
+            厨师先把 1024 份“单价×数量”全部算完<strong>装进 1 号塑料桶</strong>；再把 1 号桶倒出来乘折扣<strong>装进 2 号桶</strong>；再把 2 号桶倒出来加运费<strong>装进 3 号桶</strong>。每一步都要看一眼菜谱卡片（虚函数跳转），光倒腾中间塑料桶就累死人！
+          </p>
+        </div>
+        <div class="card">
+          <h4>🏗️ 重型 LLVM JIT（传统做法）</h4>
+          <p>
+            为了不倒腾塑料桶，现场请建筑设计院给这道菜<strong>从零画施工图、做力学优化、现铸一台专用机器</strong>。机器造好后确实极快（一秒算完），但<strong>光请设计院画图造机器就花了 50 毫秒</strong>——普通查询总共才跑 2 毫秒，黄花菜都凉了！
+          </p>
+        </div>
+        <div class="card">
+          <h4>🚀 5µs Copy-and-Patch JIT（pgrust 新锐做法）</h4>
+          <p>
+            出厂前就把“乘”、“减”、“加”做成<strong>现成的标准钢铁齿轮模块，只在螺丝孔位置留空（重定位槽）</strong>。客人点单时，工人只花 <strong>5 微秒（0.005 毫秒！）</strong> 把三块现成齿轮咔嚓拼在一起、拧上列编号螺丝，当场开机狂飙！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. 编译器与 CPU 补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（AOT vs JIT · 物化税 · 动态虚表 · 三代 JIT 原理）</span>
+      <h2>补齐这 4 个编译器底层概念，彻底祛魅 JIT</h2>
+
+      <h3>概念 ①：数据库为什么需要 JIT（即时编译）？</h3>
+      <p>
+        我们编译 <code>tidb-rs</code> 时用的是 <code>cargo build --release</code>，这叫 <strong>AOT（Ahead-Of-Time 提前编译）</strong>。但编译数据库的那一刻，编译器根本不知道明天用户会发来什么奇葩 SQL！比如用户发来：<br/>
+        <code>WHERE (a * 3 + b) &gt; 100 AND status = 'OK' ORDER BY c DESC, d ASC, e NULLS FIRST</code><br/>
+        • 如果没有 JIT，数据库只能做<strong>解释执行（Interpreter）</strong>：把这条 SQL 拆成一串小步骤，在循环里通过<strong>函数指针或 <code>match</code> 分支</strong>一步步调预置函数。<br/>
+        • 而 <strong>JIT（Just-In-Time 即时编译）</strong> 是在收到这条 SQL 的那一瞬间，<strong>在内存里现场生成一段专门针对这条 SQL 的 CPU 原生机器码字节</strong>，然后把这块内存标为可执行，直接让 CPU 跳进去全速跑！
+      </p>
+
+      <h3>概念 ②：向量解释器的两大隐形重税——“中间列物化税”与“动态虚表税”</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 270" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left: RPN Vector Interpreter -->
+          <rect x="15" y="15" width="455" height="240" rx="12" fill="#fff7ed" stroke="#fdba74" stroke-width="2"/>
+          <text x="32" y="44" fill="#9a3412" font-size="15" font-weight="bold">❌ RPN 向量解释器算 (a * b) + (c - d)（物化税）</text>
+
+          <rect x="35" y="64" width="415" height="44" rx="6" fill="#ffedd5" stroke="#f97316"/>
+          <text x="48" y="90" fill="#9a3412" font-size="12.5">步骤1：调函数指针 mul_int → 读列a, b → 写满 8KB 临时列 Temp1</text>
+
+          <rect x="35" y="120" width="415" height="44" rx="6" fill="#ffedd5" stroke="#f97316"/>
+          <text x="48" y="146" fill="#9a3412" font-size="12.5">步骤2：调函数指针 sub_int → 读列c, d → 写满 8KB 临时列 Temp2</text>
+
+          <rect x="35" y="176" width="415" height="44" rx="6" fill="#ffedd5" stroke="#f97316"/>
+          <text x="48" y="202" fill="#9a3412" font-size="12.5">步骤3：调函数指针 add_int → 再把 Temp1, Temp2 从内存读出来相加！</text>
+          <text x="35" y="240" fill="#c2410c" font-size="12" font-weight="bold">每多一层括号就多读写一次 8KB 内存，且每步传 &amp;dyn EvalContext 查虚表！</text>
+
+          <!-- Right: Fused JIT -->
+          <rect x="490" y="15" width="455" height="240" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="508" y="44" fill="#065f46" font-size="15" font-weight="bold">✅ JIT 融合机器码（寄存器内一步通关，零中间列！）</text>
+
+          <rect x="512" y="68" width="410" height="145" rx="8" fill="#0f172a"/>
+          <text x="528" y="96" fill="#94a3b8" font-size="12.5" font-family="monospace">; 生成的紧循环机器码（4 条指令全在寄存器里完成）：</text>
+          <text x="528" y="120" fill="#34d399" font-size="13" font-family="monospace">mov  rax, [col_a + i*8]</text>
+          <text x="528" y="142" fill="#34d399" font-size="13" font-family="monospace">imul rax, [col_b + i*8]   ; a*b 留在寄存器 rax，不写内存！</text>
+          <text x="528" y="164" fill="#38bdf8" font-size="13" font-family="monospace">mov  rcx, [col_c + i*8]</text>
+          <text x="528" y="186" fill="#38bdf8" font-size="13" font-family="monospace">sub  rcx, [col_d + i*8]   ; c-d 留在 rcx，随后 add rax, rcx！</text>
+
+          <text x="508" y="240" fill="#047857" font-size="12" font-weight="bold">0 个临时列、0 次间接函数跳转、多列复合排序比较也能合成一段直线代码！</text>
+        </svg>
+        <div class="diagram-caption">另外在多表 Join / 多列排序中，解释器每比一行都要循环遍历“第1列升序、第2列降序、第3列字符串”，JIT 能直接展开成直线机器码！</div>
+      </div>
+
+      <h3>概念 ③：三代 JIT 技术大比拼——为什么 <code>pgrust</code> Copy-and-Patch 让人眼前一亮？</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 250" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="960" height="250" rx="12" fill="#0f172a"/>
+          <text x="28" y="34" fill="#f8fafc" font-size="15.5" font-weight="bold">图解 pgrust 5µs Copy-and-Patch（拷贝打补丁）JIT 工作流水线</text>
+
+          <!-- Step 1: Build time -->
+          <rect x="28" y="54" width="275" height="170" rx="10" fill="#1e293b" stroke="#64748b"/>
+          <text x="44" y="78" fill="#cbd5e1" font-size="13.5" font-weight="bold">① 编译数据库时（提前做好积木）</text>
+          <rect x="44" y="92" width="242" height="34" rx="6" fill="#334155"/>
+          <text x="54" y="114" fill="#38bdf8" font-size="12" font-family="monospace">积木A: mov rax, [rdi + 🕳️槽1]</text>
+          <rect x="44" y="134" width="242" height="34" rx="6" fill="#334155"/>
+          <text x="54" y="156" fill="#34d399" font-size="12" font-family="monospace">积木B: add rax, 🕳️槽2常量</text>
+          <text x="44" y="196" fill="#94a3b8" font-size="11.5">rustc/LLVM 已做好最优化的机器码模板</text>
+          <text x="44" y="213" fill="#94a3b8" font-size="11.5">无需运行期再做复杂的寄存器分配！</text>
+
+          <text x="315" y="142" fill="#fbbf24" font-size="22" font-weight="bold">→</text>
+
+          <!-- Step 2: Query arrives -->
+          <rect x="348" y="54" width="295" height="170" rx="10" fill="#1e293b" stroke="#f59e0b" stroke-width="2"/>
+          <text x="364" y="78" fill="#fde68a" font-size="13.5" font-weight="bold">② 收到 SQL 时（仅花 ~5 微秒！）</text>
+          <text x="364" y="102" fill="#fcd34d" font-size="12">用户查询：SELECT col_3 + 100 FROM t</text>
+          <rect x="364" y="116" width="262" height="62" rx="6" fill="#422006" stroke="#f59e0b"/>
+          <text x="374" y="139" fill="#fef3c7" font-size="12">1. memcpy 把 [积木A][积木B] 紧挨着拷入内存</text>
+          <text x="374" y="162" fill="#34d399" font-size="12" font-weight="bold">2. 填空：🕳️槽1 填入 24，🕳️槽2 填入 100</text>
+          <text x="364" y="206" fill="#fde68a" font-size="12" font-weight="bold">零语法树推导！零图着色！纯粹内存拷贝填空！</text>
+
+          <text x="655" y="142" fill="#34d399" font-size="22" font-weight="bold">→</text>
+
+          <!-- Step 3: Execute -->
+          <rect x="688" y="54" width="245" height="170" rx="10" fill="#064e3b" stroke="#10b981" stroke-width="2"/>
+          <text x="704" y="78" fill="#a7f3d0" font-size="13.5" font-weight="bold">③ CPU 直接全速裸跑</text>
+          <text x="704" y="108" fill="#ecfdf5" font-size="12.5">• 积木首尾相连，无函数跳转</text>
+          <text x="704" y="134" fill="#ecfdf5" font-size="12.5">• 中间值留在寄存器 rax 里</text>
+          <text x="704" y="160" fill="#ecfdf5" font-size="12.5">• 哪怕不命中缓存的短查询</text>
+          <text x="704" y="182" fill="#6ee7b7" font-size="12.5" font-weight="bold">  花 5µs 编译也稳赚不赔！</text>
+        </svg>
+        <div class="diagram-caption">Copy-and-Patch 之所以快到离谱，是因为把 99% 的脏活累活提前移到了“编译数据库二进制”的那一刻！</div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>JIT 流派</th>
+            <th>代表系统</th>
+            <th>编译单条查询耗时</th>
+            <th>工作原理与优缺点</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>第一代：LLVM JIT</strong></td>
+            <td>PostgreSQL (可选)、早期 Impala / ClickHouse</td>
+            <td><strong>20,000 – 100,000 µs</strong><br/>（20～100 毫秒）</td>
+            <td>把完整工业级 C++ 编译器塞进数据库。生成的机器码质量 100 分，但<strong>编译慢得惊人</strong>，还会拖入上百 MB 的 C++ 依赖。</td>
+          </tr>
+          <tr>
+            <td><strong>第二代：轻量后端 Cranelift</strong></td>
+            <td>Wasmtime（纯 Rust 编写）、Umbra 自研后端</td>
+            <td><strong>100 – 400 µs</strong><br/>（0.1～0.4 毫秒）</td>
+            <td>纯 Rust 编写，速度比 LLVM 快百倍，机器码质量可达 85–90 分。缺点是需要我们自己写一套“把 SQL 表达式翻译成 Cranelift IR 指令”的生成器。</td>
+          </tr>
+          <tr>
+            <td><strong>第三代：Copy-and-Patch（模板拼接）</strong></td>
+            <td><strong><code>malisper/pgrust</code>（Gravity 引擎）</strong>、CPython 3.13 JIT、LuaJIT 变体</td>
+            <td><strong>~5 µs！！</strong><br/>（0.005 毫秒，快到离谱）</td>
+            <td><strong>降维打击</strong>：在编译数据库本身时，就让 LLVM 把每个 Rust 算子小函数编成“留好填空孔的机器码积木（Stencil）”。查询来时不做任何寄存器分配，直接 <code>memcpy</code> 把几块机器码首尾粘起来，往孔里填上内存偏移数字就跑！既复用了现成 Rust 代码，又快到连只跑一次的短查询都付得起！</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 3. tidb-rs 当前现状 -->
+    <section class="section">
+      <span class="section-tag tag-tidb">2 &amp; 3. tidb-rs 现状诊断：好消息与坏消息各占一半</span>
+      <h2><code>tidb-rs</code> 离用上极速 JIT 还隔着哪两堵墙？</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>👍 已经天然很好的地方：<code>RpnProgram</code></h4>
+          <p>
+            <code>tidb-rs</code> 的 <code>N4</code> 框架在执行期已经把树状表达式拍平成了连续数组 <strong>后序字节码（<code>RpnProgram</code>）</strong>，并且有全局共享的实例级 <code>PlanCache</code>（<code>A3</code>，编译一次机器码就能被所有连接成千上万次复用）。这比 Go TiDB 树状指针跳转更贴近 Copy-and-Patch 模板拼接！
+          </p>
+        </div>
+        <div class="card">
+          <h4>🚧 挡路的障碍：动态 Trait 与 <code>async</code> 算子壳</h4>
+          <p>
+            1. <strong><code>&amp;dyn EvalContext</code> 动态虚表</strong>：求值环境不是固定内存布局的 <code>#[repr(C)]</code> 结构体，机器码没法直接按固定字节偏移读取 <code>sql_mode</code> 或时区；<br/>
+            2. <strong>算子外层裹着 <code>async</code> 壳与 Channel</strong>：如果想做“跨算子融合 JIT”（把 <code>Filter + Project + HashAgg</code> 融进同一个循环），而算子逻辑跟 <code>async/channel</code> 缠在一起，JIT 根本没法跨算子拼接！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5 & 6. 近期做法与远期路线 -->
+    <section class="section">
+      <span class="section-tag tag-plan">5 &amp; 6. 近期做法（B1 铺路）与实施后状态、将来 S3 落地方案</span>
+      <h2>为什么现在一行 JIT 代码都不写，却能扫清 50% 的障碍？</h2>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>跨算子 JIT 融合前置障碍扫除度</span>
+          <span>本阶段靠 B1 扫清 ~50% 障碍（蓝） → C5 后落 S3 解决 ~85%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 50%"></div>
+          <div class="meter-bar-future" style="width: 35%"></div>
+        </div>
+      </div>
+
+      <ul>
+        <li><strong>现在（<code>C5</code> 前）做什么？</strong> <strong>不写任何 JIT 代码！</strong> 严控复杂度，只靠第 01 章讲的 <strong><code>B1</code>（把重算子拆成纯同步、无 <code>async</code>、无 <code>channel</code> 的 <code>*Core</code>）</strong>。只要算子核心都是纯同步函数，将来跨算子融合的大门就彻底敞开了（扫清约 <strong>50%</strong> 架构障碍；当前运行期加速自然是 <strong>0%</strong>）。</li>
+        <li><strong>将来（<code>C5</code> 后落 <code>S3</code>）具体怎么做？</strong>
+          <ol>
+            <li>抽出一个固定 C 内存布局的小结构体 <code>#[repr(C)] JitEvalEnv</code>（存放时区、<code>sql_mode</code>、错误槽指针），让机器码可以直接按固定偏移读写；</li>
+            <li>优先做 <strong><code>pgrust</code> 式 <code>5µs</code> Copy-and-Patch 模板拼接原型</strong> 与 <strong>Cranelift 分层原型</strong> 的正面跑分对比（先攻克复杂算术/过滤表达式与多列复合 <code>Sort / HashJoin</code> 比较器，再推进跨算子流水线融合）；</li>
+            <li>保留完美安全网：任何不支持 JIT 的冷僻类型或复杂函数，零成本自动退回现有的 <code>N4</code> 解释器执行（因此整体解决度在 <strong>~85%</strong> 左右）。</li>
+          </ol>
+        </li>
+      </ul>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>逐词拆解原表第 4 行</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“RpnProgram 平铺字节码利于表达式 JIT；但 EvalContext 走动态 trait、算子外层带 async 壳”</div>
+          <div class="decoder-desc">表达式已经排成一维后序指令数组，很适合按顺序拼机器码；但取会话配置要走虚函数表，且算子外面的异步壳挡住了把多个算子融进同一个 CPU 寄存器循环的路。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“pgrust 式 5µs Copy-and-Patch 机器码模板拼接或 Cranelift 编译热点表达式与比较器”</div>
+          <div class="decoder-desc"><code>C5</code> 后优先调研 <code>malisper/pgrust</code> 的预编译机器码填空拼图技术（5 微秒极速生成机器码），并与纯 Rust 的 Cranelift 对比，消灭中间列反复读写和多列比较循环。</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="03-simd-and-layout.html">
+        <small>← 上一章</small>
+        03 SIMD 与列内存布局：超宽车道与 StringView
+      </a>
+      <a class="footer-btn" href="05-unified-memory-spill.html" style="text-align:right;">
+        <small>下一章 →</small>
+        05 统一内存与落盘：内存仲裁器与 io_uring
+      </a>
+    </div>
+  </main>
+</body>
+</html>

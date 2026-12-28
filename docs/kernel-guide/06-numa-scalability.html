@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>06 NUMA 与多核扩展性 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 06 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill active" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 6 行 · NUMA 与多核扩展（NUMA &amp; Many-Core Scalability）</div>
+      <h1>为什么服务器从 16 核升级到 128 核，有时候数据库反而变慢了？</h1>
+      <p>
+        本章从零讲清：现代大服务器主板上的双路 Socket、AMD EPYC 的小芯片（CCD）和远近内存条是怎么连线的、什么是 <strong>CPU MESI 缓存一致性协议</strong>、为什么明明是只读的表结构 <code>Arc&lt;TableInfo&gt;</code> 也会在 128 个核之间引发灾难性的<strong>“缓存行乒乓”</strong>，以及为什么我们决定<strong>绝不按 CCD 复制 16 份元数据</strong>也能完美化解它！
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>两栋办公楼共用一本“借阅签到簿”引发的踩踏惨案</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>❌ 全公司跨楼抢任务 + 读字典也要抢笔签字（现状）</h4>
+          <p>
+            公司在东楼（Socket 0）和西楼（Socket 1）各有 64 名员工，每栋楼自己有档案室（本地内存）。<br/>
+            1. <strong>乱偷工作</strong>：东楼前台接了个电话，西楼员工闲着没事跨过天桥把活抢走了，结果查资料全得跑回东楼档案室拿！<br/>
+            2. <strong>签到簿踩踏（<code>Arc::clone</code> 乒乓）</strong>：公司有一本《产品目录》（只读 <code>InfoSchema</code>）。本来复印几页大家随便看就行，但规定<strong>“谁看一眼都必须在封面唯一的登记簿上用铅笔把借阅人数 +1，看完再擦掉 -1”</strong>！结果 128 个人不干活了，全挤在天桥上疯抢那唯一一本登记簿！
+          </p>
+        </div>
+        <div class="card">
+          <h4>✅ 本楼闭环办公 + 电子屏免签字查阅（现代分域引擎）</h4>
+          <p>
+            1. <strong>分楼自治（<code>NumaSteal</code>）</strong>：东楼的活只在东楼 64 人内部互帮互助，绝不跨天桥瞎抢；东楼自己配专属快递收发车（域专属 RPC 流），资料自然全存在东楼本地档案室！<br/>
+            2. <strong>免签字阅读（MESI Shared + 免原子写守卫）</strong>：《产品目录》<strong>只印 1 套原件</strong>，每间办公室拍张照片挂在墙上（各核 L3 缓存处于共享只读 <code>S</code> 状态），<strong>取消封面加减签字</strong>！128 人同时抬头就能看，天桥上一个人影都没有，还省了印 16 套目录的纸张钱！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. 硬件架构补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（NUMA 物理拓扑 · CCD · MESI 协议 · Linux First-Touch）</span>
+      <h2>4 张底层拼图，彻底看懂现代 64–256 核服务器的脾气</h2>
+
+      <h3>拼图 ①：什么是 NUMA（非一致性内存访问）与 CCD（芯片组）？</h3>
+      <p>
+        在你的笔记本电脑（如 Apple M4）上，所有 CPU 核心离内存条的距离是一样的。但在数据中心的 64 核、128 核大服务器上，一块硅片塞不下这么多核和内存通道，于是硬件工程师把服务器做成了<strong>“多小区拼盘”</strong>：
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 310" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="960" height="310" rx="12" fill="#0f172a"/>
+          <text x="28" y="34" fill="#f8fafc" font-size="15.5" font-weight="bold">现代双路服务器（2 Sockets × 多 CCD）物理内部解剖图</text>
+
+          <!-- Socket 0 -->
+          <rect x="25" y="52" width="405" height="236" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+          <text x="42" y="78" fill="#38bdf8" font-size="14" font-weight="bold">CPU 插槽 0（NUMA Node 0：比如 0–63 核）</text>
+
+          <rect x="42" y="94" width="175" height="82" rx="8" fill="#0f172a" stroke="#64748b"/>
+          <text x="55" y="118" fill="#e2e8f0" font-size="12.5" font-weight="bold">CCD 0 (0–7核)</text>
+          <text x="55" y="140" fill="#34d399" font-size="12">共享 32MB L3 缓存 (15ns)</text>
+          <text x="55" y="160" fill="#94a3b8" font-size="11">同 CCD 内通信极快</text>
+
+          <rect x="235" y="94" width="175" height="82" rx="8" fill="#0f172a" stroke="#64748b"/>
+          <text x="248" y="118" fill="#e2e8f0" font-size="12.5" font-weight="bold">CCD 1..7 (8–63核)</text>
+          <text x="248" y="140" fill="#34d399" font-size="12">各自独立 32MB L3 缓存</text>
+          <text x="248" y="160" fill="#94a3b8" font-size="11">跨 CCD 需走片内总线</text>
+
+          <rect x="42" y="196" width="368" height="72" rx="8" fill="#064e3b" stroke="#10b981"/>
+          <text x="65" y="224" fill="#a7f3d0" font-size="13.5" font-weight="bold">插槽 0 本地内存条（Local DRAM）：延迟 ~80 ns，带宽满血</text>
+          <text x="65" y="248" fill="#6ee7b7" font-size="12">Linux First-Touch：Node 0 上的线程首次写入的内存页自动分在这里！</text>
+
+          <!-- Cross Socket Interconnect -->
+          <line x1="430" y1="150" x2="530" y2="150" stroke="#ef4444" stroke-width="5" stroke-dasharray="7 5"/>
+          <text x="436" y="132" fill="#fca5a5" font-size="12" font-weight="bold">跨插槽慢速桥梁</text>
+          <text x="438" y="175" fill="#fca5a5" font-size="11.5">(UPI / Infinity)</text>
+          <text x="442" y="193" fill="#ef4444" font-size="12" font-weight="bold">延迟翻倍 150ns+</text>
+
+          <!-- Socket 1 -->
+          <rect x="530" y="52" width="405" height="236" rx="10" fill="#1e293b" stroke="#a78bfa" stroke-width="2"/>
+          <text x="547" y="78" fill="#c4b5fd" font-size="14" font-weight="bold">CPU 插槽 1（NUMA Node 1：比如 64–127 核）</text>
+
+          <rect x="547" y="94" width="175" height="82" rx="8" fill="#0f172a" stroke="#64748b"/>
+          <text x="560" y="118" fill="#e2e8f0" font-size="12.5" font-weight="bold">CCD 8 (64–71核)</text>
+          <text x="560" y="140" fill="#34d399" font-size="12">共享 32MB L3 缓存</text>
+
+          <rect x="740" y="94" width="175" height="82" rx="8" fill="#0f172a" stroke="#64748b"/>
+          <text x="753" y="118" fill="#e2e8f0" font-size="12.5" font-weight="bold">CCD 9..15 (72–127核)</text>
+          <text x="753" y="140" fill="#34d399" font-size="12">各自独立 32MB L3 缓存</text>
+
+          <rect x="547" y="196" width="368" height="72" rx="8" fill="#312e81" stroke="#818cf8"/>
+          <text x="570" y="224" fill="#e0e7ff" font-size="13.5" font-weight="bold">插槽 1 本地内存条（Local DRAM）：Node 1 读它很快，Node 0 读它极慢！</text>
+          <text x="570" y="248" fill="#c7d2fe" font-size="12">这就叫 Non-Uniform Memory Access（远近内存速度不一致）！</text>
+        </svg>
+        <div class="diagram-caption">如果 Node 0 的网卡收了包，却被 Node 1 的空闲线程偷走执行，全程都在跨那座红色的慢速窄桥！</div>
+      </div>
+
+      <h3>拼图 ②：什么是 CPU 的 MESI 协议与致命的“<code>Arc</code> 缓存行乒乓”？</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 245" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left: Arc Ping Pong -->
+          <rect x="15" y="15" width="455" height="215" rx="12" fill="#fff1f2" stroke="#fda4af" stroke-width="2"/>
+          <text x="32" y="42" fill="#9f1239" font-size="14.5" font-weight="bold">❌ Arc::clone(&amp;table) 引发的 128 核“缓存行乒乓”</text>
+          <rect x="135" y="58" width="215" height="40" rx="6" fill="#ffe4e6" stroke="#e11d48"/>
+          <text x="148" y="83" fill="#881337" font-size="12.5" font-weight="bold">[strong_count = 42] 头部缓存行</text>
+          <text x="42" y="132" fill="#be123c" font-size="12.5">• 核 1 读表调 clone → lock xadd +1 → 广播让其他 127 核缓存作废(I)！</text>
+          <text x="42" y="158" fill="#be123c" font-size="12.5">• 核 65 读表调 clone → 又抢回独占权(M) → 广播让核 1 缓存作废(I)！</text>
+          <text x="42" y="192" fill="#9f1239" font-size="12.5" font-weight="bold">明明表结构一个字没改，总线却被引用计数广播彻底打爆！</text>
+
+          <!-- Right: MESI Shared -->
+          <rect x="490" y="15" width="455" height="215" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="508" y="42" fill="#065f46" font-size="14.5" font-weight="bold">✅ 单份物理内存 + 读端免原子写守卫（MESI Shared 态）</text>
+          <rect x="520" y="58" width="120" height="40" rx="6" fill="#d1fae5" stroke="#10b981"/>
+          <text x="532" y="83" fill="#065f46" font-size="12" font-weight="bold">CCD0 L3 [S态]</text>
+          <rect x="655" y="58" width="120" height="40" rx="6" fill="#d1fae5" stroke="#10b981"/>
+          <text x="667" y="83" fill="#065f46" font-size="12" font-weight="bold">CCD1 L3 [S态]</text>
+          <rect x="790" y="58" width="130" height="40" rx="6" fill="#d1fae5" stroke="#10b981"/>
+          <text x="802" y="83" fill="#065f46" font-size="12" font-weight="bold">CCD15 L3 [S态]</text>
+          <text x="508" y="132" fill="#065f46" font-size="12.5">• 物理内存只存 1 份 InfoSchema（不浪费 16 倍内存！）</text>
+          <text x="508" y="158" fill="#065f46" font-size="12.5">• 读线程只在自己私有的线程局部槽位登记“我正在读”，不写全局计数</text>
+          <text x="508" y="192" fill="#047857" font-size="12.5" font-weight="bold">16 个 CCD 的 L3 同时保持 Shared 只读态，跨核总线流量 = 0！</text>
+        </svg>
+        <div class="diagram-caption">这就是为什么不用按 CCD 复制 16 份元数据，也能彻底消灭跨核争用！</div>
+      </div>
+      <p>
+        CPU 硬件有一套铁律叫 <strong>MESI 缓存一致性协议</strong>，专门保证所有核心看到的内存不会乱套。理解下面两条规则，你就能瞬间明白为什么我们在 <code>#609</code> 批注里说<strong>“不用复制 16 份元数据，只留 1 份照样零跨核流量”</strong>：
+      </p>
+      <ul>
+        <li><strong>规则 A（所有人只读 = <code>Shared</code> 共享态，完美零流量！）</strong>：如果内存里有一张 100MB 的只读表结构目录（<code>InfoSchema</code>），只要没有任何 CPU 核去<strong>修改</strong>它，那么全部 16 个 CCD 的 L3 缓存可以<strong>同时各自缓存一份拷贝（状态标为 <code>S</code>）</strong>。大家各自从身边读，跨核总线上安静得像深夜一样，<strong>零流量、零等待，且物理内存只占 100MB（1 份）！</strong></li>
+        <li><strong>规则 B（哪怕只改 1 个数字 = <code>Modified / Invalid</code> 广播作废风暴！）</strong>：Rust 的 <code>Arc&lt;TableInfo&gt;</code> 在指向数据的最开头藏了一个 8 字节的原子引用计数器 <code>strong_count</code>。每当一个线程调用 <code>Arc::clone(&amp;table)</code>，CPU 就会执行一条原子写指令 <code>lock xadd</code> 把计数器 <code>+1</code>！<br/>
+        <strong>恐怖的事情发生了</strong>：为了改这 8 字节，当前核必须向全机其他 127 个核发送硬件广播：<em>“你们手里那格 64 字节缓存统统作废（变成 <code>Invalid</code>）！”</em> 下一纳秒，隔壁核也调了一次 <code>Arc::clone</code>，又向全机发广播把刚才那个核的缓存作废抢过来……这格 64 字节缓存行就像乒乓球一样在 16 个 CCD 和两个插槽之间疯狂弹射（<strong>Cache-Line Ping-Pong</strong>），核越多越堵车！</li>
+      </ul>
+
+      <h3>拼图 ③：什么是 Linux 的 First-Touch（首次触页本地分配定律）？</h3>
+      <p>
+        你在程序里申请了 1MB 内存时，Linux 其实只给了你一张“空头支票（虚拟地址）”，还没有真正分配物理内存条颗粒。<strong>直到某一个线程第一次往那页内存里写第一个字节（First-Touch）的那一刻，Linux 内核才会看一眼：“哦！这个线程现在正跑在插槽 0 上，那我就把插槽 0 旁边的物理内存条分给它！”</strong><br/>
+        这就是为什么你在批注里问<em>“是不是必须等 <code>S2</code> 统一内存池做完才能享受本地内存？”</em>时，答案是<strong>不需要！</strong> 只要先把线程按插槽绑好不跨插槽乱跑，靠 Linux 自带的 First-Touch + <code>jemalloc</code> 线程本地池，算子新申请的普通 <code>Chunk</code> 就会自动 90%+ 落在本地内存条上！（只有当未来启用了跨查询长期复用的 <code>PagePool</code> 时，才需要把空闲页按插槽分桶管理。）
+      </p>
+    </section>
+
+    <!-- 2, 3, 4 & 5. tidb-rs 现状与近期 B4 对策 -->
+    <section class="section">
+      <span class="section-tag tag-plan">2, 3, 4 &amp; 5. tidb-rs 现状、顶尖做法与我们近期的 B4 守门策略</span>
+      <h2>为什么现在只做“基因保护（<code>B4</code>）”，把重型分域留到 <code>C5</code> 后？</h2>
+
+      <div class="grid-2">
+        <div class="card">
+          <h4>📍 tidb-rs 现状与现实环境</h4>
+          <p>
+            • 当前默认开启全机单一 <code>Topology::Steal</code>（所有线程随便互相偷任务），gRPC 连接任务与 SQL 连接任务也可能不在同一个核上，且元数据普遍走 <code>Arc::clone</code>。<br/>
+            • <strong>为什么现在不动默认拓扑？</strong> 因为目前开发和门禁都在单芯片机器（如 12 核 Mac M4）或云上小容器里跑，根本没有多插槽 NUMA 延迟；而且在 Docker/K8s 容器里，宿主机可能限制了可见 CPU 掩码，盲目绑核反而容易翻车。
+          </p>
+        </div>
+        <div class="card">
+          <h4>🛡️ 当下必做的基因保护（提案 <code>B4</code>）</h4>
+          <p>
+            <code>tidb-rs</code> 在 <code>tidb-runtime</code> 里其实已经预留了一套每线程独立运行时的 <strong><code>Topology::NoSteal</code></strong> 模式！<br/>
+            <code>B4</code> 的核心动作就是：<strong>要求 CI/Nightly 持续在 <code>NoSteal</code> 模式下跑通全量测试保持常绿</strong>，并正式在基础设计文档中标注 <code>N3</code> 可演进——这相当于给 62 万行代码装上“防退化护栏”，确保没有任何新代码偷偷依赖“全局唯一工作窃取池”的死假设！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 实施后的状态 vs 将来要做的做法 -->
+    <section class="section">
+      <span class="section-tag tag-modern">6. 实施提案后的状态 vs 将来（C5 后 S4）的做法</span>
+      <h2>解消度拆解：近期解决 &lt;10%（保住基因），C5 后在多路大机上解决 ~85%–90%</h2>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>64–256 核多插槽服务器线性扩展度</span>
+          <span>本阶段 B4 留基底 &lt;10%（蓝） → C5 后落 S4 解决 ~85%–90%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 8%"></div>
+          <div class="meter-bar-future" style="width: 80%"></div>
+        </div>
+      </div>
+
+      <div class="callout callout-green">
+        <div class="callout-title">将来 <code>C5</code> 之后，在双路大服务器上落地 <code>S4</code> 的完整四步路线：</div>
+        <ol style="margin:6px 0 0; padding-left:20px;">
+          <li><strong>启动期硬件与容器环境自检</strong>：探测机器真实的 NUMA 节点数与 K8s <code>cgroup cpuset</code> 限制；如果是单插槽或受限小容器，自动无感退回现有的单池模式，绝不负优化；</li>
+          <li><strong>上线 <code>Topology::NumaSteal</code> 拓扑</strong>：每个 NUMA 插槽建一个绑核的本地工作窃取池（插槽内部各核自由互助负载均衡，跨插槽默认不乱偷 OLTP 小任务）；</li>
+          <li><strong>每域专属 <code>BatchCommands</code> RPC 连接流</strong>：让每个 NUMA 域持有自己通往各 TiKV 节点的专属 gRPC 流，请求从插槽 0 发出，回包就由插槽 0 接收唤醒，零跨插槽中断；</li>
+          <li><strong>全局只读目录“单份驻留 + 读端免原子写守卫”</strong>：<code>InfoSchema</code> 与 <code>PlanCache</code> 物理内存只存 1 份（绝不按 16 个 CCD 复制以免浪费数 GB 内存），将高频读路径从 <code>Arc::clone</code> 升级为线程局部 Epoch 读守卫（读端零原子写，利用 MESI <code>Shared</code> 态常驻各核 L3）；至于双路机器需不需要每个插槽各放 1 份（共 2 份），完全根据双路实测带宽数据再定！</li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>逐词拆解原表第 6 行</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“默认全核跨插槽 Steal、单一全局 jemalloc 堆、全局 Arc 引用计数跨核乒乓”</div>
+          <div class="decoder-desc">所有 CPU 核心混在一个大池子里跨插槽互相偷活干，共用一套内存池，且每次读共享表/计划时加减 <code>Arc</code> 计数器都会让全机 CPU 缓存行反复作废重传。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“每 NUMA 域绑核子池 + 域专属 RPC 连接流 + 本地物理页亲和 + 只读元数据零原子写争用读”</div>
+          <div class="decoder-desc">按物理插槽划分独立线程池和独立网络通道，利用 First-Touch / 分桶页池保证算子读写身边最近的内存条，并用免改写计数器的读守卫让 1 份元数据安静共享在所有核的 L3 缓存里。</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="05-unified-memory-spill.html">
+        <small>← 上一章</small>
+        05 统一内存与落盘：内存仲裁器与 io_uring
+      </a>
+      <a class="footer-btn" href="index.html" style="text-align:right;">
+        <small>🎉 已全部通关 · 返回首页 →</small>
+        00 回到总导读与全景诊断表验收你的理解！
+      </a>
+    </div>
+  </main>
+</body>
+</html>

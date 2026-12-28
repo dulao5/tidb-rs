@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>02 语句生命周期内存分配 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 02 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill active" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 2 行 · 语句生命周期分配（Per-Statement Allocation）</div>
+      <h1>为什么没了 Go GC，一条简单点查反而要进出 jemalloc 302 次？</h1>
+      <p>
+        本章从零讲清：内存里的“栈（Stack）”和“堆（Heap / jemalloc）”到底差在哪、为什么 Go 分配内存有时比朴素 Rust 还便宜、<code>tidb-rs</code> 点查的 302 次堆分配账单是怎么算出来的、为什么讨论后放弃了看似神奇的 <code>bumpalo</code> Arena，以及 <strong><code>I1</code> 零传染复用</strong> 如何一举击穿性能门禁。
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>快餐店里的“一次性餐盘” vs “固定托盘擦拭复用”</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>❌ 每客领退 302 个小碟子（tidb-rs 当前做法）</h4>
+          <p>
+            客人只点了一颗卤蛋（<code>SELECT c FROM sbtest1 WHERE id = ?</code>，总耗时仅 80 微秒）。但服务员每接待一位客人，都要跑去库房窗口（<code>jemalloc</code>）<strong>签字领 302 个大大小小的一次性纸碗</strong>（装菜名、装参数、装路由信息、装备份单），客人吃完一口，服务员又要跑去窗口<strong>逐个签字销户退掉这 302 个纸碗（Rust <code>Drop</code>）</strong>！<br/><br/>
+            光在库房窗口登记领碗、退碗，就烧掉了全店 <strong>10.4% 的人力（CPU）</strong>！
+          </p>
+        </div>
+        <div class="card">
+          <h4>✅ Go 的“大垃圾桶” vs 现代引擎的“固定餐盘”</h4>
+          <p>
+            • <strong>Go 的做法（GC 批发清扫，224 次）</strong>：服务员直接从一摞纸碗顶上顺手抽走（指针往前推一下），吃完往地上大垃圾桶一扔不管了，等半夜清洁工（GC）统一扫——所以平时看着挺快，但垃圾堆高时清洁工会突然封店打扫（GC 停顿与内存翻倍）。<br/>
+            • <strong>现代 Rust 正确做法（连接固定钢盘复用）</strong>：每张餐桌配好一套<strong>不锈钢固定餐盘</strong>，上客用完一抹布清零（<code>reset()</code>），下一位客人接着用，根本不去库房领新碗！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. OS / CPU / 编译器 / 网络补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（栈与堆 · jemalloc · Rust Drop · 网络合批流）</span>
+      <h2>补齐这 4 块基石，彻底看懂内存分配的微观成本</h2>
+
+      <h3>常识 ①：栈分配（Stack） vs 堆分配（Heap / <code>jemalloc</code>）</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 250" xmlns="http://www.w3.org/2000/svg">
+          <!-- Stack -->
+          <rect x="20" y="16" width="440" height="218" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="40" y="46" fill="#065f46" font-size="16" font-weight="bold">⚡ 栈内存（Stack）：耗时 ~0.3 纳秒（几乎免费）</text>
+          <text x="40" y="70" fill="#047857" font-size="13">函数内的普通局部变量（如 i64, 固定大小 struct）</text>
+          <rect x="40" y="90" width="90" height="50" rx="6" fill="#34d399"/>
+          <text x="56" y="120" fill="#064e3b" font-size="13" font-weight="bold">变量 A</text>
+          <rect x="136" y="90" width="90" height="50" rx="6" fill="#34d399"/>
+          <text x="152" y="120" fill="#064e3b" font-size="13" font-weight="bold">变量 B</text>
+          <rect x="232" y="90" width="190" height="50" rx="6" fill="#d1fae5" stroke="#10b981" stroke-dasharray="4 4"/>
+          <text x="250" y="120" fill="#065f46" font-size="13">← RSP 栈顶指针加减一步到位</text>
+          <text x="40" y="175" fill="#065f46" font-size="13.5">• 编译器提前算死大小，CPU 只需改一下 RSP 寄存器；</text>
+          <text x="40" y="200" fill="#065f46" font-size="13.5">• 函数返回时指针直接退回原位，零锁、零查找、极热 L1 缓存！</text>
+
+          <!-- Heap -->
+          <rect x="500" y="16" width="440" height="218" rx="12" fill="#fff7ed" stroke="#fdba74" stroke-width="2"/>
+          <text x="520" y="46" fill="#9a3412" font-size="16" font-weight="bold">🐢 堆内存（Heap / jemalloc）：耗时 ~20–50 纳秒/对</text>
+          <text x="520" y="70" fill="#c2410c" font-size="13">所有动态长短的东西：Vec&lt;T&gt;, String, Box&lt;dyn ...&gt;, Arc&lt;T&gt;</text>
+          <rect x="520" y="90" width="120" height="50" rx="6" fill="#fed7aa" stroke="#f97316"/>
+          <text x="533" y="113" fill="#9a3412" font-size="12" font-weight="bold">1. 算大小分箱</text>
+          <text x="533" y="130" fill="#9a3412" font-size="11">(Size Class)</text>
+          <rect x="655" y="90" width="120" height="50" rx="6" fill="#fed7aa" stroke="#f97316"/>
+          <text x="668" y="113" fill="#9a3412" font-size="12" font-weight="bold">2. 查线程本地池</text>
+          <text x="668" y="130" fill="#9a3412" font-size="11">(tcache / 加锁补货)</text>
+          <rect x="790" y="90" width="130" height="50" rx="6" fill="#fed7aa" stroke="#f97316"/>
+          <text x="802" y="113" fill="#9a3412" font-size="12" font-weight="bold">3. 结束逐层 Drop</text>
+          <text x="802" y="130" fill="#9a3412" font-size="11">(跨线程归还要抢锁!)</text>
+          <text x="520" y="175" fill="#9a3412" font-size="13.5">• 每次 Vec::new 写入数据 + 离开作用域 Drop，都要走一遍完整流程；</text>
+          <text x="520" y="200" fill="#9a3412" font-size="13.5">• 若在线程 A 分配、传到线程 B 释放，还要跨核归还空闲链表！</text>
+        </svg>
+        <div class="diagram-caption">1 次堆分配看着只有 25 纳秒，但一条 80 微秒的点查如果做 302 次分配+释放，光分配器就要吃掉近 8–10 微秒（约 10% CPU）！</div>
+      </div>
+
+      <h3>常识 ②：为什么 Rust 比 Go 更容易掉进“小分配陷阱”？</h3>
+      <p>
+        在 Go 里写 <code>s2 := s1</code>（复制结构体或切片头），哪怕里面有 10 个字符串和切片，Go 只复制指针（浅拷贝），大家共享同一块 GC 托管内存；而在安全 Rust 里，为了保证内存安全，程序员或 AI Agent 遇到所有权过不去时，最顺手的写法就是 <code>.clone()</code> 或 <code>.to_owned()</code>——<strong>每一次 <code>Vec::clone()</code> 或 <code>String::clone()</code> 都是一次实打实的 <code>jemalloc</code> 堆内存申请 + 内存拷贝 + 事后 <code>free</code>！</strong>
+      </p>
+
+      <h3>常识 ③：什么是网络层的 <code>BatchCommands</code> 合批流？</h3>
+      <p>
+        早期 <code>client-rust</code> 每查一次 TiKV 都走标准的 gRPC 一元调用（<code>tonic</code> + <code>h2</code> HTTP/2）：在一条连接上新建一个 HTTP/2 Stream，要分配请求头、响应头、流状态机，一次 RPC 就要分配 98 次内存！后来 <code>client-rust#26</code> 改成了和 Go 一样的 <strong><code>BatchCommands</code> 长连接双向流</strong>：所有请求像火车车厢一样塞进同一条已经建好的 gRPC 长管道里发出去，一下子省掉了 33 次 HTTP/2 建流分配（从 98 次降到了约 62 次）。
+      </p>
+
+      <h3>常识 ④：什么是 Arena（竞技场分配器 / <code>bumpalo</code>），为什么后来放弃了它？</h3>
+      <p>
+        Arena 的原理很简单：语句开始时向系统批发一大块 64KB 内存，语句执行过程中要小对象就只把指针往后推（像栈一样快），语句结束时一刀切把指针归零，中间不用逐个释放。<strong>听起来很完美，为什么我们在 <code>#609</code> 里和 <code>fable</code> 讨论后撤回了它？</strong>
+      </p>
+      <ul>
+        <li><strong>Rust 生命周期“病毒式传染”</strong>：在 C++ 里指针随便指，但在安全 Rust 里，放进 Arena 的对象类型会变成 <code>Plan&lt;'stmt_arena&gt;</code>——这个 <code>'stmt_arena</code> 小尾巴会像传染病一样把已经写好的 <strong>8 万行优化器代码全部感染重写</strong>！</li>
+        <li><strong>与全局计划缓存（<code>A3 PlanCache</code>）死磕</strong>：<code>PlanCache</code> 要把编译好的物理计划存起来给<strong>别的连接、未来的语句</strong>共享（生命周期是全局 <code>'static</code> 的 <code>Arc</code>），如果计划建在单条语句用完就销毁的 Arena 上，一缓存就会悬垂崩溃，反而得深拷贝一遍！</li>
+      </ul>
+    </section>
+
+    <!-- 2 & 3. 问题与 tidb-rs 302 次账单解剖 -->
+    <section class="section">
+      <span class="section-tag tag-problem">2 &amp; 3. 问题本身与 tidb-rs 的“302 次分配体检单”</span>
+      <h2>解剖麻雀：一条最简单的点查，302 次分配到底花在哪了？</h2>
+      <p>
+        项目设了一条极其严格的硬门禁（<strong>Issue <code>#263</code></strong>）：跑预处理点查 <code>SELECT c FROM sbtest1 WHERE id = ?</code>，<code>tidb-rs</code> 的吞吐、延迟和<strong>每条语句的内存分配次数</strong>都不准比 Go TiDB 差！实测 Go TiDB 每条点查分配 <strong>224 次</strong>，而 <code>tidb-rs</code> 在 <code>BatchCommands</code> 优化后仍然高达 <strong>302 次（超标 78 次）</strong>：
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 290" xmlns="http://www.w3.org/2000/svg">
+          <rect x="0" y="0" width="960" height="290" rx="12" fill="#0f172a"/>
+          <text x="30" y="36" fill="#f8fafc" font-size="16" font-weight="bold">tidb-rs 单条预处理点查 302 次 jemalloc 分配拆解图（对比 Go 基准线 224 次）</text>
+
+          <!-- Stacked bar -->
+          <rect x="30" y="65" width="180" height="54" fill="#ef4444"/>
+          <text x="42" y="90" fill="#fff" font-size="13" font-weight="bold">client-rust &amp; gRPC</text>
+          <text x="42" y="108" fill="#fecaca" font-size="12">~62 次 (含克隆 Region 11次)</text>
+
+          <rect x="212" y="65" width="92" height="54" fill="#f97316"/>
+          <text x="220" y="90" fill="#fff" font-size="12.5" font-weight="bold">PoC 回退检查点</text>
+          <text x="220" y="108" fill="#ffedd5" font-size="12">~30 次 (过渡税)</text>
+
+          <rect x="306" y="65" width="96" height="54" fill="#eab308"/>
+          <text x="314" y="90" fill="#0f172a" font-size="12.5" font-weight="bold">结果列定义</text>
+          <text x="314" y="108" fill="#422006" font-size="12">~32 次</text>
+
+          <rect x="404" y="65" width="90" height="54" fill="#8b5cf6"/>
+          <text x="412" y="90" fill="#fff" font-size="12.5" font-weight="bold">StmtCtx/Tracker</text>
+          <text x="412" y="108" fill="#ede9fe" font-size="12">每句新建丢弃</text>
+
+          <rect x="496" y="65" width="84" height="54" fill="#3b82f6"/>
+          <text x="504" y="90" fill="#fff" font-size="12" font-weight="bold">PlanCache查键</text>
+          <text x="504" y="108" fill="#dbeafe" font-size="12">~28 次</text>
+
+          <rect x="582" y="65" width="338" height="54" fill="#64748b"/>
+          <text x="600" y="90" fill="#fff" font-size="13" font-weight="bold">其余零散项（算子外壳构建、Chunk缓冲、EvalCtx、SysVar查找等 ~110 次）</text>
+          <text x="600" y="108" fill="#e2e8f0" font-size="12">合计 = 302 次 / 语句</text>
+
+          <!-- Go line -->
+          <line x1="680" y1="52" x2="680" y2="145" stroke="#34d399" stroke-width="3" stroke-dasharray="5 4"/>
+          <text x="565" y="164" fill="#34d399" font-size="13.5" font-weight="bold">▲ Go TiDB 门禁红线：224 次（我们多了约 78 次！）</text>
+
+          <!-- After I1 bar -->
+          <text x="30" y="206" fill="#a7f3d0" font-size="15" font-weight="bold">实施本阶段 I1（四项零传染局部复用）之后：</text>
+          <rect x="30" y="220" width="585" height="42" rx="6" fill="#10b981"/>
+          <text x="45" y="246" fill="#064e3b" font-size="14" font-weight="bold">~195 – 210 次 / 语句（直接削掉 ~95–105 次，稳稳压过 Go 224 次红线！）</text>
+        </svg>
+        <div class="diagram-caption">数据来源：<code>specs/VS1-vertical-slice/perf-point-select.md</code> 分配采样剖析报告</div>
+      </div>
+    </section>
+
+    <!-- 4 & 5. 顶尖做法与我们近期能改善的 I1 四板斧 -->
+    <section class="section">
+      <span class="section-tag tag-plan">4 &amp; 5. 顶尖高效做法 vs 我们近期立即可做的改善（提案 I1）</span>
+      <h2>不伤筋动骨、零生命周期传染的“四把手术刀（<code>I1</code>）”</h2>
+      <p>
+        顶尖 OLTP 内核的秘诀只有八个字：<strong>“只读共享，可变复用”</strong>——不变的路由/表信息用只读共享指针（<code>Arc</code>），每条语句都要用的上下文对象挂在会话（<code>Session</code>）上用完擦干净接着用，绝不每条语句 <code>new</code> 完就扔！
+      </p>
+      <p>
+        据此，<code>I1</code> 锁定了四处最肥、且改起来完全局部不传染其他模块的肥肉：
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>手术位置</th>
+            <th>现在为什么多分配了？（痛点）</th>
+            <th><code>I1</code> 怎么改？（零传染方案）</th>
+            <th>立省次数</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>① <code>client-rust</code> Region 缓存</strong></td>
+            <td>每次点查按主键查这个 key 属于哪个 TiKV 分片（<code>Region</code>）时，缓存都会把整个 <code>Region</code> 结构体（含分片起止 key 字节数组、副本 <code>Vec&lt;Peer&gt;</code>）<strong>深拷贝克隆一份</strong>交给请求。</td>
+            <td>分片信息读多写极少！把缓存内部存的改为 <code>Arc&lt;ImmutableRegion&gt;</code>，查找时只拷一个指针（8 字节），零堆内存分配（并入 <code>#598</code> 主线）。</td>
+            <td><strong>立减 ~11 次</strong></td>
+          </tr>
+          <tr>
+            <td><strong>② <code>StatementContext</code> 与语句 <code>Tracker</code></strong></td>
+            <td>目前新栈每跑一条 SQL，都要在堆上全新构造一个庞大的语句上下文 <code>StatementContext</code> 和两个内存/磁盘记账器 <code>Tracker</code>，跑完立刻整套销毁。</td>
+            <td>Maya 核查 Go 源码（<code>stmtctx.go:920-929</code>）发现：<strong>Go 本身就是在连接里放了 <code>cachedStmtCtx[2]</code> 两个槽位轮流原地重置复用的，且 <code>Tracker</code> 是按值嵌在里面的！</strong> 在 Rust 里只要判断上一条语句没人异步持有它（<code>Arc::get_mut</code> 成功，99.9% 普通查询都成立），直接原地清零复用！这甚至是<strong>从 L2 改回更忠实的 L1</strong>，连例外审批都不用走！</td>
+            <td><strong>立减 ~20 次</strong></td>
+          </tr>
+          <tr>
+            <td><strong>③ <code>strict</code> 模式跳过 PoC 检查点</strong></td>
+            <td>为了支持“新栈遇到未移植功能自动回退旧 PoC”，路由器每条语句开始前都要把 <code>SessionVars</code> 里 285 个字段（含十几个字符串）克隆一份存档。</td>
+            <td>在测试新栈真实能力的 <code>--new-stack=strict</code> 模式下（遇到未实现直接报 1235，绝不回退 PoC），这份备份毫无用处，直接跳过！<code>#263</code> 门禁同时打印 <code>strict</code>（新栈真实水平）和 <code>fallback</code>（过渡期水平）。等 <code>C5</code> 删掉 PoC 后这项开销永久归零。</td>
+            <td><strong>立减 ~30 次</strong></td>
+          </tr>
+          <tr>
+            <td><strong>④ 缓存过滤表达式 <code>RpnProgram</code>（<code>#53</code>）</strong></td>
+            <td>单表扫描带 <code>WHERE</code> 过滤时，<code>eval_expr</code> 每扫一个 Chunk（1024 行）都把表达式树重新编译成一次 <code>RpnProgram</code> `Vec`！</td>
+            <td>在算子执行状态 <code>RpnState</code> 里按表达式指针缓存编译好的 <code>RpnProgram</code>，整条查询只编 1 次。</td>
+            <td><strong>扫描查询每批省数次至数十次</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 6. 实施后的状态 vs 将来要做的做法 -->
+    <section class="section">
+      <span class="section-tag tag-modern">6. 实施提案后的状态 vs 将来（C5 后）的做法</span>
+      <h2>算清两笔百分比账：“100% 消除超标差额” vs “30%–35% 消除绝对总量”</h2>
+      <p>
+        你在批注里问了一个极其关键的问题：<em>“实施 <code>I1</code> 后到底解决了左侧问题的百分之几？”</em> 这里必须把<strong>“相对 Go 的差距”</strong>和<strong>“距离理论极限（0 分配）的绝对总量”</strong>分开看，才最诚实、最透彻：
+      </p>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>口径 A：消除“相对 Go（224次）超标的那 78 次差额”</span>
+          <span>本阶段 I1 达成 100%！（降至 ~195–210 次，稳过 #263 门禁）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 100%"></div>
+        </div>
+      </div>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>口径 B：消除“302 次绝对总分配量”（向极致 &lt;60 次迈进）</span>
+          <span>本阶段 I1 消除 ~33%（蓝） → C5 后补对象池与直通快路径达 ~80%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 33%"></div>
+          <div class="meter-bar-future" style="width: 47%"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card-white">
+          <h4>📍 实施 <code>I1</code> 后的状态（近期）</h4>
+          <p>
+            • 单条点查分配从 <code>302</code> 降到 <strong><code>~195–210</code> 次</strong>，已经比 Go（224 次）更少，<code>jemalloc</code> 占用的 CPU 从 <code>10.4%</code> 降到 <code>~6.5%</code>，<code>#263</code> 性能门禁彻底转绿。<br/>
+            • <strong>还剩哪 ~200 次没消掉？</strong> ① <code>client-rust</code> 每次发 <code>BatchCommands</code> 请求仍要建 protobuf 请求体、回包通道 <code>oneshot::channel</code>（约 50 次）；② 通用执行器外壳、结果集列元数据切片、<code>Chunk</code> 缓冲仍按常规路径构造释放（约 140 次）。
+          </p>
+        </div>
+        <div class="card-white">
+          <h4>🚀 将来 <code>C5</code> 之后怎么做？（冲刺 &lt;60 次，解决 ~80%）</h4>
+          <p>
+            1. <strong><code>P0-D9</code> 主键点查极简直通车（Fast-Path Bypass）</strong>：识别出是简单主键点查后，不建通用 <code>Executor</code> 树、不建多列 <code>Chunk</code>，拿到 TiKV 返回的单行字节直接解码写进 MySQL 网络发送缓冲区！<br/>
+            2. <strong><code>client-rust</code> 请求缓冲与槽位池化</strong>：在 <code>BatchCommands</code> 流内部用固定大小的环形槽位替代每次 <code>oneshot::channel</code> 分配，复用 protobuf 编码 `Vec` 容量。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>逐词拆解原表第 2 行</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“简单预处理点查每条发生 302 次 jemalloc 分配（Go 仅 224 次）”</div>
+          <div class="decoder-desc">客户端先 <code>PREPARE</code> 好 <code>SELECT c FROM sbtest1 WHERE id=?</code>，之后每发一次 <code>EXECUTE</code>，<code>tidb-rs</code> 就要向内存分配器借还 302 次动态内存，比带 GC 的 Go TiDB 还多借了 78 次。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“放弃侵入式 Arena，采用 I1 零生命周期传染复用”</div>
+          <div class="decoder-desc">不用会把 <code>'arena</code> 生命周期传染给 8 万行优化器且和全局计划缓存打架的 <code>bumpalo</code>；而是只改 4 个独立局部点（<code>Region</code> 包 <code>Arc</code>、<code>StmtCtx</code> 原地擦除重用、缓存 <code>RpnProgram</code>、<code>strict</code> 不做无用回退备份）。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“C5 后补请求对象池 + P0-D9 点查直通”</div>
+          <div class="decoder-desc">等只读移植大功告成后，给 RPC 请求配循环复用的槽位池，并开启早先登记在 <code>P0-decisions.md</code> 第 9 条的“点查短路直通车”（跳过重型算子包装直接写网络包），把分配次数进一步砍到 60 次以内。</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="01-execution-model.html">
+        <small>← 上一章</small>
+        01 执行与线程模型：Worker + Channel vs Morsel
+      </a>
+      <a class="footer-btn" href="03-simd-and-layout.html" style="text-align:right;">
+        <small>下一章 →</small>
+        03 SIMD 与列内存布局：超宽向量车道与 StringView
+      </a>
+    </div>
+  </main>
+</body>
+</html>

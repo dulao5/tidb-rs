@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>01 执行与线程模型 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 01 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill active" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 1 行 · 执行与线程模型（Execution &amp; Threading Model）</div>
+      <h1>为什么算子内部起 Worker + Channel 是现代分析引擎的“性能毒药”？</h1>
+      <p>
+        本章从零讲清：操作系统线程与 Tokio 异步协程到底怎么跑、CPU L1 缓存为什么怕数据转手、Go TiDB 留下的“作坊式 Channel 流水线”在 <code>tidb-rs</code> 正式新栈里长什么样，以及现代顶尖引擎的 <strong>Morsel-Driven（小碎块驱动）纯同步流水线</strong> 为什么快得多。
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>两家包饺子工厂的效率对决</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>❌ 传统“部门墙 + 传送带”工厂（Go / tidb-rs 现状）</h4>
+          <p>
+            切菜组有 5 个工人，拌馅组有 5 个工人，包饺子组又有 5 个工人。切菜工每切完一盆菜（<code>1024 行 Chunk</code>），就把它放到<strong>铁皮传送带（<code>mpsc channel</code>）</strong>上，按一下电铃唤醒拌馅工，自己去歇着；拌馅工醒来把盆端走，发现菜已经凉了，还得重新热手……<br/><br/>
+            3 个工序一共雇了 18 个工人抢 8 张桌子，<strong>光按电铃排队、端盆交接的时间，比真正切菜包饺子的时间还长！</strong>
+          </p>
+        </div>
+        <div class="card">
+          <h4>✅ 现代“全能主厨一气呵成”工厂（Umbra / DuckDB / Velox）</h4>
+          <p>
+            工厂只有 8 张桌子，就只设 <strong>8 个固定全能主厨（每个 CPU 核 1 个物理线程）</strong>。主厨去原料筐领一小块面和菜（<strong>一个 Morsel，比如 1024 行</strong>），站在自己桌子前<strong>不换人、不按铃、不上传送带</strong>：左手切完立刻右手拌馅、紧接着包成饺子扔进自己手边的熟食筐！<br/><br/>
+            食材全程在主厨手心里滚烫（<strong>始终停留在当前 CPU 核的 L1 缓存里</strong>），零交接、零唤醒！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. OS / CPU / 编译器补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（OS · CPU · Rust Async）</span>
+      <h2>看懂这一章，你只需要补齐这 4 个底层常识</h2>
+
+      <h3>常识 ①：CPU 的三级缓存（L1 / L2 / L3 Cache）与“缓存变冷”</h3>
+      <p>
+        CPU 核心自己没有大肚子存几 GB 数据，它干活全靠贴身的三个“小口袋”：
+      </p>
+      <ul>
+        <li><strong>L1 数据缓存（每核独享，仅 32KB–64KB，1 纳秒）</strong>：注意！数据库里一批 <code>1024 行 × 几个列</code> 的 <code>Chunk</code> 刚好只有 <strong>16KB–32KB</strong>——<strong>恰好能严丝合缝塞进一个 CPU 核的 L1 缓存里！</strong></li>
+        <li><strong>L2 缓存（每核独享，512KB–1MB，约 4 纳秒）</strong> 与 <strong>L3 缓存（多核共享，32MB，约 15–30 纳秒）</strong>。</li>
+        <li><strong>致命现象——跨核传递导致 L1 失效</strong>：如果 <code>核 1</code> 刚把 1024 行数据过滤完，这 16KB 数据正热乎乎躺在 <code>核 1</code> 的 L1 缓存里；此时你通过 <code>channel</code> 把它发给另一个任务，而那个任务被调度到了 <code>核 5</code> 上运行——<code>核 5</code> 的 L1 里根本没有这批数据！它只能花几十倍的时间从远处的 L3 甚至内存条重新搬一遍！</li>
+      </ul>
+
+      <h3>常识 ②：OS 线程 vs Go Goroutine / Rust Tokio Task（M:N 协程）</h3>
+      <p>
+        <strong>OS 线程（内核线程）</strong>是操作系统认的真工人，切换一次要进内核态保存寄存器，花几微秒；而 <strong>Go 的 goroutine</strong> 和 <strong>Rust Tokio 的 <code>task</code></strong> 都是“用户态轻量任务”：比如机器有 8 个 CPU 核，Tokio 只开 8 个 OS 线程（叫 <code>ExecPool</code> 工作线程池），上面可以挂几百个 <code>task</code> 轮流跑。
+      </p>
+      <p>
+        <strong>但是！轻量不代表免费！</strong> 当一个算子任务往有界 <code>tokio::sync::mpsc::channel</code> 发数据或收数据时：
+      </p>
+      <ol>
+        <li>通道内部有原子指针和锁争用；</li>
+        <li>一旦通道满了（消费者慢）或空了（生产者慢），任务就会挂起（<code>Pending</code>），需要构造唤醒器（<code>Waker</code>），等对方放数据后再把任务塞回工作窃取队列，甚至调用操作系统 <code>futex / epoll / kqueue</code> 唤醒休眠线程！</li>
+      </ol>
+
+      <h3>常识 ③：什么是 <code>#[async_trait] Executor</code> 和 <code>BoxFuture</code>？</h3>
+      <p>
+        在 Rust 里，一个 <code>async fn next(&amp;mut self)</code> 函数会被编译器翻译成一个<strong>匿名状态机结构体</strong>（保存了跨 <code>.await</code> 暂停时的局部变量）。因为不同算子（比如 <code>TableReader</code>、<code>HashAgg</code>、<code>Projection</code>）生成的状态机大小完全不同，当父算子想通过统一接口 <code>Box&lt;dyn Executor&gt;</code> 调用子算子的 <code>next().await</code> 时，Rust 默认不知道该在栈上留多大空间，于是 <code>#[async_trait]</code> 宏每次调用 <code>next()</code> 都会向堆分配器（<code>jemalloc</code>）申请一小块内存把状态机装进去（这就叫 <code>BoxFuture</code>）。<br/>
+        <small>（注：因为每 1024 行才调一次 <code>next()</code>，这 1 次小分配在分析查询里占比不到 0.05%，不是主谋；<strong>真正的主谋是算子肚子里的 Worker + Channel，以及 async 状态机阻断了编译器跨算子内联融合！</strong>）</small>
+      </p>
+
+      <h3>常识 ④：为什么不能让大查询霸占 CPU 不撒手？（<code>1ms</code> 时间片让出 <code>P0-D33</code>）</h3>
+      <p>
+        Go 语言有后台监控运行时（sysmon）能强行抢占跑太久的 goroutine；而 Rust Tokio 是<strong>协作式调度</strong>——如果一个线程在算 1 亿行聚合死循环不写 <code>.await</code>，这个核上的其他快查询（比如 0.2ms 的点查）就会被活活饿死！所以 <code>tidb-rs</code> 设计了一个极巧的检查点 <code>ctx.checkpoint().await</code>：每次看一眼时钟（30ns），<strong>只有连续算满 1 毫秒（<code>1ms</code>）才主动让出一次 CPU</strong>，既不饿死点查，又几乎零开销。
+      </p>
+    </section>
+
+    <!-- 2. 问题领域本身 -->
+    <section class="section">
+      <span class="section-tag tag-problem">2. 现代高性能数据库的这块“问题领域”到底是什么？</span>
+      <h2>执行引擎的终极命题：算子之间怎么传递数据、怎么利用多核？</h2>
+      <p>
+        任何一条复杂 SQL（例如 <code>SELECT dept, SUM(salary) FROM emp WHERE age &gt; 30 GROUP BY dept</code>），优化器都会把它变成一棵<strong>物理算子树</strong>：<code>TableScan（扫表） → Selection（过滤） → Projection（算表达式） → HashAgg（分组求和）</code>。
+      </p>
+      <p>
+        现代高性能数据库在“执行与线程模型”上要同时回答两个生死问题：
+      </p>
+      <div class="grid-2">
+        <div class="card-white">
+          <h4>问题 A：控制流怎么走？（Pull 拉模型 vs Push 推模型）</h4>
+          <p>是从最顶层的根算子一层层往下喊“给我下一批数据（<code>child.next()</code>）”（经典 <strong>Volcano 火山拉模型</strong>），还是从数据源拿到一块数据后，顺着管道一路往上推到底（现代 <strong>Push 推模型</strong>）？</p>
+        </div>
+        <div class="card-white">
+          <h4>问题 B：多核并行怎么切？（算子内各自开线程 vs 全局切数据块）</h4>
+          <p>是让树上的<strong>每一个算子自己开一堆后台工人线程 + 队列</strong>（算子内并行），还是整棵树共用<strong>固定等于 CPU 核数的线程</strong>，把输入数据切成无数个 1024 行的小碎块（<strong>Morsel</strong>）分给各核独立跑完整条管道？</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. tidb-rs 当前做法 vs 顶尖做法 图解对比 -->
+    <section class="section">
+      <span class="section-tag tag-tidb">3 &amp; 4. 传统做法（tidb-rs 新栈现状） vs 顶尖引擎做法</span>
+      <h2>一张图看清：为什么 <code>tidb-rs</code> 正式新栈被 Channel 捆住了手脚</h2>
+      <p>
+        很多同学误以为只有旧原型（<code>crates/poc</code>）才粗糙，正式新栈（<code>crates/executor</code>）已经很先进了——<strong>恰恰相反！</strong> 为了严格遵守 <code>A2</code> 决定（忠实照搬 Go TiDB 的算子结构和 <code>EXPLAIN ANALYZE</code> 并发度语义），<code>tidb-rs</code> <strong>正式新栈</strong>里的并行 <code>ProjectionExec</code>（<code>projection.rs</code>）、并行 <code>HashAggExec</code>（<code>agg_hash_executor.rs</code>）和并行 <code>SortExec</code>，全部 1:1 照搬了 Go 的 <strong>Fetcher + 多级 Worker + 多条 <code>mpsc::channel</code></strong>！
+      </p>
+
+      <div class="diagram-box">
+        <svg viewBox="0 0 980 450" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left: tidb-rs current -->
+          <rect x="15" y="15" width="465" height="420" rx="14" fill="#fff1f2" stroke="#fda4af" stroke-width="2"/>
+          <text x="35" y="46" fill="#9f1239" font-size="16" font-weight="bold">❌ 传统做法：tidb-rs 新栈当前算子内部结构（照搬 Go）</text>
+          <text x="35" y="68" fill="#be123c" font-size="12.5">每个并行算子各自 spawn 一堆 Tokio Task，中间全靠 Channel 倒腾</text>
+
+          <rect x="155" y="86" width="185" height="36" rx="8" fill="#ffffff" stroke="#f43f5e" stroke-width="1.5"/>
+          <text x="175" y="109" fill="#881337" font-size="13" font-weight="bold">Child 子算子 (如扫表/投影)</text>
+
+          <line x1="247" y1="122" x2="247" y2="148" stroke="#e11d48" stroke-width="2"/>
+          <rect x="145" y="148" width="205" height="36" rx="8" fill="#ffe4e6" stroke="#e11d48"/>
+          <text x="163" y="171" fill="#9f1239" font-size="13" font-weight="bold">1 个 Fetcher Task (专职搬运工)</text>
+
+          <!-- Channels to partial -->
+          <text x="120" y="206" fill="#e11d48" font-size="12" font-weight="bold">⚡ mpsc channel 扇出（缓存变冷 + 锁/唤醒开销）</text>
+          <rect x="35" y="220" width="125" height="42" rx="8" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="47" y="245" fill="#881337" font-size="12.5" font-weight="bold">Partial Worker 1</text>
+          <rect x="185" y="220" width="125" height="42" rx="8" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="197" y="245" fill="#881337" font-size="12.5" font-weight="bold">Partial Worker 2</text>
+          <rect x="335" y="220" width="125" height="42" rx="8" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="347" y="245" fill="#881337" font-size="12.5" font-weight="bold">Partial Worker 5</text>
+
+          <!-- Channels to final -->
+          <text x="115" y="286" fill="#e11d48" font-size="12" font-weight="bold">⚡ 又一层 mpsc channel 洗牌（再次跨核搬运！）</text>
+          <rect x="65" y="300" width="155" height="42" rx="8" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="90" y="325" fill="#881337" font-size="12.5" font-weight="bold">Final Worker 1..N</text>
+          <rect x="265" y="300" width="155" height="42" rx="8" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="290" y="325" fill="#881337" font-size="12.5" font-weight="bold">Final Worker 2..N</text>
+
+          <text x="145" y="365" fill="#e11d48" font-size="12" font-weight="bold">⚡ 第三层 output channel 送回主协程</text>
+          <rect x="85" y="378" width="325" height="42" rx="8" fill="#ffffff" stroke="#be123c" stroke-width="1.5"/>
+          <text x="102" y="403" fill="#881337" font-size="12.5">一条复杂 SQL 动辄 30–60 个 Task 互相等 Channel！</text>
+
+          <!-- Right: Modern Morsel -->
+          <rect x="500" y="15" width="465" height="420" rx="14" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="520" y="46" fill="#065f46" font-size="16" font-weight="bold">✅ 顶尖做法：Morsel-Driven 固定线程纯同步流水线</text>
+          <text x="520" y="68" fill="#047857" font-size="12.5">异步网络 I/O 沉在最底层；CPU 算子全程同步函数直调，零 Channel！</text>
+
+          <!-- 3 parallel CPU pipelines -->
+          <rect x="525" y="90" width="125" height="275" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="2"/>
+          <text x="545" y="115" fill="#065f46" font-size="13" font-weight="bold">物理核 #1 线程</text>
+          <rect x="537" y="128" width="101" height="34" rx="6" fill="#d1fae5"/>
+          <text x="546" y="149" fill="#065f46" font-size="12">取 Morsel (1024行)</text>
+          <text x="580" y="176" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="537" y="184" width="101" height="34" rx="6" fill="#a7f3d0"/>
+          <text x="548" y="205" fill="#065f46" font-size="12">FilterCore 同步</text>
+          <text x="580" y="232" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="537" y="240" width="101" height="34" rx="6" fill="#6ee7b7"/>
+          <text x="544" y="261" fill="#065f46" font-size="12">ProjectCore 同步</text>
+          <text x="580" y="288" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="537" y="296" width="101" height="52" rx="6" fill="#34d399"/>
+          <text x="544" y="318" fill="#064e3b" font-size="12" font-weight="bold">HashAggCore</text>
+          <text x="544" y="336" fill="#064e3b" font-size="11">线程局部预聚合表</text>
+
+          <rect x="670" y="90" width="125" height="275" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="2"/>
+          <text x="690" y="115" fill="#065f46" font-size="13" font-weight="bold">物理核 #2 线程</text>
+          <rect x="682" y="128" width="101" height="34" rx="6" fill="#d1fae5"/>
+          <text x="691" y="149" fill="#065f46" font-size="12">取 Morsel (1024行)</text>
+          <text x="725" y="176" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="682" y="184" width="101" height="34" rx="6" fill="#a7f3d0"/>
+          <text x="693" y="205" fill="#065f46" font-size="12">FilterCore 同步</text>
+          <text x="725" y="232" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="682" y="240" width="101" height="34" rx="6" fill="#6ee7b7"/>
+          <text x="689" y="261" fill="#065f46" font-size="12">ProjectCore 同步</text>
+          <text x="725" y="288" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="682" y="296" width="101" height="52" rx="6" fill="#34d399"/>
+          <text x="689" y="318" fill="#064e3b" font-size="12" font-weight="bold">HashAggCore</text>
+          <text x="689" y="336" fill="#064e3b" font-size="11">线程局部预聚合表</text>
+
+          <rect x="815" y="90" width="125" height="275" rx="10" fill="#ffffff" stroke="#10b981" stroke-width="2"/>
+          <text x="835" y="115" fill="#065f46" font-size="13" font-weight="bold">物理核 #N 线程</text>
+          <rect x="827" y="128" width="101" height="34" rx="6" fill="#d1fae5"/>
+          <text x="836" y="149" fill="#065f46" font-size="12">取 Morsel (1024行)</text>
+          <text x="870" y="176" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="827" y="184" width="101" height="34" rx="6" fill="#a7f3d0"/>
+          <text x="838" y="205" fill="#065f46" font-size="12">FilterCore 同步</text>
+          <text x="870" y="232" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="827" y="240" width="101" height="34" rx="6" fill="#6ee7b7"/>
+          <text x="834" y="261" fill="#065f46" font-size="12">ProjectCore 同步</text>
+          <text x="870" y="288" fill="#059669" font-size="13" font-weight="bold">↓ 直调</text>
+          <rect x="827" y="296" width="101" height="52" rx="6" fill="#34d399"/>
+          <text x="834" y="318" fill="#064e3b" font-size="12" font-weight="bold">HashAggCore</text>
+          <text x="834" y="336" fill="#064e3b" font-size="11">线程局部预聚合表</text>
+
+          <rect x="525" y="378" width="415" height="42" rx="8" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+          <text x="542" y="403" fill="#065f46" font-size="12.5" font-weight="bold">🔥 16KB 数据全程不离开当前核 L1 缓存！零 Channel、零唤醒！</text>
+        </svg>
+        <div class="diagram-caption">左：<code>tidb-rs</code> 当前新栈（<code>agg_hash_executor.rs</code> / <code>projection.rs</code>）；右：Umbra / DuckDB / Velox 的 Morsel-Driven 同步流水线</div>
+      </div>
+
+      <div class="callout callout-amber">
+        <div class="callout-title">真实代码佐证：在 Rust 里照搬 Go Worker + Channel 有多别扭？</div>
+        <p style="margin:0;">
+          打开 <code>crates/executor/src/projection.rs</code> 第 12–15 行注释你会看到：在 Go 里，goroutine 随便共享指针，退出了字段还留在原结构体里；但在安全 Rust 里，因为所有权借用限制，<strong>子执行器必须被整个 <code>move</code> 搬进后台 <code>fetcher</code> 任务里，等 <code>Close</code> 时再通过 <code>JoinHandle</code> 的返回值把子执行器和通道“物归原主”退回父算子去关闭！</strong> 如果接下来的 <code>HashJoin</code>（<code>D12.6</code>，7,000+ 行 Go）继续把哈希探测算法和这套 Channel 收发揉在一个文件里写，将来想升级流水线就只能推倒重写！
+        </p>
+      </div>
+    </section>
+
+    <!-- 5. 近期能改善的地方 -->
+    <section class="section">
+      <span class="section-tag tag-plan">5. 我们近期能改善的地方（共识提案 B1）</span>
+      <h2>“果肉”与“果壳”物理分家：既保住 C5 进度，又绝不焊死未来</h2>
+      <p>
+        既然 Morsel 调度这么好，为什么不在现在（<code>C3–C5</code> 期间）直接把整个执行引擎改成 Morsel 呢？<br/>
+        <strong>原因很现实</strong>：现在直接改全局调度器，会彻底打破与 Go TiDB 的逐函数对照（<code>L1</code>），连 <code>tidb_hashagg_partial_concurrency</code> 等系统变量和 <code>EXPLAIN ANALYZE</code> 的统计口径都要重做，必然拖垮 3 月份 <code>C5</code> 里程碑。
+      </p>
+      <p>
+        所以 <code>#609</code> 讨论得出了一个四两拨千斤的工程妙招——<strong><code>B1</code>：纯同步算法核（<code>*Core</code>）与调度外壳（<code>GoWorkerShell</code>）物理分模块隔离</strong>：
+      </p>
+
+      <pre><code>// ✅ B1 规范：算法果肉（纯同步、零 async、零 channel、零 Tokio 依赖！）
+pub struct HashJoinCore {
+    // 只管哈希表构建、探测匹配、产出 Chunk、分区状态机
+}
+impl HashJoinCore {
+    pub fn build_batch(&amp;mut self, chunk: &amp;Chunk) -&gt; Result&lt;(), Error&gt; { ... }
+    pub fn probe_batch(&amp;mut self, probe_chk: &amp;Chunk, out: &amp;mut Chunk) -&gt; Result&lt;ProbeState, Error&gt; { ... }
+}
+
+// 🐚 薄薄一层过渡果壳（负责兼容当前 #[async_trait] Executor 和 Go 的 worker/channel）
+pub struct HashJoinExec {
+    // 只负责 spawn worker、收发 mpsc channel、调用上面的 HashJoinCore！
+}</code></pre>
+
+      <ul>
+        <li><strong>未动工的 <code>HashJoin</code>（<code>D12.6</code>，含 v1 和 v2）</strong>：从写第一行代码起就严格按 <code>HashJoinCore + 外壳</code> 分文件写（注：因为 Go v8.5.8 的 <code>HashJoinV2</code> 不支持 <code>SemiJoin / AntiSemiJoin / NOT IN / CrossJoin</code>，涉及 TPC-H 7 条查询，所以 v1 和 v2 都要移植，且都按核壳分离写）。</li>
+        <li><strong>已合入的 <code>HashAgg</code>（<code>D12.3</code>）</strong>：在 <code>I2</code> 试点第一步先纯重构拆出 <code>HashAggCore</code> + 壳，跑通全部现有 <code>govec</code> 测试。</li>
+        <li><strong>为什么在 <code>#609</code> 讨论中撤回了 <code>Executor::try_next</code>？</strong> 早期曾设想给异步 <code>Executor</code> 加一个同步 <code>try_next</code> 方法跳过 <code>BoxFuture</code>，但复盘发现：<code>BoxFuture</code> 每 1024 行才 1 次分配（CPU 占比 &lt;0.05%），加双入口反而会让每个算子的状态机分裂成两套容易出 bug 的分支，得不偿失，因此果断撤回！</li>
+      </ul>
+    </section>
+
+    <!-- 6. 实施后的状态 vs 将来要做的做法 -->
+    <section class="section">
+      <span class="section-tag tag-modern">6. 实施提案后的状态 vs 将来（C5 后）的做法</span>
+      <h2>为什么表格里写“本阶段运行期性能 0%，防代码焊死 90%”？</h2>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>防代码架构焊死进度</span>
+          <span>本阶段 B1 即达成 90%！</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 90%"></div>
+        </div>
+      </div>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>运行期真实吞吐与缓存局部性提升</span>
+          <span>本阶段 0%（蓝） → C5 后落 S1 达 85%–90%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 2%"></div>
+          <div class="meter-bar-future" style="width: 86%"></div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>阶段</th>
+            <th>系统处于什么状态？</th>
+            <th>还差什么没解决？</th>
+            <th>将来（C5 后落 <code>S1</code>）具体怎么做？</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>实施 <code>B1</code> 后<br/>（现在～C5）</strong></td>
+            <td><code>HashJoin</code>（v1/v2）和 <code>HashAgg</code> 的几万行核心逻辑全部沉淀在干净的纯同步 <code>*Core</code> 模块里；外层仍套着 <code>GoWorkerShell</code> 跑在 <code>ExecPool</code> 上，与 Go 行为 100% 一致。</td>
+            <td>运行时数据仍然要经过 <code>GoWorkerShell</code> 的 <code>mpsc channel</code> 搬运，跨核唤醒和 L1 Cache 变冷的开销暂时还在（所以运行期性能解消度标为 <strong>0%</strong>）。</td>
+            <td rowspan="2">
+              <strong><code>S1</code> 换壳手术（无需重写核心算法！）</strong>：<br/>
+              1. 编写一个约 1,500 行的全局 <strong>Push-based Morsel 调度器</strong>（固定开启等于 CPU 核数的工作线程）；<br/>
+              2. 底层 <code>TableReader</code> / <code>CopIterator</code> 异步从网络收包放入有界源队列；<br/>
+              3. 每个物理核线程取一个 1024 行 Morsel，<strong>直接串联调用 <code>FilterCore → ProjectCore → HashAggCore / HashJoinCore</code></strong>，把 <code>GoWorkerShell</code> 直接删掉！<br/>
+              （之所以留 10%–15% 余量不标 100%，是因为分布式数据库底层网络收包仍需一次异步到同步的边界交接。）
+            </td>
+          </tr>
+          <tr>
+            <td><strong>实施 <code>S1</code> 后<br/>（C5 之后）</strong></td>
+            <td>彻底迈入 Umbra / DuckDB / Velox 同代的 Push-based 同步流水线引擎，L1/L2 Cache 命中率最大化，彻底消灭算子间数十个 Task 抢 Channel 的开销（解决 <strong>85%–90%</strong>）。</td>
+            <td>仅保留最底层网络/磁盘异步源头的一道边界队列（物理上必需）。</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>现在再看原表第 1 行，每一句话你都能一眼看穿！</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“顶层单 ExecPool 零交接 + 独立 ControlRuntime 很优秀”</div>
+          <div class="decoder-desc">客户端 SQL 连进来在哪个线程池收包，就在同一个线程池（<code>ExecPool</code>）里直接规划执行，不倒手；同时把 etcd 续租、健康检查、OOM 强杀放到独立的 2 线程看门狗（<code>ControlRuntime</code>）里，慢 SQL 占满 CPU 也不会把节点憋死。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“正式新栈并行算子内部照搬 Go 的 fetcher/worker + mpsc channel”</div>
+          <div class="decoder-desc">指 <code>crates/executor</code> 里的 <code>Projection</code>、<code>HashAgg</code>、<code>Sort</code> 为了模仿 Go 的 goroutine 写法，每个算子自己在肚子里开了搬运工和计算工多个 Tokio 任务，用多生产者单消费者队列（<code>mpsc channel</code>）传数据块，造成唤醒延迟与 CPU L1 缓存失温。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“CPU 算子纯同步步进（异步 I/O 置底）+ Push/Morsel-Driven”</div>
+          <div class="decoder-desc">只有最底下读网络/读磁盘用异步 <code>await</code>；一旦拿到 1024 行小数据块（Morsel），上面所有过滤、投影、聚合、关联算子全部变成普通同步函数，在同一个物理核上从底往上推着一口气算完。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“现在落 B1（算法核与 channel 壳分模块隔离）…… C5 后落 S1”</div>
+          <div class="decoder-desc">现在写 <code>HashJoin</code> 和重构 <code>HashAgg</code> 时，强制把纯计算逻辑关进 <code>*Core</code>（不准碰 channel/async），外面套一层薄壳应付当前接口；等 3 月份 <code>C5</code> 验收完，直接扒掉薄壳换上全局 Morsel 调度器（<code>S1</code>），几万行算子核心一行不用重写！</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="index.html">
+        <small>← 返回上一页</small>
+        00 总导读与全景地图
+      </a>
+      <a class="footer-btn" href="02-memory-allocation.html" style="text-align:right;">
+        <small>下一章 →</small>
+        02 语句生命周期分配：302 次 jemalloc 从哪来？
+      </a>
+    </div>
+  </main>
+</body>
+</html>
