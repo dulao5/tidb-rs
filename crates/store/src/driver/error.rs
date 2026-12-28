@@ -135,6 +135,10 @@ pub(crate) enum ClientGoError<'a> {
     Undetermined,
     /// `*pderr.ErrClientGetResourceGroup` (PD resource group lookup failed / missing).
     ResourceGroupNotExists(&'a str),
+    /// `pderr.ErrClientResourceGroupConfigUnavailable` (the group has no request units).
+    ResourceGroupConfigUnavailable,
+    /// `pderr.ErrClientResourceGroupThrottled` (the group's tokens would come too late).
+    ResourceGroupThrottled,
     /// Any other error: Go `errors.Trace(err)`, the error with its message.
     Other(Error),
 }
@@ -209,6 +213,8 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             &[Arg::from(t.start_ts)],
         )),
         E::ResourceGroupError { name, .. } => ClientGoError::ResourceGroupNotExists(name),
+        E::ResourceGroupConfigUnavailable(_) => ClientGoError::ResourceGroupConfigUnavailable,
+        E::ResourceGroupThrottled { .. } => ClientGoError::ResourceGroupThrottled,
         E::TokenLimit { store_id } => ClientGoError::TokenLimit(*store_id),
         _ => ClientGoError::Other(Error::plain(e.to_string())),
     }
@@ -396,8 +402,13 @@ pub fn to_tidb_err(err: TiKVError) -> Error {
         return ErrResourceGroupNotExists.fast_gen_by_args(go_args![name.to_owned()]);
     }
 
-    // pderr.ErrClientResourceGroupConfigUnavailable, pderr.ErrClientResourceGroupThrottled:
-    // client-side token-bucket throttling is deferred (D2-A, #1518).
+    if matches!(e, ClientGoError::ResourceGroupConfigUnavailable) {
+        return ErrResourceGroupConfigUnavailable.clone();
+    }
+
+    if matches!(e, ClientGoError::ResourceGroupThrottled) {
+        return ErrResourceGroupThrottled.clone();
+    }
 
     match e {
         ClientGoError::Other(err) => err,
@@ -669,6 +680,28 @@ mod tests {
         );
         assert!(ErrResourceGroupNotExists.equal(&err));
         assert_eq!(err.to_string(), "[tikv:8249]Unknown resource group 'RG2'");
+    }
+
+    #[test]
+    fn resource_group_limit_errors_map_to_8251_and_8252() {
+        let config = tikv_client::Error::ResourceGroupConfigUnavailable("not configured".into());
+        let err = to_tidb_err(config.into());
+        assert_eq!(err.code(), 8251);
+        assert_eq!(
+            err.to_string(),
+            "[tikv:8251]Resource group configuration is unavailable"
+        );
+        let throttled = tikv_client::Error::ResourceGroupThrottled {
+            wait: std::time::Duration::from_secs(31),
+            rate: 10.0,
+            tokens: -310.0,
+        };
+        let err = to_tidb_err(throttled.into());
+        assert_eq!(err.code(), 8252);
+        assert_eq!(
+            err.to_string(),
+            "[tikv:8252]Exceeded resource group quota limitation"
+        );
     }
 
     #[test]

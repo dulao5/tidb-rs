@@ -260,5 +260,42 @@
 3. **非致命 Go bug 策略**：若 `RESOURCE_GROUP(<unknown>)` 或 `RunawayWatch` 存在非致命 Go quirk，按 owner 2026-12-18 策略如实对齐并在实机对比中验证；已知 R97（tuple key 避免资源组名含 `/` 冲突）继续保持。
 4. **文档与规则自检**：本块引入的任何可见差异均须同步写入 `docs/compatibility.md`（并按需登记 `docs/testing/rulings.toml`）：
    - D1-C / D1-A：本地自动发现的 `WATCH` 仅本节点 `INFORMATION_SCHEMA.RUNAWAY_WATCHES` 可见且 `ID = 0`（Go 节点不可见）；D1-A 另注不写 `mysql.tidb_runaway_queries`；D1-C 另注 7 天历史 GC 留给 Go 节点；
-   - D2-A：无客户端侧令牌桶限速等待（`RU_WAIT_DURATION` / `AVG_QUEUED_RC_TIME` / `MAX_QUEUED_RC_TIME` 恒为 0）与 `penalty` 上报，另开追踪 issue；
+   - D2-A：无客户端侧令牌桶限速等待与 `penalty` 上报，由 #1518 补上（见 §8）；
    - D2-B：除上述外，RU 列恒为 0、Runaway `RU` 阈值不生效、常规请求发送 `override_priority = 0` 由 TiKV 解析组优先级。
+
+---
+
+## 8. 资源组限额（令牌桶，#1518，2026-12-28）
+
+D2-A 推迟的部分现在完成：资源组的 `RU_PER_SEC` 在 tidb-rs 上也生效。目标是和 Go v8.5.8 相同，不做 `specs/exceptions/N10-resource-control/spec.md`（资源控制的改进设计）里的改进。
+
+### 8.1 行为
+
+1. 每个发往 TiKV 的请求，先从所属资源组的令牌桶里取 RU，不够就等；收到响应后，再按读取的字节数和 TiKV 的 CPU 时间扣一次。
+2. 令牌由 PD 发放（`AcquireTokenBuckets`）。使用中的组每 5 秒上报一次用量，令牌快用完时立刻再要。PD 按“正在使用这个组的 TiDB 数”分配，所以混合集群里 Go 和 tidb-rs 共用同一份限额。
+3. 要等超过 30 秒时不等，语句报错 `8252`（`Exceeded resource group quota limitation`）；资源组没有 RU 设置时报 `8251`。两种错误都不重试。
+4. `BURSTABLE` 的组和默认组（没有限额）不等待。
+5. 等待期间收到 `KILL` 或超过 `max_execution_time`，语句马上结束，已取的令牌退还。
+6. 等待时间写入慢日志的 `Time_queued_by_rc` 和语句摘要的 `AVG_QUEUED_RC_TIME` / `MAX_QUEUED_RC_TIME`；同时把其他 store 上的用量（`penalty`）带给 TiKV。
+
+### 8.2 实现位置
+
+| 部分 | 位置 | 对应的 Go |
+|---|---|---|
+| 令牌桶、每个组的用量、和 PD 的循环 | `client-rust` `src/resource_control/{limiter,group_cost}.rs`、`src/resource_control.rs` | PD client `resource_group/controller/{limiter,controller,config,model}.go` |
+| PD 的令牌流 | `client-rust` `src/pd/{cluster,retry}.rs` | PD client `resource_manager_client.go` |
+| 发请求前后的扣减 | `client-rust` `src/request/{plan,region_request}.rs` | client-go `internal/client/client_interceptor.go` |
+| 错误 `8251` / `8252` | `crates/store/src/driver/error.rs` | `pkg/store/driver/error/error.go` `ToTiDBErr` |
+| 用服务器 ID 作为 PD 的客户端 ID | `crates/domain/src/domain_runaway.rs` | `pkg/domain/runaway.go` `initResourceGroupsController` |
+
+### 8.3 和 Go 的已知差异
+
+- **等待期间被 `KILL` 或超时**：Go 返回 `1105 context canceled`（PD client `limiter.go:563` 返回 `ctx.Err()`，`ToTiDBErr` 没有对应的分支）；tidb-rs 返回平时的 `1317` / `3024`。见 #1737，负责人 2026-12-28 决定保持 `1317` / `3024`（裁定 R125）。
+- PD 的应答里带错误时，tidb-rs 结束这次请求，下一秒再试；Go 会一直等到流断开（`resource_manager_client.go`）。
+- PD 上的 RU 系数变化后，tidb-rs 对所有组马上生效；Go 中已在使用的组要等重新创建控制器才生效。
+- 没有移植 Go 的 `resource_manager_client_*` 指标和 `enable-controller-trace-log`。
+
+### 8.4 验证
+
+- 单元测试在 `client-rust`（假时钟，包含从 Go 移植的 limiter / controller 测试）。
+- 同一个集群上和 Go v8.5.8 对照（结果写在 PR 里）：限额组的实际速度、`BURSTABLE`、`8252`、等待中的 `KILL` 和 `max_execution_time`、语句摘要的等待时间；以及点查的性能。

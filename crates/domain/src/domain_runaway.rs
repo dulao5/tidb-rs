@@ -33,10 +33,12 @@ impl Domain {
     ///
     /// Under owner decision D1-A, the `RunawayManager` reads `mysql.tidb_runaway_watch` /
     /// `mysql.tidb_runaway_watch_done` via direct KV snapshot scans and never writes system
-    /// tables. Under D2-A, the `ResourceGroupController` provides RU accounting (with live PD
-    /// RU coefficients), metadata caching/watching, and priority override (`OverridePriority`),
-    /// without client-side token-bucket waiting.
-    // go: Domain.initResourceGroupsController L2 (uses client-rust ResourceGroupController under D2-A and read-only runaway::Manager under D1-A)
+    /// tables. The `ResourceGroupController` provides RU accounting (with live PD RU
+    /// coefficients), metadata caching/watching, priority override (`OverridePriority`), and the
+    /// limit of a group: a request waits for the tokens that PD gives the group.
+    ///
+    /// Call it when the server ID is known: PD divides the tokens of a group among the servers.
+    // go: Domain.initResourceGroupsController L2 (uses client-rust ResourceGroupController, and a read-only runaway::Manager as decided in D1-A)
     pub async fn init_resource_groups_controller(&self, server_addr: String) -> Result<(), Error> {
         let Some(tikv_store) = self
             .store()
@@ -53,6 +55,7 @@ impl Domain {
             .await
             .map_err(|e| tidb_base::errors::new(format!("init resource group controller: {e}")))?;
 
+        control.set_client_unique_id(self.server_id());
         let enabled = tidb_vars::EnableResourceControl.load(Ordering::SeqCst);
         control.set_enabled(enabled);
 
