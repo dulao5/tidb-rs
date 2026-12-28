@@ -642,6 +642,12 @@ impl AtomicI64Field {
     pub fn share(&self) -> std::sync::Arc<std::sync::atomic::AtomicI64> {
         std::sync::Arc::clone(&self.0)
     }
+
+    /// Whether `cell` is what [`Self::share`] hands out.
+    // glue: N2 (identity of the field shared with sessionexpr)
+    pub fn is(&self, cell: &std::sync::Arc<std::sync::atomic::AtomicI64>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, cell)
+    }
 }
 
 /// A field of `SessionVars` that Go shares by pointer with the session's expression context
@@ -670,6 +676,12 @@ impl<T> SharedField<T> {
     // glue: N2
     pub fn share(&self) -> std::sync::Arc<parking_lot::Mutex<T>> {
         std::sync::Arc::clone(&self.0)
+    }
+
+    /// Whether `cell` is what [`Self::share`] hands out.
+    // glue: N2 (identity of the field shared with sessionexpr)
+    pub fn is(&self, cell: &std::sync::Arc<parking_lot::Mutex<T>>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, cell)
     }
 }
 

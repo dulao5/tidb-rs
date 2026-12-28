@@ -915,7 +915,7 @@ impl ClientConn {
         // min protocol version 10
         data.push(10);
         // server version[00] (R35 unified version string from tidb-log)
-        let global_cfg = tidb_base::config::get_global_config();
+        let global_cfg = tidb_base::config::get_global_config_arc();
         let version = tidb_log::server_version(&global_cfg);
         data.extend_from_slice(version.as_bytes());
         data.push(0);
@@ -2146,7 +2146,7 @@ impl ClientConn {
             }
             None => (None, None),
         };
-        let killer = self.ctx.as_ref().map(|c| c.sql_killer());
+        let killer = self.ctx.as_ref().map(|c| Arc::clone(c.sql_killer()));
         if let Some(k) = killer.as_ref() {
             k.reset();
         }
@@ -3074,7 +3074,7 @@ impl ClientConn {
         let Some(ctx) = self.ctx.as_ref() else {
             return Box::new(|| {});
         };
-        let killer = ctx.sql_killer();
+        let killer = Arc::clone(ctx.sql_killer());
         let probe = match self.cached_alive_probe.as_ref() {
             Some(p) => Arc::clone(p),
             None => match self.buf_read_conn.as_ref() {
@@ -3096,7 +3096,7 @@ impl ClientConn {
     // glue: one-time probe install + zero-CAS AtomicBool guard activation (D16.1 Item 1, rs-native-opt)
     pub(crate) fn install_connection_alive_guard(&mut self) -> Option<ConnectionAliveGuard> {
         let killer = self.ctx.as_ref()?.sql_killer();
-        let killer_ptr = Arc::as_ptr(&killer) as usize;
+        let killer_ptr = Arc::as_ptr(killer) as usize;
         if self.cached_alive_probe.is_none()
             || self.installed_alive_killer_ptr != killer_ptr
             || killer.is_connection_alive.load().is_none()
@@ -3117,7 +3117,7 @@ impl ClientConn {
         }
         let prev_enabled = killer.enable_alive_probe();
         Some(ConnectionAliveGuard {
-            killer,
+            killer: Arc::clone(killer),
             prev_enabled,
         })
     }
@@ -4267,12 +4267,12 @@ impl ClientConn {
             let already_bound = self
                 .conn_ctrl
                 .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(&c.killer, &killer));
+                .is_some_and(|c| Arc::ptr_eq(&c.killer, killer));
             if !already_bound {
                 let conn_shutdown = self.conn_shutdown.clone().unwrap_or_default();
                 let ctrl = ConnControl::from_client_parts(
                     self.connection_id,
-                    killer,
+                    Arc::clone(killer),
                     ctx.kill_cancel(),
                     ctx.process_info_slot(),
                     conn_shutdown,
@@ -4871,7 +4871,7 @@ mod tests {
             Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
             store,
         ));
-        let killer = ctx.sql_killer();
+        let killer = Arc::clone(ctx.sql_killer());
         cc.set_ctx(Some(Box::new(ctx)));
         assert!(!killer.has_active_connection_alive_probe());
 

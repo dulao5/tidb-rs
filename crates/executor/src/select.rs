@@ -1018,13 +1018,20 @@ pub fn reset_context_of_stmt(
     vars.mem_root.unbind_actions();
     vars.mem_root.set_bytes_limit(vars.mem_quota_query);
     vars.mem_root.reset_max_consumed();
-    let _ = vars.disk_root.detach();
+    // Go detaches the disk root here and attaches it to the global tracker again below; that
+    // changes nothing when both happen, so an attached root stays attached.
+    let tmp_storage =
+        tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst);
+    let disk_root_attached = tmp_storage && vars.disk_root.is_child_of(&GLOBAL_DISK_USAGE_TRACKER);
+    if !disk_root_attached {
+        let _ = vars.disk_root.detach();
+    }
     vars.disk_root.reset_max_consumed();
     vars.mem_root
         .session_id
         .store(vars.connection_id, Ordering::SeqCst);
-    vars.mem_root.set_killer(Some(Arc::clone(&killer)));
-    vars.disk_root.set_killer(Some(Arc::clone(&killer)));
+    vars.mem_root.ensure_killer(&killer);
+    vars.disk_root.ensure_killer(&killer);
     killer.reset();
     killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
 
@@ -1051,11 +1058,11 @@ pub fn reset_context_of_stmt(
         let _ = stmt_mem.attach_to(&vars.mem_root);
     }
     sc.init_disk_tracker(LabelForSQLText, -1);
-    if tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
-        && let Some(stmt_disk) = &sc.disk_tracker
-    {
+    if tmp_storage && let Some(stmt_disk) = &sc.disk_tracker {
         let _ = stmt_disk.attach_to(&vars.disk_root);
-        let _ = vars.disk_root.attach_to(&GLOBAL_DISK_USAGE_TRACKER);
+        if !disk_root_attached {
+            let _ = vars.disk_root.attach_to(&GLOBAL_DISK_USAGE_TRACKER);
+        }
     }
 
     // Guard early returns inside reset_context_of_stmt before `vars.set_stmt_ctx(sc_arc)` so

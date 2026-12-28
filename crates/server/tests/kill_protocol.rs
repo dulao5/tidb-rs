@@ -254,8 +254,8 @@ impl QueryCtx for KillTestCtx {
     fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         self.proc_info.load_full()
     }
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.killer
     }
     fn kill_cancel(&self) -> KillCancel {
         self.kill_cancel.clone()

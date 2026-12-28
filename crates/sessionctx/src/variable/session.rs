@@ -81,6 +81,12 @@ impl SharedGlobalVarAccessor {
         Self(Arc::new(parking_lot::Mutex::new(inner)))
     }
 
+    /// Whether both are handles of one accessor.
+    // glue: N2 shared handle identity
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// `GlobalVarAccessor::get_global_sys_var`.
     // glue: N2 shared handle delegation
     pub fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {

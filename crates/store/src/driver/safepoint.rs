@@ -44,7 +44,7 @@ async fn connect_etcd(
     pd_endpoints: &[String],
     tls: Option<&tidb_kv::kv::TlsConfig>,
 ) -> std::result::Result<etcd_client::Client, String> {
-    let cfg = tidb_base::config::get_global_config();
+    let cfg = tidb_base::config::get_global_config_arc();
     crate::etcd::connect_etcd_with_config(pd_endpoints, &cfg, tls.cloned(), ETCD_OP_TIMEOUT, None)
         .await
         .map_err(|e| e.to_string())

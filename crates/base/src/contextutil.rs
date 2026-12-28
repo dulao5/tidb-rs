@@ -469,7 +469,62 @@ pub struct PlanCacheState {
 /// PlanCacheTracker `PlanCacheTracker`. `PlanCacheTracker` is thread-safe.
 pub struct PlanCacheTracker {
     mu: Mutex<PlanCacheState>,
+    /// The state without its text, packed by [`PlanCacheState::flags`] and written before `mu`
+    /// is released: reads, and writes that change nothing, do not take the lock.
+    flags: AtomicU64,
     warn_handler: Option<WarnAppenderRef>,
+}
+
+const PLAN_CACHE_USE: u64 = 1;
+const PLAN_CACHE_FORCE: u64 = 1 << 1;
+const PLAN_CACHE_ALWAYS_WARN: u64 = 1 << 2;
+const PLAN_CACHE_HAS_REASON: u64 = 1 << 3;
+/// The bits from here on hold `cache_type`.
+const PLAN_CACHE_TYPE_SHIFT: u32 = 4;
+
+impl PlanCacheState {
+    /// Everything but the text of `plan_cache_unqualified`; 0 is the default state.
+    // glue: packed PlanCacheTracker state for reads without the lock
+    fn flags(&self) -> u64 {
+        let bit = |set: bool, bit: u64| if set { bit } else { 0 };
+        bit(self.use_cache, PLAN_CACHE_USE)
+            | bit(self.force_plan_cache, PLAN_CACHE_FORCE)
+            | bit(self.always_warn_skip_cache, PLAN_CACHE_ALWAYS_WARN)
+            | bit(
+                !self.plan_cache_unqualified.is_empty(),
+                PLAN_CACHE_HAS_REASON,
+            )
+            | ((self.cache_type.0 as u64) << PLAN_CACHE_TYPE_SHIFT)
+    }
+}
+
+/// The locked state; publishes its flags before the lock is released.
+struct PlanCacheStateGuard<'a> {
+    state: std::sync::MutexGuard<'a, PlanCacheState>,
+    flags: &'a AtomicU64,
+}
+
+impl std::ops::Deref for PlanCacheStateGuard<'_> {
+    type Target = PlanCacheState;
+
+    // glue: the PlanCacheTracker fields under the lock
+    fn deref(&self) -> &PlanCacheState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for PlanCacheStateGuard<'_> {
+    // glue: the PlanCacheTracker fields under the lock
+    fn deref_mut(&mut self) -> &mut PlanCacheState {
+        &mut self.state
+    }
+}
+
+impl Drop for PlanCacheStateGuard<'_> {
+    // glue: sync.Mutex.Unlock (publishes the flags first)
+    fn drop(&mut self) {
+        self.flags.store(self.state.flags(), Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for PlanCacheTracker {
@@ -483,8 +538,16 @@ impl std::fmt::Debug for PlanCacheTracker {
 
 impl PlanCacheTracker {
     // glue: sync.Mutex.Lock
-    fn lock(&self) -> std::sync::MutexGuard<'_, PlanCacheState> {
-        self.mu.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> PlanCacheStateGuard<'_> {
+        PlanCacheStateGuard {
+            state: self.mu.lock().unwrap_or_else(|e| e.into_inner()),
+            flags: &self.flags,
+        }
+    }
+
+    // glue: the packed state of the last holder of the lock
+    fn flags(&self) -> u64 {
+        self.flags.load(Ordering::Acquire)
     }
 
     // glue: h.warnHandler.AppendWarning on a possibly nil interface (Go would panic)
@@ -548,26 +611,34 @@ impl PlanCacheTracker {
     /// want to warn even for `SessionNonPrepared`.
     // go: PlanCacheTracker.SetAlwaysWarnSkipCache L1
     pub fn set_always_warn_skip_cache(&self, always_warn_skip_cache: bool) {
-        self.lock().always_warn_skip_cache = always_warn_skip_cache;
+        if (self.flags() & PLAN_CACHE_ALWAYS_WARN != 0) != always_warn_skip_cache {
+            self.lock().always_warn_skip_cache = always_warn_skip_cache;
+        }
     }
 
     /// SetCacheType sets the cache type.
     // go: PlanCacheTracker.SetCacheType L1
     pub fn set_cache_type(&self, cache_type: PlanCacheType) {
-        self.lock().cache_type = cache_type;
+        if self.flags() >> PLAN_CACHE_TYPE_SHIFT != cache_type.0 as u64 {
+            self.lock().cache_type = cache_type;
+        }
     }
 
     /// SetForcePlanCache sets whether to force the optimizer to use plan cache even if there
     /// is risky optimization.
     // go: PlanCacheTracker.SetForcePlanCache L1
     pub fn set_force_plan_cache(&self, force_plan_cache: bool) {
-        self.lock().force_plan_cache = force_plan_cache;
+        if (self.flags() & PLAN_CACHE_FORCE != 0) != force_plan_cache {
+            self.lock().force_plan_cache = force_plan_cache;
+        }
     }
 
     /// EnablePlanCache sets to use plan cache.
     // go: PlanCacheTracker.EnablePlanCache L1
     pub fn enable_plan_cache(&self) {
-        self.lock().use_cache = true;
+        if !self.use_cache() {
+            self.lock().use_cache = true;
+        }
     }
 
     /// Save captures the mutable planning-time state of the tracker.
@@ -585,19 +656,24 @@ impl PlanCacheTracker {
     /// UseCache returns whether to use plan cache.
     // go: PlanCacheTracker.UseCache L1
     pub fn use_cache(&self) -> bool {
-        self.lock().use_cache
+        self.flags() & PLAN_CACHE_USE != 0
     }
 
     /// PlanCacheUnqualified returns the reason of why the plan cache is unqualified
     // go: PlanCacheTracker.PlanCacheUnqualified L1
     pub fn plan_cache_unqualified(&self) -> String {
+        if self.flags() & PLAN_CACHE_HAS_REASON == 0 {
+            return String::new();
+        }
         self.lock().plan_cache_unqualified.clone()
     }
 
     /// Resets the planning-time state in place for `StatementContext` reuse (#685 / I1).
     // glue: in-place reset of PlanCacheTracker for StatementContext::reset
     pub fn reset_state(&self) {
-        *self.lock() = PlanCacheState::default();
+        if self.flags() != 0 {
+            *self.lock() = PlanCacheState::default();
+        }
     }
 }
 
@@ -606,6 +682,7 @@ impl PlanCacheTracker {
 pub fn new_plan_cache_tracker(warn_handler: Option<WarnAppenderRef>) -> PlanCacheTracker {
     PlanCacheTracker {
         mu: Mutex::new(PlanCacheState::default()),
+        flags: AtomicU64::new(0),
         warn_handler,
     }
 }

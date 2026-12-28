@@ -1679,8 +1679,8 @@ impl QueryCtx for CursorMockCtx {
     fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         None
     }
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.killer
     }
     fn parse(&mut self, _sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
         Ok((Vec::new(), Vec::new()))
@@ -2217,8 +2217,8 @@ async fn execute_plan_cache_stmt_retries_and_replaces_txn_err_via_on_stmt_error(
         fn show_process(&self) -> Option<Arc<ProcessInfo>> {
             None
         }
-        fn sql_killer(&self) -> Arc<SqlKiller> {
-            Arc::clone(&self.killer)
+        fn sql_killer(&self) -> &Arc<SqlKiller> {
+            &self.killer
         }
         fn parse(&mut self, _sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
             Ok((Vec::new(), Vec::new()))
@@ -2636,7 +2636,7 @@ async fn lazy_cursor_fetch_streams_chunks_on_demand_and_closes_on_stmt_close() {
         fn show_process(&self) -> Option<Arc<ProcessInfo>> {
             self.inner.show_process()
         }
-        fn sql_killer(&self) -> Arc<SqlKiller> {
+        fn sql_killer(&self) -> &Arc<SqlKiller> {
             self.inner.sql_killer()
         }
         fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {

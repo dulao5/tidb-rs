@@ -376,7 +376,7 @@ async fn kill_query_during_write_result_set_exits_at_packet_boundary_without_tea
     let mgr = ServerSessionManager::new_standalone();
     let conn_id = mgr.next_conn_id();
     let tidb_ctx = new_tidb_ctx(conn_id);
-    let killer = tidb_ctx.sql_killer();
+    let killer = Arc::clone(tidb_ctx.sql_killer());
     let ctrl = ConnControl::from_parts(
         conn_id,
         Arc::clone(&killer),
@@ -455,7 +455,7 @@ async fn set_finish_func_cancels_write_result_set_via_finish_result_set_and_clea
     cc.set_conn(BufferedReadConn::new(server_io));
     cc.set_ctx(Some(Box::new(new_tidb_ctx(203))));
 
-    let killer = cc.get_ctx().unwrap().sql_killer();
+    let killer = Arc::clone(cc.get_ctx().unwrap().sql_killer());
     // 6 chunks * 4 rows * 4096 B: first 2 chunks (32 KiB) exceed PacketIO's 16 KiB write buffer
     // so client receives >=6 packets before producer blocks at chunk #2.
     let mut rs = StreamingBarrierResultSet::new(6, 4, 4096, 2, Arc::clone(&gate_release));
@@ -609,7 +609,7 @@ async fn catch_unwind_future_recovers_four_runtime_errors_and_rethrows_others() 
         let mut cc = ClientConn::new(303);
         cc.set_conn(BufferedReadConn::new(server_io));
         cc.set_ctx(Some(Box::new(new_tidb_ctx(303))));
-        let killer = cc.get_ctx().unwrap().sql_killer();
+        let killer = Arc::clone(cc.get_ctx().unwrap().sql_killer());
         let panic_err = SqlKiller::signal_to_error(sig, 303);
         let mut rs = ScriptedResultSet::new(NextBehavior::PanicError(panic_err));
 
@@ -636,7 +636,7 @@ async fn catch_unwind_future_recovers_four_runtime_errors_and_rethrows_others() 
         let mut cc = ClientConn::new(304);
         cc.set_conn(BufferedReadConn::new(server_io));
         cc.set_ctx(Some(Box::new(new_tidb_ctx(304))));
-        let killer = cc.get_ctx().unwrap().sql_killer();
+        let killer = Arc::clone(cc.get_ctx().unwrap().sql_killer());
         let mut rs = ScriptedResultSet::new(behavior);
 
         let outer = tidb_base::panic_guard::catch_unwind_future(
@@ -862,7 +862,7 @@ async fn kill_query_during_sleep_resets_killer_and_returns_row_not_1317() {
         let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
 
         let tidb_ctx = new_tidb_ctx(conn_id);
-        let killer = tidb_ctx.sql_killer();
+        let killer = Arc::clone(tidb_ctx.sql_killer());
         let ctrl = ConnControl::from_parts(
             conn_id,
             Arc::clone(&killer),

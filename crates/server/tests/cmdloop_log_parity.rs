@@ -199,8 +199,8 @@ impl QueryCtx for LogParityCtx {
     fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         None
     }
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.killer
     }
     fn get_system_var(&self, name: &str) -> (String, bool) {
         if name == "wait_timeout" {

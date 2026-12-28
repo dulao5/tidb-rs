@@ -1462,7 +1462,7 @@ mod tests {
         fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
             self.0.show_process()
         }
-        fn sql_killer(&self) -> Arc<tidb_server::driver::SqlKiller> {
+        fn sql_killer(&self) -> &Arc<tidb_server::driver::SqlKiller> {
             self.0.sql_killer()
         }
         fn kill_cancel(&self) -> tidb_runtime::cancel::KillCancel {

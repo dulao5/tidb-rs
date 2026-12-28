@@ -114,7 +114,7 @@ pub async fn execute_kill_stmt(
         return Err(errors::new(invalid_op));
     }
 
-    let cfg = config::get_global_config();
+    let cfg = config::get_global_config_arc();
     if !cfg.enable_global_kill {
         if kill_stmt.tidb_extension || cfg.compatible_kill_query {
             if let Some(sm) = session_mgr {

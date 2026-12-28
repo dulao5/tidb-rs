@@ -469,7 +469,7 @@ pub trait QueryCtx: Send {
 
     /// Returns the shared `SqlKiller` handle for this connection/session.
     // glue: QueryCtx sql_killer accessor
-    fn sql_killer(&self) -> Arc<SqlKiller>;
+    fn sql_killer(&self) -> &Arc<SqlKiller>;
 
     /// Returns the resettable `KillCancel` paired with [`Self::sql_killer`].
     // glue: QueryCtx kill_cancel accessor for ConnControl registration

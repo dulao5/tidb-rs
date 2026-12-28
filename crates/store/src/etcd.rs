@@ -43,7 +43,7 @@ pub async fn new_etcd_cli_with_addrs(
     addrs: &[String],
     ebd: &dyn EtcdBackend,
 ) -> Result<EtcdClient, Error> {
-    let cfg = config::get_global_config();
+    let cfg = config::get_global_config_arc();
     let tls = ebd.tls_config();
     let normalized = normalize_etcd_endpoints(addrs, tls.is_some());
     let opts = build_connect_options(&cfg, tls);
@@ -60,7 +60,7 @@ pub async fn connect_etcd_with_global_config(
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
 ) -> Result<EtcdClient, Error> {
-    let cfg = config::get_global_config();
+    let cfg = config::get_global_config_arc();
     let tls = crate::driver::security_to_tls_config(&cfg.security.cluster_security())?;
     connect_etcd_with_config(addrs, &cfg, tls, connect_timeout, request_timeout).await
 }

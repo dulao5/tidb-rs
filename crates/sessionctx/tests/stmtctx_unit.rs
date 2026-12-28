@@ -283,3 +283,25 @@ fn resource_group_tagger_carries_the_digests() {
         want
     );
 }
+
+#[test]
+fn shared_cells_do_not_leak_into_the_next_statement() {
+    let mut sc = stmtctx::new_stmt_ctx();
+    // Held by nobody: the same object, emptied.
+    sc.set_last_insert_id(5);
+    sc.append_table_id(8);
+    assert!(sc.reset());
+    assert_eq!(sc.last_insert_id(), 0);
+    assert!(sc.table_ids().is_empty());
+    // Held by an expression context of the last statement: its writes stay with it.
+    let held = sc.cells();
+    held.set_last_insert_id(6);
+    sc.append_table_id(9);
+    assert_eq!(sc.last_insert_id(), 6);
+    assert!(!held.has_no_table_ids());
+    assert!(sc.reset());
+    assert!(!Arc::ptr_eq(&held, &sc.cells()));
+    assert!(held.has_no_table_ids());
+    held.set_last_insert_id(7);
+    assert_eq!(sc.last_insert_id(), 0);
+}
