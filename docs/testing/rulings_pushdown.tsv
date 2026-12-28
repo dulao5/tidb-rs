@@ -137,3 +137,6 @@ R118	-	none	R118 (#1402): SET tidb_cloud_storage_uri is redacted in the restored
 R119	-	none	R119 (#1731): the logs of failed or refused statements hide the literals of a statement that can carry a credential, instead of Go v8.5.8 logging the received text (pkg/server/conn.go:2742); log text only, changes no scalar function evaluation or TiKV pushdown.
 R120	-	none	R120 (#1720): the casts that UNION adds for its SELECTs keep their own length instead of sharing the one of the last cast, so values are not cut; changes which length the planner gives a cast, not how a function is evaluated or pushed to TiKV.
 R121	-	none	R121 (#1716): a warning of a constant evaluated at execution is not repeated for the process list; changes no scalar function evaluation or TiKV pushdown.
+R122	-	none	R122 (#1712): new statistics invalidate the cached plan of a recreated table; changes when a plan is made again, no scalar function evaluation or TiKV pushdown.
+R123	-	none	R123 (#1708): the columns of a view that calls AES_ENCRYPT / AES_DECRYPT are described with the default block_encryption_mode; metadata of views only, no scalar function evaluation or TiKV pushdown.
+R124	-	none	R124 (#1640): the declared length of a TO_BASE64 column is the planned one; result metadata only, no scalar function evaluation or TiKV pushdown.

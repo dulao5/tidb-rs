@@ -975,3 +975,110 @@ fn non_prep_wide_table_147_cols_hit_and_perf() {
     let dur_on = t_on.elapsed();
     let _ = (dur_off, dur_on);
 }
+
+/// New statistics invalidate a cached plan also when the table was dropped and created again
+/// after the statement was first cached (ruling R122). Go v8.5.8 computes the statistics version
+/// of the cache key from the tables of the first execution (`PlanCacheStmt.tables`,
+/// `pkg/planner/core/plan_cache_utils.go:382-388`), so there it keeps the plan.
+#[test]
+fn new_statistics_invalidate_the_plan_of_a_recreated_table() {
+    use tidb_statistics::handle::storage_read::{StatsReadSnapshot, StatsStorageReader};
+
+    struct NoStorage;
+    #[async_trait::async_trait]
+    impl StatsStorageReader for NoStorage {
+        async fn open_snapshot(
+            &self,
+            _snapshot_ts: Option<u64>,
+        ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+            Err(Error::plain("no statistics storage in this test"))
+        }
+    }
+
+    let info_schema = |table_id: i64, schema_ver: i64| {
+        let mut db = DBInfo {
+            id: 11,
+            name: CIStr::new("test"),
+            state: StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::new(TableInfo {
+            id: table_id,
+            dbid: 11,
+            name: CIStr::new("t"),
+            columns: Some(vec![
+                mk_int_col(1, "id", 0, NotNullFlag | PriKeyFlag),
+                mk_int_col(2, "v", 1, NotNullFlag),
+            ]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 5,
+            revision: schema_ver as u64,
+            max_column_id: 2,
+            ..Default::default()
+        })]);
+        build_infoschema(vec![db], schema_ver)
+    };
+
+    let store = MockStore::new(10);
+    put_int_row(&store, 401, 1, &[2], &[100]);
+    put_int_row(&store, 402, 1, &[2], &[200]);
+    let stats = tidb_statistics::handle::new_handle(
+        std::time::Duration::from_secs(0),
+        Arc::new(NoStorage),
+        None,
+    )
+    .unwrap();
+    // What ANALYZE leaves in the statistics cache of the table.
+    let analyzed = |table_id: i64, version: u64| {
+        let mut table = tidb_statistics::Table {
+            version,
+            last_analyze_version: version,
+            ..Default::default()
+        };
+        table.hist_coll.physical_id = table_id;
+        table.hist_coll.realtime_count = 1;
+        let mut column =
+            tidb_statistics::Column::with_histogram(tidb_statistics::histogram::new_histogram(
+                2,
+                1,
+                0,
+                version,
+                Arc::new(FieldType::new(TypeLong)),
+                0,
+                0,
+            ));
+        column.info = Some(mk_int_col(2, "v", 1, NotNullFlag));
+        table.hist_coll.set_col(2, Arc::new(column));
+        stats.stats_cache().put(table_id, Arc::new(table));
+    };
+
+    let dom = Arc::new(tidb_domain::new_domain(
+        Arc::clone(&store) as Arc<dyn Storage>
+    ));
+    dom.bind_info_cache().store(Default::default());
+    dom.set_stats_handle(Some(Arc::clone(&stats)));
+    let mut s = session(&store);
+    s.set_domain(Some(dom));
+    s.set_domain_info_schema(info_schema(401, 1));
+    s.set_instance_plan_cache(Some(new_test_cache()));
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().enable_non_prepared_plan_cache = true;
+    let run = |s: &mut Session| {
+        let rows = exec_sql(s, "SELECT v FROM t WHERE id > 0").unwrap();
+        (rows[0][0].clone(), last_plan_from_cache(s))
+    };
+
+    assert_eq!(run(&mut s), ("100".to_owned(), 0));
+    assert_eq!(run(&mut s), ("100".to_owned(), 1));
+
+    // DROP TABLE and CREATE TABLE: a new table ID.
+    s.set_domain_info_schema(info_schema(402, 2));
+    assert_eq!(run(&mut s), ("200".to_owned(), 0));
+    assert_eq!(run(&mut s), ("200".to_owned(), 1));
+
+    analyzed(402, 1000);
+    assert_eq!(run(&mut s), ("200".to_owned(), 0));
+    assert_eq!(run(&mut s), ("200".to_owned(), 1));
+}

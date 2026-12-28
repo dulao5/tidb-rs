@@ -1782,3 +1782,61 @@ rationale = "The extra copies are a side effect of preparing diagnostics and tel
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "Go stops rendering the plan in every statement or evaluating constants there (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- New statistics invalidate cached plans also after the table was recreated ----
+
+[[ruling]]
+id = "R122"
+name = "fresh-stats-invalidate-plan-of-recreated-table"
+class = "divergence"
+plane = "rows"
+layer = "integrationtest"
+unit = '^planner/core/plan_cache$'
+stmt = '(?i)^select @@last_plan_from_cache$'
+lines = [589]
+detail = '^1 row\(s\) only in A, e\.g\. \("1"\); 1 row\(s\) only in B, e\.g\. \("0"\)$'
+example = "planner/core/plan_cache:589"
+test = "crates/session/src/tests/non_prepared_plan_cache.rs::new_statistics_invalidate_the_plan_of_a_recreated_table"
+source = "#1712; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8, one session, a prepared statement on a table that is then truncated (or dropped and created again) and analyzed: the next execution still uses the plan made before ANALYZE in 23 of 24 runs, and in 24 of 24 runs after more rows and a second ANALYZE; without the TRUNCATE the plan is made again in 12 of 12 runs. The statistics version in the cache key is computed from PlanCacheStmt.tables (pkg/planner/core/plan_cache_utils.go:382-388), which is filled at the first execution only (plan_cache_utils.go:525); the list that follows a new table ID is PlanCacheStmt.tbls (pkg/planner/core/plan_cache.go:117-141)."
+rationale = "tidb_plan_cache_invalidation_on_fresh_stats is ON by default, and Go makes the plan again after ANALYZE when the table was not recreated. tidb-rs has one table list, which follows the new table ID, so it does so in both cases. Rows are the same; visible are @@last_plan_from_cache and a plan made with the statistics."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The baseline is upgraded to a version where Go computes the statistics version from the refreshed tables (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- Views that call AES_ENCRYPT / AES_DECRYPT can be described ----
+
+[[ruling]]
+id = "R123"
+name = "describe-view-with-aes-functions"
+class = "divergence"
+plane = "b_error"
+layer = "none"
+test = "crates/session/src/tests/sbtest_results.rs::show_columns_and_desc_view_end_to_end"
+source = "#1708; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8: `create view v as select aes_encrypt(a, 'k') c from tk` can be read, but `desc v` fails with 1356 and INFORMATION_SCHEMA.COLUMNS has no row for it, with warning 1356; the same for AES_DECRYPT. The view is expanded in a session of the system session pool (pkg/executor/show.go:2616, pkg/executor/infoschema_reader.go:1130), where block_encryption_mode is empty, and aesEncryptFunctionClass.getFunction (pkg/expression/builtin_encryption.go:263) refuses an empty mode. tidb-rs answers `c varbinary(32)`."
+rationale = "The view is valid and its columns are known; tools that read INFORMATION_SCHEMA.COLUMNS miss it on Go. The upstream master branch uses the default mode when none is set (upstream PR `65538`, merged 2026-01-13, not in release-8.5 on 2026-12-28), which is what tidb-rs does."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The baseline is upgraded to a version with the upstream fix (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- The declared length of a TO_BASE64 column does not depend on the data ----
+
+[[ruling]]
+id = "R124"
+name = "to-base64-column-length-as-planned"
+class = "divergence"
+plane = "metadata"
+layer = "integrationtest"
+unit = '^expression/issues$'
+stmt = '(?i)^select to_base64\(title\), to_base64\(content\) from papers$'
+lines = [739, 741]
+detail = '^col\[1\]\.length: A=67108864 B=1733056972$'
+example = "expression/issues:739"
+test = "tools/ab/src/rulings.rs::shipped_r124_matches_only_the_length_go_lowers"
+source = "#1640 item 4; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8 plans the length 1733056972 for `to_base64(longtext)`, as tidb-rs does. While it evaluates the first value that is not NULL it lowers the length of the column to MaxBlobWidth (builtinToBase64Sig, pkg/expression/builtin_string.go:3578 and builtin_string_vec.go:2520), before the column definitions are sent: 67108864 when the table has a value, 1733056972 when it is empty. The rows are equal."
+rationale = "Neither value is the real maximum (1733056972 is what is left after an overflow of 32 bits). In tidb-rs the metadata of a statement does not depend on its data, and execution does not change a plan."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The planned length is corrected or no longer changed while the statement runs (difference disappears, delete this ruling), a client is found that needs Go's value, or the owner overrides this ruling."
