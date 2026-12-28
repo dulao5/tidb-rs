@@ -791,7 +791,7 @@ fn no_steal_decode_sql_digests_never_blocks_worker_and_honors_kill() {
 
         let (_store1, mut s_dec) = custom_rows_session(&[(1, r#"["d_slow"]"#)], false);
         let (_store2, mut s_peer) = custom_rows_session(&[(1, "unused")], false);
-        let killer = s_dec.sql_killer();
+        let killer = Arc::clone(s_dec.sql_killer());
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         pool.spawn_connection("decode_digests_worker_test", async move {
@@ -1509,7 +1509,7 @@ fn decode_sql_digests_join_no_steal_non_blocking_and_kill() {
         });
         s_join.core.sctx.test_restricted_sql_executor_override =
             Some(Arc::clone(&spy_kill) as SQLExecutorRef);
-        let killer = s_join.sql_killer();
+        let killer = Arc::clone(s_join.sql_killer());
         rt.block_on(async {
             let join_fut = exec_rows_async(
                 &mut s_join,

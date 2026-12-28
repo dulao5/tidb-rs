@@ -618,7 +618,7 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
             .unwrap()
             .expect("result set");
         let mut rs = ResultSet::new(exec_rs);
-        let killer = cc.get_ctx().unwrap().sql_killer();
+        let killer = Arc::clone(cc.get_ctx().unwrap().sql_killer());
         *hook.lock() = Some((Arc::clone(&killer), sig));
         let _ = sink.take();
         let (retryable, res) = cc.write_result_set(&mut rs, false, 0, 0, None).await;

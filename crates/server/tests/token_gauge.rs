@@ -125,8 +125,8 @@ impl QueryCtx for BlockingCtx {
     fn show_process(&self) -> Option<Arc<ProcessInfo>> {
         None
     }
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.killer
     }
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
         let mut parsed =

@@ -351,8 +351,8 @@ impl QueryCtx for LifecycleCtx {
             ..Default::default()
         }))
     }
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.killer
     }
     // As the production driver does: a running statement notices that its client is gone.
     fn check_connection_alive_during_execute(&self) -> bool {

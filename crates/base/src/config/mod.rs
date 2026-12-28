@@ -17,11 +17,13 @@ mod defaults_gen;
 pub mod reflect;
 mod types_gen;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool as StdAtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use arc_swap::{ArcSwap, Guard};
+use arc_swap::{ArcSwap, Cache, Guard};
 use parking_lot::Mutex;
 
 pub use config_util::*;
@@ -556,11 +558,57 @@ pub fn new_config() -> Config {
 /// configuration from command line and configuration file. Other parts of the system can
 /// read the global configuration use this function.
 ///
-/// The guard derefs to the config (`get_global_config().port`); it is meant for short
-/// reads. Keep a snapshot with `Guard::into_inner` / [`get_global_config_arc`].
+/// The result derefs to the config (`get_global_config().port`); it is meant for short
+/// reads and stays on its thread. Keep a snapshot with [`get_global_config_arc`].
+///
+/// A statement reads the config about ten times: each thread keeps the config it saw last, so
+/// that a read only compares pointers and writes nothing that other threads read.
 // go: GetGlobalConfig L1 [M-SNAP]
-pub fn get_global_config() -> Guard<Arc<Config>> {
-    GLOBALS.conf.load()
+pub fn get_global_config() -> ConfigRef {
+    thread_local! {
+        static SEEN: RefCell<Option<SeenConfig>> = const { RefCell::new(None) };
+    }
+    SEEN.try_with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let seen = seen.get_or_insert_with(|| {
+            let mut cache = Cache::new(&GLOBALS.conf);
+            let config = Rc::new(Arc::clone(cache.load()));
+            SeenConfig { cache, config }
+        });
+        let current = seen.cache.load();
+        if !Arc::ptr_eq(current, &seen.config) {
+            seen.config = Rc::new(Arc::clone(current));
+        }
+        ConfigRef(Rc::clone(&seen.config))
+    })
+    // The thread is ending.
+    .unwrap_or_else(|_| ConfigRef(Rc::new(GLOBALS.conf.load_full())))
+}
+
+/// The global config a thread saw last.
+#[allow(
+    clippy::redundant_allocation,
+    reason = "cloning the Rc writes a count only this thread uses; cloning the Arc would write one that all threads share"
+)]
+struct SeenConfig {
+    cache: Cache<&'static ArcSwap<Config>, Arc<Config>>,
+    config: Rc<Arc<Config>>,
+}
+
+/// The global config as of a [`get_global_config`] call.
+#[allow(
+    clippy::redundant_allocation,
+    reason = "cloning the Rc writes a count only this thread uses; cloning the Arc would write one that all threads share"
+)]
+pub struct ConfigRef(Rc<Arc<Config>>);
+
+impl std::ops::Deref for ConfigRef {
+    type Target = Arc<Config>;
+
+    // glue: the *Config GetGlobalConfig returns
+    fn deref(&self) -> &Arc<Config> {
+        &self.0
+    }
 }
 
 /// [`get_global_config`] as an owned snapshot (Go: keeping the `*Config`).

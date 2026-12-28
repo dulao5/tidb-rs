@@ -32,6 +32,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicIsize;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::SystemTime;
@@ -135,10 +136,13 @@ type Children = HashMap<isize, Vec<Arc<Tracker>>>;
 pub struct Tracker {
     /// Go `bytesLimit` (module doc: the hard limit only, perf deviation from M-SNAP).
     bytes_hard_limit: AtomicI64,
-    action_mu_for_hard_limit: Mutex<Option<ActionRef>>,
-    action_mu_for_soft_limit: Mutex<Option<ActionRef>>,
+    action_mu_for_hard_limit: ActionSlot,
+    action_mu_for_soft_limit: ActionSlot,
     /// Go `Killer` (a plain pointer field; the mutex makes the shared tracker writable).
     killer: Mutex<Option<Arc<SqlKiller>>>,
+    /// The address of `killer` (null: none), written under its lock: tells whether an
+    /// assignment changes anything without taking the lock.
+    killer_ptr: AtomicPtr<SqlKiller>,
     /// Go `mu.children`. A global tracker (like `GlobalDiskUsageTracker`) does not keep its
     /// children, to avoid mutex contention.
     children: Mutex<Option<Children>>,
@@ -165,6 +169,70 @@ pub struct Tracker {
     closed_children: Mutex<Vec<(isize, i64)>>,
 }
 
+/// One action of a tracker with its mutex (Go `actionMuForHardLimit` / `actionMuForSoftLimit`).
+/// `present` repeats whether an action is set, so that clearing an empty slot, which every
+/// statement does several times on the session's root tracker, does not take the lock.
+#[derive(Default)]
+struct ActionSlot {
+    action: Mutex<Option<ActionRef>>,
+    /// Written under the lock.
+    present: AtomicBool,
+}
+
+/// The locked action; writes `present` before the lock is released.
+struct ActionGuard<'a> {
+    action: parking_lot::MutexGuard<'a, Option<ActionRef>>,
+    present: &'a AtomicBool,
+}
+
+impl ActionSlot {
+    // glue: sync.Mutex.Lock of actionMuForHardLimit / actionMuForSoftLimit
+    fn lock(&self) -> ActionGuard<'_> {
+        ActionGuard {
+            action: self.action.lock(),
+            present: &self.present,
+        }
+    }
+
+    /// Removes the action. One that is being set at the same time stays, as if it were set
+    /// after this call.
+    // glue: assignment of nil to actionOnExceed
+    fn clear(&self) {
+        if self.present.load(SeqCst) {
+            *self.lock() = None;
+        }
+    }
+
+    // glue: assignment of actionOnExceed on an unshared tracker
+    fn set_mut(&mut self, action: Option<ActionRef>) {
+        *self.present.get_mut() = action.is_some();
+        *self.action.get_mut() = action;
+    }
+}
+
+impl std::ops::Deref for ActionGuard<'_> {
+    type Target = Option<ActionRef>;
+
+    // glue: actionOnExceed under the lock
+    fn deref(&self) -> &Option<ActionRef> {
+        &self.action
+    }
+}
+
+impl std::ops::DerefMut for ActionGuard<'_> {
+    // glue: actionOnExceed under the lock
+    fn deref_mut(&mut self) -> &mut Option<ActionRef> {
+        &mut self.action
+    }
+}
+
+impl Drop for ActionGuard<'_> {
+    // glue: sync.Mutex.Unlock (publishes whether an action is set first)
+    fn drop(&mut self) {
+        self.present.store(self.action.is_some(), SeqCst);
+    }
+}
+
 impl std::fmt::Debug for Tracker {
     // glue: Debug (label and consumption)
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -182,9 +250,10 @@ impl Default for Tracker {
     fn default() -> Self {
         Tracker {
             bytes_hard_limit: AtomicI64::new(unlimitedBytesHardLimit),
-            action_mu_for_hard_limit: Mutex::new(None),
-            action_mu_for_soft_limit: Mutex::new(None),
+            action_mu_for_hard_limit: ActionSlot::default(),
+            action_mu_for_soft_limit: ActionSlot::default(),
             killer: Mutex::new(None),
+            killer_ptr: AtomicPtr::new(std::ptr::null_mut()),
             children: Mutex::new(None),
             parent: Mutex::new(Weak::new()),
             has_parent: AtomicBool::new(false),
@@ -206,7 +275,7 @@ impl Default for Tracker {
 pub fn init_tracker(t: &Tracker, label: isize, bytes_limit: i64, action: Option<ActionRef>) {
     *t.children.lock() = None;
     *t.action_mu_for_hard_limit.lock() = action;
-    *t.action_mu_for_soft_limit.lock() = None;
+    t.action_mu_for_soft_limit.clear();
     t.set_parent(None);
 
     t.label.store(label, SeqCst);
@@ -252,7 +321,7 @@ pub(crate) fn re_arrange_fallback(a: Option<ActionRef>, b: Option<ActionRef>) ->
 }
 
 // go-part: Tracker.Consume (the `tryAction` closure)
-fn try_action(mu: &Mutex<Option<ActionRef>>, tracker: &Arc<Tracker>) -> Result<(), Error> {
+fn try_action(mu: &ActionSlot, tracker: &Arc<Tracker>) -> Result<(), Error> {
     let mut g = mu.lock();
     while let Some(a) = g.as_ref().filter(|a| a.is_finished()) {
         *g = a.get_fallback();
@@ -282,7 +351,21 @@ impl Tracker {
     /// Go `t.Killer = k`.
     // glue: write of the Killer field (module doc)
     pub fn set_killer(&self, k: Option<Arc<SqlKiller>>) {
-        *self.killer.lock() = k;
+        let ptr = k.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+        let mut g = self.killer.lock();
+        *g = k;
+        self.killer_ptr.store(ptr.cast_mut(), SeqCst);
+    }
+
+    /// [`Self::set_killer`] that writes nothing when `k` is the killer already: the session's
+    /// root trackers keep one killer for their whole life, and every statement assigns it.
+    // glue: write of the Killer field (module doc), skipped when it changes nothing
+    pub fn ensure_killer(&self, k: &Arc<SqlKiller>) {
+        // Equal pointers mean the same killer: `killer` keeps it alive, so its address cannot
+        // have been reused.
+        if !std::ptr::eq(self.killer_ptr.load(SeqCst), Arc::as_ptr(k)) {
+            self.set_killer(Some(Arc::clone(k)));
+        }
     }
 
     /// Whether the hard limit equals `val`. Only used in tests.
@@ -347,11 +430,9 @@ impl Tracker {
     /// Unbinds the hard-limit and soft-limit actions.
     // go: Tracker.UnbindActions L1
     pub fn unbind_actions(&self) {
-        let mut soft = self.action_mu_for_soft_limit.lock();
-        *soft = None;
+        self.action_mu_for_soft_limit.clear();
         // Only called by ResetContextOfStmt, which then always calls SetActionOnExceed.
-        let mut hard = self.action_mu_for_hard_limit.lock();
-        *hard = None;
+        self.action_mu_for_hard_limit.clear();
     }
 
     /// Unbinds `action_to_unbind` from the hard-limit chain.
@@ -437,17 +518,22 @@ impl Tracker {
             return self.detach_from_global_tracker();
         }
         if parent.is_root_tracker_of_sess.load(SeqCst) && self.label() != LabelForMemDB {
-            *parent.action_mu_for_hard_limit.lock() = None;
-            *parent.action_mu_for_soft_limit.lock() = None;
+            parent.action_mu_for_hard_limit.clear();
+            parent.action_mu_for_soft_limit.clear();
             if reset_killer {
                 parent
-                    .killer()
+                    .killer
+                    .lock()
                     .as_ref()
                     .expect("runtime error: invalid memory address or nil pointer dereference")
                     .reset();
             }
         }
         parent.remove(self)?;
+        if !self.has_parent.load(SeqCst) {
+            // `remove` found the child and cleared its parent.
+            return Ok(());
+        }
         let _children = self.children.lock();
         self.set_parent(None);
         Ok(())
@@ -896,6 +982,13 @@ impl Tracker {
         self.parent.lock().upgrade()
     }
 
+    /// Whether `parent` is this tracker's parent.
+    // glue: identity check of the parent without taking a reference to it
+    pub fn is_child_of(&self, parent: &Arc<Tracker>) -> bool {
+        self.has_parent.load(SeqCst)
+            && std::ptr::eq(self.parent.lock().as_ptr(), Arc::as_ptr(parent))
+    }
+
     // go: Tracker.setParent L1
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
         if parent.is_none() && !self.has_parent.load(SeqCst) {
@@ -935,25 +1028,36 @@ impl Tracker {
     /// be re-initialized via [`init_tracker`] without reallocating (#685 / I1).
     // glue: in-place reset of Tracker for StatementContext::init_mem_tracker / init_disk_tracker
     pub fn reset_for_reuse(&mut self) {
-        self.bytes_hard_limit.store(unlimitedBytesHardLimit, SeqCst);
-        *self.action_mu_for_hard_limit.get_mut() = None;
-        *self.action_mu_for_soft_limit.get_mut() = None;
+        *self.bytes_hard_limit.get_mut() = unlimitedBytesHardLimit;
+        self.action_mu_for_hard_limit.set_mut(None);
+        self.action_mu_for_soft_limit.set_mut(None);
         *self.killer.get_mut() = None;
+        *self.killer_ptr.get_mut() = std::ptr::null_mut();
         if let Some(children) = self.children.get_mut() {
             children.clear();
         }
         *self.children.get_mut() = None;
         *self.parent.get_mut() = Weak::new();
         *self.has_parent.get_mut() = false;
-        self.label.store(0, SeqCst);
-        self.bytes_consumed.store(0, SeqCst);
-        self.bytes_released.store(0, SeqCst);
-        self.max_consumed.store(0, SeqCst);
-        self.session_id.store(0, SeqCst);
-        self.is_root_tracker_of_sess.store(false, SeqCst);
-        self.is_global.store(false, SeqCst);
-        self.grew.store(false, SeqCst);
+        *self.label.get_mut() = 0;
+        *self.bytes_consumed.get_mut() = 0;
+        *self.bytes_released.get_mut() = 0;
+        *self.max_consumed.get_mut() = 0;
+        *self.session_id.get_mut() = 0;
+        *self.is_root_tracker_of_sess.get_mut() = false;
+        *self.is_global.get_mut() = false;
+        *self.grew.get_mut() = false;
         self.closed_children.get_mut().clear();
+    }
+
+    /// [`Self::reset_for_reuse`] and [`init_tracker`] on a tracker nothing else holds: plain
+    /// writes, no lock.
+    // glue: InitTracker on an unshared tracker
+    pub fn reinit(&mut self, label: isize, bytes_limit: i64, action: Option<ActionRef>) {
+        self.reset_for_reuse();
+        self.action_mu_for_hard_limit.set_mut(action);
+        *self.label.get_mut() = label;
+        *self.bytes_hard_limit.get_mut() = hard_limit_for(bytes_limit);
     }
 
     /// Zeroes `child` and detaches it from this tracker, its parent, keeping its label and max

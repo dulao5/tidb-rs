@@ -146,6 +146,8 @@ pub struct SessCtx {
     /// statement across `get_plan_ctx` / `get_expr_ctx` / `get_ranger_ctx` / `get_build_pb_ctx`
     /// whenever every snapshot field still matches live session state.
     cached_expr_ctx: parking_lot::Mutex<Option<Arc<crate::sessionexpr::ExprContext>>>,
+    /// What [`SessCtx::expr_handles`] built last.
+    expr_handles: parking_lot::Mutex<Option<Arc<crate::sessionexpr::SessionHandles>>>,
     /// Cached `RefreshExprCtxFn` keyed by `(info_schema_ptr, domain_info_schema_ptr, priv_mgr_ptr)`
     /// when `readonly_user_vars` is `None`, avoiding per-statement closure `Arc` allocation in
     /// `get_plan_ctx`.
@@ -2649,6 +2651,22 @@ impl SessCtx {
         })
     }
 
+    /// The handles every view of the session shares, built once while the variables keep their
+    /// cells.
+    // glue: N2 (the session's own handles as sessionexpr reads them)
+    fn expr_handles(&self) -> Arc<crate::sessionexpr::SessionHandles> {
+        let mut kept = self.expr_handles.lock();
+        match kept.as_ref() {
+            Some(handles) if handles.are_of(&self.vars) => Arc::clone(handles),
+            _ => Arc::clone(kept.insert(crate::sessionexpr::SessionHandles::new(
+                &self.vars,
+                Arc::clone(&self.store),
+                Arc::clone(&self.killer),
+                Arc::clone(&self.prefetched_sql_digests),
+            ))),
+        }
+    }
+
     /// The session's expression context (`sessionexpr.NewExprContext(s)`) over a view of the
     /// session as it is now (spec §8).
     // glue: N2 (sessionexpr over a view of the session, cached across identical snapshots)
@@ -2678,12 +2696,10 @@ impl SessCtx {
                 &self.vars,
                 current_db,
                 readonly,
-                Arc::clone(&self.store),
+                self.expr_handles(),
                 info_schema,
                 domain_info_schema,
-                Arc::clone(&self.killer),
                 self.privilege_manager.clone(),
-                Arc::clone(&self.prefetched_sql_digests),
             ),
             Arc::clone(&self.kv_store_prop),
         );
@@ -4670,12 +4686,15 @@ impl SessionContext for SessionCore {
                                     vars,
                                     Arc::from(vars.current_db.as_str()),
                                     None,
-                                    Arc::clone(&store),
+                                    crate::sessionexpr::SessionHandles::new(
+                                        vars,
+                                        Arc::clone(&store),
+                                        Arc::clone(&killer),
+                                        Arc::clone(&prefetched_sql_digests),
+                                    ),
                                     Arc::clone(&info_schema),
                                     Arc::clone(&dom_is),
-                                    Arc::clone(&killer),
                                     privilege_manager.clone(),
-                                    Arc::clone(&prefetched_sql_digests),
                                 ),
                                 Arc::clone(&kv_store_prop),
                             )
@@ -4704,12 +4723,15 @@ impl SessionContext for SessionCore {
                                 vars,
                                 Arc::from(vars.current_db.as_str()),
                                 readonly.clone(),
-                                Arc::clone(&store),
+                                crate::sessionexpr::SessionHandles::new(
+                                    vars,
+                                    Arc::clone(&store),
+                                    Arc::clone(&killer),
+                                    Arc::clone(&prefetched_sql_digests),
+                                ),
                                 Arc::clone(&info_schema),
                                 Arc::clone(&dom_is),
-                                Arc::clone(&killer),
                                 privilege_manager.clone(),
-                                Arc::clone(&prefetched_sql_digests),
                             ),
                             Arc::clone(&kv_store_prop),
                         ) as tidb_sessionctx::exprctx::ExprContextRef
@@ -6228,6 +6250,7 @@ impl Session {
                     kv_store_prop: crate::sessionexpr::new_kv_store_prop(Arc::clone(&store)),
                     cached_current_db: parking_lot::Mutex::new(initial_db),
                     cached_expr_ctx: parking_lot::Mutex::new(None),
+                    expr_handles: parking_lot::Mutex::new(None),
                     cached_refresh_expr_ctx: parking_lot::Mutex::new(None),
                     store,
                     oracle,
@@ -6450,8 +6473,8 @@ impl Session {
 
     /// The SQL killer (KILL and `max_execution_time` signal it from other tasks).
     // glue: accessor (SessionVars.SQLKiller, N2 SessionShared)
-    pub fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.core.sctx.killer)
+    pub fn sql_killer(&self) -> &Arc<SqlKiller> {
+        &self.core.sctx.killer
     }
 
     /// Resettable session-level cancellation notifier paired with [`Self::sql_killer`].

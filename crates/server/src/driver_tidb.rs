@@ -1797,7 +1797,7 @@ impl QueryCtx for TiDBContext {
     }
 
     // glue: QueryCtx.sql_killer
-    fn sql_killer(&self) -> Arc<SqlKiller> {
+    fn sql_killer(&self) -> &Arc<SqlKiller> {
         self.session.sql_killer()
     }
 

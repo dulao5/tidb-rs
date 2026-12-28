@@ -7378,7 +7378,7 @@ fn no_steal_sleep_does_not_block_worker_and_honors_kill() {
 
         let (_store1, mut s_sleep) = sysbench_session();
         let (_store2, mut s_peer) = sysbench_session();
-        let killer = s_sleep.sql_killer();
+        let killer = Arc::clone(s_sleep.sql_killer());
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         pool.spawn_connection("sleep_worker_test", async move {

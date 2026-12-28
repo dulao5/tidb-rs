@@ -412,7 +412,11 @@ impl SqlKiller {
     pub fn reset(&self) {
         // go-fix pingcap/tidb#70776: one swap instead of load + store, so a signal sent in
         // between is not overwritten.
-        let status = self.signal.swap(UnspecifiedKillSignal, SeqCst);
+        // A signal sent after a load that finds none counts as sent after this reset.
+        let status = match self.signal.load(SeqCst) {
+            UnspecifiedKillSignal => UnspecifiedKillSignal,
+            _ => self.signal.swap(UnspecifiedKillSignal, SeqCst),
+        };
         self.reset_epoch.fetch_add(1, SeqCst);
         inject_call(&AFTER_RESET_KILL_SIGNAL_SWAP);
         if status != UnspecifiedKillSignal {

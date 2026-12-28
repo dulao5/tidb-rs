@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use tidb_parser::{Digest, normalize_digest};
 
 use tidb_base::contextutil::{
@@ -53,7 +53,7 @@ use crate::errctx;
 use tidb_kv::copr::{ResourceGroupTagBuilder, new_resource_group_tag_builder};
 use tidb_kv::option::KvExecCounterHook;
 use tidb_memory::action::{ActionRef, LogOnExceed};
-use tidb_memory::tracker::{Tracker, init_tracker};
+use tidb_memory::tracker::Tracker;
 use tidb_model::{StatsLoadItem, TableInfo, TableItemID};
 
 static TASK_ID_ALLOC: AtomicU64 = AtomicU64::new(0);
@@ -218,17 +218,74 @@ impl StaleTSOProvider {
     }
 }
 
-/// The statement's stale read TSO provider, shared with the session's expression context
-/// (`sessionexpr`'s `getStmtTimestamp` reads `StmtCtx.GetStaleTSO()` through the session; the
-/// expression context keeps this handle rather than the statement context, N2).
-#[derive(Clone)]
-pub struct StaleTSOSource(Arc<Mutex<StaleTSOProvider>>);
+/// The cells of a statement context that the session's expression context shares (N2): one
+/// object, so that sharing them is one reference count.
+#[derive(Default)]
+pub struct StmtCells {
+    /// LastInsertID is the auto-generated ID used in the current statement.
+    ///
+    /// Atomic: `LAST_INSERT_ID(expr)` writes it while the statement runs
+    /// (`SessionVars.SetLastInsertID`); read with [`StatementContext::last_insert_id`].
+    last_insert_id: AtomicU64,
+    /// TableIDs (Go `[]int64`). Behind a lock: the executor builder appends to it while
+    /// executors built earlier in the same statement already share the context (a join's
+    /// second child); read with [`StatementContext::table_ids`].
+    table_ids: Mutex<Vec<i64>>,
+    /// `stmtCache`.
+    stmt_cache: Mutex<StmtCache>,
+    /// StaleTSOProvider is used to provide stale timestamp oracle for read-only queries
+    /// (`sessionexpr`'s `getStmtTimestamp` reads `StmtCtx.GetStaleTSO()` through the session).
+    stale_tso_provider: Mutex<StaleTSOProvider>,
+}
 
-impl StaleTSOSource {
+impl StmtCells {
+    /// Empties the cells for the next statement: in place when nothing else holds them, else
+    /// what the holders must not see any more is cleared and the statement gets new cells.
+    // glue: StatementContext.Reset of the shared cells
+    fn reset(cells: &mut Arc<StmtCells>) {
+        let Some(c) = Arc::get_mut(cells) else {
+            cells.set_last_insert_id(0);
+            clear_reusable_vec(&mut lock(&cells.table_ids));
+            lock(&cells.stmt_cache).reset();
+            *cells = Arc::default();
+            return;
+        };
+        *c.last_insert_id.get_mut() = 0;
+        clear_reusable_vec(c.table_ids.get_mut().unwrap_or_else(|e| e.into_inner()));
+        c.stmt_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        c.stale_tso_provider
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+
+    // glue: SessionVars.SetLastInsertID through the shared cell
+    pub fn set_last_insert_id(&self, id: u64) {
+        self.last_insert_id.store(id, Ordering::SeqCst);
+    }
+
+    /// Whether the statement reads no table so far (`len(StmtCtx.TableIDs) == 0`).
+    // glue: StatementContext.TableIDs through the shared cell
+    pub fn has_no_table_ids(&self) -> bool {
+        lock(&self.table_ids).is_empty()
+    }
+
+    // glue: StatementContext.GetOrStoreStmtCache through the shared cell
+    pub fn get_or_store_stmt_cache(
+        &self,
+        key: StmtCacheKey,
+        value: StmtCacheValue,
+    ) -> StmtCacheValue {
+        lock(&self.stmt_cache).get_or_store(key, value)
+    }
+
     /// `StmtCtx.GetStaleTSO()` (see [`StatementContext::get_stale_tso`]).
     // glue: StatementContext.GetStaleTSO through the shared provider
     pub fn get_stale_tso(&self) -> Result<u64, Error> {
-        get_stale_tso(&self.0)
+        get_stale_tso(&self.stale_tso_provider)
     }
 }
 
@@ -291,18 +348,24 @@ pub struct TableEntry {
 /// The `WarnAppender` role of the statement context: it forwards to the current
 /// `WarnHandler` (Go passes `sc` itself to the type / error contexts and the trackers).
 ///
-/// The handler is an `ArcSwap` (M-SNAP): Go reads the interface field without a lock, and
-/// the evaluation workers of a statement read it for every `WarningCount`; a lock or a
-/// reference count would be written by all of them.
+/// Go reads the interface field without a lock, and the evaluation workers of a statement
+/// read it for every `WarningCount`; a lock or a reference count would be written by all of
+/// them. Few statements replace the handler, so the one the sink was made with is read
+/// directly until then, and a replacement is an `ArcSwap` (M-SNAP).
 pub struct StmtWarnSink {
-    handler: ArcSwap<WarnHandlerExtRef>,
+    first: WarnHandlerExtRef,
+    /// Whether `replacement` is the current handler; never goes back to false.
+    replaced: AtomicBool,
+    replacement: ArcSwapOption<WarnHandlerExtRef>,
 }
 
 impl StmtWarnSink {
     // glue: the field sc.WarnHandler with its initial value
     fn new(h: WarnHandlerExtRef) -> StmtWarnSink {
         StmtWarnSink {
-            handler: ArcSwap::from_pointee(h),
+            first: h,
+            replaced: AtomicBool::new(false),
+            replacement: ArcSwapOption::empty(),
         }
     }
 
@@ -317,17 +380,30 @@ impl StmtWarnSink {
     /// `sc.WarnHandler.Method(...)`).
     // glue: reads sc.WarnHandler (an interface field) for one method call
     pub fn with_handler<R>(&self, f: impl FnOnce(&(dyn WarnHandlerExt + Send + Sync)) -> R) -> R {
-        f(&***self.handler.load())
+        if !self.replaced.load(Ordering::SeqCst) {
+            return f(&*self.first);
+        }
+        match &*self.replacement.load() {
+            Some(h) => f(&***h),
+            None => f(&*self.first),
+        }
     }
 
     // glue: reads sc.WarnHandler (an interface field)
     fn get(&self) -> WarnHandlerExtRef {
-        Arc::clone(&self.handler.load())
+        if !self.replaced.load(Ordering::SeqCst) {
+            return Arc::clone(&self.first);
+        }
+        match &*self.replacement.load() {
+            Some(h) => Arc::clone(h),
+            None => Arc::clone(&self.first),
+        }
     }
 
     // glue: assigns sc.WarnHandler
     fn set(&self, h: WarnHandlerExtRef) {
-        self.handler.store(Arc::new(h));
+        self.replacement.store(Some(Arc::new(h)));
+        self.replaced.store(true, Ordering::SeqCst);
     }
 }
 
@@ -472,11 +548,6 @@ pub struct StatementContext {
     pub prev_affected_rows: i64,
     /// PrevLastInsertID is the last insert ID of previous statement.
     pub prev_last_insert_id: u64,
-    /// LastInsertID is the auto-generated ID used in the current statement.
-    ///
-    /// Atomic: `LAST_INSERT_ID(expr)` writes it while the statement runs
-    /// (`SessionVars.SetLastInsertID`); read with [`StatementContext::last_insert_id`].
-    last_insert_id: Arc<AtomicU64>,
     /// InsertID is the given insert ID of an auto_increment column.
     pub insert_id: u64,
     /// ReservedRowIDAlloc is used to alloc auto ID from the reserved IDs.
@@ -490,10 +561,6 @@ pub struct StatementContext {
     pub runaway_checker: Option<Arc<dyn tidb_kv::copr::RunawayChecker>>,
     pub is_tikv: AtomicBool,
     pub is_tiflash: AtomicBool,
-    /// TableIDs (Go `[]int64`). Behind a lock: the executor builder appends to it while
-    /// executors built earlier in the same statement already share the context (a join's
-    /// second child); read with [`StatementContext::table_ids`].
-    table_ids: Arc<Mutex<Vec<i64>>>,
     /// IndexNames (Go `[]string`), behind a lock for the same reason as `table_ids`.
     index_names: Mutex<Vec<String>>,
     /// StmtType (Go `string`), behind a lock: `ExecStmt.Exec` labels the statement after its
@@ -553,7 +620,7 @@ pub struct StatementContext {
     /// counter for
     pub task_map_bak_ts: u64,
 
-    stmt_cache: Arc<Mutex<StmtCache>>,
+    cells: Arc<StmtCells>,
 
     /// SetVarHintRestore record the variables that need to be restored after the statement.
     pub set_var_hint_restore: Option<HashMap<String, String>>,
@@ -663,8 +730,6 @@ pub struct StatementContext {
     /// spec §12). The plan stands in for Go's TiFlash plan, which the plan cache does not keep.
     // glue: TiFlash re-plan marker (ruling R62)
     pub tiflash_replanned: AtomicBool,
-    /// StaleTSOProvider is used to provide stale timestamp oracle for read-only queries.
-    stale_tso_provider: Arc<Mutex<StaleTSOProvider>>,
     /// RelatedTableIDs records all table ids processing in this stmt.
     pub related_table_ids: HashSet<i64>,
     /// ForShareLockEnabledByNoop indicates whether the current statement contains `for
@@ -757,7 +822,6 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         extra_warn_handler: Arc::new(new_static_warn_handler(0)),
         prev_affected_rows: 0,
         prev_last_insert_id: 0,
-        last_insert_id: Arc::new(AtomicU64::new(0)),
         insert_id: 0,
         reserved_row_id_alloc: ReservedRowIDAlloc::default(),
         priority: PriorityEnum::default(),
@@ -766,7 +830,6 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         runaway_checker: None,
         is_tikv: AtomicBool::new(false),
         is_tiflash: AtomicBool::new(false),
-        table_ids: Arc::new(Mutex::new(Vec::new())),
         index_names: Mutex::new(Vec::new()),
         stmt_type: Mutex::new(String::new()),
         original_sql: String::new(),
@@ -794,7 +857,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         lock_table_ids: HashSet::new(),
         task_id: 0,
         task_map_bak_ts: 0,
-        stmt_cache: Arc::new(Mutex::new(StmtCache::default())),
+        cells: Arc::default(),
         set_var_hint_restore: None,
         read_from_table_cache: AtomicBool::new(false),
         in_verbose_explain: false,
@@ -834,7 +897,6 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         tiflash_engine_removed_due_to_strict_sql_mode: false,
         tiflash_access_path_kept: AtomicBool::new(false),
         tiflash_replanned: AtomicBool::new(false),
-        stale_tso_provider: Arc::new(Mutex::new(StaleTSOProvider::default())),
         related_table_ids: HashSet::new(),
         for_share_lock_enabled_by_noop: false,
         mem_tracker: None,
@@ -893,17 +955,6 @@ fn init_cached_tracker(
     label: isize,
     bytes_limit: i64,
 ) -> Arc<Tracker> {
-    let t = match tracker_cache.take() {
-        Some(mut t) => {
-            if let Some(inner) = Arc::get_mut(&mut t) {
-                inner.reset_for_reuse();
-                t
-            } else {
-                Arc::new(Tracker::default())
-            }
-        }
-        None => Arc::new(Tracker::default()),
-    };
     let action: ActionRef = match action_cache {
         Some(a) => {
             if let Some(inner) = Arc::get_mut(a) {
@@ -921,8 +972,14 @@ fn init_cached_tracker(
             fresh as ActionRef
         }
     };
-    init_tracker(&t, label, bytes_limit, Some(action));
-    t
+    let mut t = tracker_cache.take().unwrap_or_default();
+    if let Some(inner) = Arc::get_mut(&mut t) {
+        inner.reinit(label, bytes_limit, Some(action));
+        return t;
+    }
+    let mut fresh = Tracker::default();
+    fresh.reinit(label, bytes_limit, Some(action));
+    Arc::new(fresh)
 }
 
 impl StatementContext {
@@ -969,7 +1026,6 @@ impl StatementContext {
             extra_warn_handler,
             prev_affected_rows,
             prev_last_insert_id,
-            last_insert_id,
             insert_id,
             reserved_row_id_alloc,
             priority,
@@ -977,7 +1033,6 @@ impl StatementContext {
             resource_group_name,
             is_tikv,
             is_tiflash,
-            table_ids,
             index_names,
             stmt_type,
             original_sql,
@@ -1004,7 +1059,7 @@ impl StatementContext {
             lock_table_ids: _, // kept across Reset (Go stmtctx.go:575); cleared in ResetContextOfStmt
             task_id,
             task_map_bak_ts,
-            stmt_cache,
+            cells,
             set_var_hint_restore,
             read_from_table_cache,
             in_verbose_explain,
@@ -1044,7 +1099,6 @@ impl StatementContext {
             tiflash_engine_removed_due_to_strict_sql_mode,
             tiflash_access_path_kept,
             tiflash_replanned,
-            stale_tso_provider,
             related_table_ids: _, // kept across Reset (Go stmtctx.go:577); cleared in ResetContextOfStmt
             for_share_lock_enabled_by_noop,
             mem_tracker,
@@ -1109,8 +1163,7 @@ impl StatementContext {
 
         mu.get_mut().unwrap_or_else(|e| e.into_inner()).reset();
 
-        let warn_handler = warn_sink.get();
-        if !warn_handler.try_reset() {
+        if !warn_sink.with_handler(|h| h.try_reset()) {
             warn_sink.set(Arc::new(new_static_warn_handler(0)));
         }
         if !extra_warn_handler.try_reset() {
@@ -1119,16 +1172,13 @@ impl StatementContext {
 
         *prev_affected_rows = 0;
         *prev_last_insert_id = 0;
-        last_insert_id.store(0, Ordering::SeqCst);
         *insert_id = 0;
         *reserved_row_id_alloc = ReservedRowIDAlloc::default();
         *priority = PriorityEnum::default();
         *not_fill_cache = false;
         clear_reusable_string(resource_group_name);
-        is_tikv.store(false, Ordering::SeqCst);
-        is_tiflash.store(false, Ordering::SeqCst);
-        clear_reusable_vec(&mut lock(table_ids));
-        *table_ids = Arc::new(Mutex::new(Vec::new()));
+        *is_tikv.get_mut() = false;
+        *is_tiflash.get_mut() = false;
         clear_reusable_vec(index_names.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(stmt_type.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(original_sql);
@@ -1158,17 +1208,16 @@ impl StatementContext {
         }
 
         clear_reusable_vec(tables);
-        lock_wait_start_time.store(0, Ordering::SeqCst);
-        pessimistic_lock_waited.store(0, Ordering::SeqCst);
-        lock_keys_duration.store(0, Ordering::SeqCst);
-        lock_keys_count.store(0, Ordering::SeqCst);
+        *lock_wait_start_time.get_mut() = 0;
+        *pessimistic_lock_waited.get_mut() = 0;
+        *lock_keys_duration.get_mut() = 0;
+        *lock_keys_count.get_mut() = 0;
 
         *task_id = 0;
         *task_map_bak_ts = 0;
-        lock(stmt_cache).reset();
-        *stmt_cache = Arc::new(Mutex::new(StmtCache::default()));
+        StmtCells::reset(cells);
         *set_var_hint_restore = None;
-        read_from_table_cache.store(false, Ordering::SeqCst);
+        *read_from_table_cache.get_mut() = false;
         *in_verbose_explain = false;
         *enable_optimize_trace = false;
         *optimize_tracer = None;
@@ -1184,42 +1233,33 @@ impl StatementContext {
         *stats_load_start_time = None;
         *sysdate_is_now = false;
         *rc_check_ts = false;
-        is_sql_registered.store(false, Ordering::SeqCst);
-        is_sql_and_plan_registered.store(false, Ordering::SeqCst);
-        *kv_exec_counter.lock() = None;
+        *is_sql_registered.get_mut() = false;
+        *is_sql_and_plan_registered.get_mut() = false;
+        *kv_exec_counter.get_mut() = None;
         *is_read_only = false;
         *is_sync_stats_failed = false;
         *use_dynamic_prune_mode = false;
         *alternative_logical_plan_decorrelated_apply = false;
-        alternative_logical_plan_same_order_index_join.store(false, Ordering::SeqCst);
+        *alternative_logical_plan_same_order_index_join.get_mut() = false;
         *alternative_logical_plan_prefer_correlate = false;
         *is_explain_analyze_dml = false;
         *in_handle_foreign_key_trigger = false;
         clear_reusable_string(foreign_key_trigger_savepoint_name);
         *foreign_key_trigger_has_fk_cascades = false;
-        mpp_query_id.store(0, Ordering::SeqCst);
-        mpp_query_ts.store(0, Ordering::SeqCst);
-        mpp_allocated_task_id.store(0, Ordering::SeqCst);
-        mpp_allocated_gather_id.store(0, Ordering::SeqCst);
+        *mpp_query_id.get_mut() = 0;
+        *mpp_query_ts.get_mut() = 0;
+        *mpp_allocated_task_id.get_mut() = 0;
+        *mpp_allocated_gather_id.get_mut() = 0;
         use_chunk_alloc.store(false, Ordering::SeqCst);
         *tiflash_engine_removed_due_to_strict_sql_mode = false;
-        tiflash_access_path_kept.store(false, Ordering::SeqCst);
-        tiflash_replanned.store(false, Ordering::SeqCst);
-
-        if let Some(provider) = Arc::get_mut(stale_tso_provider) {
-            provider
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .reset();
-        } else {
-            *stale_tso_provider = Arc::new(Mutex::new(StaleTSOProvider::default()));
-        }
+        *tiflash_access_path_kept.get_mut() = false;
+        *tiflash_replanned.get_mut() = false;
 
         *for_share_lock_enabled_by_noop = false;
         recycle_tracker(mem_tracker, cached_mem_tracker);
         recycle_tracker(disk_tracker, cached_disk_tracker);
         *used_stats_info = OnceLock::new();
-        *lock(cte_storage_map) = None;
+        *cte_storage_map.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         *runaway_checker = None;
         *plan_cache_col_slot = None;
         true
@@ -1427,11 +1467,11 @@ impl StatementContext {
             .handle_error_with_alias(internal_err, err, warn_err)
     }
 
-    /// Shared handle to this statement's cache (`StmtSafeTSCacheKey`, etc.) so planning and
-    /// execution `SessionView`s share the same per-statement cache (N2).
+    /// The cells of this statement shared with the session's expression context, so that
+    /// planning and execution see the same statement cache (N2).
     // glue: shared handle for SessionView (N2)
-    pub fn stmt_cache_handle(&self) -> Arc<Mutex<StmtCache>> {
-        Arc::clone(&self.stmt_cache)
+    pub fn cells(&self) -> Arc<StmtCells> {
+        Arc::clone(&self.cells)
     }
 
     /// GetOrStoreStmtCache gets the cached value of the given key if it exists, otherwise
@@ -1442,7 +1482,7 @@ impl StatementContext {
         key: StmtCacheKey,
         value: StmtCacheValue,
     ) -> StmtCacheValue {
-        lock(&self.stmt_cache).get_or_store(key, value)
+        lock(&self.cells.stmt_cache).get_or_store(key, value)
     }
 
     /// GetOrEvaluateStmtCache gets the cached value of the given key if it exists,
@@ -1453,7 +1493,7 @@ impl StatementContext {
         key: StmtCacheKey,
         value_evaluator: impl FnOnce() -> Result<StmtCacheValue, Error>,
     ) -> Result<StmtCacheValue, Error> {
-        let mut c = lock(&self.stmt_cache);
+        let mut c = lock(&self.cells.stmt_cache);
         let data = c.data.get_or_insert_with(HashMap::new);
         if let std::collections::hash_map::Entry::Vacant(e) = data.entry(key) {
             e.insert(value_evaluator()?);
@@ -1464,7 +1504,7 @@ impl StatementContext {
     /// ResetInStmtCache resets the cache of given key.
     // go: StatementContext.ResetInStmtCache L1
     pub fn reset_in_stmt_cache(&self, key: StmtCacheKey) {
-        if let Some(data) = lock(&self.stmt_cache).data.as_mut() {
+        if let Some(data) = lock(&self.cells.stmt_cache).data.as_mut() {
             data.remove(&key);
         }
     }
@@ -1472,7 +1512,7 @@ impl StatementContext {
     /// ResetStmtCache resets all cached values.
     // go: StatementContext.ResetStmtCache L1
     pub fn reset_stmt_cache(&self) {
-        lock(&self.stmt_cache).data = Some(HashMap::new());
+        lock(&self.cells.stmt_cache).data = Some(HashMap::new());
     }
 
     /// SQLDigest gets normalized and digest for provided sql.
@@ -1578,19 +1618,13 @@ impl StatementContext {
     /// LastInsertID is the auto-generated ID in the current statement (Go reads the field).
     // glue: accessor of the LastInsertID field (atomic, see the field)
     pub fn last_insert_id(&self) -> u64 {
-        self.last_insert_id.load(Ordering::SeqCst)
+        self.cells.last_insert_id.load(Ordering::SeqCst)
     }
 
     /// Sets LastInsertID (Go assigns the field).
     // glue: accessor of the LastInsertID field (atomic, see the field)
     pub fn set_last_insert_id(&self, id: u64) {
-        self.last_insert_id.store(id, Ordering::SeqCst);
-    }
-
-    /// Shared handle to `LastInsertID` for `SessionView` (`N2`).
-    // glue: shared atomic handle for SessionView ExprSessionVars (N2)
-    pub fn last_insert_id_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.last_insert_id)
+        self.cells.last_insert_id.store(id, Ordering::SeqCst);
     }
 
     /// StmtType (Go reads the field; a copy, the field is behind a lock).
@@ -1605,22 +1639,16 @@ impl StatementContext {
         *lock(&self.stmt_type) = stmt_type;
     }
 
-    /// Shared handle to `TableIDs` for `SessionView` (used by `SLEEP()` kill-reset check).
-    // glue: N2 handle for SessionView
-    pub fn table_ids_handle(&self) -> Arc<Mutex<Vec<i64>>> {
-        Arc::clone(&self.table_ids)
-    }
-
     /// TableIDs (Go reads the field; a copy, the field is behind a lock).
     // glue: accessor of the TableIDs field (locked, see the field)
     pub fn table_ids(&self) -> Vec<i64> {
-        lock(&self.table_ids).clone()
+        lock(&self.cells.table_ids).clone()
     }
 
     /// Copies TableIDs into `dst`, reusing its buffer when unchanged or sized.
     // glue: D16.1 Item 1 zero-alloc copy for in-place ProcessInfo reuse
     pub fn copy_table_ids_into(&self, dst: &mut Vec<i64>) {
-        let src = lock(&self.table_ids);
+        let src = lock(&self.cells.table_ids);
         if dst.as_slice() != src.as_slice() {
             dst.clear();
             dst.extend_from_slice(&src);
@@ -1630,19 +1658,19 @@ impl StatementContext {
     /// Appends to TableIDs (Go `sc.TableIDs = append(sc.TableIDs, id)`).
     // glue: accessor of the TableIDs field (locked, see the field)
     pub fn append_table_id(&self, id: i64) {
-        lock(&self.table_ids).push(id);
+        lock(&self.cells.table_ids).push(id);
     }
 
     /// The length of TableIDs (to undo the builder's appends on fallback).
     // glue: accessor of the TableIDs field (locked, see the field)
     pub fn table_ids_len(&self) -> usize {
-        lock(&self.table_ids).len()
+        lock(&self.cells.table_ids).len()
     }
 
     /// Truncates TableIDs to `len` (the builder's undo on fallback, spec D09.3 §11.2).
     // glue: accessor of the TableIDs field (locked, see the field)
     pub fn truncate_table_ids(&self, len: usize) {
-        lock(&self.table_ids).truncate(len);
+        lock(&self.cells.table_ids).truncate(len);
     }
 
     /// IndexNames (Go reads the field; a copy, the field is behind a lock).
@@ -1987,7 +2015,7 @@ impl StatementContext {
     pub fn reset_for_retry(&mut self) {
         self.reset_mu_for_retry();
         self.reserved_row_id_alloc.reset(0, 0);
-        lock(&self.table_ids).clear();
+        lock(&self.cells.table_ids).clear();
         lock(&self.index_names).clear();
         self.task_id = allocate_task_id();
         self.sync_exec_details.reset();
@@ -2076,7 +2104,7 @@ impl StatementContext {
     /// SetStaleTSOProviderIfNotExist sets the stale TSO provider if not exist.
     // go: StatementContext.SetStaleTSOProviderIfNotExist L1
     pub fn set_stale_tso_provider_if_not_exist(&self, eval: StaleTSOEval) {
-        let mut p = lock(&self.stale_tso_provider);
+        let mut p = lock(&self.cells.stale_tso_provider);
         if p.eval.is_some() {
             return;
         }
@@ -2088,13 +2116,7 @@ impl StatementContext {
     /// response.
     // go: StatementContext.GetStaleTSO L1
     pub fn get_stale_tso(&self) -> Result<u64, Error> {
-        get_stale_tso(&self.stale_tso_provider)
-    }
-
-    /// The stale read TSO provider, shared (see [`StaleTSOSource`]).
-    // glue: N2 (the provider shared with sessionexpr)
-    pub fn stale_tso_source(&self) -> StaleTSOSource {
-        StaleTSOSource(Arc::clone(&self.stale_tso_provider))
+        get_stale_tso(&self.cells.stale_tso_provider)
     }
 
     /// AddSetVarHintRestore records the variables which are affected by SET_VAR hint. And

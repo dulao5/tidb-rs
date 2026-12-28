@@ -2318,7 +2318,7 @@ impl QueryCtx for HookedQueryCtx {
     fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
         self.inner.show_process()
     }
-    fn sql_killer(&self) -> Arc<tidb_server::driver::SqlKiller> {
+    fn sql_killer(&self) -> &Arc<tidb_server::driver::SqlKiller> {
         self.inner.sql_killer()
     }
     fn idle_transaction_timeout(&self) -> i64 {

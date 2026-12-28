@@ -72,9 +72,7 @@ use tidb_sessionctx::expropt::{
     new_advisory_lock_prop_provider, new_session_vars_provider,
 };
 use tidb_sessionctx::exprstatic;
-use tidb_sessionctx::stmtctx::{
-    StaleTSOSource, StmtCache, StmtCacheKey, StmtCacheValue, StmtWarnSink,
-};
+use tidb_sessionctx::stmtctx::{StmtCacheKey, StmtCacheValue, StmtCells, StmtWarnSink};
 use tidb_sessionctx::variable::expr_vars::ExprSessionVars;
 use tidb_sessionctx::variable::names::{TiDBCurrentTS, Timestamp};
 use tidb_sessionctx::variable::plan_cache_params::PlanCacheParamList;
@@ -122,6 +120,58 @@ const COMMON_COLLATIONS: &[&str] = &[
     "binary",
 ];
 
+/// What the expression context shares with the session for as long as the session keeps it: one
+/// object, so that a view of the session, which is built for every statement, takes one
+/// reference instead of one for each.
+// glue: N2 (the session's own handles as sessionexpr reads them)
+pub(crate) struct SessionHandles {
+    // The cells shared with the session variables.
+    user_vars: Arc<UserVars>,
+    sequence_state: Arc<SequenceState>,
+    plan_cache_params: Arc<Mutex<PlanCacheParamList>>,
+    plan_column_id: Arc<AtomicI64>,
+    rng: MysqlRngRef,
+    global_vars_accessor: SharedGlobalVarAccessor,
+
+    // The session's services.
+    killer: Arc<SqlKiller>,
+    store: Arc<dyn Storage>,
+    prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
+}
+
+impl SessionHandles {
+    // glue: N2 (the handles of the session whose variables are `vars`)
+    pub(crate) fn new(
+        vars: &SessionVars,
+        store: Arc<dyn Storage>,
+        killer: Arc<SqlKiller>,
+        prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
+    ) -> Arc<SessionHandles> {
+        Arc::new(SessionHandles {
+            user_vars: Arc::clone(&vars.state.user_vars),
+            sequence_state: Arc::clone(&vars.sequence_state),
+            plan_cache_params: vars.state.plan_cache_params.share(),
+            plan_column_id: vars.state.plan_column_id.share(),
+            rng: vars.state.rng.share(),
+            global_vars_accessor: vars.global_vars_accessor.clone(),
+            killer,
+            store,
+            prefetched_sql_digests,
+        })
+    }
+
+    /// Whether these still are the cells of `vars` (its state can be replaced as a whole).
+    // glue: N2 (identity of the cells shared with the session variables)
+    pub(crate) fn are_of(&self, vars: &SessionVars) -> bool {
+        Arc::ptr_eq(&self.user_vars, &vars.state.user_vars)
+            && Arc::ptr_eq(&self.sequence_state, &vars.sequence_state)
+            && vars.state.plan_cache_params.is(&self.plan_cache_params)
+            && vars.state.plan_column_id.is(&self.plan_column_id)
+            && vars.state.rng.is(&self.rng)
+            && self.global_vars_accessor.is(&vars.global_vars_accessor)
+    }
+}
+
 /// What the expression context reads of the session (Go's `sctx sessionctx.Context`, read
 /// through `GetSessionVars()` and the session's methods): see the module doc for the three
 /// layers.
@@ -164,33 +214,19 @@ pub struct SessionView {
     in_show_warning: bool,
     prev_last_insert_id: u64,
     prev_affected_rows: i64,
-    last_insert_id: Arc<AtomicU64>,
     warn_sink: Arc<StmtWarnSink>,
     plan_cache_tracker: Arc<PlanCacheTracker>,
-    stale_tso: StaleTSOSource,
-    stmt_cache: Arc<std::sync::Mutex<StmtCache>>,
-    table_ids: Arc<std::sync::Mutex<Vec<i64>>>,
+    stmt_cells: Arc<StmtCells>,
     in_dml: bool,
-    killer: Arc<SqlKiller>,
     mem_tracker: Option<Arc<tidb_memory::Tracker>>,
     /// `SessionVars.TxnCtx.StartTS` for `@@tidb_current_ts`. Changes within the statement when its
     /// transaction starts, after planning; `SessCtx::expr_ctx` then updates it here (Go reads
     /// the field through the session) instead of building another view.
     tidb_current_ts: AtomicU64,
 
-    // The cells shared with the session variables.
-    user_vars: Arc<UserVars>,
-    sequence_state: Arc<SequenceState>,
-    plan_cache_params: Arc<Mutex<PlanCacheParamList>>,
-    plan_column_id: Arc<AtomicI64>,
-    rng: MysqlRngRef,
-    global_vars_accessor: SharedGlobalVarAccessor,
-
-    // The session's services.
-    store: Arc<dyn Storage>,
+    session: Arc<SessionHandles>,
     info_schema: InfoSchemaRef,
     domain_info_schema: InfoSchemaRef,
-    prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
 }
 
 impl SessionView {
@@ -213,12 +249,15 @@ impl SessionView {
             vars,
             current_db,
             readonly,
-            store,
+            SessionHandles::new(
+                vars,
+                store,
+                killer,
+                Arc::new(PrefetchedSqlDigests::new_compile_only()),
+            ),
             info_schema,
             domain_info_schema,
-            killer,
             None,
-            Arc::new(PrefetchedSqlDigests::new_compile_only()),
         )
     }
 
@@ -229,12 +268,10 @@ impl SessionView {
         vars: &SessionVars,
         current_db: Arc<str>,
         readonly_user_vars: Option<Arc<HashSet<String>>>,
-        store: Arc<dyn Storage>,
+        session: Arc<SessionHandles>,
         info_schema: InfoSchemaRef,
         domain_info_schema: InfoSchemaRef,
-        killer: Arc<SqlKiller>,
         privilege_manager: Option<PrivilegeManagerRef>,
-        prefetched_sql_digests: Arc<PrefetchedSqlDigests>,
     ) -> SessionView {
         let sc = vars.stmt_ctx();
         let timestamp = vars
@@ -290,26 +327,15 @@ impl SessionView {
             in_show_warning: sc.in_show_warning,
             prev_last_insert_id: sc.prev_last_insert_id,
             prev_affected_rows: sc.prev_affected_rows,
-            last_insert_id: sc.last_insert_id_handle(),
             warn_sink: sc.warn_appender(),
             plan_cache_tracker: Arc::clone(&sc.plan_cache_tracker),
-            stale_tso: sc.stale_tso_source(),
-            stmt_cache: sc.stmt_cache_handle(),
-            table_ids: sc.table_ids_handle(),
+            stmt_cells: sc.cells(),
             in_dml: sc.in_insert_stmt || sc.in_update_stmt || sc.in_delete_stmt,
-            killer,
             mem_tracker: sc.mem_tracker.clone(),
             tidb_current_ts: AtomicU64::new(vars.state.txn_ctx.start_ts),
-            user_vars: Arc::clone(&vars.state.user_vars),
-            sequence_state: Arc::clone(&vars.sequence_state),
-            plan_cache_params: vars.state.plan_cache_params.share(),
-            plan_column_id: vars.state.plan_column_id.share(),
-            rng: vars.state.rng.share(),
-            global_vars_accessor: vars.global_vars_accessor.clone(),
-            store,
+            session,
             info_schema,
             domain_info_schema,
-            prefetched_sql_digests,
         }
     }
 
@@ -370,23 +396,11 @@ impl SessionView {
             info_schema: view_info_schema,
             domain_info_schema: view_domain_info_schema,
             // Per-StmtCtx shared handles: `ctx_id` changes whenever `StmtCtx` is replaced.
-            last_insert_id: _,
             warn_sink: _,
-            stale_tso: _,
-            stmt_cache: _,
-            table_ids: _,
+            stmt_cells: _,
             // Follows the session: updated by `follow_current_ts` after a match.
             tidb_current_ts: _,
-            // Session-lifetime shared handles: invariant for the life of a `Session`.
-            killer: _,
-            user_vars: _,
-            sequence_state: _,
-            plan_cache_params: _,
-            plan_column_id: _,
-            rng: _,
-            global_vars_accessor: _,
-            store: _,
-            prefetched_sql_digests: _,
+            session,
         } = self;
 
         let sc = vars.stmt_ctx();
@@ -401,6 +415,7 @@ impl SessionView {
             _ => false,
         };
         if *ctx_id != sc.ctx_id()
+            || !session.are_of(vars)
             || !Arc::ptr_eq(view_info_schema, info_schema)
             || !Arc::ptr_eq(view_domain_info_schema, domain_info_schema)
             || !pm_matches
@@ -479,12 +494,12 @@ impl ExprSessionVars for SessionView {
 
     // glue: N2 narrow interface over SessionView
     fn set_last_insert_id(&self, insert_id: u64) {
-        self.last_insert_id.store(insert_id, Ordering::SeqCst);
+        self.stmt_cells.set_last_insert_id(insert_id);
     }
 
     // glue: N2 narrow interface over SessionView
     fn user_vars(&self) -> Arc<UserVars> {
-        Arc::clone(&self.user_vars)
+        Arc::clone(&self.session.user_vars)
     }
 
     // glue: N2 narrow interface over SessionView
@@ -523,22 +538,15 @@ impl ExprSessionVars for SessionView {
 
     // glue: N2 narrow interface over SessionView
     fn get_or_store_stmt_cache(&self, key: StmtCacheKey, value: StmtCacheValue) -> StmtCacheValue {
-        self.stmt_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_store(key, value)
+        self.stmt_cells.get_or_store_stmt_cache(key, value)
     }
 
     // glue: N2 narrow interface over SessionView (for doSleep)
     fn handle_sleep_kill(&self) -> bool {
-        if self.killer.handle_signal().is_err() {
-            let no_tables = self
-                .table_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
+        if self.session.killer.handle_signal().is_err() {
+            let no_tables = self.stmt_cells.has_no_table_ids();
             if no_tables && !self.in_dml {
-                self.killer.reset();
+                self.session.killer.reset();
             }
             return true;
         }
@@ -557,7 +565,7 @@ impl ExprSessionVars for SessionView {
 
     // glue: N2 narrow interface over SessionView (lazy read via SharedGlobalVarAccessor)
     fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
-        self.global_vars_accessor.get_global_sys_var(name)
+        self.session.global_vars_accessor.get_global_sys_var(name)
     }
 
     // glue: N2 narrow interface over SessionView (for StmtCtx.MemTracker)
@@ -598,7 +606,7 @@ impl ExprSessionVars for SessionView {
 
     // glue: N2 narrow interface over SessionView (for SessionVars.SequenceState)
     fn sequence_state(&self) -> Arc<SequenceState> {
-        Arc::clone(&self.sequence_state)
+        Arc::clone(&self.session.sequence_state)
     }
 }
 
@@ -614,7 +622,7 @@ pub struct ExprContext {
 /// time it hands the context out (module doc).
 // go: NewExprContext L2 (built per statement over a view of the session, N2)
 pub fn new_expr_context(sctx: SessionView) -> Arc<ExprContext> {
-    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.store));
+    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.session.store));
     new_expr_context_with_kv_store_prop(sctx, kv_store_prop)
 }
 
@@ -702,7 +710,7 @@ impl BuildContext for ExprContext {
     /// Rng is used to generate random values.
     // go: ExprContext.Rng L1
     fn rng(&self) -> MysqlRngRef {
-        Arc::clone(&self.sctx.rng)
+        Arc::clone(&self.sctx.session.rng)
     }
 
     /// IsUseCache indicates whether to cache the build expression in plan cache.
@@ -723,6 +731,7 @@ impl BuildContext for ExprContext {
     fn alloc_plan_column_id(&self) -> i64 {
         // SessionVars.AllocPlanColumnID: Go's atomic.Int64.Add wraps on overflow.
         self.sctx
+            .session
             .plan_column_id
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1)
@@ -790,7 +799,7 @@ impl StaticConvertibleExprContext for ExprContext {
     /// GetLastPlanColumnID implements context.StaticConvertibleExprContext.
     // go: ExprContext.GetLastPlanColumnID L1
     fn get_last_plan_column_id(&self) -> i64 {
-        self.sctx.plan_column_id.load(Ordering::SeqCst)
+        self.sctx.session.plan_column_id.load(Ordering::SeqCst)
     }
 }
 
@@ -833,7 +842,7 @@ pub struct EvalContext {
 /// while returning a write-path boundary error for `NEXTVAL`/`SETVAL` (module doc, spec §8.3).
 // go: NewEvalContext L2 (advisory lock and restricted SQL executor answer a boundary error: spec §8.3)
 pub fn new_eval_context(sctx: Arc<SessionView>) -> Arc<EvalContext> {
-    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.store));
+    let kv_store_prop = new_kv_store_prop(Arc::clone(&sctx.session.store));
     new_eval_context_with_kv_store_prop(sctx, kv_store_prop)
 }
 
@@ -1004,7 +1013,7 @@ impl ParamValues for EvalContext {
     /// GetParamValue returns the value of the parameter by index.
     // go: EvalContext.GetParamValue L1
     fn get_param_value(&self, idx: i64) -> Result<Datum, Error> {
-        let params = self.sctx.plan_cache_params.lock();
+        let params = self.sctx.session.plan_cache_params.lock();
         let params = params.all_param_values();
         // Go indexes with an int that is never negative here; a negative index is out of
         // range too.
@@ -1099,7 +1108,7 @@ impl EvalContextTrait for EvalContext {
     /// GetUserVarsReader returns the user variables.
     // go: EvalContext.GetUserVarsReader L1
     fn get_user_vars_reader(&self) -> UserVarsReaderRef {
-        Arc::clone(&self.sctx.user_vars) as UserVarsReaderRef
+        Arc::clone(&self.sctx.session.user_vars) as UserVarsReaderRef
     }
 
     /// GetOptionalPropSet gets the optional property set from context
@@ -1120,7 +1129,7 @@ impl EvalContextTrait for EvalContext {
             OptPropKVStore => Some(Arc::clone(&self.kv_store_prop)),
             OptPropSQLExecutor => Some(Arc::clone(self.lazy_sql_executor.get_or_init(|| {
                 Arc::new(sql_executor_prop(Arc::clone(
-                    &self.sctx.prefetched_sql_digests,
+                    &self.sctx.session.prefetched_sql_digests,
                 )))
             }))),
             OptPropAdvisoryLock => Some(Arc::clone(&FIXED_PROPS.advisory_lock)),
@@ -1199,6 +1208,7 @@ impl StaticConvertibleEvalContext for EvalContext {
     // go: EvalContext.AllParamValues L1
     fn all_param_values(&self) -> Vec<Datum> {
         self.sctx
+            .session
             .plan_cache_params
             .lock()
             .all_param_values()
@@ -1219,7 +1229,7 @@ impl StaticConvertibleEvalContext for EvalContext {
 // go: getStmtTimestamp L1
 fn get_stmt_timestamp(ctx: Option<&SessionView>) -> Result<Time, Error> {
     if let Some(ctx) = ctx {
-        match ctx.stale_tso.get_stale_tso() {
+        match ctx.stmt_cells.get_stale_tso() {
             Ok(stale_tso) if stale_tso != 0 => {
                 let t = tidb_kv::txn::get_time_from_ts(stale_tso)
                     .duration_since(std::time::UNIX_EPOCH)
