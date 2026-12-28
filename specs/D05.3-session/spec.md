@@ -479,7 +479,9 @@ VS1-20 时记下的三处可观察差别（新栈不走短路径，Lucky 评审 
 
 重新规划时还在语句上下文记一个标记（`tiflash_replanned`，胶水）。预处理语句的 plan cache 判断（`isPlanCacheable`）见到这个标记，在 Go 原有的三项检查（`LIMIT ?` 开关、子查询开关、计划大小）之后、检查计划树之前返回"不可缓存，原因 `TiFlash plan is un-cacheable`"：这个计划替代的是 Go 的 TiFlash 计划，Go 的 `isPhysicalPlanCacheable` 在 TiFlash 的 TableReader 处给出同样的回答（`plan_cacheable_checker.go:584-587`）。这样 EXECUTE 的 warning（`skip prepared plan-cache: TiFlash plan is un-cacheable`）和"不进 plan cache、每次重新规划"都与 Go 相同。近似之处：Go 的计划树里若在 TiFlash 读之前先遇到其他不可缓存的算子，原因会不同；TPC-H 的 12 条都是本原因（端到端核对过）。
 
-只在规划阶段：重新规划之前没有执行器打开。预处理语句的 EXECUTE 也经过 `Compile`，同样重试。默认的 `--new-stack=off` 不建新会话，不经过这里。
+只在规划阶段：重新规划之前没有执行器打开。预处理语句的 EXECUTE 也经过 `Compile`，同样重试。
+
+PREPARE 自己也会规划语句：非关联标量子查询在规划期间就要优化并执行，表有 TiFlash 副本时同样停在边界（TPC-H Q11、Q15、Q22 的 `COM_STMT_PREPARE` 因此报 1235，而文本协议正常）。所以 PREPARE 的重试循环（`prepare_stmt_tracked`），以及在执行器里规划的文本 `PREPARE ... FROM` 和 `TRACE PLAN` 的重试循环（`run_stmt_inner`），用同样的条件重新规划一次（`handle_tiflash_replan_in_prepare`），循环结束后恢复引擎集合。
 
 - 重新规划时不查计划缓存：Go 的 TiFlash 计划从不缓存，所以总是未命中并给出警告；新栈的缓存键用的是去掉 TiFlash 后的引擎集合，可能命中本会话之前在真正的 `tikv,tidb` 设置下缓存的计划，因此重新规划时直接按未命中处理（`GetPlanFromPlanCache`）。
 - 规划期间执行的非关联子查询在重新规划时会再执行一次，`strict` 模式也一样（只读，结果不变，只多花时间）。
@@ -495,6 +497,7 @@ MPP 执行（#853）完成后，Go 选 TiFlash / MPP 的语句新栈能照样规
 ### 12.5 测试
 
 - `tiflash_boundary_is_planned_again_with_tikv_paths`：`sbtest1` 带可用的 TiFlash 副本；不经重试的 `Compile` 停在 TiFlash / MPP 边界，守卫判断应重试；经会话执行：结果行与列元数据和没有副本时相同（100 行），EXPLAIN 是 TiKV 计划，执行后生效的引擎集合和系统变量都不变；预处理语句的 EXECUTE 执行两次，都不命中 plan cache，都带 Go 的 warning `skip prepared plan-cache: TiFlash plan is un-cacheable`。
+- `tiflash_boundary_in_prepare_is_planned_again_with_tikv_paths`：带非关联标量子查询的语句，二进制 PREPARE、文本 `PREPARE ... FROM`、`TRACE PLAN` 都能重新规划，EXECUTE 的结果行正确，引擎集合不变；`tidb_isolation_read_engines = 'tiflash'` 时 PREPARE 仍报边界错误。
 - `tiflash_only_engines_are_not_planned_again`：`tidb_isolation_read_engines = 'tiflash'` 时不重试，仍报边界错误，引擎集合不变。
 - `tiflash_replan_guard_takes_only_tiflash_boundaries`：守卫只接受上面三个块；其他块（如 `D12.2`）、非 blocked 错误、没有 TiFlash 路径、已经重试过、强制 MPP、引擎不含 TiKV 或不含 TiFlash 时都不重试。
 - 端到端：带 TiFlash 节点的 playground 上跑每周测试的 `tiflash` 部分（`tools/weekly/tiflash_tpch.py`），上述 12 条在 fallback 和 strict 下执行且结果与 Go 一致，`tools/weekly/tiflash-expected.json` 相应调低。
