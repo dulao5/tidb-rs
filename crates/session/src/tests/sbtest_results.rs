@@ -4770,6 +4770,67 @@ fn tiflash_boundary_is_planned_again_with_tikv_paths() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
 }
 
+/// PREPARE plans the statement, and planning a statement with an uncorrelated scalar subquery
+/// optimizes and runs the subquery: over a table with a TiFlash replica that stops at the TiFlash
+/// / MPP boundary as `Compile` does, and PREPARE plans it again with TiKV-only access paths too
+/// (D05.3 spec §12, ruling R62; TPC-H Q11, Q15 and Q22 in the binary protocol). The same for the
+/// text `PREPARE ... FROM` and `TRACE PLAN`, which plan inside their executor.
+#[test]
+fn tiflash_boundary_in_prepare_is_planned_again_with_tikv_paths() {
+    use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
+    let (_store, mut s) = sysbench_tiflash_session();
+    let engines_before = engines(&s);
+    assert!(engines_before.contains(&"tiflash") && engines_before.contains(&"tikv"));
+    let sql = "SELECT id FROM sbtest1 WHERE id = (SELECT max(id) FROM sbtest1)";
+    let want = vec![vec!["100".to_owned()]];
+
+    // COM_STMT_PREPARE, then EXECUTE.
+    let info = block_on(s.prepare_stmt(sql)).unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
+    assert_eq!(info.fields.len(), 1);
+    assert_eq!(engines(&s), engines_before);
+    assert!(s.core.sctx.tiflash_replan_saved_engines.is_none());
+    let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![]).unwrap();
+    assert_eq!(cols, vec![col_id()]);
+    assert_eq!(rows, want);
+    assert_eq!(engines(&s), engines_before);
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+
+    // PREPARE ... FROM, then EXECUTE.
+    let prepare = format!("PREPARE st FROM '{sql}'");
+    assert!(
+        block_on(s.execute_stmt(parse(&prepare), &prepare))
+            .unwrap_or_else(|e| panic!("{prepare}: {e}"))
+            .is_none()
+    );
+    assert_eq!(engines(&s), engines_before);
+    assert!(s.core.sctx.tiflash_replan_saved_engines.is_none());
+    let (_, rows) = run_text(&mut s, "EXECUTE st").unwrap();
+    assert_eq!(rows, want);
+
+    // TRACE PLAN.
+    let trace = format!("TRACE PLAN TARGET = 'estimation' {sql}");
+    let (_, rows) = run_text(&mut s, &trace).unwrap_or_else(|e| panic!("{trace}: {e}"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(engines(&s), engines_before);
+    assert!(s.core.sctx.tiflash_replan_saved_engines.is_none());
+
+    // TiFlash-only engines: PREPARE is not planned again and stops at the boundary.
+    s.vars_mut()
+        .set_system_var(TiDBIsolationReadEngines, "tiflash")
+        .unwrap();
+    let err = block_on(s.prepare_stmt(sql))
+        .err()
+        .unwrap_or_else(|| panic!("{sql}: prepared"));
+    assert!(
+        matches!(
+            tidb_base::blocked::blocked_by(&err),
+            Some("DEF.MPP" | "D10.7")
+        ),
+        "{sql}: {err}"
+    );
+    assert_eq!(engines(&s), vec!["tiflash"]);
+}
+
 /// With `tidb_isolation_read_engines = 'tiflash'` Go would not read TiKV: the statement is not
 /// planned again and stops at the boundary as before (D05.3 spec §12).
 #[test]
