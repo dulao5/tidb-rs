@@ -8,11 +8,16 @@
 //! fuzzy table-name rules as Go TiDB v8.5.8 (`pkg/bindinfo/norm/normalize.go` and
 //! `pkg/bindinfo/binding_match.go:CollectTableNames`).
 
+use std::any::Any;
+
+use crate::actions_rt::Node;
 use crate::ast::{
-    ByItem, Expr, Join, ResultSetNode, SelectStmt, SetOprNode, SetOprStmt, Stmt, TableName,
-    WithClause,
+    ByItem, CIStr, ColumnName, Expr, IndexHint, Join, Limit, OrderByClause, ResultSetNode,
+    SelectStmt, SetOprNode, SetOprStmt, Stmt, TableName, WithClause,
 };
 use crate::digester::{digest_normalized, normalize_digest_for_binding};
+use crate::gen_types::{Assignment, InsertStmt};
+use crate::hint_ast::TableOptimizerHint;
 
 /// Normalizes a statement AST for SQL binding lookup, returning `(normalized_sql, sha256_hex)`.
 ///
@@ -84,10 +89,11 @@ pub fn collect_table_names(stmt: &Stmt) -> Vec<(String, String)> {
     out
 }
 
-/// Like [`collect_table_names`], but fails closed (`None`) whenever the statement is not a
-/// `SELECT` / set-operation / `EXPLAIN` or contains any unported AST placeholder whose children
-/// cannot be inspected (used by `ShowExec.fetchShowBind`'s `visibleChecker` so unported DML
-/// bindings never bypass `SelectPriv` filtering).
+/// Like [`collect_table_names`], but also collects the tables of `INSERT` / `REPLACE` / `UPDATE` /
+/// `DELETE`, and fails closed (`None`) on any other statement and on any unported AST placeholder
+/// whose children cannot be inspected (used by `ShowExec.fetchShowBind`'s `visibleChecker`, so
+/// that no binding bypasses `SelectPriv` filtering). The names of a DML statement are not in Go's
+/// visiting order.
 // glue: fail-closed AST table-name collector for ShowExec.fetchShowBind visibleChecker
 pub fn collect_table_names_checked(stmt: &Stmt) -> Option<Vec<(String, String)>> {
     let mut out = Vec::new();
@@ -109,7 +115,91 @@ fn walk_stmt(stmt: &Stmt, out: &mut Vec<(String, String)>, checked: bool) -> boo
         Stmt::SetOpr(s) => walk_set_opr(s, out, checked),
         Stmt::Explain(e) => walk_stmt(&e.stmt, out, checked),
         Stmt::Trace(t) => walk_stmt(&t.stmt, out, checked),
+        Stmt::Unported(n) => !checked || walk_dml_node(n, out),
         _ => !checked,
+    }
+}
+
+/// The productions of `INSERT` / `REPLACE` / `UPDATE` / `DELETE` that [`walk_dml_node`] reads.
+/// Their children hold every table name of the statement.
+const DML_RULES: [&str; 12] = [
+    "DeleteFromStmt",
+    "DeleteWithoutUsingStmt",
+    "DeleteWithUsingStmt",
+    "UpdateStmt",
+    "UpdateStmtNoWith",
+    "InsertIntoStmt",
+    "ReplaceIntoStmt",
+    "InsertValues",
+    "ValuesList",
+    "ColumnSetValueList",
+    "AssignmentList",
+    "Assignment",
+];
+
+/// Collects the table names of a DML statement from the placeholder nodes its productions build
+/// (the DML AST is not ported). Fails closed (`false`) on a production outside [`DML_RULES`] and
+/// on a child of a type it does not know, so that no table name is ever passed over silently.
+// glue: table names of the unported DML AST (Go walks ast.InsertStmt / UpdateStmt / DeleteStmt)
+fn walk_dml_node(n: &Node, out: &mut Vec<(String, String)>) -> bool {
+    let rule = n.kind.split('#').next().unwrap_or_default();
+    DML_RULES.contains(&rule) && n.children.iter().all(|c| walk_dml_child(&**c, out))
+}
+
+fn walk_dml_child(c: &(dyn Any + Send + Sync), out: &mut Vec<(String, String)>) -> bool {
+    let assignment = |a: &Assignment, out: &mut Vec<(String, String)>| {
+        a.0.as_ref().is_some_and(|n| walk_dml_node(n, out))
+    };
+    if let Some(s) = c.downcast_ref::<Stmt>() {
+        walk_stmt(s, out, true)
+    } else if let Some(e) = c.downcast_ref::<Expr>() {
+        walk_expr(e, out, true)
+    } else if let Some(e) = c.downcast_ref::<Option<Expr>>() {
+        e.as_ref().is_none_or(|e| walk_expr(e, out, true))
+    } else if let Some(rows) = c.downcast_ref::<Vec<Vec<Expr>>>() {
+        rows.iter().flatten().all(|e| walk_expr(e, out, true))
+    } else if let Some(row) = c.downcast_ref::<Vec<Expr>>() {
+        row.iter().all(|e| walk_expr(e, out, true))
+    } else if let Some(tn) = c.downcast_ref::<Box<TableName>>() {
+        push_table_name(tn, out);
+        true
+    } else if let Some(tns) = c.downcast_ref::<Vec<TableName>>() {
+        for tn in tns {
+            push_table_name(tn, out);
+        }
+        true
+    } else if let Some(r) = c.downcast_ref::<ResultSetNode>() {
+        walk_result_set(r, out, true)
+    } else if let Some(j) = c.downcast_ref::<Box<Join>>() {
+        walk_join(j, out, true)
+    } else if let Some(w) = c.downcast_ref::<Box<WithClause>>() {
+        walk_with(w, out, true)
+    } else if let Some(ob) = c.downcast_ref::<Option<Box<OrderByClause>>>() {
+        ob.as_ref()
+            .is_none_or(|ob| walk_by_items(&ob.items, out, true))
+    } else if let Some(l) = c.downcast_ref::<Option<Box<Limit>>>() {
+        l.as_ref().is_none_or(|l| {
+            walk_expr(&l.count, out, true)
+                && l.offset.as_ref().is_none_or(|o| walk_expr(o, out, true))
+        })
+    } else if let Some(i) = c.downcast_ref::<Box<InsertStmt>>() {
+        i.0.as_ref().is_some_and(|n| walk_dml_node(n, out))
+    } else if let Some(a) = c.downcast_ref::<Box<Assignment>>() {
+        assignment(a, out)
+    } else if let Some(l) = c.downcast_ref::<Vec<Assignment>>() {
+        l.iter().all(|a| assignment(a, out))
+    } else {
+        // Children that cannot hold a table name: modifiers, column names, partition names, the
+        // alias, and hints (Go's visitors do not enter them).
+        c.is::<bool>()
+            || c.is::<u8>()
+            || c.is::<String>()
+            || c.is::<CIStr>()
+            || c.is::<Vec<CIStr>>()
+            || c.is::<Box<ColumnName>>()
+            || c.is::<Vec<ColumnName>>()
+            || c.is::<Vec<IndexHint>>()
+            || c.is::<Vec<TableOptimizerHint>>()
     }
 }
 
@@ -408,7 +498,8 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, String)>, checked: bool) -> boo
         | Expr::GetFormatSelector(_)
         | Expr::TrimDirection(_)
         | Expr::Position(_) => true,
-        Expr::Unported(_) => !checked,
+        // `VALUES (...), (...)` of an INSERT is a list of placeholders.
+        Expr::Unported(n) => !checked || walk_dml_node(n, out),
     }
 }
 
@@ -864,23 +955,35 @@ mod tests {
     }
 
     #[test]
-    fn collect_table_names_checked_fails_closed_on_unported_dml() {
+    fn collect_table_names_checked_fails_closed_outside_dml() {
         for sql in [
-            "DELETE FROM d1.t1 WHERE a = 1",
-            "UPDATE d1.t1 SET a = 2 WHERE b = 1",
-            "INSERT INTO d1.t1 SELECT * FROM d2.t2",
-            "REPLACE INTO d1.t1 SELECT * FROM d2.t2",
+            "CREATE TABLE d1.t1 (a INT)",
+            "ALTER TABLE d1.t1 ADD COLUMN b INT",
+            "LOAD DATA INFILE 'f' INTO TABLE d1.t1",
+            "CREATE VIEW v AS SELECT * FROM t1",
         ] {
             let stmt = parse(sql, &ParseOptions::default())
                 .unwrap()
                 .stmts
                 .pop()
                 .unwrap();
-            assert_eq!(
-                collect_table_names_checked(&stmt),
-                None,
-                "`{sql}` must fail closed until DML AST nodes are ported"
-            );
+            assert_eq!(collect_table_names_checked(&stmt), None, "{sql}");
         }
+        // A production or a child the DML walk does not know.
+        let node = |kind, children| Node {
+            kind,
+            span: crate::span::Span::default(),
+            children,
+        };
+        let mut out = Vec::new();
+        assert!(!walk_dml_node(&node("JoinTable#0", vec![]), &mut out));
+        assert!(!walk_dml_node(
+            &node("InsertValues#0", vec![Box::new(1.5f64)]),
+            &mut out
+        ));
+        assert!(walk_dml_node(
+            &node("InsertValues#0", vec![Box::new(true)]),
+            &mut out
+        ));
     }
 }

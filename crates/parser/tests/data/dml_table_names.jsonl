@@ -1,0 +1,151 @@
+{"_generated": "by tools/parser-port/go-baseline/restore.sh from dml_table_names.sql with pkg/parser of TiDB v8.5.8 (8b857efa20)"}
+{"src":"delete a, d2.b from t1 as a join d2.b join t3 where a.x in (select x from d4.t4)","tables":[".a",".t1",".t3","d2.b","d2.b","d4.t4"]}
+{"src":"delete t1.*, d2.t2.* from t1, d2.t2","tables":[".t1",".t1","d2.t2","d2.t2"]}
+{"src":"delete from a, b using t1 as a inner join d3.t3 as b on a.id = (select max(id) from t5)","tables":[".a",".b",".t1",".t5","d3.t3"]}
+{"src":"with c as (select * from d9.t9) delete t1 from t1 join c on t1.a = c.a","tables":[".c",".t1",".t1","d9.t9"]}
+{"src":"with c as (select * from d9.t9) delete from t1 where a in (select a from c)","tables":[".c",".t1","d9.t9"]}
+{"src":"delete /*+ use_index(t1, k) */ low_priority quick ignore from d1.t1 partition (p0) as x use index (k) where a = 1 order by (select b from t7 limit 1) desc limit 10","tables":[".t7","d1.t1"]}
+{"src":"delete from t1 where exists (select 1 from t2 union all select 1 from d3.t3) limit 1","tables":[".t1",".t2","d3.t3"]}
+{"src":"update /*+ hash_join(t1, t2) */ low_priority ignore t1, d2.t2 set t1.a = (select max(b) from d3.t3), t2.c = default where t1.a = t2.a","tables":[".t1","d2.t2","d3.t3"]}
+{"src":"update d1.t1 as x set a = 1, b = (select 1 from t2), c = (select 2 from t3) where a in (select a from t4) order by (select 1 from t5) limit 5","tables":[".t2",".t3",".t4",".t5","d1.t1"]}
+{"src":"update t1 join (select * from d2.t2) y on t1.a = y.a left join t3 using (a) set t1.b = 1","tables":[".t1",".t3","d2.t2"]}
+{"src":"with recursive c as (select 1 as n union all select n + 1 from c) update t1, c set t1.a = c.n where t1.b = c.n","tables":[".c",".c",".t1"]}
+{"src":"insert into d1.t1 (a, b) values (1, (select max(a) from t2)), ((select 1 from d3.t3), default), (3, 4) on duplicate key update a = (select 1 from t4), b = values(b)","tables":[".t2",".t4","d1.t1","d3.t3"]}
+{"src":"insert into t1 set a = (select 1 from t2), b = 2, c = (select 3 from d3.t3)","tables":[".t1",".t2","d3.t3"]}
+{"src":"insert into t1 partition (p0, p1) (a) with c as (select * from t2) select * from c join d3.t3","tables":[".c",".t1",".t2","d3.t3"]}
+{"src":"insert ignore into t1 (a) (select a from t2)","tables":[".t1",".t2"]}
+{"src":"insert high_priority into t1 (select a from t2 union select a from d3.t3)","tables":[".t1",".t2","d3.t3"]}
+{"src":"insert into t1 (a) select a from t2 except select a from t3 order by a limit 3","tables":[".t1",".t2",".t3"]}
+{"src":"insert into t1 table d2.t2","tables":[".t1","d2.t2"]}
+{"src":"insert into t1 values ()","tables":[".t1"]}
+{"src":"insert into t1 values row(1, (select 1 from t9))","tables":[".t1",".t9"]}
+{"src":"replace low_priority into d1.t1 (a) select a from d2.t2 where b in (select b from t3)","tables":[".t3","d1.t1","d2.t2"]}
+{"src":"replace into t1 values (1, (select 1 from t2)), (2, 3)","tables":[".t1",".t2"]}
+{"src":"replace into t1 set a = (select 1 from t2)","tables":[".t1",".t2"]}
+{"src":"explain delete from t1 where a in (select a from d2.t2)","tables":[".t1","d2.t2"]}
+{"src":"explain format = 'brief' insert into t1 select * from t2","tables":[".t1",".t2"]}
+{"src":"explain analyze update t1 set a = 1 where b = (select 1 from t3)","tables":[".t1",".t3"]}
+{"src":"delete from t1 where a in (select a from t2 for update of t2)","tables":[".t1",".t2",".t2"]}
+{"src":"update t1 set a = sum((select 1 from t2)) over (partition by (select 1 from t3))","tables":[".t1",".t2",".t3"]}
+{"src":"INSERT INTO foo VALUES (1234)","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUES (1234, 5678)","tables":[".foo"]}
+{"src":"INSERT INTO t1 (SELECT * FROM t2)","tables":[".t1",".t2"]}
+{"src":"INSERT INTO t partition (p0) values(1234)","tables":[".t"]}
+{"src":"REPLACE INTO t partition (p0) values(1234)","tables":[".t"]}
+{"src":"INSERT INTO t partition (p0, p1, p2) values(1234)","tables":[".t"]}
+{"src":"REPLACE INTO t partition (p0, p1, p2) values(1234)","tables":[".t"]}
+{"src":"INSERT INTO foo VALUES (1 || 2)","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUES (1 | 2)","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUES (false || true)","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUES (bar(5678))","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUES ()","tables":[".foo"]}
+{"src":"INSERT INTO foo (a) VALUES (42)","tables":[".foo"]}
+{"src":"INSERT INTO foo (a,b) VALUES (42,314)","tables":[".foo"]}
+{"src":"INSERT INTO foo () VALUES ()","tables":[".foo"]}
+{"src":"INSERT INTO foo VALUE ()","tables":[".foo"]}
+{"src":"INSERT INTO tt VALUES (01000001783);","tables":[".tt"]}
+{"src":"INSERT INTO tt VALUES (default);","tables":[".tt"]}
+{"src":"REPLACE INTO foo VALUES (1 || 2)","tables":[".foo"]}
+{"src":"REPLACE INTO foo VALUES (1 | 2)","tables":[".foo"]}
+{"src":"REPLACE INTO foo VALUES (false || true)","tables":[".foo"]}
+{"src":"REPLACE INTO foo VALUES (bar(5678))","tables":[".foo"]}
+{"src":"REPLACE INTO foo VALUES ()","tables":[".foo"]}
+{"src":"REPLACE INTO foo (a,b) VALUES (42,314)","tables":[".foo"]}
+{"src":"REPLACE INTO foo () VALUES ()","tables":[".foo"]}
+{"src":"REPLACE INTO foo VALUE ()","tables":[".foo"]}
+{"src":"INSERT INTO ta TABLE tb","tables":[".ta",".tb"]}
+{"src":"INSERT INTO t.a TABLE t.b","tables":["t.a","t.b"]}
+{"src":"REPLACE INTO ta TABLE tb","tables":[".ta",".tb"]}
+{"src":"REPLACE INTO t.a TABLE t.b","tables":["t.a","t.b"]}
+{"src":"DELETE from t1","tables":[".t1"]}
+{"src":"DELETE LOW_priORITY from t1","tables":[".t1"]}
+{"src":"DELETE quick from t1","tables":[".t1"]}
+{"src":"DELETE ignore from t1","tables":[".t1"]}
+{"src":"DELETE low_priority quick ignore from t1","tables":[".t1"]}
+{"src":"DELETE FROM t1 WHERE t1.a > 0 ORDER BY t1.a","tables":[".t1"]}
+{"src":"delete from t1 where a=26","tables":[".t1"]}
+{"src":"DELETE from t1 where a=1 limit 1","tables":[".t1"]}
+{"src":"DELETE FROM t1 WHERE t1.a > 0 ORDER BY t1.a LIMIT 1","tables":[".t1"]}
+{"src":"DELETE FROM x.y z WHERE z.a > 0","tables":["x.y"]}
+{"src":"DELETE FROM t1 AS w WHERE a > 0","tables":[".t1"]}
+{"src":"DELETE from t1 partition (p0,p1)","tables":[".t1"]}
+{"src":"delete low_priority t1, t2 from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete quick t1, t2 from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete ignore t1, t2 from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete ignore t1, t2 from t1 partition (p0,p1), t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete low_priority quick ignore t1, t2 from t1, t2 where t1.a > 5","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete t1, t2 from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete t1, t2 from t1, t2 where t1.a = 1 and t2.b <> 1","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete t1 from t1, t2","tables":[".t1",".t1",".t2"]}
+{"src":"delete t2 from t1, t2","tables":[".t1",".t2",".t2"]}
+{"src":"delete t1 from t1","tables":[".t1",".t1"]}
+{"src":"delete t1,t2,t3 from t1, t2, t3","tables":[".t1",".t1",".t2",".t2",".t3",".t3"]}
+{"src":"delete t1,t2,t3 from t1, t2, t3 where t3.c < 5 and t1.a = 3","tables":[".t1",".t1",".t2",".t2",".t3",".t3"]}
+{"src":"delete t1 from t1, t1 as t2 where t1.b = t2.b and t1.a > t2.a","tables":[".t1",".t1",".t1"]}
+{"src":"delete t1.*,t2 from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete t.t1.*,t2 from t1, t2","tables":[".t1",".t2",".t2","t.t1"]}
+{"src":"delete t1.*, t2.* from t1, t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"delete t11.*, t12.* from t11, t12 where t11.a = t12.a and t11.b <> 1","tables":[".t11",".t11",".t12",".t12"]}
+{"src":"DELETE quick FROM t1,t2 USING t1,t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE low_priority ignore FROM t1,t2 USING t1,t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE low_priority quick ignore FROM t1,t2 USING t1,t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE FROM t1 USING t1 WHERE post='1'","tables":[".t1",".t1"]}
+{"src":"DELETE FROM t1,t2 USING t1,t2","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE FROM t1,t2,t3 USING t1,t2,t3 where t3.a = 1","tables":[".t1",".t1",".t2",".t2",".t3",".t3"]}
+{"src":"DELETE FROM t2,t3 USING t1,t2,t3 where t1.a = 1","tables":[".t1",".t2",".t2",".t3",".t3"]}
+{"src":"DELETE FROM t2.*,t3.* USING t1,t2,t3 where t1.a = 1","tables":[".t1",".t2",".t2",".t3",".t3"]}
+{"src":"DELETE FROM t1,t2.*,t3.* USING t1,t2,t3 where t1.a = 1","tables":[".t1",".t1",".t2",".t2",".t3",".t3"]}
+{"src":"DELETE t1, t2 FROM t1 INNER JOIN t2 INNER JOIN t3 WHERE t1.id=t2.id AND t2.id=t3.id;","tables":[".t1",".t1",".t2",".t2",".t3"]}
+{"src":"DELETE FROM t1, t2 USING t1 INNER JOIN t2 INNER JOIN t3 WHERE t1.id=t2.id AND t2.id=t3.id;","tables":[".t1",".t1",".t2",".t2",".t3"]}
+{"src":"DELETE /*+ TiDB_INLJ(t1, t2) */ t1, t2 from t1, t2 where t1.id=t2.id;","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE /*+ TiDB_HJ(t1, t2) */ t1, t2 from t1, t2 where t1.id=t2.id","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE /*+ TiDB_SMJ(t1, t2) */ t1, t2 from t1, t2 where t1.id=t2.id","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE FROM t1 USE INDEX(idx_a) WHERE t1.id=1;","tables":[".t1"]}
+{"src":"DELETE t1, t2 FROM t1 USE INDEX(idx_a) JOIN t2 WHERE t1.id=t2.id;","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"DELETE t1, t2 FROM t1 USE INDEX(idx_a) JOIN t2 USE INDEX(idx_a) WHERE t1.id=t2.id;","tables":[".t1",".t1",".t2",".t2"]}
+{"src":"INSERT INTO t (a,b,c) VALUES (1,2,3),(4,5,6) ON DUPLICATE KEY UPDATE c=VALUES(a)+VALUES(b);","tables":[".t"]}
+{"src":"INSERT INTO t (a,b,c) VALUES (1,2,3),(4,5,6) ON DUPLICATE KEY UPDATE c:=VALUES(a)+VALUES(b);","tables":[".t"]}
+{"src":"INSERT IGNORE INTO t (a,b,c) VALUES (1,2,3),(4,5,6) ON DUPLICATE KEY UPDATE c=VALUES(a)+VALUES(b);","tables":[".t"]}
+{"src":"INSERT IGNORE INTO t (a,b,c) VALUES (1,2,3),(4,5,6) ON DUPLICATE KEY UPDATE c:=VALUES(a)+VALUES(b);","tables":[".t"]}
+{"src":"INSERT INTO t SET a=1,b=2","tables":[".t"]}
+{"src":"UPDATE LOW_PRIORITY IGNORE t SET id = id + 1 ORDER BY id DESC;","tables":[".t"]}
+{"src":"UPDATE t SET id = id + 1 ORDER BY id DESC;","tables":[".t"]}
+{"src":"UPDATE t SET id = id + 1 ORDER BY id DESC limit 3 ;","tables":[".t"]}
+{"src":"UPDATE t SET id = id + 1, name = 'jojo';","tables":[".t"]}
+{"src":"UPDATE items,month SET items.price=month.price WHERE items.id=month.id;","tables":[".items",".month"]}
+{"src":"UPDATE user T0 LEFT OUTER JOIN user_profile T1 ON T1.id = T0.profile_id SET T0.profile_id = 1 WHERE T0.profile_id IN (1);","tables":[".user",".user_profile"]}
+{"src":"UPDATE t1, t2 set t1.profile_id = 1, t2.profile_id = 1 where ta.a=t.ba","tables":[".t1",".t2"]}
+{"src":"UPDATE /*+ TiDB_INLJ(t1, t2) */ t1, t2 set t1.profile_id = 1, t2.profile_id = 1 where ta.a=t.ba","tables":[".t1",".t2"]}
+{"src":"UPDATE /*+ TiDB_SMJ(t1, t2) */ t1, t2 set t1.profile_id = 1, t2.profile_id = 1 where ta.a=t.ba","tables":[".t1",".t2"]}
+{"src":"UPDATE /*+ TiDB_HJ(t1, t2) */ t1, t2 set t1.profile_id = 1, t2.profile_id = 1 where ta.a=t.ba","tables":[".t1",".t2"]}
+{"src":"UPDATE t1 USE INDEX(idx_a) SET t1.price=3.25 WHERE t1.id=1;","tables":[".t1"]}
+{"src":"UPDATE t1 USE INDEX(idx_a) JOIN t2 SET t1.price=t2.price WHERE t1.id=t2.id;","tables":[".t1",".t2"]}
+{"src":"UPDATE t1 USE INDEX(idx_a) JOIN t2 USE INDEX(idx_a) SET t1.price=t2.price WHERE t1.id=t2.id;","tables":[".t1",".t2"]}
+{"src":"replace /*+ SET_VAR(sql_mode='ALLOW_INVALID_DATES') */ into t values ('2004-04-31');","tables":[".t"]}
+{"src":"insert float_test values(.67, 'string');","tables":[".float_test"]}
+{"src":"insert into t set a = default","tables":[".t"]}
+{"src":"insert into t set a := default","tables":[".t"]}
+{"src":"replace t set a = default","tables":[".t"]}
+{"src":"update t set a = default","tables":[".t"]}
+{"src":"insert into t set a = default on duplicate key update a = default","tables":[".t"]}
+{"src":"insert into t select c1 from t1 union select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert into t (c) select c1 from t1 union select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert into t select c1 from t1 except select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert into t (c) select c1 from t1 except select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert into t select c1 from t1 intersect select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert into t (c) select c1 from t1 intersect select c2 from t2","tables":[".t",".t1",".t2"]}
+{"src":"insert high_priority into t values (1)","tables":[".t"]}
+{"src":"insert LOW_PRIORITY into t values (1)","tables":[".t"]}
+{"src":"insert delayed into t values (1)","tables":[".t"]}
+{"src":"update low_priority t set a = 2","tables":[".t"]}
+{"src":"update high_priority t set a = 2","tables":[".t"]}
+{"src":"update delayed t set a = 2","tables":[".t"]}
+{"src":"delete low_priority from t where a = 2","tables":[".t"]}
+{"src":"delete high_priority from t where a = 2","tables":[".t"]}
+{"src":"delete delayed from t where a = 2","tables":[".t"]}
+{"src":"replace high_priority into t values (1)","tables":[".t"]}
+{"src":"replace LOW_PRIORITY into t values (1)","tables":[".t"]}
+{"src":"replace delayed into t values (1)","tables":[".t"]}
+{"src":"with cte(a) as (select 1) update t, cte set t.a=1  where t.a=cte.a;","tables":[".cte",".t"]}
+{"src":"with cte(a) as (select 1) delete t from t, cte where t.a=cte.a;","tables":[".cte",".t",".t"]}
+{"src":"INSERT INTO `employees` (SELECT * FROM `employees` AS OF TIMESTAMP (DATE_SUB(NOW(), INTERVAL _UTF8MB4'60' MINUTE)) NOT IN (SELECT * FROM `employees`))","tables":[".employees",".employees"]}

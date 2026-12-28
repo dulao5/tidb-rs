@@ -1,6 +1,7 @@
 // Go baseline for crates/parser/examples/bench.rs: TiDB's own parser (lex + parse + full AST)
 // over the same corpus. Run through bench.sh, which builds it against a TiDB checkout.
-// `restore` mode (restore.sh) records TiDB's Restore() text for a list of statements.
+// `restore` mode (restore.sh) records TiDB's Restore() text for a list of statements, `tables`
+// mode the table names in their AST.
 package main
 
 import (
@@ -8,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
@@ -76,7 +79,52 @@ func restore(path string) {
 	}
 }
 
+// tableNames visits a statement as visibleChecker (pkg/executor/show.go) and tableNameCollector
+// (pkg/bindinfo/binding_match.go) do.
+type tableNames struct{ names []string }
+
+func (v *tableNames) Enter(in ast.Node) (ast.Node, bool) {
+	if x, ok := in.(*ast.TableName); ok {
+		v.names = append(v.names, x.Schema.L+"."+x.Name.L)
+		return in, true
+	}
+	return in, false
+}
+
+func (*tableNames) Leave(in ast.Node) (ast.Node, bool) { return in, true }
+
+// tables prints, for every statement line of path (as restore), a JSON record {"src", "tables"}
+// with the sorted "schema.table" names of its AST. Lines that do not parse are left out.
+func tables(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	p := parser.New()
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		st, err := p.ParseOneStmt(line, "", "")
+		if err != nil {
+			continue
+		}
+		v := &tableNames{names: []string{}}
+		st.Accept(v)
+		sort.Strings(v.names)
+		if err := enc.Encode(map[string]any{"src": line, "tables": v.names}); err != nil {
+			panic(err)
+		}
+	}
+}
+
 func main() {
+	if os.Args[1] == "tables" {
+		tables(os.Args[2])
+		return
+	}
 	if os.Args[1] == "restore" {
 		restore(os.Args[2])
 		return

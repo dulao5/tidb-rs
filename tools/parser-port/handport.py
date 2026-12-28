@@ -333,6 +333,15 @@ act("ByItem", "Expression Order", "Box::new(ByItem { expr: position_expr($1), de
 act("SelectStmtLimit", "limit LimitOption", "Box::new(Limit { count: $2, offset: None })")
 act("SelectStmtLimit", "limit LimitOption ',' LimitOption", "Box::new(Limit { offset: Some($2), count: $4 })")
 act("SelectStmtLimit", "limit LimitOption offset LimitOption", "Box::new(Limit { offset: Some($4), count: $2 })")
+# DML: the statements are placeholders, but their table names must not be lost (bind_norm.rs,
+# walk_dml_node).
+act("LimitClause", "limit LimitOption", "Some(Box::new(Limit { count: $2, offset: None }))")
+act("TableNameOptWild", "Identifier OptWild",
+    "Box::new(TableName { name: CIStr::new($1), ..Default::default() })")
+act("TableNameOptWild", "Identifier '.' Identifier OptWild",
+    "Box::new(TableName { schema: CIStr::new($1), name: CIStr::new($3), ..Default::default() })")
+act("TableAliasRefList", "TableNameOptWild", "vec![*$1]")
+act("TableAliasRefList", "TableAliasRefList ',' TableNameOptWild", "{ let mut v = $1; v.push(*$3); v }")
 act("LimitOption", "LengthNum", "val(Datum::Uint($1), p)")
 act("LengthNum", "NUM", """{
         // getUint64FromNUM: NUM holds an int64, or an uint64 above MaxInt64 (which NUM's

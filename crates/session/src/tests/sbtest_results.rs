@@ -9974,8 +9974,8 @@ fn d022_slice4_prepare_execute_non_select_end_to_end() {
 /// 1. `SHOW STATUS LIKE 'last_plan_binding_update_time'` reporting `BindInfoCache`'s update time;
 /// 2. `SHOW BINDING_CACHE STATUS` reporting `bindings_in_cache < bindings_in_table` under LRU
 ///    eviction and reflecting binding cache capacity updates;
-/// 3. `SHOW GLOBAL BINDINGS` reading cache without KV scan, and returning `blocked("D09.15", ...)`
-///    (not `D12.15`) when a DML binding is present;
+/// 3. `SHOW GLOBAL BINDINGS` reading cache without KV scan, with DML bindings, and only the
+///    bindings whose tables the user may read;
 /// 4. First `SELECT` after LRU eviction preloading asynchronously, hitting the reloaded binding
 ///    (`@@last_plan_from_binding = 1`), and emitting `"loading binding from storage takes ..."` in
 ///    `SHOW WARNINGS`.
@@ -10241,28 +10241,73 @@ fn d132_s1_session_lru_preload_statusvar_cache_status_and_dml_show() {
     let (_, cache_rows_after) = run_text(&mut s, "SHOW BINDING_CACHE STATUS").unwrap();
     assert_eq!(cache_rows_after[0][3], "128 KB");
 
-    // 5. SHOW GLOBAL BINDINGS with a comment-prefixed DML binding returns blocked("D09.15"), NOT D12.15/D02.2.
-    let dml_row = tidb_domain::BindInfoRow {
-        original_sql: "insert into `test` . `sbtest1` values ( ? , ? , ? , ? )".to_owned(),
-        bind_sql: "/* dml hint */ INSERT INTO `test`.`sbtest1` VALUES (1, 1, 'a', 'b')".to_owned(),
-        default_db: "test".to_owned(),
-        status: "enabled".to_owned(),
-        create_time: mk_time(5),
-        update_time: mk_time(5),
-        charset: "utf8mb4".to_owned(),
-        collation: "utf8mb4_bin".to_owned(),
-        source: "manual".to_owned(),
-        sql_digest: String::new(),
-        plan_digest: String::new(),
-    };
+    // 5. SHOW GLOBAL BINDINGS lists DML bindings like the others, and hides a binding when the
+    //    user has no SELECT on one of its tables, wherever the statement names the table.
+    let bindings = [
+        "/* dml hint */ INSERT INTO `test`.`sbtest1` VALUES (1, 1, 'a', 'b')",
+        "SELECT `id` FROM `test`.`sbtest1`",
+        "UPDATE `sbtest1` SET `k` = 1 WHERE `id` = 1 LIMIT 1",
+        // A table that does not exist is not checked.
+        "DELETE `x` FROM `sbtest1` AS `x` JOIN `no_such_table`",
+        "DELETE FROM `mysql`.`bind_info` WHERE `source` = 'a'",
+        "UPDATE `sbtest1` SET `c` = (SELECT max(`source`) FROM `mysql`.`bind_info`)",
+        "INSERT INTO `sbtest1` VALUES (1, 1, 'a', 'b'), (2, (SELECT 1 FROM `mysql`.`bind_info`), '', '')",
+        "REPLACE INTO `sbtest1` SELECT * FROM `mysql`.`bind_info`",
+        "DELETE `sbtest1`, `mysql`.`bind_info` FROM `sbtest1`",
+    ];
+    let visible_to_limited = &bindings[..4];
+    let rows = bindings
+        .iter()
+        .zip((0..bindings.len() as isize).rev())
+        .map(|(sql, sec)| tidb_domain::BindInfoRow {
+            original_sql: format!("original {sql}"),
+            bind_sql: (*sql).to_owned(),
+            default_db: "test".to_owned(),
+            status: "enabled".to_owned(),
+            create_time: mk_time(sec),
+            update_time: mk_time(sec),
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            source: "manual".to_owned(),
+            sql_digest: format!("digest {sql}"),
+            plan_digest: String::new(),
+        })
+        .collect();
     dom.bind_info_cache()
-        .store(tidb_domain::BindInfoSnapshot::from_rows(vec![dml_row]));
-    let err = run_text(&mut s, "SHOW GLOBAL BINDINGS").unwrap_err();
-    assert_eq!(
-        tidb_base::blocked::blocked_by(&err),
-        Some("D09.15"),
-        "DML binding in SHOW GLOBAL BINDINGS must report D09.15, not D12.15; got: {err}"
-    );
+        .store(tidb_domain::BindInfoSnapshot::from_rows(rows));
+    let mut privs = tidb_privilege::MySQLPrivilege::new();
+    privs.add_user(tidb_privilege::UserRecord::new(
+        "%",
+        "root",
+        tidb_base::mysql::AllPrivMask,
+    ));
+    privs.add_user(tidb_privilege::UserRecord::new(
+        "%",
+        "limited",
+        tidb_base::mysql::PrivilegeType(0),
+    ));
+    privs.add_table_priv(tidb_privilege::TablesPrivRecord::new(
+        "limited",
+        "%",
+        "test",
+        "sbtest1",
+        tidb_base::mysql::SelectPriv,
+    ));
+    let handle = Arc::new(tidb_privilege::Handle::new(privs));
+    // The schema with `mysql.bind_info`: the checker passes over a table that does not exist.
+    s.set_domain_info_schema(Arc::clone(&combined_is));
+    for (user, want) in [("root", &bindings[..]), ("limited", visible_to_limited)] {
+        s.set_privilege_manager(Some(Arc::new(tidb_privilege::UserPrivileges::new(
+            user,
+            "%",
+            Arc::clone(&handle),
+        ))));
+        let (cols, rows) = run_text(&mut s, "SHOW GLOBAL BINDINGS").unwrap();
+        assert_eq!(cols.len(), 11);
+        let got: Vec<&str> = rows.iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(got, want, "{user}");
+        assert_eq!(rows[0][0], format!("original {}", bindings[0]));
+    }
 
     block_on(dom.close());
 }
