@@ -1,6 +1,6 @@
 {
  "_comment": "Expected outcomes of the weekly `tiflash` part (tools/weekly/tiflash_tpch.py, --new-stack=strict; `explain`: EXPLAIN of every query). A ratchet: the part is RED when a statement gets worse, not_new_stack rises, a query's EXPLAIN state ranks lower or explain_equal falls; rewrite it (--write-expected) when they improve.",
- "not_new_stack": 20,
+ "not_new_stack": 0,
  "statements": {
   "Q1 ps": {
    "outcome": "new stack",
@@ -11,12 +11,12 @@
    "equal": true
   },
   "Q2 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q2 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q3 ps": {
    "outcome": "new stack",
@@ -27,12 +27,12 @@
    "equal": true
   },
   "Q4 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q4 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q5 ps": {
    "outcome": "new stack",
@@ -83,12 +83,12 @@
    "equal": true
   },
   "Q11 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q11 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q12 ps": {
    "outcome": "new stack",
@@ -115,36 +115,36 @@
    "equal": true
   },
   "Q15 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q15 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q16 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q16 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q17 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q17 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q18 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q18 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q19 ps": {
    "outcome": "new stack",
@@ -155,53 +155,53 @@
    "equal": true
   },
   "Q20 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q20 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q21 ps": {
-   "outcome": "pre-routing failure",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q21 text": {
-   "outcome": "prototype-rejected",
-   "equal": null
+   "outcome": "new stack",
+   "equal": true
   },
   "Q22 ps": {
-   "outcome": "pre-routing failure",
+   "outcome": "new stack",
    "equal": null
   },
   "Q22 text": {
-   "outcome": "prototype-rejected",
+   "outcome": "new stack",
    "equal": null
   }
  },
  "explain_equal": 0,
  "explain": {
   "Q1": "differs",
-  "Q2": "prototype",
+  "Q2": "differs",
   "Q3": "differs",
-  "Q4": "prototype",
+  "Q4": "differs",
   "Q5": "differs",
   "Q6": "differs",
   "Q7": "differs",
   "Q8": "differs",
   "Q9": "differs",
   "Q10": "differs",
-  "Q11": "prototype",
+  "Q11": "differs",
   "Q12": "differs",
   "Q13": "differs",
   "Q14": "differs",
-  "Q15": "prototype",
-  "Q16": "prototype",
-  "Q17": "prototype",
-  "Q18": "prototype",
+  "Q15": "differs",
+  "Q16": "differs",
+  "Q17": "differs",
+  "Q18": "differs",
   "Q19": "differs",
-  "Q20": "prototype",
-  "Q21": "prototype",
-  "Q22": "prototype"
+  "Q20": "differs",
+  "Q21": "differs",
+  "Q22": "differs"
  }
 }
