@@ -1745,3 +1745,40 @@ rationale = "Security fix (credentials in the server log). A statement whose wor
 approver = "zhigang-du"
 approved = "2026-12-28"
 reopen = "Upstream hides credentials in these logs and the baseline is upgraded to that version (compare the format again), or the owner overrides this ruling."
+
+# ---- UNION with a BIT or BINARY column returns full values (go-bug-fixed) ----
+
+[[ruling]]
+id = "R120"
+name = "union-full-values-with-bit-or-binary"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/session/src/tests/union_type_results.rs::union_returns_full_values_in_every_order"
+source = "#1720; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8 on t(vc varchar(40), dt datetime, bt bit(10)): `select vc from t union all select bt from t` returns `St` for `Straße`, `select dt ... union all select bt ...` returns `20` for `2000-01-01 08:00:01`, and `select binary vc from t union all select 'a'` returns the first byte only, in every order of the SELECTs and without a warning. buildProjection4Union (pkg/planner/core/logical_plan_builder.go:2078) passes the same FieldType of the result column to the cast of every SELECT, and BuildCastFunctionWithCheck (pkg/expression/builtin_cast.go:2495) sets its length to that of its own argument (a BIT: its bytes). The values are cut while the statement runs: a filter on the full value finds no row."
+rationale = "Go loses data without a warning. The upstream master branch gives every SELECT its own copy of the type (upstream PR `71233`, merged 2026-11-25, not in release-8.5 on 2026-12-25). In tidb-rs the length a cast sets stays with that cast; only the cleared NOT NULL flag goes back to the result column, as in Go. The declared length of the result column is the length of the UNION, not the cut one."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "The baseline is upgraded to a version with the upstream fix (difference disappears, delete this ruling), or the owner overrides this ruling."
+
+# ---- A warning of a constant evaluated at execution is not repeated for the process list ----
+
+[[ruling]]
+id = "R121"
+name = "no-repeated-warning-from-process-list-plan"
+class = "divergence"
+plane = "warnings"
+layer = "integrationtest"
+unit = '^expression/plan_cache$'
+stmt = '(?i)^execute stmt using @a1, @a2, @a3, @a4$'
+lines = [199]
+detail = '^warnings: count A=9 B=8; warnings: first differing row #[0-9]+: A="Warning", "1292", "Truncated incorrect DOUBLE value: .JuvkBX7ykVux20zQlkwDK2DFelgn7." B=\(none\)$'
+example = "expression/plan_cache:199"
+test = "tools/ab/src/rulings.rs::shipped_r121_matches_only_the_repeated_warning"
+source = "#1716; owner decision 2026-12-28 (option A)"
+evidence = "Go v8.5.8 renders the EXPLAIN rows of the running plan for the process list in every statement (session.SetProcessInfo, pkg/session/session.go:1441). Rendering a constant that depends on a parameter evaluates it again (Constant.ExplainInfo, pkg/expression/explain.go:146), and its warning is added to the statement once more. For `SELECT * FROM td WHERE ABS(REPEAT(?, ?) OR 5) < col_double` Go reports 15 warnings on the first run and 3 with the cached plan, tidb-rs 13 and 1; rows and the set of distinct warnings are the same. A throwaway build of tidb-rs that renders the rows eagerly gave Go's counts on expression/plan_cache:199."
+rationale = "The extra copies are a side effect of preparing diagnostics and tell the user nothing. tidb-rs renders the plan only when somebody reads it (EXPLAIN FOR CONNECTION, an optimization of tidb-rs), which saves CPU in every statement. Only @@warning_count and repeated lines of SHOW WARNINGS differ."
+approver = "zhigang-du"
+approved = "2026-12-28"
+reopen = "Go stops rendering the plan in every statement or evaluating constants there (difference disappears, delete this ruling), or the owner overrides this ruling."

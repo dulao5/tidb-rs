@@ -965,6 +965,38 @@ approver = "pending-owner"
     }
 
     #[test]
+    fn shipped_r121_matches_only_the_repeated_warning() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let sql = "execute stmt using @a1, @a2, @a3, @a4";
+        let detail = |a, b, warning: &str| {
+            format!(
+                "warnings: count A={a} B={b}; warnings: first differing row #10: \
+                 A=\"Warning\", \"1292\", \"{warning}\" B=(none)"
+            )
+        };
+        let w = "Truncated incorrect DOUBLE value: 'JuvkBX7ykVux20zQlkwDK2DFelgn7'";
+        let mut kind = |line, plane: &str, detail: &str| {
+            l.rule_at(
+                "integrationtest",
+                "expression/plan_cache",
+                Some(line),
+                sql,
+                plane,
+                detail,
+            )
+            .map(|h| h.kind(plane))
+        };
+        let d = detail(9, 8, w);
+        assert_eq!(kind(199, "warnings", &d).as_deref(), Some("ruled:R121"));
+        assert_eq!(kind(200, "warnings", &d), None);
+        assert_eq!(kind(199, "rows", &d), None);
+        // Fewer warnings than today, or another warning missing, is a new difference.
+        assert_eq!(kind(199, "warnings", &detail(9, 7, w)), None);
+        let other = "Truncated incorrect DOUBLE value: 'x'";
+        assert_eq!(kind(199, "warnings", &detail(9, 8, other)), None);
+    }
+
+    #[test]
     fn shipped_r75_matches_prepare_506_only() {
         let mut l = Ledger::parse(BUILT_IN).unwrap();
         let d = "warnings: count A=1 B=0; warnings: first differing row #0: \
