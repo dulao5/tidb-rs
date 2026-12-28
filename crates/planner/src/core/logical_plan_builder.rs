@@ -2779,7 +2779,7 @@ impl<'ast> PlanBuilder<'ast> {
         }
     }
 
-    // go: PlanBuilder.buildProjection4Union L1 [M-PLAN, M-CTX]
+    // go: PlanBuilder.buildProjection4Union L2 [M-PLAN, M-CTX] (the casts do not share one length, ruling R120)
     fn build_projection4_union(
         &mut self,
         ctx: &mut PlanCtx<'_>,
@@ -2844,13 +2844,15 @@ impl<'ast> PlanBuilder<'ast> {
                         src_expr,
                         (**dst_type).clone(),
                     )?;
-                    // Go aliasing (M-FT): `BuildCastFunction4Union` passes `unionCols[i].RetType`
-                    // by pointer into `BuildCastFunctionWithCheck`, which mutates it in place
-                    // (clearing `NotNullFlag` when a branch is nullable such as `TypeNull`, and
-                    // adjusting `flen` for `TypeBit` -> `ETString`). Reflect that mutation back
-                    // onto `union_cols[i]` so `u.schema()` and subsequent branches match Go.
-                    Arc::make_mut(&mut union_cols[i]).ret_type =
-                        Arc::new(cast_expr.get_type(&*eval_ctx).into_owned());
+                    // Go passes `unionCols[i].RetType` by pointer (M-FT), and building the cast changes
+                    // it: the NOT NULL flag is cleared when this SELECT can be NULL, and the length
+                    // becomes that of this SELECT's cast (a BIT: its bytes). Take back only the
+                    // flag. With the length too, the values of the other SELECTs are cut to it, as
+                    // in Go v8.5.8 (ruling R120, #1720).
+                    if !has_not_null_flag(cast_expr.get_type(&*eval_ctx).get_flag()) {
+                        let col = Arc::make_mut(&mut union_cols[i]);
+                        Arc::make_mut(&mut col.ret_type).del_flag(NotNullFlag);
+                    }
                     exprs.push(cast_expr);
                 } else {
                     exprs.push(src_expr);

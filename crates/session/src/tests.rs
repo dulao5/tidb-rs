@@ -7139,6 +7139,7 @@ mod reload_blacklists;
 mod sbtest_results;
 mod security_enhanced_mode;
 mod table_sample_results;
+mod union_type_results;
 mod window_results;
 
 /// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
