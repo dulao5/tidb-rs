@@ -35,17 +35,20 @@ fn memory_freed_by_idle_threads_is_returned() {
 
     let before = resident();
     let filled = Arc::new(Barrier::new(THREADS + 1));
+    let measured = Arc::new(Barrier::new(THREADS + 1));
     let freed = Arc::new(Barrier::new(THREADS + 1));
     let exit = Arc::new(Barrier::new(THREADS + 1));
     let threads: Vec<_> = (0..THREADS)
         .map(|_| {
-            let (filled, freed, exit) = (filled.clone(), freed.clone(), exit.clone());
+            let (filled, measured) = (filled.clone(), measured.clone());
+            let (freed, exit) = (freed.clone(), exit.clone());
             std::thread::spawn(move || {
                 // Blocks of 16 KiB, as chunk columns have.
                 let blocks: Vec<Vec<u8>> = (0..BYTES_PER_THREAD >> 14)
                     .map(|_| vec![1; 1 << 14])
                     .collect();
                 filled.wait();
+                measured.wait(); // keep the blocks until the peak has been read
                 drop(blocks);
                 freed.wait();
                 exit.wait(); // idle, as a pool's thread without work
@@ -55,6 +58,7 @@ fn memory_freed_by_idle_threads_is_returned() {
     filled.wait();
     let peak = resident();
     assert!(peak >= before + TOTAL, "before {before}, peak {peak}");
+    measured.wait();
     freed.wait();
 
     let start = Instant::now();
